@@ -150,7 +150,16 @@ function boot() {
 
   $('p-copy-dns').addEventListener('click', () => {
     const ip = $('p-dns').textContent || '';
-    if (ip && ip !== '-') navigator.clipboard.writeText(ip).then(() => showMsg('DNS server IP copied.', 'ok')).catch(() => { /* ignore */ });
+    if (!ip || ip === '-') return;
+    if (navigator.clipboard && typeof navigator.clipboard.writeText === 'function') {
+      navigator.clipboard.writeText(ip).then(() => showMsg('DNS server IP copied.', 'ok')).catch(() => { /* ignore */ });
+      return;
+    }
+    const ta = document.createElement('textarea');
+    ta.value = ip; ta.style.position = 'fixed'; ta.style.opacity = '0';
+    document.body.appendChild(ta); ta.select();
+    if (document.execCommand('copy')) showMsg('DNS server IP copied.', 'ok');
+    ta.remove();
   });
   $('p-refresh').addEventListener('click', () => refresh());
   $('p-forget').addEventListener('click', () => {

@@ -401,6 +401,23 @@ export function toast(msg: string, kind: 'ok' | 'err' = 'ok') {
 }
 export function fail(e: unknown) { toast(e instanceof Error ? e.message : String(e), 'err'); }
 
+/** copies text to clipboard, falling back to execCommand on plain HTTP origins where navigator.clipboard is unavailable */
+export async function copyText(text: string): Promise<void> {
+  if (navigator.clipboard && typeof navigator.clipboard.writeText === 'function') {
+    await navigator.clipboard.writeText(text);
+    return;
+  }
+  const ta = document.createElement('textarea');
+  ta.value = text;
+  ta.style.position = 'fixed';
+  ta.style.opacity = '0';
+  document.body.appendChild(ta);
+  ta.select();
+  const ok = document.execCommand('copy');
+  ta.remove();
+  if (!ok) window.prompt('Copy to clipboard:', text);
+}
+
 /** runs fn with the button showing it is busy */
 export async function busy<T>(btn: HTMLElement | null, fn: () => Promise<T>): Promise<T> {
   if (btn) btn.classList.add('busy');

@@ -1,4 +1,4 @@
-import { $, ago, bytes, closeModals, confirmBox, dateOnly, del, esc, fail, get, icon, openModal, post, put, refreshStatus, start, toast } from '../common';
+import { $, ago, bytes, closeModals, confirmBox, copyText, dateOnly, del, esc, fail, get, icon, openModal, post, put, refreshStatus, start, toast } from '../common';
 import { bindSvc, refresh as refreshDns } from '../svc';
 
 interface Listener { proto: string; ip: string; port: number; path?: string; enabled: boolean }
@@ -223,9 +223,9 @@ start(async () => {
   inp('api-on').addEventListener('change', () => saveAPI(inp('api-on').checked ? 'API on' : 'API off'));
   inp('mcp-on').addEventListener('change', () => saveAPI(inp('mcp-on').checked ? 'MCP server on' : 'MCP server off'));
   inp('mcp-ro').addEventListener('change', () => saveAPI(inp('mcp-ro').checked ? 'MCP read-only mode on' : 'MCP write tools enabled'));
-  $('api-copy').addEventListener('click', () => navigator.clipboard.writeText(inp('api-url').value).then(() => toast('Copied')));
-  $('mcp-copy').addEventListener('click', () => navigator.clipboard.writeText(mcpUrl).then(() => toast('MCP URL copied')));
-  $('mcp-snip-copy').addEventListener('click', () => navigator.clipboard.writeText(mcpSnippet).then(() => toast('MCP config copied')));
+  $('api-copy').addEventListener('click', () => copyText(inp('api-url').value).then(() => toast('Copied')));
+  $('mcp-copy').addEventListener('click', () => copyText(mcpUrl).then(() => toast('MCP URL copied')));
+  $('mcp-snip-copy').addEventListener('click', () => copyText(mcpSnippet).then(() => toast('MCP config copied')));
   async function fillTokens() {
     const ts = await get<{ id: number; name: string; last4: string; created: number; last_used: number; expires: number }[]>('tokens');
     $('toks').innerHTML = ts.length ? ts.map(t => '<tr><td>' + esc(t.name) + '</td><td class="tok">dns-ui_••••••' + esc(t.last4) + '</td><td class="mono muted">' + dateOnly(t.created) + '</td><td class="mono muted">' + ago(t.last_used) + '</td><td class="mono muted">' + (t.expires ? dateOnly(t.expires) : 'never') + '</td>'

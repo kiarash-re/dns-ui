@@ -1,4 +1,4 @@
-import { $, bytes, closeModals, confirmBox, del, esc, fail, flag, get, icon, openModal, patch, post, put, start, toast } from '../common';
+import { $, bytes, closeModals, confirmBox, copyText, del, esc, fail, flag, get, icon, openModal, patch, post, put, start, toast } from '../common';
 
 interface Group { id: number; name: string }
 interface Client {
@@ -68,7 +68,7 @@ start(async st => {
       const c = clients[+ky.getAttribute('data-key')!];
       try {
         const r = await post<{ portal_url: string }>('clients/' + c.id + '/key', { rotate: false });
-        await navigator.clipboard.writeText(r.portal_url);
+        await copyText(r.portal_url);
         toast('Connect link copied for ' + c.name);
       } catch (er) { fail(er); }
       return;
