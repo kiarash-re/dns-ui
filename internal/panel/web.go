@@ -85,6 +85,7 @@ func (w *webServer) start() error {
 	if w.base != "/" {
 		handle(main, "/", http.NotFoundHandler())
 	}
+	w.mountPortal(main, gen)
 	if doh != nil && (doh.Port == 0 || doh.Port == gen.Port) {
 		if err := handle(main, dohPath(doh), http.HandlerFunc(w.doh)); err != nil {
 			w.p.Log.Error("DoH path cannot be served, DoH is off", "comp", "dns", "err", err)

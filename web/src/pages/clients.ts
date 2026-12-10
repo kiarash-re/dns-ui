@@ -23,7 +23,7 @@ start(async st => {
       + '<td><div class="use"><span' + (over ? ' style="color:var(--warn)"' : '') + '>' + bytes(c.used_bytes) + ' / ' + (c.limit_gb ? c.limit_gb + ' GB' : '∞') + '</span>' + (c.limit_gb ? '<div class="meter' + (over ? ' meter--warn' : '') + '"><i style="width:' + pct + '%"></i></div>' : '') + '</div></td>'
       + '<td class="mono muted">' + (c.limit_gb ? (c.speed_mbps ? c.speed_mbps + ' Mbps' : 'stopped') : '') + '</td>'
       + '<td class="mono muted"' + (expired ? ' style="color:var(--error)"' : '') + '>' + esc(exp) + '</td>'
-      + '<td class="r"><button class="icon-btn" data-edit="' + i + '" aria-label="Edit">' + icon('i-edit', 'icon-16') + '</button><button class="icon-btn danger" data-del="' + i + '" aria-label="Delete">' + icon('i-trash', 'icon-16') + '</button></td></tr>';
+      + '<td class="r"><button class="icon-btn" data-key="' + i + '" title="Copy self-registration PWA link" aria-label="Copy portal link">' + icon('i-key', 'icon-16') + '</button><button class="icon-btn" data-edit="' + i + '" aria-label="Edit">' + icon('i-edit', 'icon-16') + '</button><button class="icon-btn danger" data-del="' + i + '" aria-label="Delete">' + icon('i-trash', 'icon-16') + '</button></td></tr>';
   }
   function draw() {
     const q = $<HTMLInputElement>('q').value.trim().toLowerCase();
@@ -63,6 +63,16 @@ start(async st => {
   document.addEventListener('click', async e => {
     const t = e.target as HTMLElement;
     const ed = t.closest('[data-edit]'); if (ed) { fill(clients[+ed.getAttribute('data-edit')!]); openModal('m-client'); return; }
+    const ky = t.closest('[data-key]');
+    if (ky) {
+      const c = clients[+ky.getAttribute('data-key')!];
+      try {
+        const r = await post<{ portal_url: string }>('clients/' + c.id + '/key', { rotate: false });
+        await navigator.clipboard.writeText(r.portal_url);
+        toast('Connect link copied for ' + c.name);
+      } catch (er) { fail(er); }
+      return;
+    }
     const dl = t.closest('[data-del]');
     if (dl) {
       const c = clients[+dl.getAttribute('data-del')!];

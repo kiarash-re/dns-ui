@@ -138,6 +138,18 @@ func (w *webServer) putSettings(rw http.ResponseWriter, r *http.Request) {
 			fail("limits cannot be negative")
 			return
 		}
+		v.PortalPath = strings.TrimRight(strings.TrimSpace(v.PortalPath), "/")
+		if v.PortalPath == "" {
+			v.PortalPath = "/connect"
+		}
+		if !strings.HasPrefix(v.PortalPath, "/") || v.PortalPath == "/" || !config.ValidPath(v.PortalPath) {
+			fail("the portal path must look like /connect (letters, digits and . _ ~ - /)")
+			return
+		}
+		if v.PortalPath+"/" == v.Path {
+			fail("the portal path cannot be the same as the admin panel path")
+			return
+		}
 		if v.Port != old.Port || v.ListenIP != old.ListenIP {
 			if ln, err := net.Listen("tcp", net.JoinHostPort(v.ListenIP, strconv.Itoa(v.Port))); err != nil {
 				fail(fmt.Sprintf("port %d is not free: %v", v.Port, err))
@@ -151,17 +163,19 @@ func (w *webServer) putSettings(rw http.ResponseWriter, r *http.Request) {
 		if v.Whitelist != old.Whitelist || v.PublicLimitGB != old.PublicLimitGB || v.PublicSpeedMbps != old.PublicSpeedMbps {
 			w.p.Rebuild()
 		}
-		if v.Port != old.Port || v.Path != old.Path || v.ListenIP != old.ListenIP {
+		if v.Port != old.Port || v.Path != old.Path || v.ListenIP != old.ListenIP || v.ClientPortal != old.ClientPortal || v.PortalPath != old.PortalPath {
 			w.restart()
-			scheme := "http"
-			if w.tls {
-				scheme = "https"
+			if v.Port != old.Port || v.Path != old.Path || v.ListenIP != old.ListenIP {
+				scheme := "http"
+				if w.tls {
+					scheme = "https"
+				}
+				host := r.Host
+				if h, _, err := net.SplitHostPort(r.Host); err == nil {
+					host = h
+				}
+				out["redirect"] = fmt.Sprintf("%s://%s%s", scheme, net.JoinHostPort(host, strconv.Itoa(v.Port)), v.Path)
 			}
-			host := r.Host
-			if h, _, err := net.SplitHostPort(r.Host); err == nil {
-				host = h
-			}
-			out["redirect"] = fmt.Sprintf("%s://%s%s", scheme, net.JoinHostPort(host, strconv.Itoa(v.Port)), v.Path)
 		}
 	case config.KeySSL:
 		old := config.LoadSSL(w.p.DB)

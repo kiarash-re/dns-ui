@@ -6,6 +6,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/Sir-MmD/dns-ui/internal/config"
 	"github.com/Sir-MmD/dns-ui/internal/store"
 )
 
@@ -95,9 +96,12 @@ func (w *webServer) saveClient(rw http.ResponseWriter, r *http.Request) {
 			c.IPs = append(c.IPs, v)
 		}
 	}
-	if len(c.IPs) == 0 {
+	if len(c.IPs) == 0 && !config.LoadGeneral(w.p.DB).ClientPortal {
 		writeErr(rw, 400, "enter at least one IP")
 		return
+	}
+	if c.IPs == nil {
+		c.IPs = []string{}
 	}
 	// the same IP may belong to one client only
 	others, _ := w.p.DB.Clients()

@@ -312,6 +312,10 @@ func (w *webServer) routes() []route {
 		{Method: "PATCH", Path: "/clients/{id}", Group: "Clients", Title: "Turn a client on or off", Auth: admin, Params: []param{idParam, p("enabled", "body", "boolean", true, "")}, Body: `{"enabled": false}`, Returns: clientJSON, h: w.toggleClient},
 		{Method: "DELETE", Path: "/clients/{id}", Group: "Clients", Title: "Delete a client", Auth: admin, Desc: "Its IPs can no longer use the resolver.", Params: []param{idParam}, Returns: okJSON, h: w.deleteClient},
 		{Method: "POST", Path: "/clients/{id}/reset", Group: "Clients", Title: "Reset usage", Auth: admin, Desc: "Sets the client's used data to zero and starts a new period.", Params: []param{idParam}, Returns: clientJSON, h: w.resetClient},
+		{Method: "POST", Path: "/clients/{id}/key", Group: "Clients", Title: "Client portal registration key", Auth: admin,
+			Desc:   "Returns (or rotates when rotate=true) the client's self-registration key and public PWA link.",
+			Params: []param{idParam, p("rotate", "body", "boolean", false, "generate a new key, revoking the old link")},
+			Body:   `{"rotate": false}`, Returns: `{"auth_key": "…", "portal_url": "https://panel.example.com:2053/connect#…"}`, h: w.clientAuthKey},
 
 		// ---- logs ----
 		{Method: "GET", Path: "/logs/info", Group: "Logs", Title: "Log storage", Auth: admin, Desc: "Database size, free disk, growth per month, row counts and warnings of the last 24 hours.",
@@ -346,6 +350,7 @@ func (w *webServer) routes() []route {
 				p("listen_ip", "body", "string", false, "address the panel listens on, empty for all"), p("domain", "body", "string", false, "the panel's address: a domain like panel.example.com or an IP address, used for SSL and node links"),
 				p("whitelist", "body", "boolean", false, "only clients may use the resolver"), p("public_limit_gb", "body", "number", false, "public mode: data per IP and month, 0 for no limit"),
 				p("public_speed_mbps", "body", "number", false, "public mode: speed after that limit"), p("retention", "body", "boolean", false, "delete logs older than one month"),
+				p("client_portal", "body", "boolean", false, "enable the public client IP self-registration PWA"), p("portal_path", "body", "string", false, "public path of the portal, like /connect"),
 			}, `{"whitelist": true, "retention": true}`),
 		section("ssl", "SSL", "The panel's certificate, also used by DNS over TLS and HTTPS, for the address in general.domain. An IP address gets a short-lived Let's Encrypt certificate (about 6 days) that renews on its own; it needs http, not cf. Then call POST /ssl/obtain.",
 			[]param{

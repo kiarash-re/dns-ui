@@ -19,7 +19,9 @@ type General struct {
 	Whitelist       bool    `json:"whitelist"`
 	PublicLimitGB   float64 `json:"public_limit_gb"`
 	PublicSpeedMbps float64 `json:"public_speed_mbps"`
-	Retention       bool    `json:"retention"` // delete logs older than 1 month
+	Retention       bool    `json:"retention"`     // delete logs older than 1 month
+	ClientPortal    bool    `json:"client_portal"` // public client IP self-registration PWA
+	PortalPath      string  `json:"portal_path"`   // public path outside admin panel path, default /connect
 }
 
 // SSL is Settings > SSL.
@@ -96,7 +98,7 @@ type Update struct {
 }
 
 func DefaultGeneral() General {
-	return General{Port: 2053, Path: "/", PublicLimitGB: 0, PublicSpeedMbps: 1, Retention: true}
+	return General{Port: 2053, Path: "/", PublicLimitGB: 0, PublicSpeedMbps: 1, Retention: true, ClientPortal: false, PortalPath: "/connect"}
 }
 
 func DefaultSSL() SSL {
@@ -146,6 +148,9 @@ func LoadGeneral(db *store.DB) General {
 	db.GetJSON(KeyGeneral, &v)
 	if v.Path == "" {
 		v.Path = "/"
+	}
+	if v.PortalPath == "" {
+		v.PortalPath = "/connect"
 	}
 	return v
 }

@@ -92,6 +92,8 @@ type Client struct {
 	Expires     string   `json:"expires"`
 	UsedBytes   int64    `json:"used_bytes"`
 	PeriodStart int64    `json:"period_start"`
+	AuthKey     string   `json:"auth_key,omitempty"`
+	AuthIP      string   `json:"auth_ip,omitempty"`
 	Created     int64    `json:"created"`
 }
 
@@ -270,13 +272,13 @@ func (d *DB) DeleteGroup(id int64) error {
 
 // ---- clients ----
 
-const clientCols = `id,name,enabled,ips,all_groups,group_ids,limit_gb,speed_mbps,reset,expires,used_bytes,period_start,created`
+const clientCols = `id,name,enabled,ips,all_groups,group_ids,limit_gb,speed_mbps,reset,expires,used_bytes,period_start,auth_key,auth_ip,created`
 
 func scanClient(sc interface{ Scan(...any) error }) (*Client, error) {
 	var c Client
 	var en, all int
 	var ips, grp string
-	if err := sc.Scan(&c.ID, &c.Name, &en, &ips, &all, &grp, &c.LimitGB, &c.SpeedMbps, &c.Reset, &c.Expires, &c.UsedBytes, &c.PeriodStart, &c.Created); err != nil {
+	if err := sc.Scan(&c.ID, &c.Name, &en, &ips, &all, &grp, &c.LimitGB, &c.SpeedMbps, &c.Reset, &c.Expires, &c.UsedBytes, &c.PeriodStart, &c.AuthKey, &c.AuthIP, &c.Created); err != nil {
 		return nil, err
 	}
 	c.Enabled, c.AllGroups = en == 1, all == 1
@@ -322,16 +324,40 @@ func (d *DB) SaveClient(c *Client) error {
 		if c.PeriodStart == 0 {
 			c.PeriodStart = c.Created
 		}
-		res, err := d.W.Exec(`INSERT INTO clients(name,enabled,ips,all_groups,group_ids,limit_gb,speed_mbps,reset,expires,used_bytes,period_start,created) VALUES(?,?,?,?,?,?,?,?,?,?,?,?)`,
-			c.Name, b2i(c.Enabled), js(c.IPs), b2i(c.AllGroups), js(c.Groups), c.LimitGB, c.SpeedMbps, c.Reset, c.Expires, c.UsedBytes, c.PeriodStart, c.Created)
+		res, err := d.W.Exec(`INSERT INTO clients(name,enabled,ips,all_groups,group_ids,limit_gb,speed_mbps,reset,expires,used_bytes,period_start,auth_key,auth_ip,created) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
+			c.Name, b2i(c.Enabled), js(c.IPs), b2i(c.AllGroups), js(c.Groups), c.LimitGB, c.SpeedMbps, c.Reset, c.Expires, c.UsedBytes, c.PeriodStart, c.AuthKey, c.AuthIP, c.Created)
 		if err != nil {
 			return err
 		}
 		c.ID, _ = res.LastInsertId()
 		return nil
 	}
-	_, err := d.W.Exec(`UPDATE clients SET name=?,enabled=?,ips=?,all_groups=?,group_ids=?,limit_gb=?,speed_mbps=?,reset=?,expires=? WHERE id=?`,
-		c.Name, b2i(c.Enabled), js(c.IPs), b2i(c.AllGroups), js(c.Groups), c.LimitGB, c.SpeedMbps, c.Reset, c.Expires, c.ID)
+	_, err := d.W.Exec(`UPDATE clients SET name=?,enabled=?,ips=?,all_groups=?,group_ids=?,limit_gb=?,speed_mbps=?,reset=?,expires=?,auth_key=?,auth_ip=? WHERE id=?`,
+		c.Name, b2i(c.Enabled), js(c.IPs), b2i(c.AllGroups), js(c.Groups), c.LimitGB, c.SpeedMbps, c.Reset, c.Expires, c.AuthKey, c.AuthIP, c.ID)
+	return err
+}
+
+// ClientByAuthKey looks up a client by its self-registration key.
+func (d *DB) ClientByAuthKey(key string) (*Client, error) {
+	if key == "" {
+		return nil, ErrNotFound
+	}
+	c, err := scanClient(d.R.QueryRow(`SELECT `+clientCols+` FROM clients WHERE auth_key=?`, key))
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, ErrNotFound
+	}
+	return c, err
+}
+
+// SetClientAuthKey updates a client's self-registration key.
+func (d *DB) SetClientAuthKey(id int64, key string) error {
+	_, err := d.W.Exec(`UPDATE clients SET auth_key=? WHERE id=?`, key, id)
+	return err
+}
+
+// SetClientAuthIP updates a client's IP list and last self-registered IP.
+func (d *DB) SetClientAuthIP(id int64, ips []string, authIP string) error {
+	_, err := d.W.Exec(`UPDATE clients SET ips=?, auth_ip=? WHERE id=?`, js(ips), authIP, id)
 	return err
 }
 

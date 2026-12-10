@@ -70,6 +70,9 @@
             <div class="set-card">
               <div class="set-title">Access</div>
               <div class="set-row" data-wl hidden><div><b>Whitelist mode</b><small>Only the clients on the Clients page can use the resolver, and each one has its own data limit and speed. Switch modes with the button in the top bar.</small></div><div class="ctl"><a class="btn" href="clients" style="text-decoration:none">Open Clients</a></div></div>
+              <div class="set-row" data-wl hidden><div><b>Client registration portal (PWA)</b><small>Lets whitelisted clients update their own dynamic IP from a mobile-friendly installable web page using a personal key.</small></div><div class="ctl"><label class="switch"><input type="checkbox" id="g-portal" aria-label="Client portal"><i></i></label></div></div>
+              <div class="set-row" data-wl hidden><div><b>Portal path</b><small>Public path outside the secret admin path (e.g. <span class="mono">/connect</span>).</small></div><div class="ctl"><input class="input mono" id="g-portal-path" placeholder="/connect"></div></div>
+              <div class="set-foot" data-wl hidden><button class="btn btn--primary" data-save="general">Save</button></div>
               <div class="set-row" data-public hidden><div><b>Traffic limit per IP</b><small>Public mode: what every IP may use each month. 0 means no limit.</small></div><div class="ctl"><div class="input-group" style="width:100%"><input class="input mono" id="g-plimit"><span class="addon">GB / month</span></div></div></div>
               <div class="set-row" data-public hidden><div><b>Speed after limit</b></div><div class="ctl"><div class="input-group" style="width:100%"><input class="input mono" id="g-pspeed"><span class="addon">Mbps</span></div></div></div>
               <div class="set-foot" data-public hidden><button class="btn btn--primary" data-save="general">Save</button></div>

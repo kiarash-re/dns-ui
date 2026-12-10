@@ -1,0 +1,80 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="theme-color" content="#2563eb">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-title" content="DNS Connect">
+<title>DNS-UI · Connect</title>
+<link rel="manifest" href="manifest.json">
+<link rel="icon" type="image/svg+xml" href="icon.svg">
+<link rel="stylesheet" href="assets/base.css">
+<link rel="stylesheet" href="assets/console.css">
+<link rel="stylesheet" href="assets/app.css">
+<style>
+body{ min-height:100vh; display:flex; align-items:center; justify-content:center; padding:18px; background:var(--bg); }
+.p-wrap{ width:100%; max-width:420px; }
+.p-card{ background:var(--surface); border:1px solid var(--border); border-radius:16px; padding:22px; display:flex; flex-direction:column; gap:16px; box-shadow:0 10px 30px rgba(0,0,0,.18); }
+.p-head{ display:flex; align-items:center; gap:12px; }
+.p-head img{ width:36px; height:36px; }
+.p-head h1{ font-size:18px; margin:0; font-weight:700; }
+.p-head small{ display:block; font-size:12px; color:var(--text-3); }
+.p-box{ background:var(--surface-2); border:1px solid var(--border); border-radius:12px; padding:12px 14px; display:flex; flex-direction:column; gap:8px; }
+.p-row{ display:flex; justify-content:space-between; align-items:center; gap:10px; font-size:13px; }
+.p-row span{ color:var(--text-3); }
+.p-row b{ font-family:var(--font-mono); font-weight:600; }
+.p-badge{ display:inline-flex; align-items:center; gap:6px; padding:5px 10px; border-radius:999px; font-size:12.5px; font-weight:600; width:max-content; }
+.p-badge.ok{ background:var(--ok-weak); color:var(--ok, #16a34a); }
+.p-badge.warn{ background:var(--warn-weak); color:var(--warn); }
+.p-badge.err{ background:var(--error-weak); color:var(--error); }
+.p-btn{ width:100%; justify-content:center; min-height:44px; font-size:14px; font-weight:600; }
+.p-msg{ font-size:12.5px; padding:9px 12px; border-radius:10px; }
+.p-msg.err{ background:var(--error-weak); color:var(--error); }
+.p-msg.ok{ background:var(--ok-weak); color:var(--ok, #16a34a); }
+.p-foot{ display:flex; justify-content:space-between; align-items:center; gap:8px; font-size:12px; color:var(--text-3); }
+.p-foot button{ background:none; border:none; color:var(--accent); cursor:pointer; font-size:12px; padding:0; }
+</style>
+</head>
+<body>
+<div class="p-wrap">
+  <div class="p-card">
+    <div class="p-head">
+      <img src="icon.svg" alt="">
+      <div><h1>DNS-UI Connect</h1><small id="p-sub">Register your current IP address</small></div>
+    </div>
+
+    <div id="p-msg" class="p-msg" hidden></div>
+
+    <!-- Key entry view -->
+    <div id="v-key" hidden style="display:flex;flex-direction:column;gap:10px">
+      <label for="k-in" style="font-size:13px;color:var(--text-2)">Registration key</label>
+      <input class="input mono" id="k-in" placeholder="Paste your personal key" autocomplete="off" spellcheck="false">
+      <button class="btn btn--primary p-btn" id="k-go">Continue</button>
+    </div>
+
+    <!-- Authenticated client view -->
+    <div id="v-main" hidden style="display:flex;flex-direction:column;gap:14px">
+      <div id="p-badge" class="p-badge warn">Checking…</div>
+      <div class="p-box">
+        <div class="p-row"><span>Account</span><b id="p-name">-</b></div>
+        <div class="p-row"><span>Your IP now</span><b id="p-cur">-</b></div>
+        <div class="p-row"><span>Registered IP</span><b id="p-reg">-</b></div>
+        <div class="p-row"><span>DNS Server</span><div style="display:flex;align-items:center;gap:6px"><b id="p-dns">-</b><button type="button" class="btn" id="p-copy-dns" style="padding:3px 8px;min-height:26px;font-size:11.5px">Copy</button></div></div>
+        <div class="p-row" id="p-use-row" hidden><span>Usage</span><b id="p-use">-</b></div>
+        <div class="p-row" id="p-exp-row" hidden><span>Expires</span><b id="p-exp">-</b></div>
+      </div>
+
+      <button class="btn btn--primary p-btn" id="p-reg-btn">Register / Update My IP</button>
+      <button class="btn p-btn" id="p-install" hidden>Install App (PWA)</button>
+
+      <div class="p-foot">
+        <button type="button" id="p-refresh">Refresh</button>
+        <button type="button" id="p-forget">Switch key</button>
+      </div>
+    </div>
+  </div>
+</div>
+<script src="assets/js/portal.js"></script>
+</body>
+</html>
