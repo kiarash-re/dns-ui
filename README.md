@@ -51,7 +51,7 @@ Gemini and Spotify.
 Run as root on the panel server:
 
 ```sh
-bash <(curl -fsSL https://raw.githubusercontent.com/Sir-MmD/dns-ui/main/install.sh)
+bash <(curl -fsSL https://raw.githubusercontent.com/kiarash-re/dns-ui/main/install.sh)
 ```
 
 The installer always installs the latest release. It asks for the sign-in
@@ -69,7 +69,7 @@ host's network like the installer's service, so nothing else may use ports 53,
 80 and 443.
 
 ```sh
-curl -fsSLO https://raw.githubusercontent.com/Sir-MmD/dns-ui/main/compose.yaml
+curl -fsSLO https://raw.githubusercontent.com/kiarash-re/dns-ui/main/compose.yaml
 docker compose up -d
 docker logs dns-ui
 ```
@@ -176,7 +176,7 @@ The **API** page in the panel documents every call.
 Needs Go 1.27.4+, Node.js with npm, and curl.
 
 ```sh
-git clone https://github.com/Sir-MmD/dns-ui.git
+git clone https://github.com/kiarash-re/dns-ui.git
 cd dns-ui
 ./build.sh
 ```
