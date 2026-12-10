@@ -89,7 +89,7 @@ func (w *webServer) listNodes(rw http.ResponseWriter, r *http.Request) {
 }
 
 // dockerRepo is the image a node in Docker runs, in the panel's version.
-const dockerRepo = "ghcr.io/sir-mmd/dns-ui"
+const dockerRepo = "ghcr.io/kiarash-re/dns-ui"
 
 // joinToken creates a fresh install token for a node (valid 30 minutes, used once) and returns
 // the install command for a server with systemd and the docker run command for the image.

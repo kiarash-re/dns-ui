@@ -10,7 +10,7 @@ COPY --chmod=755 dist/dns-ui-linux-${TARGETARCH} /usr/local/bin/dns-ui
 # updates come as a new image, and there is no systemd: DNS-UI adapts to both
 ENV DNS_UI_DOCKER=1
 VOLUME /etc/dns-ui
-LABEL org.opencontainers.image.source="https://github.com/Sir-MmD/dns-ui" \
+LABEL org.opencontainers.image.source="https://github.com/kiarash-re/dns-ui" \
       org.opencontainers.image.description="Smart DNS server and web panel" \
       org.opencontainers.image.licenses="LicenseRef-PolyForm-Perimeter-1.0.1"
 ENTRYPOINT ["dns-ui"]
