@@ -9,7 +9,7 @@ interface Settings {
   dns: { listeners: Listener[]; upstreams: string[]; cache: boolean; ttl: number };
   geo: { interval_h: number };
   telegram: { enabled: boolean; token: string; chat_id: string; via: number; notify: { login: boolean; failed_login: boolean; node_down: boolean; cert_expiry: boolean }; backup: boolean; backup_interval_h: number; backup_password: string };
-  api: { enabled: boolean };
+  api: { enabled: boolean; mcp_enabled: boolean; mcp_read_only: boolean };
   update: { nodes_too: boolean; check_daily: boolean; last_check: number; latest: string; latest_date: string; notes: string[] };
   account: { username: string; totp: boolean };
   base_url: string; server_ip: string; version: string; built: string;
@@ -197,11 +197,33 @@ start(async () => {
     catch (e) { fail(e); } finally { b.classList.remove('busy'); }
   });
 
-  // ---- API tokens ----
+  // ---- API tokens & MCP ----
   inp('api-on').checked = S.api.enabled;
   inp('api-url').value = S.base_url + 'api/v1';
-  inp('api-on').addEventListener('change', () => put('settings/api', { enabled: inp('api-on').checked }).then(() => toast(inp('api-on').checked ? 'API on' : 'API off')).catch(fail));
+  inp('mcp-on').checked = !!S.api.mcp_enabled;
+  inp('mcp-ro').checked = S.api.mcp_read_only !== false;
+  const mcpUrl = S.base_url + 'api/v1/mcp';
+  inp('mcp-url').value = mcpUrl;
+  const mcpSnippet = JSON.stringify({
+    mcpServers: {
+      'dns-ui': {
+        url: mcpUrl,
+        headers: { Authorization: 'Bearer YOUR_TOKEN' },
+      },
+    },
+  }, null, 2);
+  $('mcp-snippet').textContent = mcpSnippet;
+  const saveAPI = (msg: string) => put('settings/api', {
+    enabled: inp('api-on').checked,
+    mcp_enabled: inp('mcp-on').checked,
+    mcp_read_only: inp('mcp-ro').checked,
+  }).then(() => toast(msg)).catch(fail);
+  inp('api-on').addEventListener('change', () => saveAPI(inp('api-on').checked ? 'API on' : 'API off'));
+  inp('mcp-on').addEventListener('change', () => saveAPI(inp('mcp-on').checked ? 'MCP server on' : 'MCP server off'));
+  inp('mcp-ro').addEventListener('change', () => saveAPI(inp('mcp-ro').checked ? 'MCP read-only mode on' : 'MCP write tools enabled'));
   $('api-copy').addEventListener('click', () => navigator.clipboard.writeText(inp('api-url').value).then(() => toast('Copied')));
+  $('mcp-copy').addEventListener('click', () => navigator.clipboard.writeText(mcpUrl).then(() => toast('MCP URL copied')));
+  $('mcp-snip-copy').addEventListener('click', () => navigator.clipboard.writeText(mcpSnippet).then(() => toast('MCP config copied')));
   async function fillTokens() {
     const ts = await get<{ id: number; name: string; last4: string; created: number; last_used: number; expires: number }[]>('tokens');
     $('toks').innerHTML = ts.length ? ts.map(t => '<tr><td>' + esc(t.name) + '</td><td class="tok">dns-ui_••••••' + esc(t.last4) + '</td><td class="mono muted">' + dateOnly(t.created) + '</td><td class="mono muted">' + ago(t.last_used) + '</td><td class="mono muted">' + (t.expires ? dateOnly(t.expires) : 'never') + '</td>'

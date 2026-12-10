@@ -1,0 +1,707 @@
+package panel
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"net/http"
+	"os"
+	"runtime"
+	"strings"
+	"time"
+
+	"github.com/Sir-MmD/dns-ui/internal/config"
+	"github.com/Sir-MmD/dns-ui/internal/logs"
+	"github.com/Sir-MmD/dns-ui/internal/mcp"
+	"github.com/Sir-MmD/dns-ui/internal/store"
+	"github.com/Sir-MmD/dns-ui/internal/version"
+)
+
+// mcpEndpoint handles POST /api/v1/mcp using Bearer API tokens only (cookies are refused).
+func (w *webServer) mcpEndpoint(rw http.ResponseWriter, r *http.Request) {
+	apiCfg := config.LoadAPI(w.p.DB)
+	if !apiCfg.Enabled || !apiCfg.MCPEnabled {
+		writeErr(rw, http.StatusForbidden, "the MCP server is turned off in Settings > API")
+		return
+	}
+	auth := r.Header.Get("Authorization")
+	if !strings.HasPrefix(auth, "Bearer ") {
+		writeErr(rw, http.StatusUnauthorized, "MCP requires Authorization: Bearer <API token>")
+		return
+	}
+	ip := clientIP(r)
+	key := "mcp:" + tryKey(ip)
+	attempt, allowed := w.try(key)
+	if !allowed {
+		writeErr(rw, http.StatusTooManyRequests, "too many failed MCP auth attempts, try again later")
+		return
+	}
+	tok := strings.TrimSpace(strings.TrimPrefix(auth, "Bearer "))
+	if tok == "" || !w.p.DB.CheckToken(tok) {
+		blocked := w.tryFailed(key, attempt)
+		res := "failed"
+		if blocked {
+			res = "blocked"
+		}
+		w.audit(r, "login", "MCP auth failed", "invalid token", res)
+		writeErr(rw, http.StatusUnauthorized, "invalid token")
+		return
+	}
+	w.tryOK(key)
+
+	srv := w.newMCPServer(r)
+	srv.ServeHTTP(rw, r, apiCfg.MCPReadOnly)
+}
+
+func (w *webServer) newMCPServer(r *http.Request) *mcp.Server {
+	audit := func(tool string, readOnly bool, err error) {
+		if readOnly && err == nil {
+			return // avoid flooding audit log with routine reads
+		}
+		res := "ok"
+		if err != nil {
+			res = "error"
+		}
+		w.audit(r, "change", "MCP tool "+tool, fmt.Sprintf("read_only=%v", readOnly), res)
+	}
+	s := mcp.NewServer("dns-ui", version.Version, audit)
+	w.registerMCPTools(s)
+	w.registerMCPResources(s)
+	w.registerMCPPrompts(s)
+	return s
+}
+
+func schema(props map[string]any, required ...string) map[string]any {
+	m := map[string]any{"type": "object", "properties": props}
+	if len(required) > 0 {
+		m["required"] = required
+	}
+	return m
+}
+
+func (w *webServer) registerMCPTools(s *mcp.Server) {
+	ro := mcp.ToolAnnotations{ReadOnlyHint: true, IdempotentHint: true}
+	wr := mcp.ToolAnnotations{ReadOnlyHint: false, DestructiveHint: false}
+	ds := mcp.ToolAnnotations{ReadOnlyHint: false, DestructiveHint: true}
+
+	// ---- Read-only tools (10) ----
+
+	s.RegisterTool(mcp.Tool{
+		Name: "get_status", Description: "Get DNS-UI version, whitelist mode, DNS server state and node health counts.",
+		ReadOnly: true, Annotations: ro,
+		Handler: func(ctx context.Context, _ json.RawMessage) (any, error) { return w.mcpStatus(), nil },
+	})
+
+	s.RegisterTool(mcp.Tool{
+		Name: "list_nodes", Description: "List all forwarding servers (including the local panel server) with live status, pool IPs and 24h traffic.",
+		ReadOnly: true, Annotations: ro,
+		Handler: func(ctx context.Context, _ json.RawMessage) (any, error) { return w.mcpNodes() },
+	})
+
+	s.RegisterTool(mcp.Tool{
+		Name: "list_groups", Description: "List all DNS groups in priority order (first match wins), with domains, geosite categories, layer (L7/L4), node_id and 24h query counts.",
+		ReadOnly: true, Annotations: ro,
+		Handler: func(ctx context.Context, _ json.RawMessage) (any, error) { return w.mcpGroups() },
+	})
+
+	s.RegisterTool(mcp.Tool{
+		Name: "search_geosite", Description: "Search available geosite.dat categories by substring.",
+		ReadOnly: true, Annotations: ro,
+		InputSchema: schema(map[string]any{
+			"query": map[string]any{"type": "string", "description": "Substring to match (empty lists first 50 categories)"},
+			"limit": map[string]any{"type": "integer", "description": "Maximum categories to return (default 50, max 200)"},
+		}),
+		Handler: func(ctx context.Context, raw json.RawMessage) (any, error) {
+			var in struct {
+				Query string `json:"query"`
+				Limit int    `json:"limit"`
+			}
+			_ = json.Unmarshal(raw, &in)
+			if in.Limit <= 0 || in.Limit > 200 {
+				in.Limit = 50
+			}
+			q := strings.ToLower(strings.TrimSpace(in.Query))
+			f := w.p.Geo.Get()
+			if f == nil || f.Site == nil {
+				return map[string]any{"version": "", "sites": []any{}}, nil
+			}
+			all := f.Site.Categories()
+			var hits []any
+			for _, c := range all {
+				if q == "" || strings.Contains(strings.ToLower(c.Name), q) {
+					hits = append(hits, c)
+					if len(hits) >= in.Limit {
+						break
+					}
+				}
+			}
+			return map[string]any{"version": f.Version, "total": len(all), "matches": hits}, nil
+		},
+	})
+
+	s.RegisterTool(mcp.Tool{
+		Name: "list_clients", Description: "List whitelisted clients, their IP ranges, allowed groups, limits, usage and expiry.",
+		ReadOnly: true, Annotations: ro,
+		Handler: func(ctx context.Context, _ json.RawMessage) (any, error) { return w.p.DB.Clients() },
+	})
+
+	s.RegisterTool(mcp.Tool{
+		Name: "get_dns_status", Description: "Get DNS server running state, active listeners, upstream resolvers, cache size and query count.",
+		ReadOnly: true, Annotations: ro,
+		Handler: func(ctx context.Context, _ json.RawMessage) (any, error) {
+			running, since, ls := w.p.DNS.Running()
+			cfg := config.LoadDNS(w.p.DB)
+			return map[string]any{
+				"running": running, "since": since.Unix(), "stopped": cfg.Stopped,
+				"upstreams": cfg.Upstreams, "cache": cfg.Cache, "ttl": cfg.TTL, "listeners": ls,
+			}, nil
+		},
+	})
+
+	s.RegisterTool(mcp.Tool{
+		Name: "search_dns_logs", Description: "Search recent DNS query logs by free text, client IP, mode (L7/L4/DIRECT), group or time window.",
+		ReadOnly: true, Annotations: ro,
+		InputSchema: schema(map[string]any{
+			"text":   map[string]any{"type": "string", "description": "Free-text search in domain name or client"},
+			"client": map[string]any{"type": "string", "description": "Filter by exact client IP"},
+			"mode":   map[string]any{"type": "string", "description": "Filter by mode: L7, L4, or DIRECT"},
+			"limit":  map[string]any{"type": "integer", "description": "Max rows (default 50, max 200)"},
+		}),
+		Handler: func(ctx context.Context, raw json.RawMessage) (any, error) {
+			var in struct {
+				Text   string `json:"text"`
+				Client string `json:"client"`
+				Mode   string `json:"mode"`
+				Limit  int    `json:"limit"`
+			}
+			_ = json.Unmarshal(raw, &in)
+			if in.Limit <= 0 || in.Limit > 200 {
+				in.Limit = 50
+			}
+			flt := logs.Filter{Text: in.Text}
+			if in.Client != "" {
+				flt.F = append(flt.F, logs.Cond{K: "client", Vals: []string{in.Client}})
+			}
+			if in.Mode != "" {
+				flt.F = append(flt.F, logs.Cond{K: "mode", Vals: []string{strings.ToUpper(in.Mode)}})
+			}
+			rows, next, err := w.p.Logs.ListDNS(flt, 0, 0, in.Limit)
+			if err != nil {
+				return nil, err
+			}
+			out := make([]queryOut, 0, len(rows))
+			for _, q := range rows {
+				out = append(out, qOut(q))
+			}
+			return map[string]any{"rows": out, "next": next}, nil
+		},
+	})
+
+	s.RegisterTool(mcp.Tool{
+		Name: "get_live_dns_logs", Description: "Get the newest in-memory DNS queries (oldest first), useful for discovering domains a game or app just queried.",
+		ReadOnly: true, Annotations: ro,
+		InputSchema: schema(map[string]any{
+			"limit": map[string]any{"type": "integer", "description": "Number of recent queries (default 100, max 500)"},
+		}),
+		Handler: func(ctx context.Context, raw json.RawMessage) (any, error) {
+			var in struct {
+				Limit int `json:"limit"`
+			}
+			_ = json.Unmarshal(raw, &in)
+			if in.Limit <= 0 || in.Limit > 500 {
+				in.Limit = 100
+			}
+			qs := w.p.Logs.LastQueries(in.Limit)
+			out := make([]queryOut, 0, len(qs))
+			for i := len(qs) - 1; i >= 0; i-- {
+				out = append(out, qOut(qs[i]))
+			}
+			return map[string]any{"rows": out}, nil
+		},
+	})
+
+	s.RegisterTool(mcp.Tool{
+		Name: "search_conn_logs", Description: "Search Layer 7 / Layer 4 connection logs by destination, client IP or result.",
+		ReadOnly: true, Annotations: ro,
+		InputSchema: schema(map[string]any{
+			"text":   map[string]any{"type": "string", "description": "Free-text search in destination or client"},
+			"client": map[string]any{"type": "string", "description": "Filter by exact client IP"},
+			"limit":  map[string]any{"type": "integer", "description": "Max rows (default 50, max 200)"},
+		}),
+		Handler: func(ctx context.Context, raw json.RawMessage) (any, error) {
+			var in struct {
+				Text   string `json:"text"`
+				Client string `json:"client"`
+				Limit  int    `json:"limit"`
+			}
+			_ = json.Unmarshal(raw, &in)
+			if in.Limit <= 0 || in.Limit > 200 {
+				in.Limit = 50
+			}
+			flt := logs.Filter{Text: in.Text}
+			if in.Client != "" {
+				flt.F = append(flt.F, logs.Cond{K: "client", Vals: []string{in.Client}})
+			}
+			rows, next, err := w.p.Logs.ListConns(flt, 0, 0, in.Limit)
+			if err != nil {
+				return nil, err
+			}
+			if rows == nil {
+				rows = []logs.Conn{}
+			}
+			return map[string]any{"rows": rows, "next": next}, nil
+		},
+	})
+
+	s.RegisterTool(mcp.Tool{
+		Name: "check_l4_ports", Description: "Check whether a Layer 4 group's ports collide on a target node's pool IPs before saving.",
+		ReadOnly: true, Annotations: ro,
+		InputSchema: schema(map[string]any{
+			"node_id":   map[string]any{"type": "integer", "description": "Target node ID"},
+			"ports":     map[string]any{"type": "array", "description": `Array of {"proto":"tcp|udp|both","from":port,"to":optional_end_port}`},
+			"pool_auto": map[string]any{"type": "boolean", "description": "Auto-select a free pool IP (default true)"},
+			"pool_ip":   map[string]any{"type": "string", "description": "Specific pool IP when pool_auto is false"},
+			"group_id":  map[string]any{"type": "integer", "description": "Existing group ID when checking an edit"},
+		}, "node_id", "ports"),
+		Handler: func(ctx context.Context, raw json.RawMessage) (any, error) {
+			var in struct {
+				GroupID  int64        `json:"group_id"`
+				NodeID   int64        `json:"node_id"`
+				PoolAuto *bool        `json:"pool_auto"`
+				PoolIP   string       `json:"pool_ip"`
+				Ports    []store.Port `json:"ports"`
+			}
+			if err := json.Unmarshal(raw, &in); err != nil {
+				return nil, err
+			}
+			auto := true
+			if in.PoolAuto != nil {
+				auto = *in.PoolAuto
+			}
+			return w.p.check(&store.Group{ID: in.GroupID, Layer: "L4", NodeID: in.NodeID, PoolAuto: auto, PoolIP: in.PoolIP, Ports: in.Ports})
+		},
+	})
+
+	s.RegisterTool(mcp.Tool{
+		Name: "get_settings", Description: "Get non-sensitive panel settings (all secrets, tokens, key paths and the secret panel URI path are redacted).",
+		ReadOnly: true, Annotations: ro,
+		Handler: func(ctx context.Context, _ json.RawMessage) (any, error) {
+			gen := config.LoadGeneral(w.p.DB)
+			ssl := config.LoadSSL(w.p.DB)
+			tg := config.LoadTelegram(w.p.DB)
+			return map[string]any{
+				"general": map[string]any{
+					"port": gen.Port, "domain": gen.Domain, "whitelist": gen.Whitelist,
+					"public_limit_gb": gen.PublicLimitGB, "public_speed_mbps": gen.PublicSpeedMbps, "retention": gen.Retention,
+				},
+				"ssl": map[string]any{
+					"method": ssl.Method, "auto_renew": ssl.AutoRenew, "cert": w.p.certInfo(),
+				},
+				"dns":      config.LoadDNS(w.p.DB),
+				"geo":      config.LoadGeo(w.p.DB),
+				"telegram": map[string]any{"enabled": tg.Enabled, "via": tg.Via, "notify": tg.Notify, "backup": tg.Backup},
+				"api":      config.LoadAPI(w.p.DB),
+				"update":   config.LoadUpdate(w.p.DB),
+			}, nil
+		},
+	})
+
+	// ---- Write tools (8, disabled when MCPReadOnly is true) ----
+
+	s.RegisterTool(mcp.Tool{
+		Name: "save_group", Description: "Create a new DNS group (id=0) or update an existing DNS group (id>0) and rebuild forwarding rules.",
+		ReadOnly: false, Annotations: wr,
+		InputSchema: schema(map[string]any{
+			"id":        map[string]any{"type": "integer", "description": "0 to create, or existing group ID to update"},
+			"name":      map[string]any{"type": "string"},
+			"enabled":   map[string]any{"type": "boolean"},
+			"layer":     map[string]any{"type": "string", "enum": []string{"L7", "L4"}},
+			"node_id":   map[string]any{"type": "integer"},
+			"domains":   map[string]any{"type": "array", "items": map[string]any{"type": "string"}},
+			"geosite":   map[string]any{"type": "array", "items": map[string]any{"type": "string"}},
+			"ports":     map[string]any{"type": "array"},
+			"pool_auto": map[string]any{"type": "boolean"},
+			"pool_ip":   map[string]any{"type": "string"},
+		}, "name", "layer", "node_id"),
+		Handler: func(ctx context.Context, raw json.RawMessage) (any, error) {
+			var g store.Group
+			g.Enabled = true
+			g.PoolAuto = true
+			if err := json.Unmarshal(raw, &g); err != nil {
+				return nil, err
+			}
+			if g.ID != 0 {
+				before, err := w.p.DB.Group(g.ID)
+				if err != nil {
+					return nil, errors.New("group not found")
+				}
+				g.Position, g.Created = before.Position, before.Created
+			}
+			if err := w.p.validateGroup(&g); err != nil {
+				return nil, err
+			}
+			if err := w.p.DB.SaveGroup(&g); err != nil {
+				return nil, err
+			}
+			w.p.Rebuild()
+			return g, nil
+		},
+	})
+
+	s.RegisterTool(mcp.Tool{
+		Name: "toggle_group", Description: "Enable or disable a DNS group by ID.",
+		ReadOnly: false, Annotations: wr,
+		InputSchema: schema(map[string]any{
+			"id":      map[string]any{"type": "integer"},
+			"enabled": map[string]any{"type": "boolean"},
+		}, "id", "enabled"),
+		Handler: func(ctx context.Context, raw json.RawMessage) (any, error) {
+			var in struct {
+				ID      int64 `json:"id"`
+				Enabled bool  `json:"enabled"`
+			}
+			if err := json.Unmarshal(raw, &in); err != nil {
+				return nil, err
+			}
+			g, err := w.p.DB.Group(in.ID)
+			if err != nil {
+				return nil, errors.New("group not found")
+			}
+			g.Enabled = in.Enabled
+			if err := w.p.DB.SaveGroup(g); err != nil {
+				return nil, err
+			}
+			w.p.Rebuild()
+			return g, nil
+		},
+	})
+
+	s.RegisterTool(mcp.Tool{
+		Name: "delete_group", Description: "Delete a DNS group by ID.",
+		ReadOnly: false, Annotations: ds,
+		InputSchema: schema(map[string]any{"id": map[string]any{"type": "integer"}}, "id"),
+		Handler: func(ctx context.Context, raw json.RawMessage) (any, error) {
+			var in struct {
+				ID int64 `json:"id"`
+			}
+			if err := json.Unmarshal(raw, &in); err != nil {
+				return nil, err
+			}
+			if _, err := w.p.DB.Group(in.ID); err != nil {
+				return nil, errors.New("group not found")
+			}
+			if err := w.p.DB.DeleteGroup(in.ID); err != nil {
+				return nil, err
+			}
+			w.p.Rebuild()
+			return map[string]bool{"ok": true}, nil
+		},
+	})
+
+	s.RegisterTool(mcp.Tool{
+		Name: "save_client", Description: "Create (id=0) or update (id>0) a whitelisted client.",
+		ReadOnly: false, Annotations: wr,
+		InputSchema: schema(map[string]any{
+			"id":         map[string]any{"type": "integer"},
+			"name":       map[string]any{"type": "string"},
+			"enabled":    map[string]any{"type": "boolean"},
+			"ips":        map[string]any{"type": "array", "items": map[string]any{"type": "string"}},
+			"all_groups": map[string]any{"type": "boolean"},
+			"groups":     map[string]any{"type": "array", "items": map[string]any{"type": "integer"}},
+			"limit_gb":   map[string]any{"type": "number"},
+			"speed_mbps": map[string]any{"type": "number"},
+			"reset":      map[string]any{"type": "string", "enum": []string{"never", "month", "week", "day"}},
+			"expires":    map[string]any{"type": "string", "description": "YYYY-MM-DD or empty"},
+		}, "name", "ips"),
+		Handler: func(ctx context.Context, raw json.RawMessage) (any, error) {
+			var c store.Client
+			c.Enabled = true
+			c.AllGroups = true
+			c.Reset = "month"
+			if err := json.Unmarshal(raw, &c); err != nil {
+				return nil, err
+			}
+			c.Name = strings.TrimSpace(c.Name)
+			if c.Name == "" || len(c.IPs) == 0 {
+				return nil, errors.New("name and at least one IP or CIDR are required")
+			}
+			var clean []string
+			for _, ip := range c.IPs {
+				norm, ok := validIPOrPrefix(ip)
+				if !ok {
+					return nil, fmt.Errorf("invalid IP or CIDR: %s", ip)
+				}
+				clean = append(clean, norm)
+			}
+			c.IPs = clean
+			if err := w.p.DB.SaveClient(&c); err != nil {
+				return nil, err
+			}
+			w.p.Rebuild()
+			return c, nil
+		},
+	})
+
+	s.RegisterTool(mcp.Tool{
+		Name: "delete_client", Description: "Delete a whitelisted client by ID.",
+		ReadOnly: false, Annotations: ds,
+		InputSchema: schema(map[string]any{"id": map[string]any{"type": "integer"}}, "id"),
+		Handler: func(ctx context.Context, raw json.RawMessage) (any, error) {
+			var in struct {
+				ID int64 `json:"id"`
+			}
+			if err := json.Unmarshal(raw, &in); err != nil {
+				return nil, err
+			}
+			if _, err := w.p.DB.Client(in.ID); err != nil {
+				return nil, errors.New("client not found")
+			}
+			if err := w.p.DB.DeleteClient(in.ID); err != nil {
+				return nil, err
+			}
+			w.p.Rebuild()
+			return map[string]bool{"ok": true}, nil
+		},
+	})
+
+	s.RegisterTool(mcp.Tool{
+		Name: "reset_client_usage", Description: "Zero a client's data usage counter and start a new billing period.",
+		ReadOnly: false, Annotations: wr,
+		InputSchema: schema(map[string]any{"id": map[string]any{"type": "integer"}}, "id"),
+		Handler: func(ctx context.Context, raw json.RawMessage) (any, error) {
+			var in struct {
+				ID int64 `json:"id"`
+			}
+			if err := json.Unmarshal(raw, &in); err != nil {
+				return nil, err
+			}
+			if err := w.p.DB.ResetClientUsage(in.ID); err != nil {
+				return nil, err
+			}
+			w.p.Rebuild()
+			return w.p.DB.Client(in.ID)
+		},
+	})
+
+	s.RegisterTool(mcp.Tool{
+		Name: "toggle_node", Description: "Enable or disable a node by ID.",
+		ReadOnly: false, Annotations: wr,
+		InputSchema: schema(map[string]any{
+			"id":      map[string]any{"type": "integer"},
+			"enabled": map[string]any{"type": "boolean"},
+		}, "id", "enabled"),
+		Handler: func(ctx context.Context, raw json.RawMessage) (any, error) {
+			var in struct {
+				ID      int64 `json:"id"`
+				Enabled bool  `json:"enabled"`
+			}
+			if err := json.Unmarshal(raw, &in); err != nil {
+				return nil, err
+			}
+			n, err := w.p.DB.Node(in.ID)
+			if err != nil {
+				return nil, errors.New("node not found")
+			}
+			n.Enabled = in.Enabled
+			if err := w.p.DB.SaveNode(n); err != nil {
+				return nil, err
+			}
+			w.p.Rebuild()
+			return map[string]bool{"ok": true}, nil
+		},
+	})
+
+	s.RegisterTool(mcp.Tool{
+		Name: "dns_action", Description: "Start, stop or restart the DNS server.",
+		ReadOnly: false, Annotations: ds,
+		InputSchema: schema(map[string]any{
+			"action": map[string]any{"type": "string", "enum": []string{"start", "stop", "restart"}},
+		}, "action"),
+		Handler: func(ctx context.Context, raw json.RawMessage) (any, error) {
+			var in struct {
+				Action string `json:"action"`
+			}
+			if err := json.Unmarshal(raw, &in); err != nil {
+				return nil, err
+			}
+			dcfg := config.LoadDNS(w.p.DB)
+			switch in.Action {
+			case "start":
+				dcfg.Stopped = false
+				w.p.DB.PutJSON(config.KeyDNS, dcfg)
+				if err := w.p.DNS.Start(dcfg); err != nil {
+					return nil, err
+				}
+			case "stop":
+				dcfg.Stopped = true
+				w.p.DB.PutJSON(config.KeyDNS, dcfg)
+				w.p.DNS.Stop()
+			case "restart":
+				dcfg.Stopped = false
+				w.p.DB.PutJSON(config.KeyDNS, dcfg)
+				w.p.DNS.Stop()
+				if err := w.p.DNS.Start(dcfg); err != nil {
+					return nil, err
+				}
+			default:
+				return nil, errors.New("action must be start, stop or restart")
+			}
+			running, since, _ := w.p.DNS.Running()
+			return map[string]any{"running": running, "since": since.Unix()}, nil
+		},
+	})
+}
+
+func (w *webServer) registerMCPResources(s *mcp.Server) {
+	s.RegisterResource(mcp.Resource{
+		URI: "dns-ui://status", Name: "Panel Status", Description: "Live version, DNS server state, whitelist mode and node health.",
+		Handler: func(ctx context.Context) (any, error) { return w.mcpStatus(), nil },
+	})
+	s.RegisterResource(mcp.Resource{
+		URI: "dns-ui://groups", Name: "DNS Groups", Description: "All configured DNS groups in priority order.",
+		Handler: func(ctx context.Context) (any, error) { return w.mcpGroups() },
+	})
+	s.RegisterResource(mcp.Resource{
+		URI: "dns-ui://nodes", Name: "Nodes", Description: "All forwarding servers and their live status.",
+		Handler: func(ctx context.Context) (any, error) { return w.mcpNodes() },
+	})
+	s.RegisterResource(mcp.Resource{
+		URI: "dns-ui://clients", Name: "Clients", Description: "All whitelisted clients and their usage.",
+		Handler: func(ctx context.Context) (any, error) { return w.p.DB.Clients() },
+	})
+}
+
+func (w *webServer) registerMCPPrompts(s *mcp.Server) {
+	s.RegisterPrompt(mcp.Prompt{
+		Name:        "discover-game-domains",
+		Description: "Analyze recent DNS queries from a client IP to separate sanctioned auth/matchmaking domains from heavy download CDNs and propose a DNS group.",
+		Arguments: []mcp.PromptArg{
+			{Name: "client_ip", Description: "Client IP address playing the game or launching the app", Required: true},
+			{Name: "app_name", Description: "Name of the game or application (e.g. PUBG, Xbox, Spotify)", Required: true},
+		},
+		Handler: func(args map[string]string) ([]mcp.PromptMessage, error) {
+			ip := strings.TrimSpace(args["client_ip"])
+			app := strings.TrimSpace(args["app_name"])
+			if ip == "" || app == "" {
+				return nil, errors.New("client_ip and app_name are required")
+			}
+			return []mcp.PromptMessage{{
+				Role: "user",
+				Content: mcp.PromptContent{
+					Type: "text",
+					Text: fmt.Sprintf("Use search_dns_logs (client=%s, mode=DIRECT) and get_live_dns_logs to inspect domains recently queried while using %s. Separate likely sanctioned auth/API/matchmaking domains from heavy static download CDNs that should stay direct. Check existing groups with list_groups and propose a clean DNS group (L7 or L4).", ip, app),
+				},
+			}}, nil
+		},
+	})
+
+	s.RegisterPrompt(mcp.Prompt{
+		Name:        "diagnose-domain",
+		Description: "Diagnose why a specific domain is or is not being routed through DNS-UI.",
+		Arguments:   []mcp.PromptArg{{Name: "domain", Description: "Domain name to inspect (e.g. chatgpt.com)", Required: true}},
+		Handler: func(args map[string]string) ([]mcp.PromptMessage, error) {
+			d := strings.TrimSpace(args["domain"])
+			if d == "" {
+				return nil, errors.New("domain is required")
+			}
+			return []mcp.PromptMessage{{
+				Role: "user",
+				Content: mcp.PromptContent{
+					Type: "text",
+					Text: fmt.Sprintf("Diagnose routing for %s: call list_groups, list_nodes, search_dns_logs (text=%s), and search_conn_logs (text=%s). Explain which group matches (if any), whether the target node is healthy, and what is failing.", d, d, d),
+				},
+			}}, nil
+		},
+	})
+
+	s.RegisterPrompt(mcp.Prompt{
+		Name:        "audit-health",
+		Description: "Produce a concise health and configuration audit of this DNS-UI installation.",
+		Handler: func(_ map[string]string) ([]mcp.PromptMessage, error) {
+			return []mcp.PromptMessage{{
+				Role: "user",
+				Content: mcp.PromptContent{
+					Type: "text",
+					Text: "Call get_status, list_nodes, get_dns_status, and get_settings. Summarize server health, offline/degraded nodes, SSL certificate expiry, and any configuration warnings.",
+				},
+			}}, nil
+		},
+	})
+}
+
+func (w *webServer) mcpStatus() map[string]any {
+	gen := config.LoadGeneral(w.p.DB)
+	nodes, _ := w.p.DB.Nodes()
+	var total, ok, warn, down int
+	for _, n := range nodes {
+		if !n.Enabled {
+			continue
+		}
+		total++
+		if w.p.nodes == nil {
+			ok++
+			continue
+		}
+		switch w.p.nodes.live(n).Status {
+		case "ok":
+			ok++
+		case "warn":
+			warn++
+		default:
+			down++
+		}
+	}
+	var running bool
+	var since time.Time
+	if w.p.DNS != nil {
+		running, since, _ = w.p.DNS.Running()
+	}
+	host, _ := os.Hostname()
+	return map[string]any{
+		"version": version.Version, "whitelist": gen.Whitelist, "host": host, "arch": runtime.GOARCH,
+		"nodes": map[string]int{"total": total, "ok": ok, "warn": warn, "down": down},
+		"dns":   map[string]any{"running": running, "since": since.Unix()},
+		"time":  time.Now().Unix(),
+	}
+}
+
+func (w *webServer) mcpNodes() ([]nodeOut, error) {
+	ns, err := w.p.DB.Nodes()
+	if err != nil {
+		return nil, err
+	}
+	gs, _ := w.p.DB.Groups()
+	tr := w.traffic24h()
+	out := make([]nodeOut, 0, len(ns))
+	for _, n := range ns {
+		if w.p.nodes == nil {
+			out = append(out, nodeOut{Node: n, PoolUse: map[string][]poolUse{}, Detected: []string{}})
+			continue
+		}
+		out = append(out, w.nodeView(n, gs, tr))
+	}
+	return out, nil
+}
+
+func (w *webServer) mcpGroups() ([]groupOut, error) {
+	gs, err := w.p.DB.Groups()
+	if err != nil {
+		return nil, err
+	}
+	counts := map[int64]int64{}
+	rows, err := w.p.DB.R.Query(`SELECT group_id, SUM(n) FROM roll_dns WHERE minute>=? AND group_id<>0 GROUP BY group_id`, time.Now().Add(-24*time.Hour).Unix())
+	if err == nil {
+		for rows.Next() {
+			var id, n int64
+			rows.Scan(&id, &n)
+			counts[id] = n
+		}
+		rows.Close()
+	}
+	out := make([]groupOut, 0, len(gs))
+	for _, g := range gs {
+		out = append(out, groupOut{g, counts[g.ID]})
+	}
+	return out, nil
+}

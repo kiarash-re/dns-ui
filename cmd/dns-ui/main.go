@@ -20,6 +20,7 @@ import (
 	"time"
 
 	"github.com/Sir-MmD/dns-ui/internal/config"
+	"github.com/Sir-MmD/dns-ui/internal/mcp"
 	"github.com/Sir-MmD/dns-ui/internal/node"
 	"github.com/Sir-MmD/dns-ui/internal/panel"
 	"github.com/Sir-MmD/dns-ui/internal/store"
@@ -60,6 +61,8 @@ func main() {
 		err = printURI()
 	case "setting", "settings":
 		err = setting(args[1:])
+	case "mcp":
+		err = runMCPBridge(args[1:])
 	case "node":
 		if len(args) >= 2 && args[1] == "join" {
 			// the token comes in DNS_UI_JOIN (node.sh), or as the next argument
@@ -387,6 +390,17 @@ func printURI() error {
 	defer db.Close()
 	fmt.Println(panelURI(db))
 	return nil
+}
+
+func runMCPBridge(args []string) error {
+	fs := flag.NewFlagSet("mcp", flag.ExitOnError)
+	endpoint := fs.String("url", os.Getenv("DNS_UI_URL"), "panel base URL or /api/v1/mcp URL (or DNS_UI_URL)")
+	token := fs.String("token", os.Getenv("DNS_UI_TOKEN"), "API bearer token (or DNS_UI_TOKEN)")
+	insecure := fs.Bool("insecure", false, "skip TLS certificate verification")
+	fs.Parse(args)
+	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
+	defer stop()
+	return mcp.RunStdioBridge(ctx, *endpoint, *token, *insecure, os.Stdin, os.Stdout)
 }
 
 // ---- menu (pacman style, like build.sh and install.sh) ----

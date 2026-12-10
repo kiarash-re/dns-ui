@@ -178,6 +178,13 @@
               <div class="set-row"><div><b>Base URL</b><small>Send the token as <span class="mono">Authorization: Bearer</span>. Every call is in the <a href="api-docs">API documentation</a>.</small></div><div class="ctl" style="width:420px"><div class="ro"><input class="input mono" readonly id="api-url"><button class="icon-btn" id="api-copy" aria-label="Copy"><svg class="icon icon-16"><use href="#i-copy"></use></svg></button></div></div></div>
             </div>
             <div class="set-card">
+              <div class="set-title">MCP Server (AI Clients)</div>
+              <div class="set-row"><div><b>MCP server</b><small>Expose Model Context Protocol tools, resources and prompts over Streamable HTTP for Claude, Cursor or Antigravity. Requires API enabled and a Bearer token.</small></div><div class="ctl"><label class="switch"><input type="checkbox" id="mcp-on" aria-label="MCP enabled"><i></i></label></div></div>
+              <div class="set-row"><div><b>Read-only mode</b><small>Only expose read-only inspection tools (recommended). Turn off to let AI clients create or modify DNS groups and clients.</small></div><div class="ctl"><label class="switch"><input type="checkbox" id="mcp-ro" aria-label="MCP read-only"><i></i></label></div></div>
+              <div class="set-row"><div><b>MCP Endpoint</b><small>Authenticate with <span class="mono">Authorization: Bearer &lt;token&gt;</span>. Browser cookies are refused.</small></div><div class="ctl" style="width:420px"><div class="ro"><input class="input mono" readonly id="mcp-url"><button class="icon-btn" id="mcp-copy" aria-label="Copy"><svg class="icon icon-16"><use href="#i-copy"></use></svg></button></div></div></div>
+              <div class="set-row" style="align-items:flex-start"><div><b>Client config</b><small>Paste into Claude Code, Cursor or Antigravity MCP settings and replace <span class="mono">YOUR_TOKEN</span>.</small></div><div class="ctl" style="width:420px"><div class="code" style="width:100%;white-space:pre;overflow:auto;position:relative"><span id="mcp-snippet"></span><button class="copy" id="mcp-snip-copy" aria-label="Copy"><svg class="icon icon-14"><use href="#i-copy"></use></svg></button></div></div></div>
+            </div>
+            <div class="set-card">
               <div class="set-title" style="display:flex;justify-content:space-between;align-items:center">Tokens<button class="btn btn--primary" id="tok-new"><svg class="icon icon-14"><use href="#i-plus"></use></svg>New token</button></div>
               <table class="lt inset" style="margin-bottom:8px">
                 <thead><tr><th>Name</th><th>Token</th><th>Created</th><th>Last used</th><th>Expires</th><th></th></tr></thead>

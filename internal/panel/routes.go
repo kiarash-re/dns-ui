@@ -369,8 +369,12 @@ func (w *webServer) routes() []route {
 				p("backup", "body", "boolean", false, "send backups"), p("backup_interval_h", "body", "integer", false, "hours between backups"),
 				p("backup_password", "body", "string", false, "encrypts the backups (secret)"),
 			}, `{"enabled": true, "token": "123456:ABC...", "chat_id": "11223344", "backup": true, "backup_interval_h": 24, "backup_password": "********"}`),
-		section("api", "API on or off", "When it is off every token is refused (sessions still work). Turning it off with a token locks that token out too.",
-			[]param{p("enabled", "body", "boolean", false, "")}, `{"enabled": true}`),
+		section("api", "API and MCP settings", "When API is off every token is refused (sessions still work). MCP exposes tools, resources and prompts over Streamable HTTP at POST /api/v1/mcp and defaults to off + read-only.",
+			[]param{
+				p("enabled", "body", "boolean", false, "enable REST API tokens"),
+				p("mcp_enabled", "body", "boolean", false, "enable the MCP server endpoint at POST /api/v1/mcp"),
+				p("mcp_read_only", "body", "boolean", false, "restrict MCP to read-only tools (default true)"),
+			}, `{"enabled": true, "mcp_enabled": true, "mcp_read_only": true}`),
 		section("update", "Update settings", "", []param{p("nodes_too", "body", "boolean", false, "update the nodes after the panel"), p("check_daily", "body", "boolean", false, "look for a new release every day")}, `{"nodes_too": true, "check_daily": true}`),
 
 		// ---- DNS server ----
@@ -401,6 +405,13 @@ func (w *webServer) routes() []route {
 			Body:    `{"name": "billing", "days": 365}`,
 			Returns: `{"token": {"id": 2, "name": "billing", "last4": "x9Qa", "created": 1796559600, "last_used": 0, "expires": 1828095600}, "secret": "dns-ui_…"}`, h: w.newToken},
 		{Method: "DELETE", Path: "/tokens/{id}", Group: "API tokens", Title: "Revoke a token", Auth: admin, Params: []param{idParam}, Returns: okJSON, h: w.deleteToken},
+
+		// ---- MCP server ----
+		{Method: "POST", Path: "/mcp", Group: "MCP", Title: "MCP Streamable HTTP endpoint", Auth: public,
+			Desc:    "Model Context Protocol (JSON-RPC 2.0) endpoint for AI clients (Claude, Cursor, Antigravity). Requires Authorization: Bearer <API token> (browser cookies are rejected) and both api.enabled and api.mcp_enabled turned on in Settings > API.",
+			Body:    `{"jsonrpc": "2.0", "id": 1, "method": "tools/list"}`,
+			Returns: `{"jsonrpc": "2.0", "id": 1, "result": {"tools": [...]}}`,
+			h:       w.mcpEndpoint},
 
 		// ---- update ----
 		{Method: "GET", Path: "/update", Group: "Update", Title: "Update state", Auth: admin, Returns: `{"current": "v0.2.0", "built": "2026-12-06T10:37:07Z", "settings": {"nodes_too": true, "check_daily": true, "last_check": 1796556000, "latest": "v0.2.1", "latest_date": "2026-12-10", "notes": ["..."]}, "available": true, "docker": false}`, h: w.updateInfo},

@@ -284,7 +284,7 @@ func (w *webServer) putSettings(rw http.ResponseWriter, r *http.Request) {
 			return
 		}
 		w.p.DB.PutJSON(config.KeyAPI, v)
-		w.audit(r, "change", "Settings changed", fmt.Sprintf("API enabled: %v", v.Enabled), "saved")
+		w.audit(r, "change", "Settings changed", fmt.Sprintf("API enabled: %v, MCP: %v (read-only: %v)", v.Enabled, v.MCPEnabled, v.MCPReadOnly), "saved")
 	case config.KeyUpdate:
 		old := config.LoadUpdate(w.p.DB)
 		var v struct {
