@@ -189,6 +189,63 @@ func ipOverlapsList(ip netip.Addr, list []string) bool {
 	return false
 }
 
+type portalDNSServer struct {
+	Label string `json:"label"`
+	IP    string `json:"ip"`
+	IP6   string `json:"ip6,omitempty"`
+}
+
+func (w *webServer) portalDNSServers() []portalDNSServer {
+	dcfg := config.LoadDNS(w.p.DB)
+	nodes, _ := w.p.DB.Nodes()
+	out := []portalDNSServer{}
+	add := func(n *store.Node) {
+		var label string
+		switch len(out) {
+		case 0:
+			label = "Primary DNS"
+		case 1:
+			label = "Secondary DNS"
+		default:
+			if n.Name != "" {
+				label = n.Name
+			} else {
+				label = fmt.Sprintf("DNS #%d", len(out)+1)
+			}
+		}
+		out = append(out, portalDNSServer{
+			Label: label,
+			IP:    n.Addr,
+			IP6:   n.Addr6,
+		})
+	}
+	if dcfg.PanelDNS && !dcfg.Stopped {
+		for _, n := range nodes {
+			if n.Local && n.Enabled && n.Addr != "" {
+				add(n)
+				break
+			}
+		}
+	}
+	for _, n := range nodes {
+		if !n.Local && n.Enabled && n.Joined && n.DNS && n.Addr != "" {
+			add(n)
+		}
+	}
+	return out
+}
+
+func portalRemainingBytes(c *store.Client) int64 {
+	if c.LimitGB <= 0 {
+		return -1
+	}
+	rem := int64(c.LimitGB*1e9) - c.UsedBytes
+	if rem < 0 {
+		return 0
+	}
+	return rem
+}
+
 func (w *webServer) portalStatus(rw http.ResponseWriter, r *http.Request) {
 	c, ip, ok := w.portalAuth(rw, r)
 	if !ok {
@@ -199,17 +256,26 @@ func (w *webServer) portalStatus(rw http.ResponseWriter, r *http.Request) {
 		curIP = ip.String()
 	}
 	matched := ip.IsValid() && ipOverlapsList(ip, c.IPs)
+	servers := w.portalDNSServers()
+	primaryDNS := ""
+	if len(servers) > 0 {
+		primaryDNS = servers[0].IP
+	}
 	writeJSON(rw, map[string]any{
-		"name":          c.Name,
-		"enabled":       c.Enabled,
-		"blocked":       clientBlocked(c),
-		"current_ip":    curIP,
-		"registered_ip": c.AuthIP,
-		"matched":       matched,
-		"dns_server":    w.serverIP(),
-		"used_bytes":    c.UsedBytes,
-		"limit_gb":      c.LimitGB,
-		"expires":       c.Expires,
+		"name":            c.Name,
+		"enabled":         c.Enabled,
+		"blocked":         clientBlocked(c),
+		"current_ip":      curIP,
+		"registered_ip":   c.AuthIP,
+		"matched":         matched,
+		"dns_server":      primaryDNS,
+		"dns_servers":     servers,
+		"used_bytes":      c.UsedBytes,
+		"limit_gb":        c.LimitGB,
+		"remaining_bytes": portalRemainingBytes(c),
+		"expires":         c.Expires,
+		"reset":           c.Reset,
+		"speed_mbps":      c.SpeedMbps,
 	})
 }
 
@@ -276,17 +342,31 @@ func (w *webServer) portalRegister(rw http.ResponseWriter, r *http.Request) {
 		w.p.Rebuild()
 	}
 	w.audit(r, "change", "Client IP self-registered", fmt.Sprintf("%s -> %s", c.Name, ipStr), "saved")
+	servers := w.portalDNSServers()
+	primaryDNS := ""
+	if len(servers) > 0 {
+		primaryDNS = servers[0].IP
+	}
 	writeJSON(rw, map[string]any{
-		"ok":            true,
-		"name":          c.Name,
-		"current_ip":    ipStr,
-		"registered_ip": ipStr,
-		"matched":       true,
-		"dns_server":    w.serverIP(),
+		"ok":              true,
+		"name":            c.Name,
+		"enabled":         c.Enabled,
+		"blocked":         clientBlocked(c),
+		"current_ip":      ipStr,
+		"registered_ip":   ipStr,
+		"matched":         true,
+		"dns_server":      primaryDNS,
+		"dns_servers":     servers,
+		"used_bytes":      c.UsedBytes,
+		"limit_gb":        c.LimitGB,
+		"remaining_bytes": portalRemainingBytes(c),
+		"expires":         c.Expires,
+		"reset":           c.Reset,
+		"speed_mbps":      c.SpeedMbps,
 	})
 }
 
-const portalSW = `const CACHE = 'dns-ui-connect-v1';
+const portalSW = `const CACHE = 'dns-ui-connect-v2';
 const BASE = %q;
 const SHELL = [BASE, BASE + 'assets/base.css', BASE + 'assets/console.css', BASE + 'assets/app.css', BASE + 'assets/js/portal.js', BASE + 'icon.svg'];
 self.addEventListener('install', e => {

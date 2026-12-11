@@ -4,10 +4,62 @@ const KEY_STORE = 'dns-ui-connect-key';
 const $ = <T extends HTMLElement = HTMLElement>(id: string) => document.getElementById(id) as T;
 
 function fmtBytes(n: number): string {
+  if (!Number.isFinite(n) || n < 0) n = 0;
   const u = ['B', 'KB', 'MB', 'GB', 'TB'];
   let i = 0;
   while (n >= 1000 && i < u.length - 1) { n /= 1000; i++; }
   return (i === 0 ? Math.round(n) : n.toFixed(1)) + ' ' + u[i];
+}
+
+function fmtReset(r: string): string {
+  switch ((r || '').toLowerCase()) {
+    case 'month': return 'Monthly';
+    case 'week': return 'Weekly';
+    case 'day': return 'Daily';
+    case 'never': case '': return 'Never';
+    default: return r;
+  }
+}
+
+async function copyText(text: string): Promise<void> {
+  if (navigator.clipboard && typeof navigator.clipboard.writeText === 'function') {
+    try {
+      await navigator.clipboard.writeText(text);
+      return;
+    } catch { /* fall back to execCommand on HTTP or restricted contexts */ }
+  }
+  const ta = document.createElement('textarea');
+  ta.value = text;
+  ta.style.position = 'fixed';
+  ta.style.opacity = '0';
+  document.body.appendChild(ta);
+  ta.select();
+  const ok = document.execCommand('copy');
+  ta.remove();
+  if (!ok) window.prompt('Copy to clipboard:', text);
+}
+
+interface PortalDNSServer {
+  label: string;
+  ip: string;
+  ip6?: string;
+}
+
+interface PortalStatus {
+  name: string;
+  enabled: boolean;
+  blocked: boolean;
+  current_ip: string;
+  registered_ip: string;
+  matched: boolean;
+  dns_server?: string;
+  dns_servers?: PortalDNSServer[];
+  used_bytes: number;
+  limit_gb: number;
+  remaining_bytes?: number;
+  expires: string;
+  reset?: string;
+  speed_mbps?: number;
 }
 
 function showMsg(text: string, kind: 'ok' | 'err' | '') {
@@ -72,33 +124,102 @@ function boot() {
     $<HTMLInputElement>('k-in').focus();
   }
 
+  function renderDNSServers(servers: PortalDNSServer[], fallbackIP?: string) {
+    const list = $('p-dns-list');
+    list.innerHTML = '';
+    const items: PortalDNSServer[] = servers && servers.length
+      ? servers
+      : (fallbackIP ? [{ label: 'Primary DNS', ip: fallbackIP }] : []);
+    if (!items.length) {
+      const empty = document.createElement('div');
+      empty.className = 'p-empty';
+      empty.textContent = 'No active DNS servers configured.';
+      list.appendChild(empty);
+      return;
+    }
+    const makeRow = (label: string, ip: string) => {
+      const row = document.createElement('div');
+      row.className = 'p-row';
+      const lbl = document.createElement('span');
+      lbl.textContent = label;
+      const val = document.createElement('div');
+      val.className = 'p-dns-val';
+      const b = document.createElement('b');
+      b.textContent = ip;
+      const btn = document.createElement('button');
+      btn.type = 'button';
+      btn.className = 'btn p-copy';
+      btn.textContent = 'Copy';
+      btn.addEventListener('click', async () => {
+        await copyText(ip);
+        showMsg(label + ' (' + ip + ') copied.', 'ok');
+      });
+      val.appendChild(b);
+      val.appendChild(btn);
+      row.appendChild(lbl);
+      row.appendChild(val);
+      return row;
+    };
+    for (const srv of items) {
+      const wrap = document.createElement('div');
+      wrap.className = 'p-dns-item';
+      wrap.appendChild(makeRow(srv.label || 'DNS Server', srv.ip));
+      if (srv.ip6) {
+        wrap.appendChild(makeRow((srv.label || 'DNS') + ' (IPv6)', srv.ip6));
+      }
+      list.appendChild(wrap);
+    }
+  }
+
+  function renderQuota(s: PortalStatus) {
+    const used = s.used_bytes || 0;
+    const limitGB = s.limit_gb || 0;
+    const barWrap = $('p-bar-wrap');
+    const resetRow = $('p-reset-row');
+    const speedRow = $('p-speed-row');
+    if (limitGB > 0) {
+      const limitBytes = limitGB * 1e9;
+      const rem = typeof s.remaining_bytes === 'number' && s.remaining_bytes >= 0
+        ? s.remaining_bytes
+        : Math.max(0, limitBytes - used);
+      const pct = Math.min(100, Math.max(0, (used / limitBytes) * 100));
+      $('p-use').textContent = fmtBytes(used) + ' / ' + limitGB + ' GB';
+      $('p-rem').textContent = fmtBytes(rem) + ' remaining';
+      $('p-pct').textContent = Math.round(pct) + '%';
+      const fill = $('p-bar-fill');
+      fill.style.width = pct.toFixed(1) + '%';
+      fill.className = 'p-bar-fill' + (pct >= 95 ? ' err' : pct >= 80 ? ' warn' : '');
+      barWrap.hidden = false;
+      barWrap.style.display = 'flex';
+      resetRow.hidden = false;
+      $('p-reset').textContent = fmtReset(s.reset || 'never');
+    } else {
+      $('p-use').textContent = fmtBytes(used) + ' used · Unlimited';
+      barWrap.hidden = true;
+      barWrap.style.display = 'none';
+      resetRow.hidden = true;
+    }
+    if (s.speed_mbps && s.speed_mbps > 0) {
+      speedRow.hidden = false;
+      $('p-speed').textContent = s.speed_mbps + ' Mbps';
+    } else {
+      speedRow.hidden = true;
+    }
+    $('p-exp').textContent = s.expires || 'Never';
+  }
+
   async function refresh() {
     if (!key) { showKeyView(); return; }
     showMsg('', '');
     try {
-      const s = await rpc<{
-        name: string; enabled: boolean; blocked: boolean; current_ip: string;
-        registered_ip: string; matched: boolean; dns_server: string;
-        used_bytes: number; limit_gb: number; expires: string;
-      }>('api/status', key);
+      const s = await rpc<PortalStatus>('api/status', key);
       $('v-key').hidden = true;
       $('v-main').hidden = false;
       $('p-name').textContent = s.name;
       $('p-cur').textContent = s.current_ip || '-';
       $('p-reg').textContent = s.registered_ip || 'Not registered yet';
-      $('p-dns').textContent = s.dns_server || '-';
-      if (s.limit_gb > 0) {
-        $('p-use-row').hidden = false;
-        $('p-use').textContent = fmtBytes(s.used_bytes) + ' / ' + s.limit_gb + ' GB';
-      } else {
-        $('p-use-row').hidden = true;
-      }
-      if (s.expires) {
-        $('p-exp-row').hidden = false;
-        $('p-exp').textContent = s.expires;
-      } else {
-        $('p-exp-row').hidden = true;
-      }
+      renderDNSServers(s.dns_servers || [], s.dns_server);
+      renderQuota(s);
       const badge = $('p-badge');
       const btn = $<HTMLButtonElement>('p-reg-btn');
       if (!s.enabled || s.blocked) {
@@ -148,19 +269,6 @@ function boot() {
     }
   });
 
-  $('p-copy-dns').addEventListener('click', () => {
-    const ip = $('p-dns').textContent || '';
-    if (!ip || ip === '-') return;
-    if (navigator.clipboard && typeof navigator.clipboard.writeText === 'function') {
-      navigator.clipboard.writeText(ip).then(() => showMsg('DNS server IP copied.', 'ok')).catch(() => { /* ignore */ });
-      return;
-    }
-    const ta = document.createElement('textarea');
-    ta.value = ip; ta.style.position = 'fixed'; ta.style.opacity = '0';
-    document.body.appendChild(ta); ta.select();
-    if (document.execCommand('copy')) showMsg('DNS server IP copied.', 'ok');
-    ta.remove();
-  });
   $('p-refresh').addEventListener('click', () => refresh());
   $('p-forget').addEventListener('click', () => {
     key = '';

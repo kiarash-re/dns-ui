@@ -290,42 +290,98 @@ func (p *Panel) validateGroup(g *store.Group) error {
 	if g.Domains == nil {
 		g.Domains = []string{}
 	}
-	site := p.Geo.Get().Site
-	var geo []string
+	var hasGeo func(string) bool
+	if p.Geo != nil {
+		if f := p.Geo.Get(); f != nil && f.Site != nil {
+			hasGeo = f.Site.Has
+		}
+	}
+	var geos []string
 	gseen := map[string]bool{}
 	for _, c := range g.Geosite {
 		c = strings.ToLower(strings.TrimSpace(c))
 		if c == "" || gseen[c] {
 			continue
 		}
-		if !site.Has(c) {
+		if hasGeo != nil && !hasGeo(c) {
 			return fmt.Errorf("geosite:%s is not in geosite.dat", c)
 		}
 		gseen[c] = true
-		geo = append(geo, c)
+		geos = append(geos, c)
 	}
-	g.Geosite = geo
+	g.Geosite = geos
 	if g.Geosite == nil {
 		g.Geosite = []string{}
 	}
 	if len(g.Domains) == 0 && len(g.Geosite) == 0 {
 		return errors.New("add at least one domain or geo category")
 	}
-	n, err := p.DB.Node(g.NodeID)
-	if err != nil {
-		return errors.New("choose where to forward to")
-	}
 	g.XrayOutbound = strings.TrimSpace(g.XrayOutbound)
-	if !n.Local {
-		g.XrayOutbound = ""
-	}
+	var targetNodes []*store.Node
 	switch g.Layer {
 	case "L7":
-		if !n.L7 {
-			return fmt.Errorf("%s does not forward Layer 7", n.Name)
+		if g.AllNodes {
+			nodes, err := p.DB.Nodes()
+			if err != nil {
+				return err
+			}
+			var firstID int64
+			for _, n := range nodes {
+				if n.Enabled && n.L7 {
+					if firstID == 0 {
+						firstID = n.ID
+					}
+					targetNodes = append(targetNodes, n)
+				}
+			}
+			if firstID == 0 {
+				return errors.New("no enabled Layer 7 node available")
+			}
+			g.NodeID = firstID
+			g.NodeIDs = []int64{}
+		} else if len(g.NodeIDs) > 0 {
+			seenID := map[int64]bool{}
+			var dedup []int64
+			for _, id := range g.NodeIDs {
+				if id <= 0 || seenID[id] {
+					continue
+				}
+				n, err := p.DB.Node(id)
+				if err != nil {
+					return errors.New("choose where to forward to")
+				}
+				if !n.L7 {
+					return fmt.Errorf("%s does not forward Layer 7", n.Name)
+				}
+				seenID[id] = true
+				dedup = append(dedup, id)
+				targetNodes = append(targetNodes, n)
+			}
+			if len(dedup) == 0 {
+				return errors.New("choose where to forward to")
+			}
+			g.NodeIDs = dedup
+			g.NodeID = dedup[0]
+		} else {
+			n, err := p.DB.Node(g.NodeID)
+			if err != nil {
+				return errors.New("choose where to forward to")
+			}
+			if !n.L7 {
+				return fmt.Errorf("%s does not forward Layer 7", n.Name)
+			}
+			g.NodeIDs = []int64{g.NodeID}
+			targetNodes = []*store.Node{n}
 		}
 		g.Ports, g.PoolIP = []store.Port{}, ""
 	case "L4":
+		g.AllNodes = false
+		n, err := p.DB.Node(g.NodeID)
+		if err != nil {
+			return errors.New("choose where to forward to")
+		}
+		g.NodeIDs = []int64{g.NodeID}
+		targetNodes = []*store.Node{n}
 		c, err := p.check(g)
 		if err != nil {
 			return err
@@ -341,6 +397,18 @@ func (p *Panel) validateGroup(g *store.Group) error {
 		}
 	default:
 		return errors.New("choose Layer 7 or Layer 4")
+	}
+	if g.XrayOutbound != "" {
+		anyXray := false
+		for _, tn := range targetNodes {
+			if tn.Xray {
+				anyXray = true
+				break
+			}
+		}
+		if !anyXray {
+			g.XrayOutbound = ""
+		}
 	}
 	return nil
 }
@@ -428,7 +496,7 @@ func groupDiff(a, b *store.Group) string {
 	if a.Layer != b.Layer {
 		parts = append(parts, "layer "+a.Layer+" to "+b.Layer)
 	}
-	if a.NodeID != b.NodeID {
+	if a.NodeID != b.NodeID || a.AllNodes != b.AllNodes || fmt.Sprint(a.NodeIDs) != fmt.Sprint(b.NodeIDs) {
 		parts = append(parts, "new forward target")
 	}
 	if a.XrayOutbound != b.XrayOutbound {
@@ -468,14 +536,33 @@ func (w *webServer) toggleGroup(rw http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if in.Enabled {
-		n, err := w.p.DB.Node(g.NodeID)
-		if err != nil {
-			writeErr(rw, 400, "the server this group forwards to is gone: edit the group first")
-			return
-		}
-		if (g.Layer == "L7" && !n.L7) || (g.Layer == "L4" && !n.L4) {
-			writeErr(rw, 400, n.Name+" does not serve "+g.Layer+" any more: edit the group first")
-			return
+		if g.Layer == "L7" && g.AllNodes {
+			nodes, err := w.p.DB.Nodes()
+			if err != nil {
+				writeErr(rw, 500, err.Error())
+				return
+			}
+			hasL7 := false
+			for _, n := range nodes {
+				if n.Enabled && n.L7 {
+					hasL7 = true
+					break
+				}
+			}
+			if !hasL7 {
+				writeErr(rw, 400, "no enabled Layer 7 node available")
+				return
+			}
+		} else {
+			n, err := w.p.DB.Node(g.NodeID)
+			if err != nil {
+				writeErr(rw, 400, "the server this group forwards to is gone: edit the group first")
+				return
+			}
+			if (g.Layer == "L7" && !n.L7) || (g.Layer == "L4" && !n.L4) {
+				writeErr(rw, 400, n.Name+" does not serve "+g.Layer+" any more: edit the group first")
+				return
+			}
 		}
 	}
 	g.Enabled = in.Enabled

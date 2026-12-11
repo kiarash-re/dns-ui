@@ -97,6 +97,10 @@ var migrations = []string{
 	`ALTER TABLE clients ADD COLUMN auth_key TEXT NOT NULL DEFAULT '';
 	ALTER TABLE clients ADD COLUMN auth_ip TEXT NOT NULL DEFAULT '';`,
 	`ALTER TABLE nodes ADD COLUMN dns INTEGER NOT NULL DEFAULT 0;`,
+	`ALTER TABLE nodes ADD COLUMN xray INTEGER NOT NULL DEFAULT 0;
+	UPDATE nodes SET xray = 1 WHERE local = 1;
+	ALTER TABLE groups ADD COLUMN node_ids TEXT NOT NULL DEFAULT '[]';
+	ALTER TABLE groups ADD COLUMN all_nodes INTEGER NOT NULL DEFAULT 0;`,
 }
 
 func migrate(db *sql.DB) error {

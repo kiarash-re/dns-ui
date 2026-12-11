@@ -57,6 +57,9 @@ func clientBlocked(c *store.Client) bool {
 // Rebuild reads the database and pushes the result to the DNS server, the local engine and
 // every node. It is called after every change.
 func (p *Panel) Rebuild() {
+	if p.DNS == nil || p.Engine == nil || p.nodes == nil || p.Geo == nil || p.usage == nil {
+		return
+	}
 	p.buildMu.Lock()
 	defer p.buildMu.Unlock()
 	s, err := p.snapshot()
@@ -74,29 +77,55 @@ func (p *Panel) Rebuild() {
 		pol.TTL = uint32(s.dns.TTL)
 	}
 	nodeByID := map[int64]*store.Node{}
+	var allL7 []int64
 	for _, n := range s.nodes {
 		nodeByID[n.ID] = n
 		if !n.Enabled {
 			continue
 		}
-		t := &dnssrv.Target{NodeID: n.ID, Name: n.Name}
+		if n.L7 {
+			allL7 = append(allL7, n.ID)
+		}
+		t := &dnssrv.Target{NodeID: n.ID, Name: n.Name, Up: p.nodes.isUp(n)}
 		t.Addr4, _ = netip.ParseAddr(n.Addr)
 		t.Addr6, _ = netip.ParseAddr(n.Addr6)
 		pol.Targets[n.ID] = t
 	}
+	groupTargets := map[int64][]int64{}
 	var mg []match.Group
 	for _, g := range s.groups {
-		n := nodeByID[g.NodeID]
-		if !g.Enabled || n == nil || !n.Enabled {
+		if !g.Enabled {
 			continue
 		}
-		r := &dnssrv.GroupRule{ID: g.ID, Name: g.Name, Layer: logs.L7, NodeID: g.NodeID}
+		rawIDs := g.TargetNodeIDs(allL7)
+		var targetIDs []int64
+		for _, id := range rawIDs {
+			n := nodeByID[id]
+			if n == nil || !n.Enabled {
+				continue
+			}
+			if g.Layer == "L4" {
+				if !n.L4 {
+					continue
+				}
+				if ip, err := netip.ParseAddr(g.PoolIP); err != nil || !ip.IsValid() {
+					continue
+				}
+			} else {
+				if !n.L7 {
+					continue
+				}
+			}
+			targetIDs = append(targetIDs, id)
+		}
+		if len(targetIDs) == 0 {
+			continue
+		}
+		groupTargets[g.ID] = targetIDs
+		r := &dnssrv.GroupRule{ID: g.ID, Name: g.Name, Layer: logs.L7, NodeID: targetIDs[0], NodeIDs: targetIDs}
 		if g.Layer == "L4" {
 			r.Layer = logs.L4
 			r.Pool, _ = netip.ParseAddr(g.PoolIP)
-			if !r.Pool.IsValid() {
-				continue
-			}
 		}
 		pol.Groups[g.ID] = r
 		mg = append(mg, match.Group{ID: g.ID, Domains: g.Domains, Geosite: g.Geosite})
@@ -144,18 +173,15 @@ func (p *Panel) Rebuild() {
 		if !n.Enabled {
 			continue
 		}
-		dnsTargets = append(dnsTargets, engine.DNSTarget{NodeID: n.ID, Name: n.Name, Addr4: n.Addr, Addr6: n.Addr6})
+		dnsTargets = append(dnsTargets, engine.DNSTarget{NodeID: n.ID, Name: n.Name, Addr4: n.Addr, Addr6: n.Addr6, Up: p.nodes.isUp(n)})
 	}
 	var dnsGroups []engine.DNSGroup
 	for _, g := range s.groups {
-		n := nodeByID[g.NodeID]
-		if !g.Enabled || n == nil || !n.Enabled {
+		targetIDs := groupTargets[g.ID]
+		if len(targetIDs) == 0 {
 			continue
 		}
-		if g.Layer == "L4" && g.PoolIP == "" {
-			continue
-		}
-		dnsGroups = append(dnsGroups, engine.DNSGroup{ID: g.ID, Name: g.Name, Layer: g.Layer, NodeID: g.NodeID, PoolIP: g.PoolIP, Domains: g.Domains, Geosite: g.Geosite})
+		dnsGroups = append(dnsGroups, engine.DNSGroup{ID: g.ID, Name: g.Name, Layer: g.Layer, NodeID: targetIDs[0], NodeIDs: targetIDs, PoolIP: g.PoolIP, Domains: g.Domains, Geosite: g.Geosite})
 	}
 	edgeDNS := &engine.DNSConfig{
 		Enabled:   !s.dns.Stopped,
@@ -167,18 +193,39 @@ func (p *Panel) Rebuild() {
 	}
 
 	xcfg := config.LoadXray(p.DB)
+	var xrayVer string
+	if p.Xray != nil {
+		if v, ok := p.Xray.InstalledVersion(); ok {
+			xrayVer = v
+		}
+	}
 	for _, n := range s.nodes {
 		cfg := engine.Config{Version: ver, NodeID: n.ID, L7: n.Enabled && n.L7, L4: n.Enabled && n.L4, Pool: n.Pool,
 			Whitelist: s.gen.Whitelist, Clients: ccs, Throttle: throttle, Upstreams: s.dns.Upstreams, Geo: p.Geo.Get().Version,
-			XrayEnabled: n.Local && xcfg.Enabled, XrayKillSwitch: xcfg.KillSwitch, XrayTUN: xcfg.TUNName}
+			XrayEnabled: n.Enabled && n.Xray && xcfg.Enabled, XrayKillSwitch: xcfg.KillSwitch, XrayTUN: xcfg.TUNName}
 		if !n.Local {
 			cfg.Trusted = trusted
 			if n.Enabled && n.DNS {
 				cfg.DNS = edgeDNS
 			}
+			if cfg.XrayEnabled {
+				xcfgCopy := xcfg
+				cfg.XrayConfig = &xcfgCopy
+				cfg.XrayVersion = xrayVer
+			}
 		}
 		for _, g := range s.groups {
-			if g.NodeID != n.ID || !g.Enabled {
+			if !g.Enabled {
+				continue
+			}
+			targeted := false
+			for _, tid := range groupTargets[g.ID] {
+				if tid == n.ID {
+					targeted = true
+					break
+				}
+			}
+			if !targeted {
 				continue
 			}
 			cfg.Groups = append(cfg.Groups, engine.GroupConf{ID: g.ID, Name: g.Name, Layer: g.Layer, Domains: g.Domains, Geosite: g.Geosite, Pool: g.PoolIP, Ports: g.Ports, XrayOutbound: g.XrayOutbound})

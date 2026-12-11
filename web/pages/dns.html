@@ -41,6 +41,16 @@
 .check .mono{ font-size:calc(12px*var(--fs)); }
 .check a{ color:var(--accent); cursor:pointer; text-decoration:underline; }
 .btn[disabled]{ opacity:.45; pointer-events:none; }
+.l7-all{ display:grid; grid-template-columns:18px 1fr; gap:8px; align-items:start; padding:8px 10px; border-radius:9px; background:var(--surface-2); border:1px solid var(--border); cursor:pointer; }
+.l7-all input{ accent-color:var(--accent); width:15px; height:15px; margin:2px 0 0; }
+.l7-all b{ display:block; font-size:calc(13px*var(--fs)); font-weight:600; }
+.l7-all small{ display:block; font-size:calc(11.5px*var(--fs)); color:var(--text-3); margin-top:2px; }
+.l7-list{ display:flex; flex-direction:column; gap:4px; margin-top:8px; }
+.l7-node{ display:flex; align-items:center; gap:8px; padding:6px 10px; border-radius:8px; background:var(--surface-2); font-size:calc(13px*var(--fs)); cursor:pointer; }
+.l7-node.dis{ opacity:.5; cursor:not-allowed; }
+.l7-node input{ accent-color:var(--accent); width:15px; height:15px; margin:0; }
+.l7-node .nm{ font-family:var(--font-mono); font-size:calc(12.5px*var(--fs)); }
+.l7-node .meta{ margin-left:auto; display:inline-flex; align-items:center; gap:5px; font-size:calc(11px*var(--fs)); color:var(--text-3); }
 @media (max-width:760px){
   .prow{ grid-template-columns:minmax(0,1fr) 18px minmax(0,1fr) 28px; }
   .prow .radios{ grid-column:1 / -1; width:auto; }
@@ -97,10 +107,16 @@
           <ol><li>A client asks for one of these domains.</li><li>The panel answers with this group's <b>pool IP</b> instead of the real IP.</li><li>Traffic to that pool IP on the ports below is forwarded to the real IP.</li></ol>
           A port can belong to one group per pool IP. The panel checks this and picks a free pool IP for you.</div></div>
       </div></div>
-      <div class="frow"><label for="f-fwd">Forward to</label><div><select class="select" id="f-fwd"></select></div></div>
+      <div class="frow"><label for="f-fwd">Forward to</label><div>
+        <select class="select" id="f-fwd"></select>
+        <div id="f-l7-nodes" hidden>
+          <label class="l7-all"><input type="checkbox" id="f-all-nodes"><span><b>All L7 nodes (Round-Robin + Failover)</b><small>Distributes traffic across all enabled Layer 7 nodes with automatic failover.</small></span></label>
+          <div class="l7-list" id="f-node-list"></div>
+        </div>
+      </div></div>
       <div class="frow reveal" id="r-xray" hidden><label for="f-xray">Xray tunnel</label><div>
         <select class="select" id="f-xray"></select>
-        <div class="hint">Route this group's traffic out through Xray-core instead of direct from this server. Layer 7 picks the chosen outbound; Layer 4 routes through the TUN interface.</div>
+        <div class="hint">Route this group's traffic out through Xray-core instead of direct. Layer 7 picks the chosen outbound; Layer 4 routes through the TUN interface.</div>
       </div></div>
       <div class="frow reveal" id="r-ports"><label>Ports</label><div>
         <div id="f-ports" class="prows"></div>

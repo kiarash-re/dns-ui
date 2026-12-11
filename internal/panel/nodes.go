@@ -50,9 +50,11 @@ type remoteNode struct {
 	busy     bool
 	open     int64
 	maps     int
-	spark    sparkline
-	wasDown  bool
-	renewTry time.Time // last certificate renewal attempt
+	spark     sparkline
+	wasDown   bool
+	unhealthy bool
+	failCount int
+	renewTry  time.Time // last certificate renewal attempt
 	updTry   time.Time // last update to the panel's version (see nodeupdate.go)
 	updating bool
 	updErr   string
@@ -158,6 +160,31 @@ func (m *nodeManager) get(id int64) *remoteNode {
 	return m.remote[id]
 }
 
+func (m *nodeManager) isUp(n *store.Node) bool {
+	if n == nil || !n.Enabled {
+		return false
+	}
+	if n.Local {
+		return true
+	}
+	if !n.Joined {
+		return false
+	}
+	r := m.get(n.ID)
+	if r == nil {
+		return false
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.unhealthy {
+		return false
+	}
+	if r.lastSeen.IsZero() && time.Since(r.since) > 15*time.Second {
+		return false
+	}
+	return true
+}
+
 func (m *nodeManager) run(ctx context.Context) {
 	t := time.NewTicker(3 * time.Second)
 	defer t.Stop()
@@ -216,6 +243,7 @@ func (m *nodeManager) tick(ctx context.Context, r *remoteNode) {
 	fail := func(err error) {
 		r.mu.Lock()
 		r.err = err.Error()
+		r.failCount++
 		ref := r.lastSeen
 		if ref.IsZero() {
 			ref = r.since
@@ -224,8 +252,16 @@ func (m *nodeManager) tick(ctx context.Context, r *remoteNode) {
 		if down {
 			r.wasDown = true
 		}
+		becameUnhealthy := !r.unhealthy && (r.failCount >= 2 || (!r.lastSeen.IsZero() && time.Since(r.lastSeen) > 10*time.Second))
+		if becameUnhealthy {
+			r.unhealthy = true
+		}
 		name := r.name
 		r.mu.Unlock()
+		if becameUnhealthy {
+			m.p.Log.Warn("node unhealthy, failing over", "comp", "node:"+name, "err", err)
+			go m.p.Rebuild()
+		}
 		if down {
 			m.p.Log.Warn("node down", "comp", "node:"+name, "err", err)
 			m.p.notify("node_down", "Node "+name+" is not answering: "+err.Error())
@@ -257,6 +293,9 @@ func (m *nodeManager) tick(ctx context.Context, r *remoteNode) {
 	r.mu.Lock()
 	back := r.wasDown
 	r.wasDown = false
+	recovered := r.unhealthy
+	r.unhealthy = false
+	r.failCount = 0
 	r.seq = poll.Seq
 	r.lastSeen = time.Now()
 	r.latency = lat
@@ -267,6 +306,10 @@ func (m *nodeManager) tick(ctx context.Context, r *remoteNode) {
 	r.spark.add(poll.Stats.L7Up + poll.Stats.L7Down + poll.Stats.L4Up + poll.Stats.L4Down)
 	name := r.name
 	r.mu.Unlock()
+	if recovered {
+		m.p.Log.Info("node healthy again", "comp", "node:"+name)
+		go m.p.Rebuild()
+	}
 	if back {
 		m.p.Log.Info("node back online", "comp", "node:"+name)
 		m.p.notify("node_down", "Node "+name+" is back online")

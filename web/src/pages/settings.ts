@@ -6,7 +6,7 @@ interface Settings {
   general: { listen_ip: string; port: number; path: string; domain: string; whitelist: boolean; public_limit_gb: number; public_speed_mbps: number; retention: boolean; client_portal: boolean; portal_path: string };
   ssl: { method: string; email: string; http_port: number; cf_token: string; cert_path: string; key_path: string; auto_renew: boolean };
   cert: { domain: string; issuer: string; expires: number; days: number; valid: boolean; short: boolean };
-  dns: { listeners: Listener[]; upstreams: string[]; cache: boolean; ttl: number };
+  dns: { panel_dns?: boolean; listeners: Listener[]; upstreams: string[]; cache: boolean; ttl: number };
   geo: { interval_h: number };
   telegram: { enabled: boolean; token: string; chat_id: string; via: number; notify: { login: boolean; failed_login: boolean; node_down: boolean; cert_expiry: boolean }; backup: boolean; backup_interval_h: number; backup_password: string };
   api: { enabled: boolean; mcp_enabled: boolean; mcp_read_only: boolean };
@@ -130,6 +130,7 @@ start(async () => {
   // ---- DNS server ----
   bindSvc();
   function fillDNS() {
+    inp('d-panel-dns').checked = S.dns.panel_dns !== false;
     $('lsn').innerHTML = S.dns.listeners.map((l, i) => '<tr><td><b>' + NAMES[l.proto][0] + '</b><small>' + NAMES[l.proto][1] + '</small></td>'
       + '<td><input class="input mono" data-l="' + i + '" data-k="ip" value="' + esc(l.ip) + '"></td>'
       + '<td><input class="input mono" data-l="' + i + '" data-k="port" value="' + l.port + '"></td>'
@@ -324,7 +325,7 @@ start(async () => {
           const q = (k: string) => document.querySelector<HTMLInputElement>('[data-l="' + i + '"][data-k="' + k + '"]');
           return { proto: l.proto, ip: q('ip')!.value.trim(), port: +q('port')!.value, path: q('path') ? q('path')!.value.trim() : '', enabled: q('enabled')!.checked };
         });
-        const body = { listeners: ls, upstreams: $<HTMLTextAreaElement>('d-ups').value.split('\n').map(x => x.trim()).filter(Boolean), cache: inp('d-cache').checked, ttl: +inp('d-ttl').value || 60 };
+        const body = { panel_dns: inp('d-panel-dns').checked, listeners: ls, upstreams: $<HTMLTextAreaElement>('d-ups').value.split('\n').map(x => x.trim()).filter(Boolean), cache: inp('d-cache').checked, ttl: +inp('d-ttl').value || 60 };
         const r = await put<{ warning?: string }>('settings/dns', body);
         S.dns = Object.assign(S.dns, body);
         if (r.warning) toast(r.warning, 'err'); else toast('Saved, listeners restarted');

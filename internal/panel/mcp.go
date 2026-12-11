@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"net/netip"
 	"os"
 	"runtime"
 	"strings"
@@ -85,7 +86,7 @@ func (w *webServer) registerMCPTools(s *mcp.Server) {
 	wr := mcp.ToolAnnotations{ReadOnlyHint: false, DestructiveHint: false}
 	ds := mcp.ToolAnnotations{ReadOnlyHint: false, DestructiveHint: true}
 
-	// ---- Read-only tools (10) ----
+	// ---- Read-only tools (11) ----
 
 	s.RegisterTool(mcp.Tool{
 		Name: "get_status", Description: "Get DNS-UI version, whitelist mode, DNS server state and node health counts.",
@@ -94,13 +95,13 @@ func (w *webServer) registerMCPTools(s *mcp.Server) {
 	})
 
 	s.RegisterTool(mcp.Tool{
-		Name: "list_nodes", Description: "List all forwarding servers (including the local panel server) with live status, pool IPs and 24h traffic.",
+		Name: "list_nodes", Description: "List all forwarding servers (including the local panel server) with live status, roles (L7/L4/DNS/Xray), pool IPs and 24h traffic.",
 		ReadOnly: true, Annotations: ro,
 		Handler: func(ctx context.Context, _ json.RawMessage) (any, error) { return w.mcpNodes() },
 	})
 
 	s.RegisterTool(mcp.Tool{
-		Name: "list_groups", Description: "List all DNS groups in priority order (first match wins), with domains, geosite categories, layer (L7/L4), node_id and 24h query counts.",
+		Name: "list_groups", Description: "List all DNS groups in priority order (first match wins), with domains, geosite categories, layer (L7/L4), node_id, node_ids, all_nodes, xray_outbound and 24h query counts.",
 		ReadOnly: true, Annotations: ro,
 		Handler: func(ctx context.Context, _ json.RawMessage) (any, error) { return w.mcpGroups() },
 	})
@@ -147,13 +148,19 @@ func (w *webServer) registerMCPTools(s *mcp.Server) {
 	})
 
 	s.RegisterTool(mcp.Tool{
-		Name: "get_dns_status", Description: "Get DNS server running state, active listeners, upstream resolvers, cache size and query count.",
+		Name: "get_dns_status", Description: "Get DNS server running state, panel_dns mode, active listeners, upstream resolvers, cache size and query count.",
 		ReadOnly: true, Annotations: ro,
 		Handler: func(ctx context.Context, _ json.RawMessage) (any, error) {
-			running, since, ls := w.p.DNS.Running()
+			var running bool
+			var since time.Time
+			var ls any
+			if w.p.DNS != nil {
+				running, since, ls = w.p.DNS.Running()
+			}
 			cfg := config.LoadDNS(w.p.DB)
 			return map[string]any{
 				"running": running, "since": since.Unix(), "stopped": cfg.Stopped,
+				"panel_dns": cfg.PanelDNS,
 				"upstreams": cfg.Upstreams, "cache": cfg.Cache, "ttl": cfg.TTL, "listeners": ls,
 			}, nil
 		},
@@ -307,23 +314,26 @@ func (w *webServer) registerMCPTools(s *mcp.Server) {
 		},
 	})
 
-	// ---- Write tools (8, disabled when MCPReadOnly is true) ----
+	// ---- Write tools (9, disabled when MCPReadOnly is true) ----
 
 	s.RegisterTool(mcp.Tool{
-		Name: "save_group", Description: "Create a new DNS group (id=0) or update an existing DNS group (id>0) and rebuild forwarding rules.",
+		Name: "save_group", Description: "Create a new DNS group (id=0) or update an existing DNS group (id>0) and rebuild forwarding rules. Supports multi-node L7 routing (node_ids, all_nodes) and Xray outbound routing (xray_outbound).",
 		ReadOnly: false, Annotations: wr,
 		InputSchema: schema(map[string]any{
-			"id":        map[string]any{"type": "integer", "description": "0 to create, or existing group ID to update"},
-			"name":      map[string]any{"type": "string"},
-			"enabled":   map[string]any{"type": "boolean"},
-			"layer":     map[string]any{"type": "string", "enum": []string{"L7", "L4"}},
-			"node_id":   map[string]any{"type": "integer"},
-			"domains":   map[string]any{"type": "array", "items": map[string]any{"type": "string"}},
-			"geosite":   map[string]any{"type": "array", "items": map[string]any{"type": "string"}},
-			"ports":     map[string]any{"type": "array"},
-			"pool_auto": map[string]any{"type": "boolean"},
-			"pool_ip":   map[string]any{"type": "string"},
-		}, "name", "layer", "node_id"),
+			"id":            map[string]any{"type": "integer", "description": "0 to create, or existing group ID to update"},
+			"name":          map[string]any{"type": "string"},
+			"enabled":       map[string]any{"type": "boolean"},
+			"layer":         map[string]any{"type": "string", "enum": []string{"L7", "L4"}},
+			"node_id":       map[string]any{"type": "integer", "description": "Single target node ID (required for L4; optional for L7 when node_ids or all_nodes is set)"},
+			"node_ids":      map[string]any{"type": "array", "items": map[string]any{"type": "integer"}, "description": "Multiple target node IDs for L7 multi-node forwarding"},
+			"all_nodes":     map[string]any{"type": "boolean", "description": "Forward L7 group across all enabled L7 nodes"},
+			"domains":       map[string]any{"type": "array", "items": map[string]any{"type": "string"}},
+			"geosite":       map[string]any{"type": "array", "items": map[string]any{"type": "string"}},
+			"ports":         map[string]any{"type": "array"},
+			"pool_auto":     map[string]any{"type": "boolean"},
+			"pool_ip":       map[string]any{"type": "string"},
+			"xray_outbound": map[string]any{"type": "string", "description": "Optional Xray outbound tag to route this group through"},
+		}, "name", "layer"),
 		Handler: func(ctx context.Context, raw json.RawMessage) (any, error) {
 			var g store.Group
 			g.Enabled = true
@@ -337,6 +347,51 @@ func (w *webServer) registerMCPTools(s *mcp.Server) {
 					return nil, errors.New("group not found")
 				}
 				g.Position, g.Created = before.Position, before.Created
+			}
+			if g.Layer == "L4" {
+				g.AllNodes = false
+				g.NodeIDs = []int64{}
+			} else if g.Layer == "L7" {
+				if g.AllNodes {
+					g.NodeIDs = []int64{}
+					nodes, err := w.p.DB.Nodes()
+					if err != nil {
+						return nil, err
+					}
+					var firstL7 int64
+					for _, n := range nodes {
+						if n.Enabled && n.L7 {
+							firstL7 = n.ID
+							break
+						}
+					}
+					if firstL7 == 0 {
+						return nil, errors.New("no enabled Layer 7 node available")
+					}
+					g.NodeID = firstL7
+				} else if len(g.NodeIDs) > 0 {
+					seen := make(map[int64]bool, len(g.NodeIDs))
+					clean := make([]int64, 0, len(g.NodeIDs))
+					for _, nid := range g.NodeIDs {
+						if nid <= 0 || seen[nid] {
+							continue
+						}
+						n, err := w.p.DB.Node(nid)
+						if err != nil {
+							return nil, fmt.Errorf("node %d not found", nid)
+						}
+						if !n.L7 {
+							return nil, fmt.Errorf("%s does not forward Layer 7", n.Name)
+						}
+						seen[nid] = true
+						clean = append(clean, nid)
+					}
+					if len(clean) == 0 {
+						return nil, errors.New("choose at least one valid Layer 7 node")
+					}
+					g.NodeIDs = clean
+					g.NodeID = clean[0]
+				}
 			}
 			if err := w.p.validateGroup(&g); err != nil {
 				return nil, err
@@ -485,6 +540,149 @@ func (w *webServer) registerMCPTools(s *mcp.Server) {
 	})
 
 	s.RegisterTool(mcp.Tool{
+		Name: "save_node", Description: "Create a new remote node (id=0) or update an existing node (id>0), including L7, L4, DNS, Xray roles and pool IPs.",
+		ReadOnly: false, Annotations: wr,
+		InputSchema: schema(map[string]any{
+			"id":       map[string]any{"type": "integer", "description": "0 to create a new remote node, or existing node ID to update"},
+			"name":     map[string]any{"type": "string", "description": "Node display name (required when creating)"},
+			"addr":     map[string]any{"type": "string", "description": "Public IPv4 address (required when creating; ignored on local node)"},
+			"addr6":    map[string]any{"type": "string", "description": "Optional public IPv6 address"},
+			"api_port": map[string]any{"type": "integer", "description": "Node API port (default 2097)"},
+			"l7":       map[string]any{"type": "boolean", "description": "Enable Layer 7 (HTTP/HTTPS SNI) forwarding role"},
+			"l4":       map[string]any{"type": "boolean", "description": "Enable Layer 4 (TCP/UDP port) forwarding role"},
+			"dns":      map[string]any{"type": "boolean", "description": "Enable remote DNS server role (remote nodes only)"},
+			"xray":     map[string]any{"type": "boolean", "description": "Enable Xray outbound/tunnel role"},
+			"enabled":  map[string]any{"type": "boolean", "description": "Enable or disable the node"},
+			"pool":     map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "description": "IPv4 pool addresses for L4 forwarding"},
+		}),
+		Handler: func(ctx context.Context, raw json.RawMessage) (any, error) {
+			var in struct {
+				ID      int64     `json:"id"`
+				Name    *string   `json:"name"`
+				Addr    *string   `json:"addr"`
+				Addr6   *string   `json:"addr6"`
+				APIPort *int      `json:"api_port"`
+				L7      *bool     `json:"l7"`
+				L4      *bool     `json:"l4"`
+				DNS     *bool     `json:"dns"`
+				Xray    *bool     `json:"xray"`
+				Enabled *bool     `json:"enabled"`
+				Pool    *[]string `json:"pool"`
+			}
+			if err := json.Unmarshal(raw, &in); err != nil {
+				return nil, err
+			}
+			var n *store.Node
+			if in.ID > 0 {
+				var err error
+				n, err = w.p.DB.Node(in.ID)
+				if err != nil {
+					return nil, errors.New("node not found")
+				}
+			} else {
+				if in.Name == nil || strings.TrimSpace(*in.Name) == "" {
+					return nil, errors.New("name is required")
+				}
+				if in.Addr == nil || strings.TrimSpace(*in.Addr) == "" {
+					return nil, errors.New("addr is required")
+				}
+				a, err := netip.ParseAddr(strings.TrimSpace(*in.Addr))
+				if err != nil || !a.Is4() {
+					return nil, errors.New("addr must be a valid IPv4 address")
+				}
+				n = &store.Node{
+					Name:    strings.TrimSpace(*in.Name),
+					Addr:    a.String(),
+					Enabled: true,
+					L7:      true,
+					APIPort: 2097,
+					Pool:    []string{},
+				}
+			}
+			if !n.Local {
+				if in.Name != nil {
+					name := strings.TrimSpace(*in.Name)
+					if name == "" {
+						return nil, errors.New("name cannot be empty")
+					}
+					n.Name = name
+				}
+				if in.Addr != nil {
+					a, err := netip.ParseAddr(strings.TrimSpace(*in.Addr))
+					if err != nil || !a.Is4() {
+						return nil, errors.New("addr must be a valid IPv4 address")
+					}
+					n.Addr = a.String()
+				}
+				if in.APIPort != nil && *in.APIPort > 0 && *in.APIPort < 65536 {
+					n.APIPort = *in.APIPort
+				}
+				if in.Enabled != nil {
+					n.Enabled = *in.Enabled
+				}
+				if in.DNS != nil {
+					n.DNS = *in.DNS
+				}
+			} else {
+				n.DNS = false
+				n.Enabled = true
+			}
+			if in.Addr6 != nil {
+				s6 := strings.TrimSpace(*in.Addr6)
+				if s6 == "" {
+					if !n.Local {
+						n.Addr6 = ""
+					}
+				} else {
+					a6, err := netip.ParseAddr(s6)
+					if err != nil || !a6.Is6() {
+						return nil, errors.New("addr6 must be a valid IPv6 address")
+					}
+					n.Addr6 = a6.String()
+				}
+			}
+			if in.L7 != nil {
+				n.L7 = *in.L7
+			}
+			if in.L4 != nil {
+				n.L4 = *in.L4
+			}
+			if in.Xray != nil {
+				n.Xray = *in.Xray
+			}
+			if !n.L7 && !n.L4 && !n.DNS && !n.Xray {
+				return nil, errors.New("choose at least one role: l7, l4, dns, or xray")
+			}
+			if in.Pool != nil {
+				var pool []string
+				seen := map[string]bool{}
+				for _, s := range *in.Pool {
+					a, err := netip.ParseAddr(strings.TrimSpace(s))
+					if err != nil || !a.Is4() {
+						return nil, fmt.Errorf("%s is not a valid IPv4 address", s)
+					}
+					if !seen[a.String()] {
+						seen[a.String()] = true
+						pool = append(pool, a.String())
+					}
+				}
+				if pool == nil {
+					pool = []string{}
+				}
+				n.Pool = pool
+			}
+			if !n.L4 {
+				n.Pool = []string{}
+			}
+			if err := w.p.DB.SaveNode(n); err != nil {
+				return nil, err
+			}
+			w.p.Rebuild()
+			return n, nil
+		},
+	})
+
+	s.RegisterTool(mcp.Tool{
 		Name: "toggle_node", Description: "Enable or disable a node by ID.",
 		ReadOnly: false, Annotations: wr,
 		InputSchema: schema(map[string]any{
@@ -513,42 +711,73 @@ func (w *webServer) registerMCPTools(s *mcp.Server) {
 	})
 
 	s.RegisterTool(mcp.Tool{
-		Name: "dns_action", Description: "Start, stop or restart the DNS server.",
+		Name: "dns_action", Description: "Start, stop or restart the DNS server, or toggle panel_dns mode (true = run DNS on panel, false = Panel-Only Mode).",
 		ReadOnly: false, Annotations: ds,
 		InputSchema: schema(map[string]any{
-			"action": map[string]any{"type": "string", "enum": []string{"start", "stop", "restart"}},
-		}, "action"),
+			"action":    map[string]any{"type": "string", "enum": []string{"start", "stop", "restart"}},
+			"panel_dns": map[string]any{"type": "boolean", "description": "Enable or disable DNS listeners on the panel server itself (false = Panel-Only Mode)"},
+		}),
 		Handler: func(ctx context.Context, raw json.RawMessage) (any, error) {
 			var in struct {
-				Action string `json:"action"`
+				Action   string `json:"action"`
+				PanelDNS *bool  `json:"panel_dns"`
 			}
 			if err := json.Unmarshal(raw, &in); err != nil {
 				return nil, err
 			}
-			dcfg := config.LoadDNS(w.p.DB)
-			switch in.Action {
-			case "start":
-				dcfg.Stopped = false
-				w.p.DB.PutJSON(config.KeyDNS, dcfg)
-				if err := w.p.DNS.Start(dcfg); err != nil {
-					return nil, err
-				}
-			case "stop":
-				dcfg.Stopped = true
-				w.p.DB.PutJSON(config.KeyDNS, dcfg)
-				w.p.DNS.Stop()
-			case "restart":
-				dcfg.Stopped = false
-				w.p.DB.PutJSON(config.KeyDNS, dcfg)
-				w.p.DNS.Stop()
-				if err := w.p.DNS.Start(dcfg); err != nil {
-					return nil, err
-				}
-			default:
-				return nil, errors.New("action must be start, stop or restart")
+			if in.Action == "" && in.PanelDNS == nil {
+				return nil, errors.New("action (start, stop, restart) or panel_dns is required")
 			}
-			running, since, _ := w.p.DNS.Running()
-			return map[string]any{"running": running, "since": since.Unix()}, nil
+			dcfg := config.LoadDNS(w.p.DB)
+			if in.PanelDNS != nil {
+				dcfg.PanelDNS = *in.PanelDNS
+				w.p.DB.PutJSON(config.KeyDNS, dcfg)
+				if w.p.DNS != nil {
+					if !dcfg.PanelDNS {
+						w.p.DNS.Stop()
+					} else if !dcfg.Stopped && in.Action == "" {
+						if err := w.p.DNS.Start(dcfg); err != nil {
+							return nil, err
+						}
+					}
+				}
+				w.p.Rebuild()
+			}
+			if in.Action != "" {
+				switch in.Action {
+				case "start":
+					dcfg.Stopped = false
+					w.p.DB.PutJSON(config.KeyDNS, dcfg)
+					if w.p.DNS != nil {
+						if err := w.p.DNS.Start(dcfg); err != nil {
+							return nil, err
+						}
+					}
+				case "stop":
+					dcfg.Stopped = true
+					w.p.DB.PutJSON(config.KeyDNS, dcfg)
+					if w.p.DNS != nil {
+						w.p.DNS.Stop()
+					}
+				case "restart":
+					dcfg.Stopped = false
+					w.p.DB.PutJSON(config.KeyDNS, dcfg)
+					if w.p.DNS != nil {
+						w.p.DNS.Stop()
+						if err := w.p.DNS.Start(dcfg); err != nil {
+							return nil, err
+						}
+					}
+				default:
+					return nil, errors.New("action must be start, stop or restart")
+				}
+			}
+			var running bool
+			var since time.Time
+			if w.p.DNS != nil {
+				running, since, _ = w.p.DNS.Running()
+			}
+			return map[string]any{"running": running, "since": since.Unix(), "panel_dns": dcfg.PanelDNS}, nil
 		},
 	})
 }
@@ -657,11 +886,12 @@ func (w *webServer) mcpStatus() map[string]any {
 	if w.p.DNS != nil {
 		running, since, _ = w.p.DNS.Running()
 	}
+	dcfg := config.LoadDNS(w.p.DB)
 	host, _ := os.Hostname()
 	return map[string]any{
 		"version": version.Version, "whitelist": gen.Whitelist, "host": host, "arch": runtime.GOARCH,
 		"nodes": map[string]int{"total": total, "ok": ok, "warn": warn, "down": down},
-		"dns":   map[string]any{"running": running, "since": since.Unix()},
+		"dns":   map[string]any{"running": running, "since": since.Unix(), "panel_dns": dcfg.PanelDNS},
 		"time":  time.Now().Unix(),
 	}
 }

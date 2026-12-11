@@ -124,7 +124,7 @@ func (p *Panel) Run(ctx context.Context) error {
 
 	p.Rebuild()
 	dcfg := config.LoadDNS(p.DB)
-	if !dcfg.Stopped {
+	if !dcfg.Stopped && dcfg.PanelDNS {
 		if err := p.DNS.Start(dcfg); err != nil {
 			p.Log.Error("dns listeners", "comp", "dns", "err", err)
 		} else {
@@ -190,7 +190,7 @@ func (p *Panel) ensureLocalNode() error {
 		return nil
 	}
 	v4, v6 := PublicAddrs()
-	n = &store.Node{Name: "This server", Local: true, Enabled: true, Addr: v4, Addr6: v6, L7: true, L4: true, Joined: true, Pool: []string{}}
+	n = &store.Node{Name: "This server", Local: true, Enabled: true, Addr: v4, Addr6: v6, L7: true, L4: true, Xray: true, Joined: true, Pool: []string{}}
 	return p.DB.SaveNode(n)
 }
 

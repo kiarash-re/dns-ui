@@ -3,6 +3,7 @@ package dnssrv
 import (
 	"net/netip"
 	"sort"
+	"sync/atomic"
 
 	"github.com/Sir-MmD/dns-ui/internal/match"
 )
@@ -18,11 +19,52 @@ type Target struct {
 
 // GroupRule is a compiled DNS group.
 type GroupRule struct {
-	ID     int64
-	Name   string
-	Layer  int // logs.L7 or logs.L4
-	NodeID int64
-	Pool   netip.Addr
+	ID      int64
+	Name    string
+	Layer   int // logs.L7 or logs.L4
+	NodeID  int64
+	NodeIDs []int64
+	Pool    netip.Addr
+	rr      atomic.Uint64
+}
+
+// PickTarget chooses a target node for this group using Round-Robin across healthy targets.
+// If all configured targets are down, it falls back to Round-Robin across all configured targets.
+func (g *GroupRule) PickTarget(targets map[int64]*Target) *Target {
+	ids := g.NodeIDs
+	if len(ids) == 0 {
+		if g.NodeID > 0 {
+			return targets[g.NodeID]
+		}
+		return nil
+	}
+	if len(ids) == 1 {
+		return targets[ids[0]]
+	}
+	healthy := make([]*Target, 0, len(ids))
+	all := make([]*Target, 0, len(ids))
+	for _, id := range ids {
+		t := targets[id]
+		if t == nil {
+			continue
+		}
+		all = append(all, t)
+		if t.Up {
+			healthy = append(healthy, t)
+		}
+	}
+	pool := healthy
+	if len(pool) == 0 {
+		pool = all
+	}
+	if len(pool) == 0 {
+		return nil
+	}
+	if len(pool) == 1 {
+		return pool[0]
+	}
+	idx := (g.rr.Add(1) - 1) % uint64(len(pool))
+	return pool[idx]
 }
 
 // ClientRule is a compiled whitelist client.

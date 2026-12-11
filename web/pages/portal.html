@@ -23,7 +23,19 @@ body{ min-height:100vh; display:flex; align-items:center; justify-content:center
 .p-box{ background:var(--surface-2); border:1px solid var(--border); border-radius:12px; padding:12px 14px; display:flex; flex-direction:column; gap:8px; }
 .p-row{ display:flex; justify-content:space-between; align-items:center; gap:10px; font-size:13px; }
 .p-row span{ color:var(--text-3); }
-.p-row b{ font-family:var(--font-mono); font-weight:600; }
+.p-row b{ font-family:var(--font-mono); font-weight:600; word-break:break-all; text-align:right; }
+.p-sec{ display:flex; flex-direction:column; gap:6px; }
+.p-sec-title{ font-size:11.5px; font-weight:600; text-transform:uppercase; letter-spacing:.04em; color:var(--text-3); padding:0 2px; }
+.p-dns-item{ display:flex; flex-direction:column; gap:6px; padding-top:8px; border-top:1px solid var(--border); }
+.p-dns-item:first-child{ padding-top:0; border-top:none; }
+.p-dns-val{ display:flex; align-items:center; gap:6px; min-width:0; }
+.p-copy{ padding:3px 8px; min-height:26px; font-size:11.5px; flex-shrink:0; }
+.p-bar{ width:100%; height:7px; border-radius:999px; background:var(--border); overflow:hidden; }
+.p-bar-fill{ height:100%; width:0%; border-radius:999px; background:var(--accent); transition:width .25s ease; }
+.p-bar-fill.warn{ background:var(--warn); }
+.p-bar-fill.err{ background:var(--error); }
+.p-sub-row{ display:flex; justify-content:space-between; align-items:center; font-size:11.5px; color:var(--text-3); }
+.p-empty{ font-size:12.5px; color:var(--text-3); }
 .p-badge{ display:inline-flex; align-items:center; gap:6px; padding:5px 10px; border-radius:999px; font-size:12.5px; font-weight:600; width:max-content; }
 .p-badge.ok{ background:var(--ok-weak); color:var(--ok, #16a34a); }
 .p-badge.warn{ background:var(--warn-weak); color:var(--warn); }
@@ -60,9 +72,25 @@ body{ min-height:100vh; display:flex; align-items:center; justify-content:center
         <div class="p-row"><span>Account</span><b id="p-name">-</b></div>
         <div class="p-row"><span>Your IP now</span><b id="p-cur">-</b></div>
         <div class="p-row"><span>Registered IP</span><b id="p-reg">-</b></div>
-        <div class="p-row"><span>DNS Server</span><div style="display:flex;align-items:center;gap:6px"><b id="p-dns">-</b><button type="button" class="btn" id="p-copy-dns" style="padding:3px 8px;min-height:26px;font-size:11.5px">Copy</button></div></div>
-        <div class="p-row" id="p-use-row" hidden><span>Usage</span><b id="p-use">-</b></div>
-        <div class="p-row" id="p-exp-row" hidden><span>Expires</span><b id="p-exp">-</b></div>
+      </div>
+
+      <div class="p-sec">
+        <div class="p-sec-title">DNS Servers</div>
+        <div class="p-box" id="p-dns-list"></div>
+      </div>
+
+      <div class="p-sec">
+        <div class="p-sec-title">Account &amp; Quota</div>
+        <div class="p-box">
+          <div class="p-row"><span>Usage</span><b id="p-use">-</b></div>
+          <div id="p-bar-wrap" hidden style="display:flex;flex-direction:column;gap:5px">
+            <div class="p-bar"><div class="p-bar-fill" id="p-bar-fill"></div></div>
+            <div class="p-sub-row"><span id="p-rem">-</span><span id="p-pct">0%</span></div>
+          </div>
+          <div class="p-row" id="p-reset-row" hidden><span>Reset cycle</span><b id="p-reset">-</b></div>
+          <div class="p-row" id="p-speed-row" hidden><span>Speed limit</span><b id="p-speed">-</b></div>
+          <div class="p-row"><span>Expires</span><b id="p-exp">Never</b></div>
+        </div>
       </div>
 
       <button class="btn btn--primary p-btn" id="p-reg-btn">Register / Update My IP</button>

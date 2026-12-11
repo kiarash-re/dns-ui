@@ -38,6 +38,7 @@ import (
 	"github.com/Sir-MmD/dns-ui/internal/pki"
 	"github.com/Sir-MmD/dns-ui/internal/resolver"
 	"github.com/Sir-MmD/dns-ui/internal/version"
+	"github.com/Sir-MmD/dns-ui/internal/xray"
 )
 
 // JoinToken is what the panel puts (base64 JSON) in the install command.
@@ -232,18 +233,22 @@ type Server struct {
 	log     *slog.Logger
 	cert    atomic.Pointer[tls.Certificate] // served to the panel; swapped when renewed
 	caPool  *x509.CertPool
-	eng     *engine.Engine
-	dns     *dnssrv.Server
-	geo     *geo.Store
-	geoBusy atomic.Bool
-	started time.Time
+	eng            *engine.Engine
+	dns            *dnssrv.Server
+	xray           *xray.Manager
+	xrayInstalling atomic.Bool
+	geo            *geo.Store
+	geoBusy        atomic.Bool
+	started        time.Time
 
-	mu      sync.Mutex
-	events  []logs.Conn
-	queries []logs.Query
-	dnsOn   bool
-	seq     int64
-	cfgErr  string
+	mu          sync.Mutex
+	events      []logs.Conn
+	queries     []logs.Query
+	dnsOn       bool
+	seq         int64
+	cfgErr      string
+	xrayCfgJSON string
+	xrayPending *xray.Settings
 }
 
 // Run starts the node: engine with the last saved config, then the mTLS API.
@@ -262,7 +267,8 @@ func Run(ctx context.Context, dir string, log *slog.Logger) error {
 		log.Warn("geo files unavailable", "err", err)
 	}
 	s.geo = gs
-	s.eng = engine.New(engine.Options{Log: log, Geo: gs, Events: s.addEvent})
+	s.xray = xray.NewManager(dir, filepath.Join(dir, "geo"), log.With("comp", "xray"), nil)
+	s.eng = engine.New(engine.Options{Log: log, Geo: gs, Events: s.addEvent, XrayDial: s.xray.Dial})
 	s.dns = dnssrv.New(log, nil, s.country, nodeMapper{s}, nil)
 	s.dns.SetOnQuery(s.addQuery)
 	if b, err := os.ReadFile(filepath.Join(nd, "config.json")); err == nil {
@@ -274,8 +280,10 @@ func Run(ctx context.Context, dir string, log *slog.Logger) error {
 			}
 		}
 	}
+	defer s.xray.Stop()
 	defer s.dns.Stop()
 	defer s.eng.Close()
+	go s.xray.RunFailoverLoop(ctx)
 	if gs != nil {
 		go geoLoop(ctx, gs, log)
 	}
@@ -509,6 +517,9 @@ func (m nodeMapper) MapL4(ctx context.Context, nodeID, groupID int64, pool, clie
 
 func (s *Server) applyAll(cfg engine.Config) error {
 	var errs []error
+	if err := s.applyXray(cfg); err != nil {
+		errs = append(errs, fmt.Errorf("xray: %w", err))
+	}
 	if err := s.eng.Apply(cfg); err != nil {
 		errs = append(errs, err)
 	}
@@ -516,6 +527,88 @@ func (s *Server) applyAll(cfg engine.Config) error {
 		errs = append(errs, fmt.Errorf("dns edge: %w", err))
 	}
 	return errors.Join(errs...)
+}
+
+func (s *Server) applyXray(cfg engine.Config) error {
+	if s.xray == nil {
+		return nil
+	}
+	if !cfg.XrayEnabled || cfg.XrayConfig == nil || !cfg.XrayConfig.Enabled {
+		s.xray.Stop()
+		s.mu.Lock()
+		s.xrayCfgJSON = ""
+		s.xrayPending = nil
+		s.mu.Unlock()
+		return nil
+	}
+	instVer, installed := s.xray.InstalledVersion()
+	if !installed || (cfg.XrayVersion != "" && instVer != cfg.XrayVersion) {
+		pending := *cfg.XrayConfig
+		s.mu.Lock()
+		s.xrayPending = &pending
+		s.mu.Unlock()
+		if s.xrayInstalling.CompareAndSwap(false, true) {
+			ver := cfg.XrayVersion
+			mirror := cfg.XrayConfig.MirrorURL
+			go func() {
+				defer s.xrayInstalling.Store(false)
+				ictx, cancel := context.WithTimeout(context.Background(), 10*time.Minute)
+				defer cancel()
+				s.log.Info("installing xray-core on node", "version", ver)
+				installedVer, err := s.xray.InstallVersion(ictx, ver, mirror)
+				if err != nil {
+					s.log.Warn("xray-core install failed", "err", err)
+					s.mu.Lock()
+					s.cfgErr = "xray install: " + err.Error()
+					s.mu.Unlock()
+					return
+				}
+				s.log.Info("xray-core installed on node", "version", installedVer)
+				s.mu.Lock()
+				p := s.xrayPending
+				s.mu.Unlock()
+				if p == nil || !p.Enabled {
+					return
+				}
+				if err := s.xray.Apply(*p); err != nil {
+					s.log.Warn("xray apply after install failed", "err", err)
+					s.mu.Lock()
+					s.cfgErr = "xray: " + err.Error()
+					s.mu.Unlock()
+					return
+				}
+				raw, _ := json.Marshal(p)
+				s.mu.Lock()
+				s.xrayCfgJSON = string(raw)
+				if strings.HasPrefix(s.cfgErr, "xray") {
+					s.cfgErr = ""
+				}
+				s.mu.Unlock()
+			}()
+		}
+		return nil
+	}
+	if s.xrayInstalling.Load() {
+		pending := *cfg.XrayConfig
+		s.mu.Lock()
+		s.xrayPending = &pending
+		s.mu.Unlock()
+		return nil
+	}
+	raw, _ := json.Marshal(cfg.XrayConfig)
+	rawStr := string(raw)
+	s.mu.Lock()
+	same := rawStr == s.xrayCfgJSON
+	s.mu.Unlock()
+	if !same || !s.xray.Status().Running {
+		if err := s.xray.Apply(*cfg.XrayConfig); err != nil {
+			return err
+		}
+		s.mu.Lock()
+		s.xrayCfgJSON = rawStr
+		s.mu.Unlock()
+	}
+	return nil
 }
 
 func (s *Server) applyDNS(cfg engine.Config) error {
@@ -536,14 +629,14 @@ func (s *Server) applyDNS(cfg engine.Config) error {
 		pol.TTL = uint32(dc.TTL)
 	}
 	for _, t := range dc.Targets {
-		tr := &dnssrv.Target{NodeID: t.NodeID, Name: t.Name}
+		tr := &dnssrv.Target{NodeID: t.NodeID, Name: t.Name, Up: t.Up}
 		tr.Addr4, _ = netip.ParseAddr(t.Addr4)
 		tr.Addr6, _ = netip.ParseAddr(t.Addr6)
 		pol.Targets[t.NodeID] = tr
 	}
 	var mg []match.Group
 	for _, g := range dc.Groups {
-		r := &dnssrv.GroupRule{ID: g.ID, Name: g.Name, Layer: logs.L7, NodeID: g.NodeID}
+		r := &dnssrv.GroupRule{ID: g.ID, Name: g.Name, Layer: logs.L7, NodeID: g.NodeID, NodeIDs: g.NodeIDs}
 		if g.Layer == "L4" {
 			r.Layer = logs.L4
 			r.Pool, _ = netip.ParseAddr(g.PoolIP)

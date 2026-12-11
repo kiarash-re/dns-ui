@@ -421,8 +421,8 @@ LimitNOFILE=1048576
 WantedBy=multi-user.target
 UNIT
 systemctl daemon-reload
-systemctl enable --now dns-ui >/dev/null 2>&1
-systemctl restart dns-ui
+systemctl enable dns-ui >/dev/null 2>&1
+systemctl restart --no-block dns-ui
 echo "Node joined. The panel shows it online in a few seconds."
 `
 

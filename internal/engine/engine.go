@@ -19,6 +19,7 @@ import (
 	"github.com/Sir-MmD/dns-ui/internal/match"
 	"github.com/Sir-MmD/dns-ui/internal/resolver"
 	"github.com/Sir-MmD/dns-ui/internal/store"
+	"github.com/Sir-MmD/dns-ui/internal/xray"
 )
 
 // GroupConf is a DNS group forwarded through this engine.
@@ -54,6 +55,7 @@ type DNSTarget struct {
 	Name   string `json:"name"`
 	Addr4  string `json:"addr4,omitempty"`
 	Addr6  string `json:"addr6,omitempty"`
+	Up     bool   `json:"up"`
 }
 
 // DNSGroup is one active DNS group pushed to a DNS Edge node.
@@ -62,6 +64,7 @@ type DNSGroup struct {
 	Name    string   `json:"name"`
 	Layer   string   `json:"layer"` // L7 or L4
 	NodeID  int64    `json:"node_id"`
+	NodeIDs []int64  `json:"node_ids,omitempty"`
 	PoolIP  string   `json:"pool_ip,omitempty"`
 	Domains []string `json:"domains"`
 	Geosite []string `json:"geosite"`
@@ -92,10 +95,12 @@ type Config struct {
 	Reserved       []store.Port `json:"reserved,omitempty"`
 	Trusted        []string     `json:"trusted,omitempty"` // the panel: may reach any name (Telegram through a node)
 	Geo            string       `json:"geo,omitempty"`     // the panel's geo files version: an older node updates its own
-	XrayEnabled    bool         `json:"xray_enabled,omitempty"`
-	XrayKillSwitch bool         `json:"xray_kill_switch,omitempty"`
-	XrayTUN        string       `json:"xray_tun,omitempty"`
-	DNS            *DNSConfig   `json:"dns,omitempty"`
+	XrayEnabled    bool           `json:"xray_enabled,omitempty"`
+	XrayKillSwitch bool           `json:"xray_kill_switch,omitempty"`
+	XrayTUN        string         `json:"xray_tun,omitempty"`
+	XrayVersion    string         `json:"xray_version,omitempty"`
+	XrayConfig     *xray.Settings `json:"xray_config,omitempty"`
+	DNS            *DNSConfig     `json:"dns,omitempty"`
 }
 
 // Stats is a snapshot of counters since the last call (deltas) plus gauges.

@@ -154,3 +154,143 @@ func TestPortalConcurrentRegistrationConflict(t *testing.T) {
 		t.Fatalf("expected 1 winner and 5 conflicts, got wins=%d conflicts=%d", wins.Load(), conflicts.Load())
 	}
 }
+
+func TestPortalDNSServersAndQuota(t *testing.T) {
+	w, c1, c2 := newPortalTestWeb(t)
+	h := w.portalHandler("/connect")
+
+	// Seed local node address.
+	local := &store.Node{
+		Name: "This server", Local: true, Enabled: true, Joined: true,
+		Addr: "198.51.100.10", Addr6: "2001:db8::10", L7: true, L4: true, Pool: []string{},
+	}
+	if err := w.p.DB.SaveNode(local); err != nil {
+		t.Fatalf("SaveNode(local): %v", err)
+	}
+
+	// Add remote nodes: two active Edge DNS nodes, plus inactive/non-DNS nodes that must be excluded.
+	remoteNodes := []*store.Node{
+		{Name: "Edge-1", Enabled: true, Joined: true, DNS: true, Addr: "198.51.100.20", Addr6: "2001:db8::20"},
+		{Name: "Edge-2", Enabled: true, Joined: true, DNS: true, Addr: "198.51.100.30"},
+		{Name: "Proxy-Only", Enabled: true, Joined: true, DNS: false, Addr: "198.51.100.40"},
+		{Name: "Unjoined-DNS", Enabled: true, Joined: false, DNS: true, Addr: "198.51.100.50"},
+		{Name: "Disabled-DNS", Enabled: false, Joined: true, DNS: true, Addr: "198.51.100.60"},
+	}
+	for _, n := range remoteNodes {
+		if err := w.p.DB.SaveNode(n); err != nil {
+			t.Fatalf("SaveNode(%s): %v", n.Name, err)
+		}
+	}
+
+	// Configure quota, expiry, reset, and speed on c1; leave c2 unlimited.
+	c1.LimitGB = 50
+	c1.Reset = "month"
+	c1.Expires = "2099-12-31"
+	c1.SpeedMbps = 100
+	if err := w.p.DB.SaveClient(c1); err != nil {
+		t.Fatalf("SaveClient(c1): %v", err)
+	}
+	if err := w.p.DB.AddClientUsage(map[int64]int64{c1.ID: 1_200_000_000}); err != nil {
+		t.Fatalf("AddClientUsage: %v", err)
+	}
+
+	postPortal := func(path, key string) *httptest.ResponseRecorder {
+		req := httptest.NewRequest(http.MethodPost, path, strings.NewReader(`{"key":"`+key+`"}`))
+		req.RemoteAddr = "203.0.113.55:5000"
+		req.Header.Set("X-DNS-UI", "1")
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+		return rec
+	}
+
+	type portalResp struct {
+		DNSServer      string            `json:"dns_server"`
+		DNSServers     []portalDNSServer `json:"dns_servers"`
+		UsedBytes      int64             `json:"used_bytes"`
+		LimitGB        float64           `json:"limit_gb"`
+		RemainingBytes int64             `json:"remaining_bytes"`
+		Expires        string            `json:"expires"`
+		Reset          string            `json:"reset"`
+		SpeedMbps      float64           `json:"speed_mbps"`
+	}
+
+	// 1. Standard mode (PanelDNS=true): panel IP is Primary DNS, Edge-1 is Secondary DNS, Edge-2 is third.
+	rec := postPortal("/api/status", c1.AuthKey)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("status failed: %d %s", rec.Code, rec.Body.String())
+	}
+	var st portalResp
+	if err := json.Unmarshal(rec.Body.Bytes(), &st); err != nil {
+		t.Fatalf("unmarshal status: %v", err)
+	}
+	if len(st.DNSServers) != 3 {
+		t.Fatalf("expected 3 dns_servers, got %+v", st.DNSServers)
+	}
+	if st.DNSServers[0].Label != "Primary DNS" || st.DNSServers[0].IP != "198.51.100.10" || st.DNSServers[0].IP6 != "2001:db8::10" {
+		t.Fatalf("unexpected primary dns: %+v", st.DNSServers[0])
+	}
+	if st.DNSServers[1].Label != "Secondary DNS" || st.DNSServers[1].IP != "198.51.100.20" || st.DNSServers[1].IP6 != "2001:db8::20" {
+		t.Fatalf("unexpected secondary dns: %+v", st.DNSServers[1])
+	}
+	if st.DNSServers[2].Label != "Edge-2" || st.DNSServers[2].IP != "198.51.100.30" {
+		t.Fatalf("unexpected third dns: %+v", st.DNSServers[2])
+	}
+	if st.UsedBytes != 1_200_000_000 || st.LimitGB != 50 || st.RemainingBytes != 48_800_000_000 {
+		t.Fatalf("unexpected quota: used=%d limit=%v remaining=%d", st.UsedBytes, st.LimitGB, st.RemainingBytes)
+	}
+	if st.Expires != "2099-12-31" || st.Reset != "month" || st.SpeedMbps != 100 {
+		t.Fatalf("unexpected account fields: expires=%q reset=%q speed=%v", st.Expires, st.Reset, st.SpeedMbps)
+	}
+
+	// 2. Register endpoint also returns dns_servers and quota/expiry fields.
+	rec = postPortal("/api/register", c1.AuthKey)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("register failed: %d %s", rec.Code, rec.Body.String())
+	}
+	var reg portalResp
+	if err := json.Unmarshal(rec.Body.Bytes(), &reg); err != nil {
+		t.Fatalf("unmarshal register: %v", err)
+	}
+	if len(reg.DNSServers) != 3 || reg.RemainingBytes != 48_800_000_000 || reg.Expires != "2099-12-31" {
+		t.Fatalf("unexpected register response: %+v", reg)
+	}
+
+	// 3. Panel-Only Mode (PanelDNS=false): excludes panel IP and promotes Edge-1 to Primary DNS.
+	dcfg := config.LoadDNS(w.p.DB)
+	dcfg.PanelDNS = false
+	w.p.DB.PutJSON(config.KeyDNS, dcfg)
+
+	rec = postPortal("/api/status", c1.AuthKey)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("panel-only status failed: %d %s", rec.Code, rec.Body.String())
+	}
+	var po portalResp
+	if err := json.Unmarshal(rec.Body.Bytes(), &po); err != nil {
+		t.Fatalf("unmarshal panel-only: %v", err)
+	}
+	if len(po.DNSServers) != 2 {
+		t.Fatalf("expected 2 dns_servers in Panel-Only Mode, got %+v", po.DNSServers)
+	}
+	if po.DNSServers[0].Label != "Primary DNS" || po.DNSServers[0].IP != "198.51.100.20" {
+		t.Fatalf("expected Edge-1 as Primary DNS in Panel-Only Mode, got %+v", po.DNSServers[0])
+	}
+	if po.DNSServers[1].Label != "Secondary DNS" || po.DNSServers[1].IP != "198.51.100.30" {
+		t.Fatalf("expected Edge-2 as Secondary DNS in Panel-Only Mode, got %+v", po.DNSServers[1])
+	}
+	if po.DNSServer != "198.51.100.20" {
+		t.Fatalf("expected dns_server fallback to match Edge-1, got %q", po.DNSServer)
+	}
+
+	// 4. Unlimited client (c2): remaining_bytes is -1 and expires is empty.
+	rec = postPortal("/api/status", c2.AuthKey)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("unlimited status failed: %d %s", rec.Code, rec.Body.String())
+	}
+	var unlim portalResp
+	if err := json.Unmarshal(rec.Body.Bytes(), &unlim); err != nil {
+		t.Fatalf("unmarshal unlimited: %v", err)
+	}
+	if unlim.LimitGB != 0 || unlim.RemainingBytes != -1 || unlim.Expires != "" {
+		t.Fatalf("expected unlimited quota fields, got limit=%v rem=%d expires=%q", unlim.LimitGB, unlim.RemainingBytes, unlim.Expires)
+	}
+}

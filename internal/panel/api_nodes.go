@@ -169,6 +169,7 @@ func (w *webServer) saveNode(rw http.ResponseWriter, r *http.Request) {
 	}
 	n.Enabled = in.Enabled || n.Local
 	n.L7, n.L4 = in.L7, in.L4
+	n.Xray = in.Xray
 	if !n.Local {
 		n.DNS = in.DNS
 	}
@@ -199,7 +200,16 @@ func (w *webServer) saveNode(rw http.ResponseWriter, r *http.Request) {
 			writeErr(rw, 400, g.PoolIP+" is used by "+g.Name+": move or delete that group first")
 			return
 		}
-		if g.NodeID == n.ID && g.Enabled && ((g.Layer == "L7" && !n.L7) || (g.Layer == "L4" && !n.L4)) {
+		targetsNode := g.NodeID == n.ID
+		if !targetsNode && !g.AllNodes {
+			for _, nid := range g.NodeIDs {
+				if nid == n.ID {
+					targetsNode = true
+					break
+				}
+			}
+		}
+		if targetsNode && !g.AllNodes && g.Enabled && ((g.Layer == "L7" && !n.L7) || (g.Layer == "L4" && !n.L4)) {
 			writeErr(rw, 400, g.Name+" forwards "+g.Layer+" here: change that group first")
 			return
 		}

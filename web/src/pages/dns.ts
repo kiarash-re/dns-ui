@@ -3,9 +3,10 @@ import { $, closeModals, confirmBox, del, esc, fail, flag, get, icon, openModal,
 interface Port { proto: string; from: number | ''; to?: number | '' }
 interface Group {
   id: number; name: string; enabled: boolean; position: number; domains: string[]; geosite: string[]; layer: string;
-  node_id: number; pool_ip: string; pool_auto: boolean; ports: Port[]; xray_outbound?: string; queries_24h: number;
+  node_id: number; node_ids?: number[]; all_nodes?: boolean;
+  pool_ip: string; pool_auto: boolean; ports: Port[]; xray_outbound?: string; queries_24h: number;
 }
-interface Node { id: number; name: string; local: boolean; enabled: boolean; l7: boolean; l4: boolean; pool: string[]; cc: string; joined: boolean }
+interface Node { id: number; name: string; local: boolean; enabled: boolean; l7: boolean; l4: boolean; xray?: boolean; pool: string[]; cc: string; joined: boolean }
 interface Clash { row: number; mine: Port; theirs: Port; group: string; pool: string }
 interface Check { ok: boolean; error?: string; pool?: string; pools: { ip: string; groups: number; clashes: Clash[] | null }[]; alt: Record<string, string>; invalid?: number[] }
 
@@ -16,13 +17,26 @@ const kind = (d: string) => d.indexOf('regexp:') === 0 ? 're' : d.indexOf('*') >
 
 start(async () => {
   let groups: Group[] = [], nodes: Node[] = [], sites: { name: string; rules: number }[] = [];
+  let xrayEnabled = false;
   let xrayOutbounds: { tag: string; name: string; enabled: boolean }[] = [];
   const nodeOf = (id: number) => nodes.find(n => n.id === id);
+  const nodeName = (n: Node) => n.local ? 'This server' : n.name;
 
   function fwdHtml(g: Group): string {
-    const n = nodeOf(g.node_id);
-    let h = '<span class="fwd">' + (n && !n.local && n.cc ? flag(n.cc) : icon('i-server', 'icon-14" style="color:var(--text-3)')) + esc(n ? (n.local ? 'This server' : n.name) : '?')
-      + (g.xray_outbound ? ' <span class="dtag sm" style="background:var(--accent-weak);color:var(--accent)">Xray: ' + esc(g.xray_outbound) + '</span>' : '') + '</span>';
+    const xrayBadge = g.xray_outbound ? ' <span class="dtag sm" style="background:var(--accent-weak);color:var(--accent)">Xray: ' + esc(g.xray_outbound) + '</span>' : '';
+    if (g.layer === 'L7' && g.all_nodes) {
+      return '<span class="fwd">' + icon('i-server', 'icon-14" style="color:var(--s2)') + 'All L7 nodes' + xrayBadge + '</span>';
+    }
+    if (g.layer === 'L7' && g.node_ids && g.node_ids.length > 1) {
+      const list = g.node_ids.map(nodeOf).filter((x): x is Node => !!x);
+      const first = list[0];
+      const names = list.map(nodeName);
+      const label = names.length <= 2 ? names.join(', ') : names[0] + ' +' + (names.length - 1);
+      return '<span class="fwd" title="' + esc(names.join(', ')) + '">' + (first && !first.local && first.cc ? flag(first.cc) : icon('i-server', 'icon-14" style="color:var(--text-3)')) + esc(label) + xrayBadge + '</span>';
+    }
+    const targetId = (g.layer === 'L7' && g.node_ids && g.node_ids.length === 1) ? g.node_ids[0] : g.node_id;
+    const n = nodeOf(targetId);
+    let h = '<span class="fwd">' + (n && !n.local && n.cc ? flag(n.cc) : icon('i-server', 'icon-14" style="color:var(--text-3)')) + esc(n ? nodeName(n) : '?') + xrayBadge + '</span>';
     if (g.layer === 'L4') h += '<div class="fwd-sub" title="' + esc(g.ports.map(portText).join(', ')) + '"><b>' + esc(g.pool_ip) + '</b> · ' + g.ports.slice(0, 2).map(portText).join(', ') + (g.ports.length > 2 ? ' +' + (g.ports.length - 2) : '') + '</div>';
     return h;
   }
@@ -48,11 +62,16 @@ start(async () => {
   }
   await load();
   get<{ sites: { name: string; rules: number }[] }>('geo/sites').then(r => { sites = r.sites; }).catch(fail);
-  get<{ settings: { outbounds: { tag: string; name: string; enabled: boolean }[] } }>('xray').then(r => { xrayOutbounds = (r.settings && r.settings.outbounds) || []; }).catch(() => { /* optional */ });
+  get<{ settings: { enabled?: boolean; outbounds: { tag: string; name: string; enabled: boolean }[] } }>('xray').then(r => {
+    xrayEnabled = !!(r.settings && r.settings.enabled);
+    xrayOutbounds = (r.settings && r.settings.outbounds) || [];
+    if (!$('m-group').hidden) drawXraySelect(self ? (self.xray_outbound || '') : undefined);
+  }).catch(() => { /* optional */ });
   $('q').addEventListener('input', draw);
 
   // ---- editor ----
   let self: Group | null = null, geo: string[] = [], doms: string[] = [], ports: Port[] = [], layer = 'L7', poolPick = 'auto';
+  let allNodes = false, selectedNodes: number[] = [];
   const sel = (id: string) => $<HTMLSelectElement>(id);
 
   function tagInput(input: HTMLInputElement, redraw: () => void) {
@@ -85,30 +104,87 @@ start(async () => {
       + (shown.length ? shown.map(c => { const n = q ? esc(c.name).replace(esc(q), '<mark>' + esc(q) + '</mark>') : esc(c.name); return '<div data-add="' + esc(c.name) + '"><span>' + n + '</span><small>' + c.rules.toLocaleString('en-US') + (c.rules === 1 ? ' rule' : ' rules') + '</small></div>'; }).join('') : '<div class="ph" style="text-transform:none;letter-spacing:0">' + (sites.length ? 'No category matches' : 'Loading…') + '</div>');
   }
 
+  function drawL7Nodes() {
+    $<HTMLInputElement>('f-all-nodes').checked = allNodes;
+    $('f-node-list').hidden = allNodes;
+    const usable = (n: Node) => n.enabled && n.l7;
+    $('f-node-list').innerHTML = nodes.map(n => {
+      const ok = usable(n);
+      const on = selectedNodes.indexOf(n.id) > -1;
+      const why = !n.enabled ? 'off' : !n.l7 ? 'no L7' : '';
+      const ico = !n.local && n.cc ? flag(n.cc) : icon('i-server', 'icon-14" style="color:var(--text-3)');
+      return '<label class="l7-node' + (ok ? '' : ' dis') + '">'
+        + '<input type="checkbox" data-nid="' + n.id + '"' + (on ? ' checked' : '') + (ok ? '' : ' disabled') + '>'
+        + ico + '<span class="nm">' + esc(n.local ? 'Direct (this server)' : n.name) + '</span>'
+        + '<span class="meta">' + (n.xray ? '<span class="dtag sm" style="background:var(--accent-weak);color:var(--accent)">Xray</span>' : '') + (why ? '<span>' + esc(why) + '</span>' : '') + '</span>'
+        + '</label>';
+    }).join('');
+  }
+  $<HTMLInputElement>('f-all-nodes').addEventListener('change', () => {
+    allNodes = $<HTMLInputElement>('f-all-nodes').checked;
+    if (!allNodes && selectedNodes.length === 0) {
+      const first = nodes.find(n => n.enabled && n.l7);
+      if (first) selectedNodes = [first.id];
+    }
+    drawL7Nodes();
+    drawXraySelect();
+  });
+  $('f-node-list').addEventListener('change', e => {
+    const t = e.target as HTMLInputElement, raw = t.getAttribute('data-nid');
+    if (!raw) return;
+    const id = +raw;
+    const idx = selectedNodes.indexOf(id);
+    if (t.checked && idx < 0) selectedNodes.push(id);
+    if (!t.checked && idx > -1) selectedNodes.splice(idx, 1);
+    drawXraySelect();
+  });
+
+  function hasXrayTarget(): boolean {
+    if (layer === 'L4') {
+      const n = nodeOf(+sel('f-fwd').value);
+      return !!(n && n.xray);
+    }
+    if (allNodes) return nodes.some(n => n.enabled && n.l7 && n.xray);
+    return selectedNodes.some(id => {
+      const n = nodeOf(id);
+      return !!(n && n.xray);
+    });
+  }
+
   function drawLayer() {
     $('f-layer').querySelectorAll('button').forEach(b => b.classList.toggle('on', b.getAttribute('data-v') === layer));
     $('i-l7').hidden = layer !== 'L7'; $('i-l4').hidden = layer !== 'L4';
     $('r-ports').hidden = layer !== 'L4'; $('r-pool').hidden = layer !== 'L4';
-    const cur = +sel('f-fwd').value;
-    const usable = (n: Node) => n.enabled && (layer === 'L7' ? n.l7 : n.l4 && n.pool.length > 0);
-    sel('f-fwd').innerHTML = nodes.map(n => {
-      const serves = layer === 'L7' ? n.l7 : n.l4;
-      const why = !n.enabled ? ' (off)' : !serves ? ' (no ' + layer + ')' : layer === 'L4' ? (n.pool.length ? ' · ' + n.pool.length + ' pool IP' + (n.pool.length > 1 ? 's' : '') : ' (no pool IPs)') : '';
-      return '<option value="' + n.id + '"' + (usable(n) ? '' : ' disabled') + '>' + esc(n.local ? 'Direct (this server)' : n.name) + why + '</option>';
-    }).join('');
-    const c = nodeOf(cur);
-    if (c && usable(c)) sel('f-fwd').value = String(cur);
-    else { const f = nodes.find(usable); if (f) sel('f-fwd').value = String(f.id); }
+    sel('f-fwd').hidden = layer !== 'L4';
+    $('f-l7-nodes').hidden = layer !== 'L7';
+    if (layer === 'L7') {
+      if (!allNodes && selectedNodes.length === 0) {
+        const curNode = nodeOf(+sel('f-fwd').value);
+        const pick = (curNode && curNode.enabled && curNode.l7) ? curNode : nodes.find(n => n.enabled && n.l7);
+        if (pick) selectedNodes = [pick.id];
+      }
+      drawL7Nodes();
+    } else {
+      const cur = +sel('f-fwd').value || (selectedNodes[0] || 0);
+      const usable = (n: Node) => n.enabled && n.l4 && n.pool.length > 0;
+      sel('f-fwd').innerHTML = nodes.map(n => {
+        const why = !n.enabled ? ' (off)' : !n.l4 ? ' (no L4)' : n.pool.length ? ' · ' + n.pool.length + ' pool IP' + (n.pool.length > 1 ? 's' : '') : ' (no pool IPs)';
+        return '<option value="' + n.id + '"' + (usable(n) ? '' : ' disabled') + '>' + esc(n.local ? 'Direct (this server)' : n.name) + why + '</option>';
+      }).join('');
+      const c = nodeOf(cur);
+      if (c && usable(c)) sel('f-fwd').value = String(cur);
+      else { const f = nodes.find(usable); if (f) sel('f-fwd').value = String(f.id); }
+    }
     drawXraySelect();
     checkL4();
   }
   function drawXraySelect(want?: string) {
-    const n = nodeOf(+sel('f-fwd').value);
-    const show = !!(n && n.local);
+    const xrayReady = xrayEnabled || xrayOutbounds.some(o => o.enabled);
+    const show = hasXrayTarget() && xrayReady;
     $('r-xray').hidden = !show;
     if (!show) return;
     const prev = want !== undefined ? want : sel('f-xray').value;
-    sel('f-xray').innerHTML = '<option value="">None (direct from this server)</option>'
+    sel('f-xray').innerHTML = '<option value="">None (direct)</option>'
       + '<option value="auto">Xray · Auto (active / failover)</option>'
       + xrayOutbounds.filter(o => o.enabled).map(o => '<option value="' + esc(o.tag) + '">Xray · ' + esc(o.name) + ' (' + esc(o.tag) + ')</option>').join('');
     sel('f-xray').value = prev || '';
@@ -190,21 +266,39 @@ start(async () => {
     ports = g && g.ports.length ? g.ports.map(r => ({ proto: r.proto, from: r.from, to: r.to || '' })) : [{ proto: 'udp', from: '', to: '' }];
     layer = g ? g.layer : 'L7';
     poolPick = g && g.layer === 'L4' && !g.pool_auto && g.pool_ip ? g.pool_ip : 'auto';
+    if (g && g.layer === 'L7') {
+      allNodes = !!g.all_nodes;
+      if (g.node_ids && g.node_ids.length > 0) selectedNodes = g.node_ids.slice();
+      else if (g.node_id) selectedNodes = [g.node_id];
+      else selectedNodes = [];
+    } else {
+      allNodes = false;
+      const curNode = g && g.node_id ? nodeOf(g.node_id) : undefined;
+      const firstL7 = curNode && curNode.enabled && curNode.l7 ? curNode : nodes.find(n => n.enabled && n.l7);
+      selectedNodes = firstL7 ? [firstL7.id] : [];
+    }
     $<HTMLInputElement>('f-geo-q').value = ''; $<HTMLInputElement>('f-dom-q').value = '';
-    sel('f-fwd').innerHTML = g ? '<option value="' + g.node_id + '"></option>' : '';
-    if (g) sel('f-fwd').value = String(g.node_id);
+    sel('f-fwd').innerHTML = g && g.node_id ? '<option value="' + g.node_id + '"></option>' : '';
+    if (g && g.node_id) sel('f-fwd').value = String(g.node_id);
     drawDoms(); drawGeo(); drawPorts();
     drawLayer();
     drawXraySelect(g ? (g.xray_outbound || '') : '');
   }
   $('f-save').addEventListener('click', async () => {
     const pend = $<HTMLInputElement>('f-dom-q'); if (pend.value.trim()) pend.dispatchEvent(new Event('blur'));
-    const fwdNode = nodeOf(+sel('f-fwd').value);
+    if (layer === 'L7' && !allNodes && selectedNodes.length === 0) {
+      fail('Choose at least one Layer 7 node or enable All L7 nodes');
+      return;
+    }
+    const xrayAllowed = hasXrayTarget() && (xrayEnabled || xrayOutbounds.some(o => o.enabled));
     const body = {
       name: $<HTMLInputElement>('f-name').value, enabled: $<HTMLInputElement>('f-on').checked, domains: doms, geosite: geo, layer,
-      node_id: +sel('f-fwd').value, pool_auto: poolPick === 'auto', pool_ip: poolPick === 'auto' ? '' : poolPick,
+      node_id: layer === 'L4' ? +sel('f-fwd').value : (allNodes ? 0 : (selectedNodes[0] || 0)),
+      node_ids: layer === 'L7' && !allNodes ? selectedNodes : [],
+      all_nodes: layer === 'L7' ? allNodes : false,
+      pool_auto: poolPick === 'auto', pool_ip: poolPick === 'auto' ? '' : poolPick,
       ports: layer === 'L4' ? ports.filter(portOk).map(p => ({ proto: p.proto, from: +p.from, to: +(p.to || 0) })) : [],
-      xray_outbound: fwdNode && fwdNode.local ? sel('f-xray').value : '',
+      xray_outbound: xrayAllowed ? sel('f-xray').value : '',
     };
     try {
       await (self ? put('groups/' + self.id, body) : post('groups', body));

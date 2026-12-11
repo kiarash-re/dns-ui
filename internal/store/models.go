@@ -29,20 +29,54 @@ func (p Port) Overlaps(q Port) bool {
 
 // Group is a DNS group.
 type Group struct {
-	ID       int64    `json:"id"`
-	Name     string   `json:"name"`
-	Enabled  bool     `json:"enabled"`
-	Position int      `json:"position"`
-	Domains  []string `json:"domains"`
-	Geosite  []string `json:"geosite"`
-	Layer    string   `json:"layer"` // L7 or L4
-	NodeID   int64    `json:"node_id"`
+	ID           int64    `json:"id"`
+	Name         string   `json:"name"`
+	Enabled      bool     `json:"enabled"`
+	Position     int      `json:"position"`
+	Domains      []string `json:"domains"`
+	Geosite      []string `json:"geosite"`
+	Layer        string   `json:"layer"` // L7 or L4
+	NodeID       int64    `json:"node_id"`
+	NodeIDs      []int64  `json:"node_ids"`
+	AllNodes     bool     `json:"all_nodes"`
 	PoolIP       string   `json:"pool_ip"`
 	PoolAuto     bool     `json:"pool_auto"`
 	Ports        []Port   `json:"ports"`
 	XrayOutbound string   `json:"xray_outbound,omitempty"`
 	Created      int64    `json:"created"`
 	Updated      int64    `json:"updated"`
+}
+
+// TargetNodeIDs resolves the exit node IDs for this group.
+// For L4 groups it always returns the single NodeID.
+// For L7 groups it returns allL7 when AllNodes is true, otherwise NodeIDs (falling back to NodeID).
+func (g *Group) TargetNodeIDs(allL7 []int64) []int64 {
+	if g.Layer == "L4" {
+		if g.NodeID > 0 {
+			return []int64{g.NodeID}
+		}
+		return nil
+	}
+	if g.AllNodes {
+		return allL7
+	}
+	if len(g.NodeIDs) > 0 {
+		seen := make(map[int64]bool, len(g.NodeIDs))
+		out := make([]int64, 0, len(g.NodeIDs))
+		for _, id := range g.NodeIDs {
+			if id > 0 && !seen[id] {
+				seen[id] = true
+				out = append(out, id)
+			}
+		}
+		if len(out) > 0 {
+			return out
+		}
+	}
+	if g.NodeID > 0 {
+		return []int64{g.NodeID}
+	}
+	return nil
 }
 
 // NodeInfo is what a node last reported about itself.
@@ -69,6 +103,7 @@ type Node struct {
 	L7          bool     `json:"l7"`
 	L4          bool     `json:"l4"`
 	DNS         bool     `json:"dns"`
+	Xray        bool     `json:"xray"`
 	Pool        []string `json:"pool"`
 	CertSerial  string   `json:"-"`
 	CertExpires int64    `json:"cert_expires"`
@@ -100,16 +135,16 @@ type Client struct {
 
 // ---- nodes ----
 
-const nodeCols = `id,name,local,enabled,addr,addr6,api_port,l7,l4,dns,pool,cert_serial,cert_expires,join_hash,join_expires,joined,info,created`
+const nodeCols = `id,name,local,enabled,addr,addr6,api_port,l7,l4,dns,xray,pool,cert_serial,cert_expires,join_hash,join_expires,joined,info,created`
 
 func scanNode(sc interface{ Scan(...any) error }) (*Node, error) {
 	var n Node
-	var local, en, l7, l4, dnsFlag, joined int
+	var local, en, l7, l4, dnsFlag, xrayFlag, joined int
 	var pool, info string
-	if err := sc.Scan(&n.ID, &n.Name, &local, &en, &n.Addr, &n.Addr6, &n.APIPort, &l7, &l4, &dnsFlag, &pool, &n.CertSerial, &n.CertExpires, &n.JoinHash, &n.JoinExpires, &joined, &info, &n.Created); err != nil {
+	if err := sc.Scan(&n.ID, &n.Name, &local, &en, &n.Addr, &n.Addr6, &n.APIPort, &l7, &l4, &dnsFlag, &xrayFlag, &pool, &n.CertSerial, &n.CertExpires, &n.JoinHash, &n.JoinExpires, &joined, &info, &n.Created); err != nil {
 		return nil, err
 	}
-	n.Local, n.Enabled, n.L7, n.L4, n.DNS, n.Joined = local == 1, en == 1, l7 == 1, l4 == 1, dnsFlag == 1, joined == 1
+	n.Local, n.Enabled, n.L7, n.L4, n.DNS, n.Xray, n.Joined = local == 1, en == 1, l7 == 1, l4 == 1, dnsFlag == 1, xrayFlag == 1, joined == 1
 	unjs(pool, &n.Pool)
 	unjs(info, &n.Info)
 	if n.Pool == nil {
@@ -157,8 +192,8 @@ func (d *DB) SaveNode(n *Node) error {
 	}
 	if n.ID == 0 {
 		n.Created = now()
-		res, err := d.W.Exec(`INSERT INTO nodes(name,local,enabled,addr,addr6,api_port,l7,l4,dns,pool,cert_serial,cert_expires,join_hash,join_expires,joined,info,created)
-			VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`, n.Name, b2i(n.Local), b2i(n.Enabled), n.Addr, n.Addr6, n.APIPort, b2i(n.L7), b2i(n.L4), b2i(n.DNS), js(n.Pool),
+		res, err := d.W.Exec(`INSERT INTO nodes(name,local,enabled,addr,addr6,api_port,l7,l4,dns,xray,pool,cert_serial,cert_expires,join_hash,join_expires,joined,info,created)
+			VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`, n.Name, b2i(n.Local), b2i(n.Enabled), n.Addr, n.Addr6, n.APIPort, b2i(n.L7), b2i(n.L4), b2i(n.DNS), b2i(n.Xray), js(n.Pool),
 			n.CertSerial, n.CertExpires, n.JoinHash, n.JoinExpires, b2i(n.Joined), js(n.Info), n.Created)
 		if err != nil {
 			return uniq(err, "a node with this name exists")
@@ -166,8 +201,8 @@ func (d *DB) SaveNode(n *Node) error {
 		n.ID, _ = res.LastInsertId()
 		return nil
 	}
-	_, err := d.W.Exec(`UPDATE nodes SET name=?,enabled=?,addr=?,addr6=?,api_port=?,l7=?,l4=?,dns=?,pool=?,join_hash=?,join_expires=?,joined=?,info=? WHERE id=?`,
-		n.Name, b2i(n.Enabled), n.Addr, n.Addr6, n.APIPort, b2i(n.L7), b2i(n.L4), b2i(n.DNS), js(n.Pool), n.JoinHash, n.JoinExpires, b2i(n.Joined), js(n.Info), n.ID)
+	_, err := d.W.Exec(`UPDATE nodes SET name=?,enabled=?,addr=?,addr6=?,api_port=?,l7=?,l4=?,dns=?,xray=?,pool=?,join_hash=?,join_expires=?,joined=?,info=? WHERE id=?`,
+		n.Name, b2i(n.Enabled), n.Addr, n.Addr6, n.APIPort, b2i(n.L7), b2i(n.L4), b2i(n.DNS), b2i(n.Xray), js(n.Pool), n.JoinHash, n.JoinExpires, b2i(n.Joined), js(n.Info), n.ID)
 	return uniq(err, "a node with this name exists")
 }
 
@@ -185,30 +220,39 @@ func (d *DB) SetNodeInfo(id int64, info NodeInfo) error {
 }
 
 func (d *DB) DeleteNode(id int64) error {
-	var n int
-	d.R.QueryRow(`SELECT COUNT(*) FROM groups WHERE node_id=?`, id).Scan(&n)
-	if n > 0 {
-		return errors.New("move or delete the DNS groups that forward to this node first")
+	groups, err := d.Groups()
+	if err == nil {
+		for _, g := range groups {
+			if g.NodeID == id {
+				return errors.New("move or delete the DNS groups that forward to this node first")
+			}
+			for _, nid := range g.NodeIDs {
+				if nid == id {
+					return errors.New("move or delete the DNS groups that forward to this node first")
+				}
+			}
+		}
 	}
-	_, err := d.W.Exec(`DELETE FROM nodes WHERE id=? AND local=0`, id)
+	_, err = d.W.Exec(`DELETE FROM nodes WHERE id=? AND local=0`, id)
 	return err
 }
 
 // ---- groups ----
 
-const groupCols = `id,name,enabled,position,domains,geosite,layer,node_id,pool_ip,pool_auto,ports,xray_outbound,created,updated`
+const groupCols = `id,name,enabled,position,domains,geosite,layer,node_id,node_ids,all_nodes,pool_ip,pool_auto,ports,xray_outbound,created,updated`
 
 func scanGroup(sc interface{ Scan(...any) error }) (*Group, error) {
 	var g Group
-	var en, auto int
-	var doms, geo, ports string
-	if err := sc.Scan(&g.ID, &g.Name, &en, &g.Position, &doms, &geo, &g.Layer, &g.NodeID, &g.PoolIP, &auto, &ports, &g.XrayOutbound, &g.Created, &g.Updated); err != nil {
+	var en, auto, allNodes int
+	var doms, geo, ports, nodeIDs string
+	if err := sc.Scan(&g.ID, &g.Name, &en, &g.Position, &doms, &geo, &g.Layer, &g.NodeID, &nodeIDs, &allNodes, &g.PoolIP, &auto, &ports, &g.XrayOutbound, &g.Created, &g.Updated); err != nil {
 		return nil, err
 	}
-	g.Enabled, g.PoolAuto = en == 1, auto == 1
+	g.Enabled, g.PoolAuto, g.AllNodes = en == 1, auto == 1, allNodes == 1
 	unjs(doms, &g.Domains)
 	unjs(geo, &g.Geosite)
 	unjs(ports, &g.Ports)
+	unjs(nodeIDs, &g.NodeIDs)
 	if g.Domains == nil {
 		g.Domains = []string{}
 	}
@@ -217,6 +261,9 @@ func scanGroup(sc interface{ Scan(...any) error }) (*Group, error) {
 	}
 	if g.Ports == nil {
 		g.Ports = []Port{}
+	}
+	if g.NodeIDs == nil {
+		g.NodeIDs = []int64{}
 	}
 	return &g, nil
 }
@@ -248,21 +295,24 @@ func (d *DB) Group(id int64) (*Group, error) {
 
 func (d *DB) SaveGroup(g *Group) error {
 	g.Updated = now()
+	if g.NodeIDs == nil {
+		g.NodeIDs = []int64{}
+	}
 	if g.ID == 0 {
 		g.Created = g.Updated
 		if g.Position == 0 {
 			d.R.QueryRow(`SELECT COALESCE(MAX(position),0)+1 FROM groups`).Scan(&g.Position)
 		}
-		res, err := d.W.Exec(`INSERT INTO groups(name,enabled,position,domains,geosite,layer,node_id,pool_ip,pool_auto,ports,xray_outbound,created,updated) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)`,
-			g.Name, b2i(g.Enabled), g.Position, js(g.Domains), js(g.Geosite), g.Layer, g.NodeID, g.PoolIP, b2i(g.PoolAuto), js(g.Ports), g.XrayOutbound, g.Created, g.Updated)
+		res, err := d.W.Exec(`INSERT INTO groups(name,enabled,position,domains,geosite,layer,node_id,node_ids,all_nodes,pool_ip,pool_auto,ports,xray_outbound,created,updated) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
+			g.Name, b2i(g.Enabled), g.Position, js(g.Domains), js(g.Geosite), g.Layer, g.NodeID, js(g.NodeIDs), b2i(g.AllNodes), g.PoolIP, b2i(g.PoolAuto), js(g.Ports), g.XrayOutbound, g.Created, g.Updated)
 		if err != nil {
 			return err
 		}
 		g.ID, _ = res.LastInsertId()
 		return nil
 	}
-	_, err := d.W.Exec(`UPDATE groups SET name=?,enabled=?,position=?,domains=?,geosite=?,layer=?,node_id=?,pool_ip=?,pool_auto=?,ports=?,xray_outbound=?,updated=? WHERE id=?`,
-		g.Name, b2i(g.Enabled), g.Position, js(g.Domains), js(g.Geosite), g.Layer, g.NodeID, g.PoolIP, b2i(g.PoolAuto), js(g.Ports), g.XrayOutbound, g.Updated, g.ID)
+	_, err := d.W.Exec(`UPDATE groups SET name=?,enabled=?,position=?,domains=?,geosite=?,layer=?,node_id=?,node_ids=?,all_nodes=?,pool_ip=?,pool_auto=?,ports=?,xray_outbound=?,updated=? WHERE id=?`,
+		g.Name, b2i(g.Enabled), g.Position, js(g.Domains), js(g.Geosite), g.Layer, g.NodeID, js(g.NodeIDs), b2i(g.AllNodes), g.PoolIP, b2i(g.PoolAuto), js(g.Ports), g.XrayOutbound, g.Updated, g.ID)
 	return err
 }
 

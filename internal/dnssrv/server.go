@@ -418,11 +418,11 @@ func (s *Server) Answer(ctx context.Context, r *dns.Msg, client netip.Addr, prot
 // group answers a name that belongs to a DNS group. handled=false sends it upstream.
 func (s *Server) group(ctx context.Context, r *dns.Msg, p *Policy, g *GroupRule, client netip.Addr, e *logs.Query) (*dns.Msg, bool) {
 	q := r.Question[0]
-	t := p.Targets[g.NodeID]
+	t := g.PickTarget(p.Targets)
 	if t == nil {
 		return nil, false
 	}
-	e.GroupID, e.NodeID, e.Layer = g.ID, g.NodeID, g.Layer
+	e.GroupID, e.NodeID, e.Layer = g.ID, t.NodeID, g.Layer
 	m := new(dns.Msg)
 	m.SetReply(r)
 	m.RecursionAvailable = true

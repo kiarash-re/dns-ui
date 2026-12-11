@@ -261,7 +261,9 @@ func (w *webServer) putSettings(rw http.ResponseWriter, r *http.Request) {
 		v.Stopped = old.Stopped
 		w.p.DB.PutJSON(config.KeyDNS, v)
 		w.p.Rebuild()
-		if running, _, _ := w.p.DNS.Running(); running {
+		if !v.PanelDNS || v.Stopped {
+			w.p.DNS.Stop()
+		} else {
 			if err := w.p.DNS.Start(v); err != nil {
 				out["warning"] = err.Error()
 			}
@@ -363,7 +365,7 @@ func (w *webServer) dnsStatus(rw http.ResponseWriter, r *http.Request) {
 		}
 		out = append(out, x)
 	}
-	writeJSON(rw, map[string]any{"running": running, "since": since.Unix(), "stopped": cfg.Stopped, "listeners": out, "queries": w.p.DNS.Total(), "cache": w.p.DNS.Resolver().CacheLen()})
+	writeJSON(rw, map[string]any{"running": running, "since": since.Unix(), "stopped": cfg.Stopped, "panel_dns": cfg.PanelDNS, "listeners": out, "queries": w.p.DNS.Total(), "cache": w.p.DNS.Resolver().CacheLen()})
 }
 
 func (w *webServer) dnsAction(rw http.ResponseWriter, r *http.Request) {
@@ -376,7 +378,9 @@ func (w *webServer) dnsAction(rw http.ResponseWriter, r *http.Request) {
 		w.audit(r, "change", "DNS server stopped", "", "ok")
 		w.p.Log.Warn("dns server stopped from the panel", "comp", "dns")
 	case "start", "restart":
-		err = w.p.DNS.Start(cfg)
+		if cfg.PanelDNS {
+			err = w.p.DNS.Start(cfg)
+		}
 		cfg.Stopped = false
 		w.audit(r, "change", "DNS server "+r.PathValue("action")+"ed", "", "ok")
 		w.p.Log.Info("dns server "+r.PathValue("action")+"ed from the panel", "comp", "dns")
@@ -385,6 +389,7 @@ func (w *webServer) dnsAction(rw http.ResponseWriter, r *http.Request) {
 		return
 	}
 	w.p.DB.PutJSON(config.KeyDNS, cfg)
+	w.p.Rebuild()
 	if err != nil {
 		writeErr(rw, 500, err.Error())
 		return

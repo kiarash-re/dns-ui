@@ -49,8 +49,9 @@ type DNS struct {
 	Listeners []Listener `json:"listeners"`
 	Upstreams []string   `json:"upstreams"`
 	Cache     bool       `json:"cache"`
-	Stopped   bool       `json:"stopped"` // stopped from the panel, stays stopped across restarts
-	TTL       int        `json:"ttl"`     // TTL of proxied answers, seconds
+	Stopped   bool       `json:"stopped"`   // stopped from the panel, stays stopped across restarts
+	PanelDNS  bool       `json:"panel_dns"` // run DNS listeners on the panel server itself (false = Panel-Only Mode)
+	TTL       int        `json:"ttl"`       // TTL of proxied answers, seconds
 }
 
 // Geo is Settings > Geo files.
@@ -116,6 +117,7 @@ func DefaultDNS() DNS {
 		},
 		Upstreams: []string{"https://1.1.1.1/dns-query", "tls://8.8.8.8", "9.9.9.9"},
 		Cache:     true,
+		PanelDNS:  true,
 		TTL:       60,
 	}
 }
