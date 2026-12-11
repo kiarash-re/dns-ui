@@ -40,6 +40,7 @@ type Country func(netip.Addr) string
 type Server struct {
 	log      *slog.Logger
 	logs     *logs.Logs
+	onQuery  func(logs.Query)
 	country  Country
 	mapper   Mapper
 	policy   atomic.Pointer[Policy]
@@ -90,6 +91,9 @@ func New(log *slog.Logger, lg *logs.Logs, country Country, mapper Mapper, certs 
 	s.resolver.Store(r)
 	return s
 }
+
+// SetOnQuery registers an optional callback invoked for every answered DNS query (used by DNS Edge nodes).
+func (s *Server) SetOnQuery(fn func(logs.Query)) { s.onQuery = fn }
 
 // SetPolicy swaps the policy (groups, targets, clients) live.
 func (s *Server) SetPolicy(p *Policy) {
@@ -374,6 +378,9 @@ func (s *Server) Answer(ctx context.Context, r *dns.Msg, client netip.Addr, prot
 		entry.MS = int(time.Since(start).Milliseconds())
 		if s.logs != nil {
 			s.logs.AddQuery(entry)
+		}
+		if s.onQuery != nil {
+			s.onQuery(entry)
 		}
 	}()
 

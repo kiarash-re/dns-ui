@@ -281,6 +281,14 @@ func (m *nodeManager) tick(ctx context.Context, r *remoteNode) {
 		e.NodeID = r.id
 		m.p.Logs.AddConn(e)
 	}
+	for _, q := range poll.Queries {
+		if q.CC == "" {
+			if a, err := netip.ParseAddr(q.Client); err == nil {
+				q.CC = m.p.Country(a)
+			}
+		}
+		m.p.Logs.AddQuery(q)
+	}
 	// keep the stored info fresh for restarts of the panel
 	if n, err := m.p.DB.Node(r.id); err == nil && time.Now().Unix()-n.Info.LastSeen > 60 {
 		n.Info.Version, n.Info.Arch, n.Info.Addrs, n.Info.Started = poll.Hello.Version, poll.Hello.Arch, poll.Hello.Addrs, poll.Hello.Started

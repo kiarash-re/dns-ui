@@ -164,7 +164,8 @@ func (w *webServer) routes() []route {
 			Params: []param{
 				p("name", "body", "string", true, ""), p("addr", "body", "string", true, "the node's public IPv4 address"),
 				p("addr6", "body", "string", false, "its public IPv6 address"), p("api_port", "body", "integer", false, "port of the node API (default 2097)"),
-				p("enabled", "body", "boolean", false, ""), p("l7", "body", "boolean", false, "forward Layer 7"), p("l4", "body", "boolean", false, "forward Layer 4 (at least one of l7 and l4)"),
+				p("enabled", "body", "boolean", false, ""), p("l7", "body", "boolean", false, "forward Layer 7"), p("l4", "body", "boolean", false, "forward Layer 4"),
+				p("dns", "body", "boolean", false, "run as a Secondary / Edge DNS server on port 53 (UDP/TCP)"),
 				p("pool", "body", "string[]", false, "Layer 4 pool IPs (IPv4) on the node"),
 			},
 			Body:    `{"name": "node-nl", "addr": "203.0.113.11", "enabled": true, "l7": true, "l4": true, "pool": ["203.0.113.21"]}`,

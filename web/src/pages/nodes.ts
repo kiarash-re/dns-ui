@@ -1,9 +1,9 @@
-import { $, bytes, closeModals, confirmBox, del, duration, esc, fail, flag, get, icon, openModal, patch, post, put, spark, start, status, toast } from '../common';
+import { $, bytes, closeModals, confirmBox, copyText, del, duration, esc, fail, flag, get, icon, openModal, patch, post, put, spark, start, status, toast } from '../common';
 
 interface Port { proto: string; from: number; to?: number }
 interface Live { status: string; last_seen: number; latency_ms: number; error?: string; version?: string; started?: number; addrs?: string[]; open: number; l4_maps: number; spark: number[]; synced: boolean; updating?: boolean; update_error?: string; docker?: boolean }
 interface Node {
-  id: number; name: string; local: boolean; enabled: boolean; addr: string; addr6: string; api_port: number; l7: boolean; l4: boolean; pool: string[];
+  id: number; name: string; local: boolean; enabled: boolean; addr: string; addr6: string; api_port: number; l7: boolean; l4: boolean; dns: boolean; pool: string[];
   cert_expires: number; join_expires: number; joined: boolean; cc: string; live: Live; traffic_24h: number;
   pool_use: Record<string, { group: string; ports: Port[] }[]>; detected: string[]; install?: string; install_docker?: string;
 }
@@ -38,7 +38,7 @@ start(async () => {
     const canUpdate = !n.local && ok && !!vwarn && !l.updating && !l.docker;
     return '<div class="node' + cls + '">'
       + '<div class="n-head">' + flag(n.cc) + '<b>' + esc(n.name) + '</b>' + (n.local ? '<span class="badge">panel</span>' : '') + stateHtml(n) + '</div>'
-      + '<div class="n-addr">' + esc(n.addr) + (n.l7 ? '<span class="tag tag--l7">L7</span>' : '') + (n.l4 ? '<span class="tag tag--l4">L4</span>' : '') + (l.docker ? '<span class="tag">Docker</span>' : '') + '</div>'
+      + '<div class="n-addr">' + esc(n.addr) + (n.l7 ? '<span class="tag tag--l7">L7</span>' : '') + (n.l4 ? '<span class="tag tag--l4">L4</span>' : '') + (n.dns ? '<span class="tag tag--dns">DNS</span>' : '') + (l.docker ? '<span class="tag">Docker</span>' : '') + '</div>'
       + '<div class="n-stats"><div><small>Latency</small><span>' + (n.local ? '0 ms' : ok ? l.latency_ms.toFixed(l.latency_ms < 10 ? 1 : 0) + ' ms' : 'n/a') + '</span></div>'
       + '<div><small>Traffic 24h</small><span>' + bytes(n.traffic_24h) + '</span></div>'
       + '<div><small>Uptime</small><span>' + (ok ? up : 'n/a') + '</span></div>'
@@ -110,7 +110,8 @@ start(async () => {
     inp('n-on').checked = n ? n.enabled : true;
     inp('n-name').value = n ? n.name : ''; inp('n-addr').value = n ? n.addr : '';
     inp('n-port').value = String(n && n.api_port ? n.api_port : 2097);
-    inp('n-l7').checked = n ? n.l7 : true; inp('n-l4').checked = n ? n.l4 : false;
+    inp('n-l7').checked = n ? n.l7 : true; inp('n-l4').checked = n ? n.l4 : false; inp('n-dns').checked = n ? !!n.dns : false;
+    $('n-dns-row').hidden = !!(n && n.local);
     pool = n ? n.pool.slice() : [];
     inp('n-name').disabled = !!(n && n.local); inp('n-addr').disabled = !!(n && n.local);
     $('n-port-row').hidden = !!(n && (n.local || n.joined));
@@ -122,14 +123,14 @@ start(async () => {
   }
   inp('n-l4').addEventListener('change', poolVis);
   $('n-copy').addEventListener('click', () => {
-    navigator.clipboard.writeText($('n-cmd-t').textContent || '').then(() => toast('Install command copied'), () => toast('Select the command and copy it', 'err'));
+    copyText($('n-cmd-t').textContent || '').then(() => toast('Install command copied'), () => toast('Select the command and copy it', 'err'));
   });
   $('n-dcopy').addEventListener('click', () => {
-    navigator.clipboard.writeText($('n-dcmd-t').textContent || '').then(() => toast('Docker command copied'), () => toast('Select the command and copy it', 'err'));
+    copyText($('n-dcmd-t').textContent || '').then(() => toast('Docker command copied'), () => toast('Select the command and copy it', 'err'));
   });
   $('n-save').addEventListener('click', async () => {
     const pending = inp('n-pool-q').value.trim(); if (pending) { commitPool(pending); inp('n-pool-q').value = ''; }
-    const body = { name: inp('n-name').value, addr: inp('n-addr').value, enabled: inp('n-on').checked, l7: inp('n-l7').checked, l4: inp('n-l4').checked, pool, api_port: +inp('n-port').value || 2097 };
+    const body = { name: inp('n-name').value, addr: inp('n-addr').value, enabled: inp('n-on').checked, l7: inp('n-l7').checked, l4: inp('n-l4').checked, dns: inp('n-dns').checked, pool, api_port: +inp('n-port').value || 2097 };
     try {
       if (self) {
         await put('nodes/' + self.id, body);

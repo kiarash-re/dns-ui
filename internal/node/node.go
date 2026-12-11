@@ -29,10 +29,14 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/Sir-MmD/dns-ui/internal/config"
+	"github.com/Sir-MmD/dns-ui/internal/dnssrv"
 	"github.com/Sir-MmD/dns-ui/internal/engine"
 	"github.com/Sir-MmD/dns-ui/internal/geo"
 	"github.com/Sir-MmD/dns-ui/internal/logs"
+	"github.com/Sir-MmD/dns-ui/internal/match"
 	"github.com/Sir-MmD/dns-ui/internal/pki"
+	"github.com/Sir-MmD/dns-ui/internal/resolver"
 	"github.com/Sir-MmD/dns-ui/internal/version"
 )
 
@@ -129,10 +133,11 @@ type Hello struct {
 
 // Poll is the panel's periodic pull.
 type Poll struct {
-	Hello  Hello        `json:"hello"`
-	Stats  engine.Stats `json:"stats"`
-	Events []logs.Conn  `json:"events"`
-	Seq    int64        `json:"seq"`
+	Hello   Hello        `json:"hello"`
+	Stats   engine.Stats `json:"stats"`
+	Events  []logs.Conn  `json:"events"`
+	Queries []logs.Query `json:"queries,omitempty"`
+	Seq     int64        `json:"seq"`
 }
 
 // MapRequest asks for a Layer 4 mapping.
@@ -228,14 +233,17 @@ type Server struct {
 	cert    atomic.Pointer[tls.Certificate] // served to the panel; swapped when renewed
 	caPool  *x509.CertPool
 	eng     *engine.Engine
+	dns     *dnssrv.Server
 	geo     *geo.Store
 	geoBusy atomic.Bool
 	started time.Time
 
-	mu     sync.Mutex
-	events []logs.Conn
-	seq    int64
-	cfgErr string
+	mu      sync.Mutex
+	events  []logs.Conn
+	queries []logs.Query
+	dnsOn   bool
+	seq     int64
+	cfgErr  string
 }
 
 // Run starts the node: engine with the last saved config, then the mTLS API.
@@ -255,15 +263,18 @@ func Run(ctx context.Context, dir string, log *slog.Logger) error {
 	}
 	s.geo = gs
 	s.eng = engine.New(engine.Options{Log: log, Geo: gs, Events: s.addEvent})
+	s.dns = dnssrv.New(log, nil, s.country, nodeMapper{s}, nil)
+	s.dns.SetOnQuery(s.addQuery)
 	if b, err := os.ReadFile(filepath.Join(nd, "config.json")); err == nil {
 		var cfg engine.Config
 		if json.Unmarshal(b, &cfg) == nil {
-			if err := s.eng.Apply(cfg); err != nil {
+			if err := s.applyAll(cfg); err != nil {
 				s.cfgErr = err.Error()
 				log.Warn("saved config applied with errors", "err", err)
 			}
 		}
 	}
+	defer s.dns.Stop()
 	defer s.eng.Close()
 	if gs != nil {
 		go geoLoop(ctx, gs, log)
@@ -467,13 +478,135 @@ func (s *Server) addEvent(c logs.Conn) {
 	s.mu.Unlock()
 }
 
+func (s *Server) addQuery(q logs.Query) {
+	s.mu.Lock()
+	s.queries = append(s.queries, q)
+	if len(s.queries) > 10000 {
+		s.queries = s.queries[len(s.queries)-10000:]
+	}
+	s.mu.Unlock()
+}
+
+func (s *Server) country(a netip.Addr) string {
+	if s.geo == nil {
+		return ""
+	}
+	if f := s.geo.Get(); f != nil && f.IP != nil {
+		return f.IP.Country(a)
+	}
+	return ""
+}
+
+type nodeMapper struct{ s *Server }
+
+func (m nodeMapper) MapL4(ctx context.Context, nodeID, groupID int64, pool, client netip.Addr, name string) error {
+	if nodeID == m.s.state.ID {
+		_, err := m.s.eng.MapL4(ctx, groupID, client, name)
+		return err
+	}
+	return fmt.Errorf("Layer 4 group %d targets remote node %d (use the panel DNS or run L4 on this edge node)", groupID, nodeID)
+}
+
+func (s *Server) applyAll(cfg engine.Config) error {
+	var errs []error
+	if err := s.eng.Apply(cfg); err != nil {
+		errs = append(errs, err)
+	}
+	if err := s.applyDNS(cfg); err != nil {
+		errs = append(errs, fmt.Errorf("dns edge: %w", err))
+	}
+	return errors.Join(errs...)
+}
+
+func (s *Server) applyDNS(cfg engine.Config) error {
+	if cfg.DNS == nil || !cfg.DNS.Enabled {
+		s.mu.Lock()
+		on := s.dnsOn
+		s.dnsOn = false
+		s.mu.Unlock()
+		if on {
+			s.dns.Stop()
+		}
+		return nil
+	}
+	dc := cfg.DNS
+	pol := dnssrv.NewPolicy()
+	pol.Whitelist = cfg.Whitelist
+	if dc.TTL > 0 {
+		pol.TTL = uint32(dc.TTL)
+	}
+	for _, t := range dc.Targets {
+		tr := &dnssrv.Target{NodeID: t.NodeID, Name: t.Name}
+		tr.Addr4, _ = netip.ParseAddr(t.Addr4)
+		tr.Addr6, _ = netip.ParseAddr(t.Addr6)
+		pol.Targets[t.NodeID] = tr
+	}
+	var mg []match.Group
+	for _, g := range dc.Groups {
+		r := &dnssrv.GroupRule{ID: g.ID, Name: g.Name, Layer: logs.L7, NodeID: g.NodeID}
+		if g.Layer == "L4" {
+			r.Layer = logs.L4
+			r.Pool, _ = netip.ParseAddr(g.PoolIP)
+			if !r.Pool.IsValid() {
+				continue
+			}
+		}
+		pol.Groups[g.ID] = r
+		mg = append(mg, match.Group{ID: g.ID, Domains: g.Domains, Geosite: g.Geosite})
+	}
+	var site *geo.Site
+	if s.geo != nil {
+		if f := s.geo.Get(); f != nil {
+			site = f.Site
+		}
+	}
+	pol.Matcher = match.Build(mg, site)
+	for _, c := range cfg.Clients {
+		cr := &dnssrv.ClientRule{ID: c.ID, All: c.All, Groups: map[int64]bool{}, Blocked: c.Blocked}
+		for _, gid := range c.Groups {
+			cr.Groups[gid] = true
+		}
+		pol.AddClient(cr, c.IPs)
+	}
+	s.dns.SetPolicy(pol)
+	cache := 0
+	if dc.Cache {
+		cache = 50000
+	}
+	if r, err := resolver.New(dc.Upstreams, cache); err == nil {
+		s.dns.SetResolver(r)
+	}
+	s.mu.Lock()
+	alreadyOn := s.dnsOn
+	s.mu.Unlock()
+	if !alreadyOn {
+		edgeCfg := config.DNS{
+			Listeners: []config.Listener{
+				{Proto: "udp", IP: "0.0.0.0", Port: 53, Enabled: true},
+				{Proto: "tcp", IP: "0.0.0.0", Port: 53, Enabled: true},
+			},
+			Upstreams: dc.Upstreams,
+			Cache:     dc.Cache,
+			TTL:       dc.TTL,
+		}
+		if err := s.dns.Start(edgeCfg); err != nil {
+			return err
+		}
+		s.mu.Lock()
+		s.dnsOn = true
+		s.mu.Unlock()
+		s.log.Info("edge DNS server started", "port", 53)
+	}
+	return nil
+}
+
 func (s *Server) putConfig(w http.ResponseWriter, r *http.Request) {
 	var cfg engine.Config
 	if err := json.NewDecoder(io.LimitReader(r.Body, 32<<20)).Decode(&cfg); err != nil {
 		http.Error(w, err.Error(), 400)
 		return
 	}
-	err := s.eng.Apply(cfg)
+	err := s.applyAll(cfg)
 	s.catchUpGeo(cfg.Geo)
 	s.mu.Lock()
 	s.cfgErr = ""
@@ -536,6 +669,14 @@ func (s *Server) poll(w http.ResponseWriter, r *http.Request) {
 		p.Seq = first + int64(cnt) - 1
 	} else {
 		p.Seq = s.seq
+	}
+	if len(s.queries) > 0 {
+		qcnt := len(s.queries)
+		if qcnt > 5000 {
+			qcnt = 5000
+		}
+		p.Queries = append([]logs.Query(nil), s.queries[:qcnt]...)
+		s.queries = s.queries[qcnt:]
 	}
 	s.mu.Unlock()
 	writeJSON(w, p)

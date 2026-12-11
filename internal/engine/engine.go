@@ -48,24 +48,54 @@ type Throttle struct {
 	Bps  int64  `json:"bps"`
 }
 
+// DNSTarget is an exit node address advertised by a DNS Edge node.
+type DNSTarget struct {
+	NodeID int64  `json:"node_id"`
+	Name   string `json:"name"`
+	Addr4  string `json:"addr4,omitempty"`
+	Addr6  string `json:"addr6,omitempty"`
+}
+
+// DNSGroup is one active DNS group pushed to a DNS Edge node.
+type DNSGroup struct {
+	ID      int64    `json:"id"`
+	Name    string   `json:"name"`
+	Layer   string   `json:"layer"` // L7 or L4
+	NodeID  int64    `json:"node_id"`
+	PoolIP  string   `json:"pool_ip,omitempty"`
+	Domains []string `json:"domains"`
+	Geosite []string `json:"geosite"`
+}
+
+// DNSConfig is pushed to remote nodes that run as Secondary / Edge DNS servers (port 53).
+type DNSConfig struct {
+	Enabled   bool        `json:"enabled"`
+	TTL       int         `json:"ttl"`
+	Cache     bool        `json:"cache"`
+	Upstreams []string    `json:"upstreams"`
+	Targets   []DNSTarget `json:"targets"`
+	Groups    []DNSGroup  `json:"groups"`
+}
+
 // Config is what the panel sends to a node (and to its own engine).
 type Config struct {
-	Version   int64        `json:"version"`
-	NodeID    int64        `json:"node_id"`
-	L7        bool         `json:"l7"`
-	L4        bool         `json:"l4"`
-	Pool      []string     `json:"pool"`
-	Groups    []GroupConf  `json:"groups"`
-	Whitelist bool         `json:"whitelist"`
-	Clients   []ClientConf `json:"clients"`
-	Throttle  []Throttle   `json:"throttle"`
-	Upstreams []string     `json:"upstreams"`
-	Reserved  []store.Port `json:"reserved,omitempty"`
+	Version        int64        `json:"version"`
+	NodeID         int64        `json:"node_id"`
+	L7             bool         `json:"l7"`
+	L4             bool         `json:"l4"`
+	Pool           []string     `json:"pool"`
+	Groups         []GroupConf  `json:"groups"`
+	Whitelist      bool         `json:"whitelist"`
+	Clients        []ClientConf `json:"clients"`
+	Throttle       []Throttle   `json:"throttle"`
+	Upstreams      []string     `json:"upstreams"`
+	Reserved       []store.Port `json:"reserved,omitempty"`
 	Trusted        []string     `json:"trusted,omitempty"` // the panel: may reach any name (Telegram through a node)
 	Geo            string       `json:"geo,omitempty"`     // the panel's geo files version: an older node updates its own
 	XrayEnabled    bool         `json:"xray_enabled,omitempty"`
 	XrayKillSwitch bool         `json:"xray_kill_switch,omitempty"`
 	XrayTUN        string       `json:"xray_tun,omitempty"`
+	DNS            *DNSConfig   `json:"dns,omitempty"`
 }
 
 // Stats is a snapshot of counters since the last call (deltas) plus gauges.

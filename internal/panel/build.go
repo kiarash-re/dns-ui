@@ -138,6 +138,34 @@ func (p *Panel) Rebuild() {
 			}
 		}
 	}
+	// Build shared DNS Edge policy snapshot for remote nodes with DNS enabled.
+	var dnsTargets []engine.DNSTarget
+	for _, n := range s.nodes {
+		if !n.Enabled {
+			continue
+		}
+		dnsTargets = append(dnsTargets, engine.DNSTarget{NodeID: n.ID, Name: n.Name, Addr4: n.Addr, Addr6: n.Addr6})
+	}
+	var dnsGroups []engine.DNSGroup
+	for _, g := range s.groups {
+		n := nodeByID[g.NodeID]
+		if !g.Enabled || n == nil || !n.Enabled {
+			continue
+		}
+		if g.Layer == "L4" && g.PoolIP == "" {
+			continue
+		}
+		dnsGroups = append(dnsGroups, engine.DNSGroup{ID: g.ID, Name: g.Name, Layer: g.Layer, NodeID: g.NodeID, PoolIP: g.PoolIP, Domains: g.Domains, Geosite: g.Geosite})
+	}
+	edgeDNS := &engine.DNSConfig{
+		Enabled:   !s.dns.Stopped,
+		TTL:       s.dns.TTL,
+		Cache:     s.dns.Cache,
+		Upstreams: s.dns.Upstreams,
+		Targets:   dnsTargets,
+		Groups:    dnsGroups,
+	}
+
 	xcfg := config.LoadXray(p.DB)
 	for _, n := range s.nodes {
 		cfg := engine.Config{Version: ver, NodeID: n.ID, L7: n.Enabled && n.L7, L4: n.Enabled && n.L4, Pool: n.Pool,
@@ -145,6 +173,9 @@ func (p *Panel) Rebuild() {
 			XrayEnabled: n.Local && xcfg.Enabled, XrayKillSwitch: xcfg.KillSwitch, XrayTUN: xcfg.TUNName}
 		if !n.Local {
 			cfg.Trusted = trusted
+			if n.Enabled && n.DNS {
+				cfg.DNS = edgeDNS
+			}
 		}
 		for _, g := range s.groups {
 			if g.NodeID != n.ID || !g.Enabled {

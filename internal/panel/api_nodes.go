@@ -169,8 +169,11 @@ func (w *webServer) saveNode(rw http.ResponseWriter, r *http.Request) {
 	}
 	n.Enabled = in.Enabled || n.Local
 	n.L7, n.L4 = in.L7, in.L4
-	if !n.L7 && !n.L4 {
-		writeErr(rw, 400, "choose Layer 7, Layer 4 or both")
+	if !n.Local {
+		n.DNS = in.DNS
+	}
+	if !n.L7 && !n.L4 && !n.DNS {
+		writeErr(rw, 400, "choose at least one role: Layer 7, Layer 4 or DNS Server")
 		return
 	}
 	// pool IPs: IPv4 only; keep the ones groups use

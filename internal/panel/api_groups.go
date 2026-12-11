@@ -74,6 +74,9 @@ func (p *Panel) reserved(n *store.Node) []store.Port {
 	if n.L7 {
 		out = append(out, store.Port{Proto: "tcp", From: 80}, store.Port{Proto: "tcp", From: 443})
 	}
+	if n.DNS && !n.Local {
+		out = append(out, store.Port{Proto: "udp", From: 53}, store.Port{Proto: "tcp", From: 53})
+	}
 	if n.Local {
 		gen := config.LoadGeneral(p.DB)
 		out = append(out, store.Port{Proto: "tcp", From: gen.Port})

@@ -73,6 +73,7 @@
       <div class="frow"><label>Layers</label><div>
         <label class="lay"><input type="checkbox" id="n-l7" checked><span><b>Layer 7</b><small>Forwards HTTPS and HTTP by name on ports 443 and 80 of the address above. Nothing else needed.</small></span></label>
         <label class="lay"><input type="checkbox" id="n-l4"><span><b>Layer 4</b><small>Forwards any port, TCP or UDP. Needs pool IPs: extra public IPv4 addresses on this server.</small></span></label>
+        <label class="lay" id="n-dns-row"><input type="checkbox" id="n-dns"><span><b>DNS Server (Edge)</b><small>Runs an independent Secondary DNS server on port 53 (UDP/TCP) synced from this panel. Survives panel restarts and sends query logs back.</small></span></label>
       </div></div>
       <div class="frow reveal" id="n-pool-row"><label>Pool IPs</label><div>
         <div class="info" style="margin-bottom:10px"><svg class="icon icon-16"><use href="#i-layers"></use></svg><div>
