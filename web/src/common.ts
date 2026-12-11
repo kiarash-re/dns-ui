@@ -338,8 +338,12 @@ function bindEditor() {
 
 // ---------- modals ----------
 
+const closeTimers = new WeakMap<HTMLElement, number>();
 export function openModal(id: string) {
   const m = $(id); if (!m) return;
+  const t = closeTimers.get(m);
+  if (t !== undefined) { clearTimeout(t); closeTimers.delete(m); }
+  m.classList.remove('closing');
   m.hidden = false; document.body.style.overflow = 'hidden';
   m.dispatchEvent(new Event('modal:open'));
   const f = m.querySelector<HTMLElement>('input:not([type=checkbox]):not([disabled]),select,textarea');
@@ -347,8 +351,11 @@ export function openModal(id: string) {
 }
 export function closeModals() {
   document.querySelectorAll<HTMLElement>('.modal:not([hidden])').forEach(m => {
+    const prev = closeTimers.get(m);
+    if (prev !== undefined) clearTimeout(prev);
     m.classList.add('closing');
-    setTimeout(() => { m.hidden = true; m.classList.remove('closing'); }, 160);
+    const t = window.setTimeout(() => { closeTimers.delete(m); m.hidden = true; m.classList.remove('closing'); }, 160);
+    closeTimers.set(m, t);
   });
   document.body.style.overflow = '';
 }
@@ -379,10 +386,18 @@ export function confirmBox(title: string, text: string, ok = 'Delete', danger = 
       + '<div class="dialog-body"><p style="font-size:calc(13px*var(--fs));color:var(--text-2);margin-bottom:12px;line-height:1.5">' + text + '</p></div>'
       + '<div class="dialog-foot"><button class="btn" data-close>Cancel</button><button class="btn ' + (danger ? 'btn--danger-solid' : 'btn--primary') + '" data-yes data-close>' + esc(ok) + '</button></div></div>';
     let done = false;
-    const finish = (v: boolean) => { if (!done) { done = true; res(v); } };
-    m.querySelector('[data-yes]')!.addEventListener('click', () => finish(true));
-    m.addEventListener('click', e => { if ((e.target as HTMLElement).closest('[data-close]') || e.target === m) setTimeout(() => finish(false), 0); });
-    document.addEventListener('keydown', function k(e) { if (e.key === 'Escape') { finish(false); document.removeEventListener('keydown', k); } });
+    const onKey = (e: KeyboardEvent) => { if (e.key === 'Escape') finish(false); };
+    const finish = (v: boolean) => {
+      if (!done) {
+        done = true;
+        document.removeEventListener('keydown', onKey);
+        m!.onclick = null;
+        res(v);
+      }
+    };
+    m.querySelector<HTMLElement>('[data-yes]')!.onclick = () => finish(true);
+    m.onclick = e => { if ((e.target as HTMLElement).closest('[data-close]') || e.target === m) setTimeout(() => finish(false), 0); };
+    document.addEventListener('keydown', onKey);
     openModal('m-confirm');
   });
 }
@@ -404,8 +419,10 @@ export function fail(e: unknown) { toast(e instanceof Error ? e.message : String
 /** copies text to clipboard, falling back to execCommand on plain HTTP origins where navigator.clipboard is unavailable */
 export async function copyText(text: string): Promise<void> {
   if (navigator.clipboard && typeof navigator.clipboard.writeText === 'function') {
-    await navigator.clipboard.writeText(text);
-    return;
+    try {
+      await navigator.clipboard.writeText(text);
+      return;
+    } catch { /* fall back to execCommand when clipboard permission is denied */ }
   }
   const ta = document.createElement('textarea');
   ta.value = text;
@@ -517,6 +534,10 @@ export function download(name: string, data: BlobPart, mime: string) {
 /** posts JSON and saves the streamed answer as a file */
 export async function downloadPost(path: string, body: unknown, fallbackName: string) {
   const r = await fetch('api/v1/' + path, { method: 'POST', headers: { 'X-DNS-UI': '1', 'Content-Type': 'application/json' }, body: JSON.stringify(body), credentials: 'same-origin' });
+  if (r.status === 401 && !location.pathname.endsWith('/login')) {
+    location.href = 'login';
+    throw new ApiError(401, 'sign in first');
+  }
   if (!r.ok) { let m = r.statusText; try { m = (await r.json()).error || m; } catch { /* ignore */ } throw new Error(m); }
   const cd = r.headers.get('Content-Disposition') || '';
   const name = (/filename="([^"]+)"/.exec(cd) || [])[1] || fallbackName;

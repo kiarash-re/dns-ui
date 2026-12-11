@@ -449,6 +449,21 @@ func (w *webServer) registerMCPTools(s *mcp.Server) {
 			if err := w.p.DB.DeleteGroup(in.ID); err != nil {
 				return nil, err
 			}
+			// clients that listed this group no longer need it
+			if cs, err := w.p.DB.Clients(); err == nil {
+				for _, c := range cs {
+					keep := c.Groups[:0]
+					for _, id := range c.Groups {
+						if id != in.ID {
+							keep = append(keep, id)
+						}
+					}
+					if len(keep) != len(c.Groups) {
+						c.Groups = keep
+						w.p.DB.SaveClient(c)
+					}
+				}
+			}
 			w.p.Rebuild()
 			return map[string]bool{"ok": true}, nil
 		},
@@ -470,27 +485,117 @@ func (w *webServer) registerMCPTools(s *mcp.Server) {
 			"expires":    map[string]any{"type": "string", "description": "YYYY-MM-DD or empty"},
 		}, "name", "ips"),
 		Handler: func(ctx context.Context, raw json.RawMessage) (any, error) {
-			var c store.Client
-			c.Enabled = true
-			c.AllGroups = true
-			c.Reset = "month"
-			if err := json.Unmarshal(raw, &c); err != nil {
+			var in struct {
+				ID        int64    `json:"id"`
+				Name      string   `json:"name"`
+				Enabled   *bool    `json:"enabled"`
+				IPs       []string `json:"ips"`
+				AllGroups *bool    `json:"all_groups"`
+				Groups    []int64  `json:"groups"`
+				LimitGB   *float64 `json:"limit_gb"`
+				SpeedMbps *float64 `json:"speed_mbps"`
+				Reset     string   `json:"reset"`
+				Expires   *string  `json:"expires"`
+			}
+			if err := json.Unmarshal(raw, &in); err != nil {
 				return nil, err
 			}
-			c.Name = strings.TrimSpace(c.Name)
-			if c.Name == "" || len(c.IPs) == 0 {
+			var c *store.Client
+			if in.ID > 0 {
+				var err error
+				c, err = w.p.DB.Client(in.ID)
+				if err != nil {
+					return nil, errors.New("client not found")
+				}
+			} else {
+				c = &store.Client{
+					Enabled:   true,
+					AllGroups: true,
+					Reset:     "month",
+				}
+			}
+			c.Name = strings.TrimSpace(in.Name)
+			if c.Name == "" || len(in.IPs) == 0 {
 				return nil, errors.New("name and at least one IP or CIDR are required")
 			}
 			var clean []string
-			for _, ip := range c.IPs {
+			seen := map[string]bool{}
+			var myPrefixes []netip.Prefix
+			for _, ip := range in.IPs {
 				norm, ok := validIPOrPrefix(ip)
 				if !ok {
 					return nil, fmt.Errorf("invalid IP or CIDR: %s", ip)
 				}
-				clean = append(clean, norm)
+				if !seen[norm] {
+					seen[norm] = true
+					clean = append(clean, norm)
+					if pf, ok := parseAsPrefix(norm); ok {
+						myPrefixes = append(myPrefixes, pf)
+					}
+				}
+			}
+			others, _ := w.p.DB.Clients()
+			for _, o := range others {
+				if o.ID == c.ID {
+					continue
+				}
+				for _, oip := range o.IPs {
+					opf, ok := parseAsPrefix(oip)
+					if !ok {
+						continue
+					}
+					for _, mpf := range myPrefixes {
+						if mpf.Overlaps(opf) {
+							return nil, fmt.Errorf("%s already belongs to %s", oip, o.Name)
+						}
+					}
+				}
 			}
 			c.IPs = clean
-			if err := w.p.DB.SaveClient(&c); err != nil {
+			if in.Enabled != nil {
+				c.Enabled = *in.Enabled
+			}
+			if in.AllGroups != nil {
+				c.AllGroups = *in.AllGroups
+			} else if len(in.Groups) > 0 {
+				c.AllGroups = false
+			}
+			if in.Groups != nil {
+				c.Groups = in.Groups
+			}
+			if c.Groups == nil {
+				c.Groups = []int64{}
+			}
+			if in.LimitGB != nil {
+				if *in.LimitGB < 0 {
+					return nil, errors.New("limits cannot be negative")
+				}
+				c.LimitGB = *in.LimitGB
+			}
+			if in.SpeedMbps != nil {
+				if *in.SpeedMbps < 0 {
+					return nil, errors.New("limits cannot be negative")
+				}
+				c.SpeedMbps = *in.SpeedMbps
+			}
+			if in.Reset != "" {
+				switch in.Reset {
+				case "never", "month", "week", "day":
+					c.Reset = in.Reset
+				default:
+					return nil, errors.New("reset must be never, month, week, or day")
+				}
+			}
+			if in.Expires != nil {
+				exp := strings.TrimSpace(*in.Expires)
+				if exp != "" {
+					if _, err := time.Parse("2006-01-02", exp); err != nil {
+						return nil, errors.New("expires must be YYYY-MM-DD or empty")
+					}
+				}
+				c.Expires = exp
+			}
+			if err := w.p.DB.SaveClient(c); err != nil {
 				return nil, err
 			}
 			w.p.Rebuild()
@@ -552,6 +657,7 @@ func (w *webServer) registerMCPTools(s *mcp.Server) {
 			"l4":       map[string]any{"type": "boolean", "description": "Enable Layer 4 (TCP/UDP port) forwarding role"},
 			"dns":      map[string]any{"type": "boolean", "description": "Enable remote DNS server role (remote nodes only)"},
 			"xray":     map[string]any{"type": "boolean", "description": "Enable Xray outbound/tunnel role"},
+			"drain":    map[string]any{"type": "boolean", "description": "Drain mode: stop sending new DNS answers to this node"},
 			"enabled":  map[string]any{"type": "boolean", "description": "Enable or disable the node"},
 			"pool":     map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "description": "IPv4 pool addresses for L4 forwarding"},
 		}),
@@ -566,6 +672,7 @@ func (w *webServer) registerMCPTools(s *mcp.Server) {
 				L4      *bool     `json:"l4"`
 				DNS     *bool     `json:"dns"`
 				Xray    *bool     `json:"xray"`
+				Drain   *bool     `json:"drain"`
 				Enabled *bool     `json:"enabled"`
 				Pool    *[]string `json:"pool"`
 			}
@@ -650,6 +757,9 @@ func (w *webServer) registerMCPTools(s *mcp.Server) {
 			if in.Xray != nil {
 				n.Xray = *in.Xray
 			}
+			if in.Drain != nil {
+				n.Drain = *in.Drain
+			}
 			if !n.L7 && !n.L4 && !n.DNS && !n.Xray {
 				return nil, errors.New("choose at least one role: l7, l4, dns, or xray")
 			}
@@ -701,6 +811,9 @@ func (w *webServer) registerMCPTools(s *mcp.Server) {
 			if err != nil {
 				return nil, errors.New("node not found")
 			}
+			if n.Local {
+				return nil, errors.New("cannot disable the local panel node")
+			}
 			n.Enabled = in.Enabled
 			if err := w.p.DB.SaveNode(n); err != nil {
 				return nil, err
@@ -741,14 +854,13 @@ func (w *webServer) registerMCPTools(s *mcp.Server) {
 						}
 					}
 				}
-				w.p.Rebuild()
 			}
 			if in.Action != "" {
 				switch in.Action {
 				case "start":
 					dcfg.Stopped = false
 					w.p.DB.PutJSON(config.KeyDNS, dcfg)
-					if w.p.DNS != nil {
+					if w.p.DNS != nil && dcfg.PanelDNS {
 						if err := w.p.DNS.Start(dcfg); err != nil {
 							return nil, err
 						}
@@ -764,20 +876,23 @@ func (w *webServer) registerMCPTools(s *mcp.Server) {
 					w.p.DB.PutJSON(config.KeyDNS, dcfg)
 					if w.p.DNS != nil {
 						w.p.DNS.Stop()
-						if err := w.p.DNS.Start(dcfg); err != nil {
-							return nil, err
+						if dcfg.PanelDNS {
+							if err := w.p.DNS.Start(dcfg); err != nil {
+								return nil, err
+							}
 						}
 					}
 				default:
 					return nil, errors.New("action must be start, stop or restart")
 				}
 			}
+			w.p.Rebuild()
 			var running bool
 			var since time.Time
 			if w.p.DNS != nil {
 				running, since, _ = w.p.DNS.Running()
 			}
-			return map[string]any{"running": running, "since": since.Unix(), "panel_dns": dcfg.PanelDNS}, nil
+			return map[string]any{"running": running, "since": since.Unix(), "stopped": dcfg.Stopped, "panel_dns": dcfg.PanelDNS}, nil
 		},
 	})
 }

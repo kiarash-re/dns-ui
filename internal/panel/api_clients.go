@@ -103,16 +103,28 @@ func (w *webServer) saveClient(rw http.ResponseWriter, r *http.Request) {
 	if c.IPs == nil {
 		c.IPs = []string{}
 	}
-	// the same IP may belong to one client only
+	// the same IP or overlapping CIDR range may belong to one client only
+	var myPrefixes []netip.Prefix
+	for _, ip := range c.IPs {
+		if pf, ok := parseAsPrefix(ip); ok {
+			myPrefixes = append(myPrefixes, pf)
+		}
+	}
 	others, _ := w.p.DB.Clients()
 	for _, o := range others {
 		if o.ID == c.ID {
 			continue
 		}
 		for _, ip := range o.IPs {
-			if seen[ip] {
-				writeErr(rw, 400, ip+" already belongs to "+o.Name)
-				return
+			opf, ok := parseAsPrefix(ip)
+			if !ok {
+				continue
+			}
+			for _, mpf := range myPrefixes {
+				if mpf.Overlaps(opf) {
+					writeErr(rw, 400, ip+" already belongs to "+o.Name)
+					return
+				}
 			}
 		}
 	}
@@ -208,4 +220,16 @@ func (w *webServer) resetClient(rw http.ResponseWriter, r *http.Request) {
 	w.audit(r, "change", "Client changed", c.Name+": usage reset", "saved")
 	c, _ = w.p.DB.Client(c.ID)
 	writeJSON(rw, w.clientView(c))
+}
+
+func parseAsPrefix(s string) (netip.Prefix, bool) {
+	s = strings.TrimSpace(s)
+	if p, err := netip.ParsePrefix(s); err == nil {
+		return p.Masked(), true
+	}
+	if a, err := netip.ParseAddr(s); err == nil {
+		a = a.Unmap()
+		return netip.PrefixFrom(a, a.BitLen()), true
+	}
+	return netip.Prefix{}, false
 }

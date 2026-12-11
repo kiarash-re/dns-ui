@@ -17,18 +17,25 @@ import (
 	"github.com/Sir-MmD/dns-ui/internal/logs"
 )
 
+var copyBufPool = sync.Pool{
+	New: func() any {
+		b := make([]byte, 32<<10)
+		return &b
+	},
+}
+
 // setL7 starts or stops the Layer 7 listeners (TCP 443 for TLS, TCP 80 for HTTP).
 func (e *Engine) setL7(on bool) error {
 	e.mu.Lock()
 	defer e.mu.Unlock()
-	if on && len(e.l7ln) > 0 {
+	if on && len(e.l7ln) == 2 {
 		return nil
 	}
+	for _, ln := range e.l7ln {
+		ln.Close()
+	}
+	e.l7ln = nil
 	if !on {
-		for _, ln := range e.l7ln {
-			ln.Close()
-		}
-		e.l7ln = nil
 		return nil
 	}
 	lc := net.ListenConfig{Control: func(network, address string, c syscall.RawConn) error {
@@ -215,9 +222,16 @@ func (e *Engine) handle(c net.Conn, tlsPort bool) {
 
 // pipe copies src to dst, counting bytes (and slowing down when the client is throttled).
 func (e *Engine) pipe(dst, src net.Conn, b *bucket, client netip.Addr, upstream bool) int64 {
-	buf := make([]byte, 32*1024)
-	var total int64
+	bp := copyBufPool.Get().(*[]byte)
+	buf := *bp
+	defer copyBufPool.Put(bp)
+	var total, pending int64
 	ip := client.String()
+	defer func() {
+		if pending > 0 {
+			e.addUsage(ip, pending)
+		}
+	}()
 	for {
 		src.SetReadDeadline(time.Now().Add(10 * time.Minute))
 		n, err := src.Read(buf)
@@ -225,16 +239,21 @@ func (e *Engine) pipe(dst, src net.Conn, b *bucket, client netip.Addr, upstream 
 			if b != nil {
 				b.wait(n)
 			}
+			dst.SetWriteDeadline(time.Now().Add(10 * time.Minute))
 			if _, werr := dst.Write(buf[:n]); werr != nil {
 				return total + int64(n)
 			}
 			total += int64(n)
+			pending += int64(n)
 			if upstream {
 				e.counters.l7up.Add(int64(n))
 			} else {
 				e.counters.l7down.Add(int64(n))
 			}
-			e.addUsage(ip, int64(n))
+			if pending >= 64<<10 {
+				e.addUsage(ip, pending)
+				pending = 0
+			}
 		}
 		if err != nil {
 			if !errors.Is(err, io.EOF) {

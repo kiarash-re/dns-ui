@@ -1,15 +1,33 @@
-import { $, bytes, closeModals, confirmBox, copyText, del, duration, esc, fail, flag, get, icon, openModal, patch, post, put, spark, start, status, toast } from '../common';
+import { $, busy, bytes, closeModals, confirmBox, copyText, del, duration, esc, fail, flag, get, icon, openModal, patch, post, put, spark, start, status, toast } from '../common';
 
 interface Port { proto: string; from: number; to?: number }
-interface Live { status: string; last_seen: number; latency_ms: number; error?: string; version?: string; started?: number; addrs?: string[]; open: number; l4_maps: number; spark: number[]; synced: boolean; updating?: boolean; update_error?: string; docker?: boolean }
+interface SysStats { cpu_pct: number; mem_used: number; mem_total: number; disk_used: number; disk_total: number; load1: number }
+interface XrayLive { installed: boolean; version: string; running: boolean; active_tag: string; error?: string }
+interface Live { status: string; last_seen: number; latency_ms: number; error?: string; version?: string; started?: number; addrs?: string[]; open: number; l4_maps: number; spark: number[]; synced: boolean; updating?: boolean; update_error?: string; docker?: boolean; sys?: SysStats; xray?: XrayLive }
 interface Node {
-  id: number; name: string; local: boolean; enabled: boolean; addr: string; addr6: string; api_port: number; l7: boolean; l4: boolean; dns: boolean; xray: boolean; pool: string[];
+  id: number; name: string; local: boolean; enabled: boolean; drain?: boolean; addr: string; addr6: string; api_port: number; l7: boolean; l4: boolean; dns: boolean; xray: boolean; pool: string[];
   cert_expires: number; join_expires: number; joined: boolean; cc: string; live: Live; traffic_24h: number;
   pool_use: Record<string, { group: string; ports: Port[] }[]>; detected: string[]; install?: string; install_docker?: string;
 }
 
 const PNAME: Record<string, string> = { tcp: 'TCP', udp: 'UDP', both: 'TCP+UDP' };
 const portText = (p: Port) => PNAME[p.proto] + ' ' + p.from + (p.to && p.to !== p.from ? '-' + p.to : '');
+
+function fmtMem(used: number, total: number): string {
+  if (total >= 1073741824) return (used / 1073741824).toFixed(1) + '/' + (total / 1073741824).toFixed(1) + ' GB';
+  return bytes(used) + '/' + bytes(total);
+}
+
+function sysHtml(s?: SysStats): string {
+  if (!s) return '';
+  const parts: string[] = [];
+  parts.push('CPU <b>' + Math.round(s.cpu_pct) + '%</b>');
+  if (s.mem_total > 0) parts.push('RAM <b>' + fmtMem(s.mem_used, s.mem_total) + '</b>');
+  if (s.disk_total > 0) parts.push('Disk <b>' + Math.round((s.disk_used / s.disk_total) * 100) + '%</b>');
+  if (!parts.length) return '';
+  const tip = s.load1 > 0 ? ' title="Load average (1m): ' + s.load1.toFixed(2) + '"' : '';
+  return '<div class="n-sys"' + tip + '>' + parts.join(' · ') + '</div>';
+}
 
 start(async () => {
   let nodes: Node[] = [];
@@ -37,12 +55,13 @@ start(async () => {
     // its own). A node in Docker is updated by pulling its image instead.
     const canUpdate = !n.local && ok && !!vwarn && !l.updating && !l.docker;
     return '<div class="node' + cls + '">'
-      + '<div class="n-head">' + flag(n.cc) + '<b>' + esc(n.name) + '</b>' + (n.local ? '<span class="badge">panel</span>' : '') + stateHtml(n) + '</div>'
+      + '<div class="n-head">' + flag(n.cc) + '<b>' + esc(n.name) + '</b>' + (n.local ? '<span class="badge">panel</span>' : '') + (n.drain ? '<span class="badge warn" title="Drain mode: no new DNS answers">Drain</span>' : '') + stateHtml(n) + '</div>'
       + '<div class="n-addr">' + esc(n.addr) + (n.l7 ? '<span class="tag tag--l7">L7</span>' : '') + (n.l4 ? '<span class="tag tag--l4">L4</span>' : '') + (n.dns ? '<span class="tag tag--dns">DNS</span>' : '') + (n.xray ? '<span class="tag tag--xray">Xray</span>' : '') + (l.docker ? '<span class="tag">Docker</span>' : '') + '</div>'
       + '<div class="n-stats"><div><small>Latency</small><span>' + (n.local ? '0 ms' : ok ? l.latency_ms.toFixed(l.latency_ms < 10 ? 1 : 0) + ' ms' : 'n/a') + '</span></div>'
       + '<div><small>Traffic 24h</small><span>' + bytes(n.traffic_24h) + '</span></div>'
       + '<div><small>Uptime</small><span>' + (ok ? up : 'n/a') + '</span></div>'
       + '<div><small>Version</small><span' + (vwarn ? ' style="color:var(--warn)" title="The panel runs ' + esc(status!.version) + '"' : '') + '>' + esc(ver) + '</span></div></div>'
+      + sysHtml(l.sys)
       + '<svg data-sp="' + i + '"></svg>'
       + '<div class="n-pool">Pool IPs: ' + (n.pool.length ? '<span>' + n.pool.map(esc).join(', ') + '</span>' : 'none') + (l.l4_maps ? ' · ' + l.l4_maps + ' client mappings' : '') + '</div>'
       + '<div class="n-foot"><span class="grow">' + foot + '</span>'
@@ -66,7 +85,7 @@ start(async () => {
   setInterval(() => { if (document.querySelector('.modal:not([hidden])')) return; load().catch(() => { /* retry next time */ }); }, 5000);
 
   // ---- editor ----
-  let self: Node | null = null, pool: string[] = [];
+  let self: Node | null = null, pool: string[] = [], joinDone = false;
   const inp = (id: string) => $<HTMLInputElement>(id);
   function poolVis() { $('n-pool-row').hidden = !inp('n-l4').checked; }
   function drawPool() {
@@ -88,7 +107,14 @@ start(async () => {
   inp('n-pool-q').addEventListener('keydown', e => {
     const el = e.target as HTMLInputElement;
     if (e.key === ' ' || e.key === 'Enter' || e.key === ',') { e.preventDefault(); commitPool(el.value); el.value = ''; }
-    else if (e.key === 'Backspace' && !el.value && pool.length) { pool.pop(); drawPool(); }
+    else if (e.key === 'Backspace' && !el.value) {
+      for (let i = pool.length - 1; i >= 0; i--) {
+        const ip = pool[i];
+        const isDetected = !!(self && self.detected.indexOf(ip) > -1);
+        const isLocked = !!(self && self.pool_use[ip] && self.pool_use[ip].length > 0);
+        if (!isDetected && !isLocked) { pool.splice(i, 1); drawPool(); break; }
+      }
+    }
   });
   inp('n-pool-q').addEventListener('blur', e => { const el = e.target as HTMLInputElement; if (el.value.trim()) { commitPool(el.value); el.value = ''; } });
   $('poolbox').addEventListener('click', e => { if (!(e.target as HTMLElement).closest('button')) inp('n-pool-q').focus(); });
@@ -106,8 +132,10 @@ start(async () => {
   }
   function fill(n: Node | null) {
     self = n;
+    joinDone = false;
     $('n-title').textContent = n ? 'Edit ' + n.name : 'Add node';
     inp('n-on').checked = n ? n.enabled : true;
+    inp('n-drain').checked = n ? !!n.drain : false;
     inp('n-name').value = n ? n.name : ''; inp('n-addr').value = n ? n.addr : '';
     inp('n-port').value = String(n && n.api_port ? n.api_port : 2097);
     inp('n-l7').checked = n ? n.l7 : true; inp('n-l4').checked = n ? n.l4 : false; inp('n-dns').checked = n ? !!n.dns : false; inp('n-xray').checked = n ? !!n.xray : false;
@@ -128,13 +156,14 @@ start(async () => {
   $('n-dcopy').addEventListener('click', () => {
     copyText($('n-dcmd-t').textContent || '').then(() => toast('Docker command copied'), () => toast('Select the command and copy it', 'err'));
   });
-  $('n-save').addEventListener('click', async () => {
-    const pending = inp('n-pool-q').value.trim(); if (pending) { commitPool(pending); inp('n-pool-q').value = ''; }
-    const body = { name: inp('n-name').value, addr: inp('n-addr').value, enabled: inp('n-on').checked, l7: inp('n-l7').checked, l4: inp('n-l4').checked, dns: inp('n-dns').checked, xray: inp('n-xray').checked, pool, api_port: +inp('n-port').value || 2097 };
-    try {
+  $('n-save').addEventListener('click', e => {
+    if (joinDone) { joinDone = false; closeModals(); return; }
+    busy(e.currentTarget as HTMLElement, async () => {
+      const pending = inp('n-pool-q').value.trim(); if (pending) { commitPool(pending); inp('n-pool-q').value = ''; }
+      const body = { name: inp('n-name').value, addr: inp('n-addr').value, enabled: inp('n-on').checked, drain: inp('n-drain').checked, l7: inp('n-l7').checked, l4: inp('n-l4').checked, dns: inp('n-dns').checked, xray: inp('n-xray').checked, pool, api_port: +inp('n-port').value || 2097 };
       if (self) {
         await put('nodes/' + self.id, body);
-        closeModals(); toast(body.name || self.name + ' saved'); await load();
+        closeModals(); toast((body.name || self.name) + ' saved'); await load();
       } else {
         const n = await post<Node>('nodes', body);
         await load();
@@ -143,21 +172,22 @@ start(async () => {
         showCmd(n.install || '', undefined, n.install_docker);
         $('n-save').textContent = 'Done';
         $('n-token').hidden = false;
-        $('n-save').onclick = () => { closeModals(); $('n-save').onclick = null; };
+        joinDone = true;
       }
-    } catch (er) { fail(er); }
+    }).catch(fail);
   });
-  $('n-token').addEventListener('click', async () => {
+  $('n-token').addEventListener('click', e => {
     if (!self) return;
-    try {
-      const r = await post<{ install: string; install_docker: string }>('nodes/' + self.id + '/token');
-      showCmd(r.install, self.joined ? 'Running this on another server replaces ' + self.name + '. The token is valid for 30 minutes.' : undefined, r.install_docker);
-    } catch (er) { fail(er); }
+    const cur = self;
+    busy(e.currentTarget as HTMLElement, async () => {
+      const r = await post<{ install: string; install_docker: string }>('nodes/' + cur.id + '/token');
+      showCmd(r.install, cur.joined ? 'Running this on another server replaces ' + cur.name + '. The token is valid for 30 minutes.' : undefined, r.install_docker);
+    }).catch(fail);
   });
   document.addEventListener('click', async e => {
     const t = e.target as HTMLElement;
     const ed = t.closest('[data-edit]'); if (ed) { fill(nodes[+ed.getAttribute('data-edit')!]); openModal('m-node'); return; }
-    if (t.closest('[data-new]')) { $('n-save').onclick = null; fill(null); openModal('m-node'); return; }
+    if (t.closest('[data-new]')) { fill(null); openModal('m-node'); return; }
     const rp = t.closest('[data-rmp]'); if (rp) { pool.splice(pool.indexOf(rp.getAttribute('data-rmp')!), 1); drawPool(); return; }
     const up = t.closest<HTMLButtonElement>('[data-update]');
     if (up) {

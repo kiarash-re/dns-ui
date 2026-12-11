@@ -3,9 +3,13 @@ package panel
 import (
 	"context"
 	"encoding/json"
+	"errors"
+	"fmt"
 	"net/http"
+	"net/netip"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/Sir-MmD/dns-ui/internal/config"
@@ -13,11 +17,84 @@ import (
 	"github.com/Sir-MmD/dns-ui/internal/xray"
 )
 
+type xrayNodeView struct {
+	ID     int64        `json:"id"`
+	Name   string       `json:"name"`
+	Local  bool         `json:"local"`
+	Addr   string       `json:"addr"`
+	CC     string       `json:"cc"`
+	Online bool         `json:"online"`
+	Status *xray.Status `json:"status"`
+}
+
+func (w *webServer) setXrayDelays(nodeID int64, results []xray.TestResult) {
+	if nodeID <= 0 || len(results) == 0 {
+		return
+	}
+	w.xrayDelayMu.Lock()
+	defer w.xrayDelayMu.Unlock()
+	if w.xrayDelays == nil {
+		w.xrayDelays = map[int64]map[string]xray.TestResult{}
+	}
+	m := w.xrayDelays[nodeID]
+	if m == nil {
+		m = map[string]xray.TestResult{}
+		w.xrayDelays[nodeID] = m
+	}
+	for _, res := range results {
+		if res.Tag != "" {
+			m[res.Tag] = res
+		}
+	}
+}
+
+func (w *webServer) snapshotXrayDelays() map[int64]map[string]xray.TestResult {
+	w.xrayDelayMu.RLock()
+	defer w.xrayDelayMu.RUnlock()
+	out := make(map[int64]map[string]xray.TestResult, len(w.xrayDelays))
+	for nid, m := range w.xrayDelays {
+		cp := make(map[string]xray.TestResult, len(m))
+		for tag, res := range m {
+			cp[tag] = res
+		}
+		out[nid] = cp
+	}
+	return out
+}
+
 func (w *webServer) xrayState(rw http.ResponseWriter, r *http.Request) {
 	cfg := config.LoadXray(w.p.DB)
+	allNodes, _ := w.p.DB.Nodes()
+	xrayNodes := make([]xrayNodeView, 0)
+	for _, n := range allNodes {
+		if !n.Enabled || !n.Xray {
+			continue
+		}
+		v := xrayNodeView{
+			ID:    n.ID,
+			Name:  n.Name,
+			Local: n.Local,
+			Addr:  n.Addr,
+		}
+		if a, err := netip.ParseAddr(n.Addr); err == nil {
+			v.CC = w.p.Country(a)
+		}
+		if n.Local {
+			st := w.p.Xray.Status()
+			v.Status = &st
+			v.Online = true
+		} else if w.p.nodes != nil {
+			lv := w.p.nodes.live(n)
+			v.Online = lv.Status == "ok"
+			v.Status = lv.Xray
+		}
+		xrayNodes = append(xrayNodes, v)
+	}
 	writeJSON(rw, map[string]any{
-		"status":   w.p.Xray.Status(),
-		"settings": cfg,
+		"status":      w.p.Xray.Status(),
+		"settings":    cfg,
+		"nodes":       xrayNodes,
+		"node_delays": w.snapshotXrayDelays(),
 	})
 }
 
@@ -168,6 +245,7 @@ func (w *webServer) xrayInstallVersion(rw http.ResponseWriter, r *http.Request) 
 		writeErr(rw, 502, err.Error())
 		return
 	}
+	w.p.Rebuild()
 	w.audit(r, "system", "Xray-core installed", ver, "ok")
 	writeJSON(rw, map[string]any{"ok": true, "version": ver, "status": w.p.Xray.Status()})
 }
@@ -188,6 +266,7 @@ func (w *webServer) xrayUploadBinary(rw http.ResponseWriter, r *http.Request) {
 		writeErr(rw, 400, err.Error())
 		return
 	}
+	w.p.Rebuild()
 	w.audit(r, "system", "Xray-core uploaded", ver+" ("+hdr.Filename+")", "ok")
 	writeJSON(rw, map[string]any{"ok": true, "version": ver, "status": w.p.Xray.Status()})
 }
@@ -206,6 +285,69 @@ func (w *webServer) xrayAddOutbound(rw http.ResponseWriter, r *http.Request) {
 		return
 	}
 	cfg := config.LoadXray(w.p.DB)
+	if strings.TrimSpace(in.URI) != "" {
+		var lines []string
+		for _, ln := range strings.Split(in.URI, "\n") {
+			ln = strings.TrimSpace(ln)
+			if ln == "" || strings.HasPrefix(ln, "#") {
+				continue
+			}
+			lines = append(lines, ln)
+		}
+		if len(lines) > 1 {
+			next := cfg
+			next.Outbounds = append([]xray.Outbound{}, cfg.Outbounds...)
+			var added []xray.Outbound
+			var parseErrs []string
+			for _, ln := range lines {
+				ob, err := xray.ParseURI(ln)
+				if err != nil {
+					parseErrs = append(parseErrs, err.Error())
+					continue
+				}
+				ob.Tag = xray.UniqueTag(ob.Tag, next.Outbounds, "")
+				if in.Enabled != nil {
+					ob.Enabled = *in.Enabled
+				}
+				ob.Priority = len(next.Outbounds) + 1
+				var rawMap map[string]any
+				if json.Unmarshal(ob.RawJSON, &rawMap) == nil {
+					rawMap["tag"] = ob.Tag
+					if b, err := json.Marshal(rawMap); err == nil {
+						ob.RawJSON = b
+					}
+				}
+				next.Outbounds = append(next.Outbounds, *ob)
+				added = append(added, *ob)
+			}
+			if len(added) == 0 {
+				msg := "no valid share links found"
+				if len(parseErrs) > 0 {
+					msg = parseErrs[0]
+				}
+				writeErr(rw, 400, msg)
+				return
+			}
+			if err := w.p.Xray.ValidateConfig(next); err != nil {
+				writeErr(rw, 400, err.Error())
+				return
+			}
+			if err := w.p.DB.PutJSON(config.KeyXray, next); err != nil {
+				writeErr(rw, 500, err.Error())
+				return
+			}
+			if next.Enabled {
+				_ = w.p.Xray.Apply(next)
+			}
+			w.p.Rebuild()
+			w.audit(r, "change", "Xray outbounds imported", fmt.Sprintf("%d added", len(added)), "saved")
+			writeJSON(rw, map[string]any{"ok": true, "added": added, "count": len(added), "errors": parseErrs})
+			return
+		}
+		if len(lines) == 1 {
+			in.URI = lines[0]
+		}
+	}
 	var ob *xray.Outbound
 	var err error
 	if strings.TrimSpace(in.URI) != "" {
@@ -261,6 +403,7 @@ func (w *webServer) xrayAddOutbound(rw http.ResponseWriter, r *http.Request) {
 	if next.Enabled {
 		_ = w.p.Xray.Apply(next)
 	}
+	w.p.Rebuild()
 	w.audit(r, "change", "Xray outbound added", ob.Tag+" ("+ob.Protocol+")", "saved")
 	writeJSON(rw, ob)
 }
@@ -350,6 +493,7 @@ func (w *webServer) xrayUpdateOutbound(rw http.ResponseWriter, r *http.Request) 
 	if next.Enabled {
 		_ = w.p.Xray.Apply(next)
 	}
+	w.p.Rebuild()
 	w.audit(r, "change", "Xray outbound updated", cur.Tag, "saved")
 	writeJSON(rw, cur)
 }
@@ -382,6 +526,7 @@ func (w *webServer) xrayDeleteOutbound(rw http.ResponseWriter, r *http.Request) 
 	if cfg.Enabled {
 		_ = w.p.Xray.Apply(cfg)
 	}
+	w.p.Rebuild()
 	w.audit(r, "change", "Xray outbound deleted", removed.Tag, "saved")
 	writeJSON(rw, map[string]bool{"ok": true})
 }
@@ -411,8 +556,154 @@ func (w *webServer) xrayActivateOutbound(rw http.ResponseWriter, r *http.Request
 			return
 		}
 	}
+	w.p.Rebuild()
 	w.audit(r, "change", "Xray active outbound changed", tag, "saved")
 	writeJSON(rw, map[string]any{"ok": true, "active_tag": tag, "status": w.p.Xray.Status()})
+}
+
+func parseXrayNodeTarget(r *http.Request) string {
+	target := strings.TrimSpace(r.URL.Query().Get("node_id"))
+	if target == "" && r.Body != nil {
+		var body struct {
+			NodeID json.RawMessage `json:"node_id"`
+		}
+		if readJSON(r, &body) == nil && len(body.NodeID) > 0 {
+			var s string
+			if json.Unmarshal(body.NodeID, &s) == nil {
+				target = strings.TrimSpace(s)
+			} else {
+				var n int64
+				if json.Unmarshal(body.NodeID, &n) == nil && n > 0 {
+					target = strconv.FormatInt(n, 10)
+				}
+			}
+		}
+	}
+	return strings.ToLower(target)
+}
+
+func (w *webServer) runXrayTest(ctx context.Context, target, tag string, cfg xray.Settings) (map[int64][]xray.TestResult, []xray.TestResult, int, error) {
+	tagToID := make(map[string]string, len(cfg.Outbounds))
+	for _, o := range cfg.Outbounds {
+		tagToID[o.Tag] = o.ID
+	}
+	fillIDs := func(list []xray.TestResult) []xray.TestResult {
+		for i := range list {
+			if list[i].ID == "" {
+				list[i].ID = tagToID[list[i].Tag]
+			}
+		}
+		return list
+	}
+
+	nodes, _ := w.p.DB.Nodes()
+	var local *store.Node
+	for _, n := range nodes {
+		if n.Local {
+			local = n
+			break
+		}
+	}
+
+	runLocal := func() []xray.TestResult {
+		var res []xray.TestResult
+		if tag != "" {
+			res = []xray.TestResult{w.p.Xray.TestOutbound(ctx, tag)}
+		} else {
+			res = w.p.Xray.TestAll(ctx)
+		}
+		res = fillIDs(res)
+		if local != nil {
+			w.setXrayDelays(local.ID, res)
+		}
+		return res
+	}
+
+	if target == "" || target == "local" {
+		res := runLocal()
+		byNode := map[int64][]xray.TestResult{}
+		if local != nil {
+			byNode[local.ID] = res
+		}
+		return byNode, res, 200, nil
+	}
+
+	if target == "all" {
+		var targets []*store.Node
+		for _, n := range nodes {
+			if !n.Enabled || !n.Xray {
+				continue
+			}
+			if n.Local || (w.p.nodes != nil && w.p.nodes.live(n).Status == "ok") {
+				targets = append(targets, n)
+			}
+		}
+		byNode := make(map[int64][]xray.TestResult, len(targets))
+		var mu sync.Mutex
+		var wg sync.WaitGroup
+		for _, n := range targets {
+			n := n
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				var res []xray.TestResult
+				if n.Local {
+					res = runLocal()
+				} else {
+					rctx, cancel := context.WithTimeout(ctx, 20*time.Second)
+					defer cancel()
+					got, err := w.p.nodes.xrayTest(rctx, n.ID, tag)
+					if err != nil {
+						if tag != "" {
+							got = []xray.TestResult{{ID: tagToID[tag], Tag: tag, OK: false, DelayMS: -1, Error: err.Error()}}
+						}
+					} else {
+						got = fillIDs(got)
+						w.setXrayDelays(n.ID, got)
+					}
+					res = got
+				}
+				mu.Lock()
+				byNode[n.ID] = res
+				mu.Unlock()
+			}()
+		}
+		wg.Wait()
+		var flat []xray.TestResult
+		if local != nil && len(byNode[local.ID]) > 0 {
+			flat = byNode[local.ID]
+		} else {
+			for _, n := range targets {
+				flat = append(flat, byNode[n.ID]...)
+			}
+		}
+		if flat == nil {
+			flat = []xray.TestResult{}
+		}
+		return byNode, flat, 200, nil
+	}
+
+	nid, err := strconv.ParseInt(target, 10, 64)
+	if err != nil || nid <= 0 {
+		return nil, nil, 400, errors.New("invalid node_id")
+	}
+	if local != nil && nid == local.ID {
+		res := runLocal()
+		return map[int64][]xray.TestResult{local.ID: res}, res, 200, nil
+	}
+	n, err := w.p.DB.Node(nid)
+	if err != nil {
+		return nil, nil, 404, errors.New("no such node")
+	}
+	rctx, cancel := context.WithTimeout(ctx, 20*time.Second)
+	defer cancel()
+	got, err := w.p.nodes.xrayTest(rctx, n.ID, tag)
+	if err != nil {
+		return nil, nil, 502, err
+	}
+	got = fillIDs(got)
+	w.setXrayDelays(n.ID, got)
+	return map[int64][]xray.TestResult{n.ID: got}, got, 200, nil
 }
 
 func (w *webServer) xrayTestOutbound(rw http.ResponseWriter, r *http.Request) {
@@ -429,18 +720,100 @@ func (w *webServer) xrayTestOutbound(rw http.ResponseWriter, r *http.Request) {
 		writeErr(rw, 404, "outbound not found")
 		return
 	}
-	res := w.p.Xray.TestOutbound(r.Context(), cfg.Outbounds[idx].Tag)
-	res.ID = id
-	cfg.Outbounds[idx].DelayMS = res.DelayMS
-	cfg.Outbounds[idx].LastCheck = time.Now().Unix()
-	cfg.Outbounds[idx].LastError = res.Error
-	w.p.DB.PutJSON(config.KeyXray, cfg)
-	writeJSON(rw, res)
+	target := parseXrayNodeTarget(r)
+	byNode, flat, code, err := w.runXrayTest(r.Context(), target, cfg.Outbounds[idx].Tag, cfg)
+	if err != nil {
+		writeErr(rw, code, err.Error())
+		return
+	}
+	resp := map[string]any{
+		"ok":      true,
+		"results": flat,
+		"by_node": byNode,
+	}
+	if len(flat) > 0 {
+		primary := flat[0]
+		resp["id"] = primary.ID
+		resp["tag"] = primary.Tag
+		resp["delay_ms"] = primary.DelayMS
+		if primary.Error != "" {
+			resp["error"] = primary.Error
+		}
+		if target != "all" {
+			resp["ok"] = primary.OK
+		}
+	}
+	writeJSON(rw, resp)
 }
 
 func (w *webServer) xrayTestAll(rw http.ResponseWriter, r *http.Request) {
-	results := w.p.Xray.TestAll(r.Context())
-	writeJSON(rw, map[string]any{"results": results})
+	cfg := config.LoadXray(w.p.DB)
+	target := parseXrayNodeTarget(r)
+	byNode, flat, code, err := w.runXrayTest(r.Context(), target, "", cfg)
+	if err != nil {
+		writeErr(rw, code, err.Error())
+		return
+	}
+	writeJSON(rw, map[string]any{
+		"ok":      true,
+		"results": flat,
+		"by_node": byNode,
+	})
+}
+
+func (w *webServer) xrayNodeRestart(rw http.ResponseWriter, r *http.Request) {
+	n, err := w.p.DB.Node(pathID(r))
+	if err != nil {
+		writeErr(rw, 404, "no such node")
+		return
+	}
+	if n.Local {
+		cfg := config.LoadXray(w.p.DB)
+		if err := w.p.Xray.Apply(cfg); err != nil {
+			writeErr(rw, 400, err.Error())
+			return
+		}
+		w.audit(r, "system", "Xray restarted", n.Name, "ok")
+		writeJSON(rw, map[string]any{"ok": true, "status": w.p.Xray.Status()})
+		return
+	}
+	ctx, cancel := context.WithTimeout(r.Context(), 15*time.Second)
+	defer cancel()
+	if err := w.p.nodes.xrayRestart(ctx, n.ID); err != nil {
+		writeErr(rw, 502, err.Error())
+		return
+	}
+	w.audit(r, "system", "Xray restarted", n.Name, "ok")
+	writeJSON(rw, map[string]bool{"ok": true})
+}
+
+func (w *webServer) xrayNodeLogs(rw http.ResponseWriter, r *http.Request) {
+	n, err := w.p.DB.Node(pathID(r))
+	if err != nil {
+		writeErr(rw, 404, "no such node")
+		return
+	}
+	lines := 200
+	if q := r.URL.Query().Get("n"); q != "" {
+		if v, err := strconv.Atoi(q); err == nil && v > 0 && v <= 500 {
+			lines = v
+		}
+	}
+	if n.Local {
+		writeJSON(rw, map[string]any{"lines": w.p.Xray.Logs(lines)})
+		return
+	}
+	ctx, cancel := context.WithTimeout(r.Context(), 10*time.Second)
+	defer cancel()
+	logLines, err := w.p.nodes.xrayLogs(ctx, n.ID, lines)
+	if err != nil {
+		writeErr(rw, 502, err.Error())
+		return
+	}
+	if logLines == nil {
+		logLines = []xray.LogLine{}
+	}
+	writeJSON(rw, map[string]any{"lines": logLines})
 }
 
 func (w *webServer) xrayAddSub(rw http.ResponseWriter, r *http.Request) {
@@ -562,6 +935,7 @@ func (w *webServer) xrayDeleteSub(rw http.ResponseWriter, r *http.Request) {
 	if cfg.Enabled {
 		_ = w.p.Xray.Apply(cfg)
 	}
+	w.p.Rebuild()
 	w.audit(r, "change", "Xray subscription deleted", id, "saved")
 	writeJSON(rw, map[string]bool{"ok": true})
 }
@@ -615,5 +989,6 @@ func (p *Panel) syncXraySub(ctx context.Context, id string) (xray.Subscription, 
 	if cfg.Enabled {
 		_ = p.Xray.Apply(cfg)
 	}
+	p.Rebuild()
 	return sub, nil
 }

@@ -46,6 +46,15 @@ body{ min-height:100vh; display:flex; align-items:center; justify-content:center
 .p-msg.ok{ background:var(--ok-weak); color:var(--ok, #16a34a); }
 .p-foot{ display:flex; justify-content:space-between; align-items:center; gap:8px; font-size:12px; color:var(--text-3); }
 .p-foot button{ background:none; border:none; color:var(--accent); cursor:pointer; font-size:12px; padding:0; }
+.p-guides{ background:var(--surface-2); border:1px solid var(--border); border-radius:12px; padding:10px 14px; font-size:12.5px; }
+.p-guides summary{ cursor:pointer; font-weight:600; color:var(--text-2); list-style:none; display:flex; align-items:center; justify-content:space-between; }
+.p-guides summary::-webkit-details-marker{ display:none; }
+.p-guides summary::after{ content:'▸'; font-size:12px; color:var(--text-3); transition:transform .15s ease; }
+.p-guides[open] summary::after{ transform:rotate(90deg); }
+.p-guides-body{ display:flex; flex-direction:column; gap:10px; margin-top:10px; padding-top:10px; border-top:1px solid var(--border); }
+.p-guide b{ display:block; font-size:12.5px; color:var(--text); margin-bottom:2px; }
+.p-guide p{ margin:0; color:var(--text-2); line-height:1.5; }
+.p-guide code{ font-family:var(--font-mono); font-size:11.5px; background:var(--surface); border:1px solid var(--border); border-radius:5px; padding:1px 5px; color:var(--text); word-break:break-all; }
 </style>
 </head>
 <body>
@@ -95,6 +104,28 @@ body{ min-height:100vh; display:flex; align-items:center; justify-content:center
 
       <button class="btn btn--primary p-btn" id="p-reg-btn">Register / Update My IP</button>
       <button class="btn p-btn" id="p-install" hidden>Install App (PWA)</button>
+
+      <details class="p-guides">
+        <summary>Setup Guides</summary>
+        <div class="p-guides-body">
+          <div class="p-guide">
+            <b>iOS / macOS</b>
+            <p>Open <i>Settings → Wi-Fi</i> (or <i>System Settings → Network</i>), select your connection → <i>Configure DNS → Manual</i>, remove old entries, and add <code data-dns-list>the DNS IPs above</code>.</p>
+          </div>
+          <div class="p-guide">
+            <b>Android</b>
+            <p>Open <i>Settings → Network &amp; internet → Wi-Fi</i>, edit your network → <i>IP settings → Static</i>, and set DNS 1 / DNS 2 to <code data-dns-list>the DNS IPs above</code>. Disable Private DNS if active.</p>
+          </div>
+          <div class="p-guide">
+            <b>Windows</b>
+            <p>Open <i>Settings → Network &amp; internet → Wi-Fi / Ethernet → DNS server assignment → Edit → Manual (IPv4)</i> and enter <code data-dns-list>the DNS IPs above</code>.</p>
+          </div>
+          <div class="p-guide">
+            <b>PlayStation 5 / Xbox</b>
+            <p>Go to <i>Network Settings → Set Up Internet Connection → Advanced Settings → DNS Settings → Manual</i> and set Primary / Secondary DNS to <code data-dns-list>the DNS IPs above</code>.</p>
+          </div>
+        </div>
+      </details>
 
       <div class="p-foot">
         <button type="button" id="p-refresh">Refresh</button>

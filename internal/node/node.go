@@ -29,6 +29,9 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/miekg/dns"
+	"golang.org/x/sys/unix"
+
 	"github.com/Sir-MmD/dns-ui/internal/config"
 	"github.com/Sir-MmD/dns-ui/internal/dnssrv"
 	"github.com/Sir-MmD/dns-ui/internal/engine"
@@ -123,13 +126,15 @@ type State struct {
 
 // Hello is a node's description of itself.
 type Hello struct {
-	Version string   `json:"version"`
-	Arch    string   `json:"arch"`
-	Addrs   []string `json:"addrs"`
-	Started int64    `json:"started"`
-	Config  int64    `json:"config"` // version of the config in use
-	Errors  string   `json:"errors,omitempty"`
-	Docker  bool     `json:"docker,omitempty"` // runs in the Docker image: updated by pulling it
+	Version string       `json:"version"`
+	Arch    string       `json:"arch"`
+	Addrs   []string     `json:"addrs"`
+	Started int64        `json:"started"`
+	Config  int64        `json:"config"` // version of the config in use
+	Errors  string       `json:"errors,omitempty"`
+	Docker  bool         `json:"docker,omitempty"` // runs in the Docker image: updated by pulling it
+	Xray    *xray.Status `json:"xray,omitempty"`
+	Sys     *SysStats    `json:"sys,omitempty"`
 }
 
 // Poll is the panel's periodic pull.
@@ -249,6 +254,10 @@ type Server struct {
 	cfgErr      string
 	xrayCfgJSON string
 	xrayPending *xray.Settings
+
+	sysMu        sync.Mutex
+	prevCPUTotal uint64
+	prevCPUIdle  uint64
 }
 
 // Run starts the node: engine with the last saved config, then the mTLS API.
@@ -324,6 +333,12 @@ func Run(ctx context.Context, dir string, log *slog.Logger) error {
 	mux.HandleFunc("POST /v1/update", s.update)
 	mux.HandleFunc("POST /v1/csr", s.newCSR)
 	mux.HandleFunc("PUT /v1/cert", s.putCert)
+	mux.HandleFunc("POST /v1/xray/test", s.xrayTest)
+	mux.HandleFunc("POST /v1/xray/restart", s.xrayRestart)
+	mux.HandleFunc("GET /v1/xray/logs", s.xrayLogs)
+	mux.HandleFunc("POST /v1/xray/install", s.xrayInstall)
+	mux.HandleFunc("POST /v1/dns/lookup", s.dnsLookup)
+	mux.HandleFunc("POST /v1/dns/flush", s.dnsFlush)
 	srv := &http.Server{Addr: fmt.Sprintf(":%d", s.state.Port), Handler: mux, TLSConfig: tc, ReadHeaderTimeout: 10 * time.Second}
 	ln, err := net.Listen("tcp", srv.Addr)
 	if err != nil {
@@ -471,9 +486,140 @@ func geoLoop(ctx context.Context, gs *geo.Store, log *slog.Logger) {
 }
 
 func (s *Server) hello() Hello {
+	var xr *xray.Status
+	if s.xray != nil {
+		st := s.xray.Status()
+		xr = &st
+	}
+	sys := s.collectSysStats()
 	s.mu.Lock()
-	defer s.mu.Unlock()
-	return Hello{Version: version.Version, Arch: runtime.GOARCH, Addrs: addrStrings(), Started: s.started.Unix(), Config: s.eng.Config().Version, Errors: s.cfgErr, Docker: version.Docker()}
+	cfgErr := s.cfgErr
+	s.mu.Unlock()
+	return Hello{
+		Version: version.Version,
+		Arch:    runtime.GOARCH,
+		Addrs:   addrStrings(),
+		Started: s.started.Unix(),
+		Config:  s.eng.Config().Version,
+		Errors:  cfgErr,
+		Docker:  version.Docker(),
+		Xray:    xr,
+		Sys:     sys,
+	}
+}
+
+func (s *Server) collectSysStats() *SysStats {
+	if runtime.GOOS != "linux" {
+		return nil
+	}
+	var stats SysStats
+	var anyOK bool
+
+	// Memory from /proc/meminfo
+	if b, err := os.ReadFile("/proc/meminfo"); err == nil {
+		var memTotal, memAvail, memFree, buffers, cached uint64
+		var hasAvail bool
+		for _, line := range strings.Split(string(b), "\n") {
+			fields := strings.Fields(line)
+			if len(fields) < 2 {
+				continue
+			}
+			v, err := strconv.ParseUint(fields[1], 10, 64)
+			if err != nil {
+				continue
+			}
+			v *= 1024 // kB -> bytes
+			switch fields[0] {
+			case "MemTotal:":
+				memTotal = v
+			case "MemAvailable:":
+				memAvail = v
+				hasAvail = true
+			case "MemFree:":
+				memFree = v
+			case "Buffers:":
+				buffers = v
+			case "Cached:":
+				cached = v
+			}
+		}
+		if memTotal > 0 {
+			if !hasAvail {
+				memAvail = memFree + buffers + cached
+			}
+			stats.MemTotal = memTotal
+			if memTotal > memAvail {
+				stats.MemUsed = memTotal - memAvail
+			}
+			anyOK = true
+		}
+	}
+
+	// Load average from /proc/loadavg
+	if b, err := os.ReadFile("/proc/loadavg"); err == nil {
+		fields := strings.Fields(string(b))
+		if len(fields) >= 1 {
+			if l1, err := strconv.ParseFloat(fields[0], 64); err == nil {
+				stats.Load1 = l1
+				anyOK = true
+			}
+		}
+	}
+
+	// Disk usage for "/"
+	var st unix.Statfs_t
+	if err := unix.Statfs("/", &st); err == nil && st.Blocks > 0 {
+		bsize := uint64(st.Bsize)
+		stats.DiskTotal = st.Blocks * bsize
+		if st.Blocks >= st.Bfree {
+			stats.DiskUsed = (st.Blocks - st.Bfree) * bsize
+		}
+		anyOK = true
+	}
+
+	// CPU percentage delta from /proc/stat
+	if b, err := os.ReadFile("/proc/stat"); err == nil {
+		for _, line := range strings.Split(string(b), "\n") {
+			if !strings.HasPrefix(line, "cpu ") {
+				continue
+			}
+			fields := strings.Fields(line)
+			if len(fields) >= 5 {
+				var total, idle uint64
+				for i, f := range fields[1:] {
+					v, err := strconv.ParseUint(f, 10, 64)
+					if err != nil {
+						continue
+					}
+					total += v
+					if i == 3 || i == 4 { // idle + iowait
+						idle += v
+					}
+				}
+				s.sysMu.Lock()
+				if s.prevCPUTotal > 0 && total > s.prevCPUTotal {
+					dTotal := total - s.prevCPUTotal
+					var dIdle uint64
+					if idle >= s.prevCPUIdle {
+						dIdle = idle - s.prevCPUIdle
+					}
+					if dTotal > dIdle {
+						stats.CPUPct = float64(dTotal-dIdle) * 100.0 / float64(dTotal)
+					}
+				}
+				s.prevCPUTotal = total
+				s.prevCPUIdle = idle
+				s.sysMu.Unlock()
+				anyOK = true
+			}
+			break
+		}
+	}
+
+	if !anyOK {
+		return nil
+	}
+	return &stats
 }
 
 func (s *Server) addEvent(c logs.Conn) {
@@ -577,9 +723,9 @@ func (s *Server) applyXray(cfg engine.Config) error {
 					s.mu.Unlock()
 					return
 				}
-				raw, _ := json.Marshal(p)
+				hash := xray.EffectiveConfigHash(*p)
 				s.mu.Lock()
-				s.xrayCfgJSON = string(raw)
+				s.xrayCfgJSON = hash
 				if strings.HasPrefix(s.cfgErr, "xray") {
 					s.cfgErr = ""
 				}
@@ -595,17 +741,16 @@ func (s *Server) applyXray(cfg engine.Config) error {
 		s.mu.Unlock()
 		return nil
 	}
-	raw, _ := json.Marshal(cfg.XrayConfig)
-	rawStr := string(raw)
+	hash := xray.EffectiveConfigHash(*cfg.XrayConfig)
 	s.mu.Lock()
-	same := rawStr == s.xrayCfgJSON
+	same := hash == s.xrayCfgJSON
 	s.mu.Unlock()
 	if !same || !s.xray.Status().Running {
 		if err := s.xray.Apply(*cfg.XrayConfig); err != nil {
 			return err
 		}
 		s.mu.Lock()
-		s.xrayCfgJSON = rawStr
+		s.xrayCfgJSON = hash
 		s.mu.Unlock()
 	}
 	return nil
@@ -763,16 +908,29 @@ func (s *Server) poll(w http.ResponseWriter, r *http.Request) {
 	} else {
 		p.Seq = s.seq
 	}
+	var qcnt int
 	if len(s.queries) > 0 {
-		qcnt := len(s.queries)
+		qcnt = len(s.queries)
 		if qcnt > 5000 {
 			qcnt = 5000
 		}
 		p.Queries = append([]logs.Query(nil), s.queries[:qcnt]...)
-		s.queries = s.queries[qcnt:]
 	}
 	s.mu.Unlock()
-	writeJSON(w, p)
+	var buf bytes.Buffer
+	if err := json.NewEncoder(&buf).Encode(p); err != nil {
+		http.Error(w, err.Error(), 500)
+		return
+	}
+	w.Header().Set("Content-Type", "application/json")
+	if _, err := w.Write(buf.Bytes()); err == nil && qcnt > 0 {
+		s.mu.Lock()
+		if qcnt > len(s.queries) {
+			qcnt = len(s.queries)
+		}
+		s.queries = s.queries[qcnt:]
+		s.mu.Unlock()
+	}
 }
 
 // update downloads a new binary from the URL the panel gives, checks it against the SHA-256
@@ -843,6 +1001,179 @@ func (s *Server) update(w http.ResponseWriter, r *http.Request) {
 	}
 	writeJSON(w, map[string]bool{"ok": true})
 	go func() { time.Sleep(300 * time.Millisecond); os.Exit(3) }()
+}
+
+func (s *Server) xrayTest(w http.ResponseWriter, r *http.Request) {
+	if s.xray == nil {
+		http.Error(w, "xray manager not available", 503)
+		return
+	}
+	var req XrayTestRequest
+	if err := json.NewDecoder(io.LimitReader(r.Body, 4096)).Decode(&req); err != nil && !errors.Is(err, io.EOF) {
+		http.Error(w, err.Error(), 400)
+		return
+	}
+	tag := strings.TrimSpace(req.Tag)
+	if tag != "" {
+		// Allow matching either outbound tag or outbound ID.
+		for _, o := range s.xray.Settings().Outbounds {
+			if o.Tag == tag || o.ID == tag {
+				tag = o.Tag
+				break
+			}
+		}
+		res := s.xray.TestOutbound(r.Context(), tag)
+		writeJSON(w, XrayTestResponse{Results: []xray.TestResult{res}})
+		return
+	}
+	writeJSON(w, XrayTestResponse{Results: s.xray.TestAll(r.Context())})
+}
+
+func (s *Server) xrayRestart(w http.ResponseWriter, r *http.Request) {
+	if s.xray == nil {
+		http.Error(w, "xray manager not available", 503)
+		return
+	}
+	if err := s.xray.Restart(); err != nil {
+		w.WriteHeader(500)
+		writeJSON(w, map[string]string{"error": err.Error()})
+		return
+	}
+	writeJSON(w, map[string]bool{"ok": true})
+}
+
+func (s *Server) xrayLogs(w http.ResponseWriter, r *http.Request) {
+	if s.xray == nil {
+		http.Error(w, "xray manager not available", 503)
+		return
+	}
+	n := 200
+	if q := r.URL.Query().Get("lines"); q != "" {
+		if parsed, err := strconv.Atoi(q); err == nil && parsed > 0 {
+			n = parsed
+		}
+	}
+	writeJSON(w, XrayLogsResponse{Lines: s.xray.Logs(n)})
+}
+
+func (s *Server) xrayInstall(w http.ResponseWriter, r *http.Request) {
+	if s.xray == nil {
+		http.Error(w, "xray manager not available", 503)
+		return
+	}
+	var req XrayInstallRequest
+	if err := json.NewDecoder(io.LimitReader(r.Body, 4096)).Decode(&req); err != nil || strings.TrimSpace(req.URL) == "" {
+		http.Error(w, "url needed", 400)
+		return
+	}
+	ver, err := s.xray.InstallFromURL(r.Context(), req.URL, req.SHA256)
+	if err != nil {
+		w.WriteHeader(502)
+		writeJSON(w, map[string]string{"error": err.Error()})
+		return
+	}
+	writeJSON(w, map[string]any{"ok": true, "version": ver})
+}
+
+func (s *Server) dnsLookup(w http.ResponseWriter, r *http.Request) {
+	if s.dns == nil {
+		http.Error(w, "dns server not available", 503)
+		return
+	}
+	var req DNSLookupRequest
+	if err := json.NewDecoder(io.LimitReader(r.Body, 4096)).Decode(&req); err != nil {
+		http.Error(w, err.Error(), 400)
+		return
+	}
+	name := strings.TrimSpace(req.Name)
+	if name == "" {
+		http.Error(w, "name needed", 400)
+		return
+	}
+	qtypeStr := strings.ToUpper(strings.TrimSpace(req.Type))
+	if qtypeStr == "" {
+		qtypeStr = "A"
+	}
+	qtype, ok := dns.StringToType[qtypeStr]
+	if !ok {
+		http.Error(w, "unsupported record type", 400)
+		return
+	}
+	clientIP := netip.MustParseAddr("127.0.0.1")
+	if c := strings.TrimSpace(req.Client); c != "" {
+		parsed, err := netip.ParseAddr(c)
+		if err != nil {
+			http.Error(w, "bad client ip", 400)
+			return
+		}
+		clientIP = parsed.Unmap()
+	}
+
+	fqdn := dns.Fqdn(name)
+	msg := new(dns.Msg)
+	msg.SetQuestion(fqdn, qtype)
+	msg.RecursionDesired = true
+
+	start := time.Now()
+	resp := s.dns.Answer(r.Context(), msg, clientIP, "diag")
+	ms := time.Since(start).Milliseconds()
+
+	out := DNSLookupResult{
+		Name:    strings.TrimSuffix(strings.ToLower(name), "."),
+		Type:    qtypeStr,
+		Answers: []string{},
+		MS:      ms,
+	}
+	if pol := s.dns.Policy(); pol != nil && pol.Matcher != nil {
+		if gid := pol.Matcher.Match(fqdn); gid != 0 {
+			if g := pol.Groups[gid]; g != nil {
+				out.Group = g.Name
+				out.GroupID = g.ID
+				out.NodeID = g.NodeID
+				if out.NodeID == 0 && len(g.NodeIDs) > 0 {
+					out.NodeID = g.NodeIDs[0]
+				}
+				if g.Layer == logs.L4 {
+					out.Layer = "L4"
+				} else {
+					out.Layer = "L7"
+				}
+			}
+		}
+	}
+	if resp == nil {
+		out.Error = "no response"
+	} else {
+		out.Rcode = dns.RcodeToString[resp.Rcode]
+		for _, rr := range resp.Answer {
+			switch a := rr.(type) {
+			case *dns.A:
+				out.Answers = append(out.Answers, a.A.String())
+			case *dns.AAAA:
+				out.Answers = append(out.Answers, a.AAAA.String())
+			case *dns.CNAME:
+				out.Answers = append(out.Answers, strings.TrimSuffix(a.Target, "."))
+			case *dns.TXT:
+				out.Answers = append(out.Answers, strings.Join(a.Txt, " "))
+			default:
+				out.Answers = append(out.Answers, rr.String())
+			}
+		}
+	}
+	writeJSON(w, out)
+}
+
+func (s *Server) dnsFlush(w http.ResponseWriter, r *http.Request) {
+	if s.dns != nil {
+		if res := s.dns.Resolver(); res != nil {
+			if flusher, ok := any(res).(interface{ Flush() }); ok {
+				flusher.Flush()
+			} else if nr, err := resolver.New(res.Upstreams(), 50000); err == nil {
+				s.dns.SetResolver(nr)
+			}
+		}
+	}
+	writeJSON(w, map[string]bool{"ok": true})
 }
 
 func writeJSON(w http.ResponseWriter, v any) {
@@ -996,4 +1327,47 @@ func (c *Client) NewCSR(ctx context.Context) (csr string, addrs []string, err er
 // PutCert gives the node its renewed certificate, for the key from NewCSR.
 func (c *Client) PutCert(ctx context.Context, cert string) error {
 	return c.do(ctx, "PUT", "/v1/cert", map[string]string{"cert": cert}, nil)
+}
+
+// XrayTest runs delay test(s) on the remote node's Xray instance. Empty tag tests all outbounds.
+func (c *Client) XrayTest(ctx context.Context, tag string) ([]xray.TestResult, error) {
+	long := *c.hc
+	long.Timeout = 45 * time.Second
+	var out XrayTestResponse
+	err := c.doWith(&long, ctx, "POST", "/v1/xray/test", XrayTestRequest{Tag: tag}, &out)
+	return out.Results, err
+}
+
+// XrayRestart restarts the remote node's Xray subprocess.
+func (c *Client) XrayRestart(ctx context.Context) error {
+	return c.do(ctx, "POST", "/v1/xray/restart", nil, nil)
+}
+
+// XrayLogs fetches the last lines of Xray output from the remote node.
+func (c *Client) XrayLogs(ctx context.Context, lines int) ([]xray.LogLine, error) {
+	if lines <= 0 {
+		lines = 200
+	}
+	var out XrayLogsResponse
+	err := c.do(ctx, "GET", fmt.Sprintf("/v1/xray/logs?lines=%d", lines), nil, &out)
+	return out.Lines, err
+}
+
+// XrayInstall instructs the remote node to download and install an Xray binary from req.URL.
+func (c *Client) XrayInstall(ctx context.Context, req XrayInstallRequest) error {
+	long := *c.hc
+	long.Timeout = 6 * time.Minute
+	return c.doWith(&long, ctx, "POST", "/v1/xray/install", req, nil)
+}
+
+// DNSLookup runs a diagnostic DNS lookup through the remote node's Edge DNS server.
+func (c *Client) DNSLookup(ctx context.Context, req DNSLookupRequest) (DNSLookupResult, error) {
+	var out DNSLookupResult
+	err := c.do(ctx, "POST", "/v1/dns/lookup", req, &out)
+	return out, err
+}
+
+// DNSFlush flushes the remote node's Edge DNS upstream resolver cache.
+func (c *Client) DNSFlush(ctx context.Context) error {
+	return c.do(ctx, "POST", "/v1/dns/flush", nil, nil)
 }

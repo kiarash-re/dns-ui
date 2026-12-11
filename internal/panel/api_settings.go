@@ -7,6 +7,7 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"net/netip"
 	"os"
 	"sort"
 	"strconv"
@@ -14,8 +15,12 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/miekg/dns"
+
 	"github.com/Sir-MmD/dns-ui/internal/config"
 	"github.com/Sir-MmD/dns-ui/internal/geo"
+	"github.com/Sir-MmD/dns-ui/internal/logs"
+	"github.com/Sir-MmD/dns-ui/internal/node"
 	"github.com/Sir-MmD/dns-ui/internal/resolver"
 	"github.com/Sir-MmD/dns-ui/internal/store"
 	"github.com/Sir-MmD/dns-ui/internal/totp"
@@ -268,7 +273,8 @@ func (w *webServer) putSettings(rw http.ResponseWriter, r *http.Request) {
 				out["warning"] = err.Error()
 			}
 		}
-		if oldDoH != dohListener(v) {
+		newDoH := dohListener(v)
+		if oldDoH != newDoH || (old.PanelDNS != v.PanelDNS && (oldDoH.Enabled || newDoH.Enabled)) {
 			w.restart() // DoH lives on the web server
 		}
 		w.audit(r, "change", "Settings changed", "DNS server", "saved")
@@ -356,7 +362,7 @@ func (w *webServer) dnsStatus(rw http.ResponseWriter, r *http.Request) {
 			if l.Port == 0 {
 				x.Port = gen.Port
 			}
-			x.Up = running && l.Enabled
+			x.Up = running && l.Enabled && cfg.PanelDNS
 		}
 		for _, s := range ls {
 			if s.Proto == l.Proto {
@@ -395,6 +401,137 @@ func (w *webServer) dnsAction(rw http.ResponseWriter, r *http.Request) {
 		return
 	}
 	w.dnsStatus(rw, r)
+}
+
+func (w *webServer) dnsLookup(rw http.ResponseWriter, r *http.Request) {
+	var in struct {
+		Name   string `json:"name"`
+		Type   string `json:"type"`
+		NodeID int64  `json:"node_id"`
+		Client string `json:"client"`
+	}
+	if err := readJSON(r, &in); err != nil {
+		writeErr(rw, 400, err.Error())
+		return
+	}
+	name := strings.TrimSpace(in.Name)
+	if name == "" {
+		writeErr(rw, 400, "domain name is required")
+		return
+	}
+	qtypeStr := strings.ToUpper(strings.TrimSpace(in.Type))
+	if qtypeStr == "" {
+		qtypeStr = "A"
+	}
+	qtype, ok := dns.StringToType[qtypeStr]
+	if !ok || qtype == 0 {
+		writeErr(rw, 400, "unsupported DNS record type: "+qtypeStr)
+		return
+	}
+	local, _ := w.p.DB.LocalNode()
+	if in.NodeID > 0 && (local == nil || in.NodeID != local.ID) {
+		n, err := w.p.DB.Node(in.NodeID)
+		if err != nil {
+			writeErr(rw, 404, "no such node")
+			return
+		}
+		ctx, cancel := context.WithTimeout(r.Context(), 10*time.Second)
+		defer cancel()
+		res, err := w.p.nodes.dnsLookup(ctx, n.ID, node.DNSLookupRequest{
+			Name:   name,
+			Type:   qtypeStr,
+			Client: strings.TrimSpace(in.Client),
+		})
+		if err != nil {
+			writeErr(rw, 502, err.Error())
+			return
+		}
+		if res.NodeID == 0 {
+			res.NodeID = n.ID
+		}
+		writeJSON(rw, res)
+		return
+	}
+	if w.p.DNS == nil {
+		writeErr(rw, 503, "DNS server is not initialized")
+		return
+	}
+	var cip netip.Addr
+	if cs := strings.TrimSpace(in.Client); cs != "" {
+		a, err := netip.ParseAddr(cs)
+		if err != nil {
+			writeErr(rw, 400, "invalid client IP: "+cs)
+			return
+		}
+		cip = a.Unmap()
+	} else {
+		cip = clientIP(r)
+		if !cip.IsValid() {
+			cip = netip.MustParseAddr("127.0.0.1")
+		}
+	}
+	req := new(dns.Msg)
+	req.SetQuestion(dns.Fqdn(name), qtype)
+	req.RecursionDesired = true
+	ctx, cancel := context.WithTimeout(r.Context(), 10*time.Second)
+	defer cancel()
+	start := time.Now()
+	resp := w.p.DNS.Answer(ctx, req, cip, "diag")
+	ms := time.Since(start).Milliseconds()
+
+	res := node.DNSLookupResult{
+		Name:    name,
+		Type:    qtypeStr,
+		Answers: []string{},
+		MS:      ms,
+		Layer:   "DIRECT",
+	}
+	if local != nil {
+		res.NodeID = local.ID
+	}
+	if resp != nil {
+		res.Rcode = dns.RcodeToString[resp.Rcode]
+		for _, rr := range resp.Answer {
+			switch a := rr.(type) {
+			case *dns.A:
+				res.Answers = append(res.Answers, a.A.String())
+			case *dns.AAAA:
+				res.Answers = append(res.Answers, a.AAAA.String())
+			case *dns.CNAME:
+				res.Answers = append(res.Answers, strings.TrimSuffix(a.Target, "."))
+			case *dns.TXT:
+				res.Answers = append(res.Answers, strings.Join(a.Txt, " "))
+			default:
+				res.Answers = append(res.Answers, rr.String())
+			}
+		}
+	} else {
+		res.Rcode = "SERVFAIL"
+	}
+	if pol := w.p.DNS.Policy(); pol != nil && pol.Matcher != nil {
+		if gid := pol.Matcher.Match(dns.Fqdn(name)); gid != 0 {
+			if g := pol.Groups[gid]; g != nil {
+				res.GroupID = g.ID
+				res.Group = g.Name
+				if g.NodeID > 0 {
+					res.NodeID = g.NodeID
+				}
+				switch g.Layer {
+				case logs.L7:
+					res.Layer = "L7"
+				case logs.L4:
+					res.Layer = "L4"
+				}
+			}
+		}
+	}
+	writeJSON(rw, res)
+}
+
+func (w *webServer) dnsFlush(rw http.ResponseWriter, r *http.Request) {
+	w.p.FlushDNSCache(r.Context())
+	w.audit(r, "system", "DNS cache flushed", "", "ok")
+	writeJSON(rw, map[string]bool{"ok": true})
 }
 
 func (w *webServer) sslObtain(rw http.ResponseWriter, r *http.Request) {

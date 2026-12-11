@@ -6,30 +6,34 @@ import (
 	"net/netip"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/Sir-MmD/dns-ui/internal/engine"
 	"github.com/Sir-MmD/dns-ui/internal/logs"
 	"github.com/Sir-MmD/dns-ui/internal/node"
 	"github.com/Sir-MmD/dns-ui/internal/store"
+	"github.com/Sir-MmD/dns-ui/internal/xray"
 )
 
 // Live is what the panel knows about a node right now (not stored).
 type Live struct {
-	Status   string   `json:"status"` // ok, warn, down, pending (not joined), off
-	LastSeen int64    `json:"last_seen"`
-	Latency  float64  `json:"latency_ms"`
-	Error    string   `json:"error,omitempty"`
-	Version  string   `json:"version,omitempty"`
-	Started  int64    `json:"started,omitempty"`
-	Addrs    []string `json:"addrs,omitempty"`
-	Open     int64    `json:"open"`
-	L4Maps   int      `json:"l4_maps"`
-	Spark    []int64  `json:"spark"` // bytes per 30 s, oldest first
-	Synced   bool     `json:"synced"`
-	Updating bool     `json:"updating,omitempty"`     // moving to the panel's version right now
-	UpdErr   string   `json:"update_error,omitempty"` // the last update attempt failed with this
-	Docker   bool     `json:"docker,omitempty"`       // runs in the Docker image: updated by pulling it
+	Status   string         `json:"status"` // ok, warn, down, pending (not joined), off
+	LastSeen int64          `json:"last_seen"`
+	Latency  float64        `json:"latency_ms"`
+	Error    string         `json:"error,omitempty"`
+	Version  string         `json:"version,omitempty"`
+	Started  int64          `json:"started,omitempty"`
+	Addrs    []string       `json:"addrs,omitempty"`
+	Open     int64          `json:"open"`
+	L4Maps   int            `json:"l4_maps"`
+	Spark    []int64        `json:"spark"` // bytes per 30 s, oldest first
+	Synced   bool           `json:"synced"`
+	Updating bool           `json:"updating,omitempty"`     // moving to the panel's version right now
+	UpdErr   string         `json:"update_error,omitempty"` // the last update attempt failed with this
+	Docker   bool           `json:"docker,omitempty"`       // runs in the Docker image: updated by pulling it
+	Xray     *xray.Status   `json:"xray,omitempty"`
+	Sys      *node.SysStats `json:"sys,omitempty"`
 }
 
 type remoteNode struct {
@@ -53,6 +57,7 @@ type remoteNode struct {
 	spark     sparkline
 	wasDown   bool
 	unhealthy bool
+	seenOnce  bool
 	failCount int
 	renewTry  time.Time // last certificate renewal attempt
 	updTry   time.Time // last update to the panel's version (see nodeupdate.go)
@@ -90,9 +95,10 @@ func (s *sparkline) get() []int64 {
 }
 
 type nodeManager struct {
-	p      *Panel
-	mu     sync.Mutex
-	remote map[int64]*remoteNode
+	p           *Panel
+	mu          sync.Mutex
+	remote      map[int64]*remoteNode
+	edgeQueries atomic.Int64
 	// one node update at a time (nodeupdate.go)
 	updMu      sync.Mutex
 	updRunning bool
@@ -161,7 +167,7 @@ func (m *nodeManager) get(id int64) *remoteNode {
 }
 
 func (m *nodeManager) isUp(n *store.Node) bool {
-	if n == nil || !n.Enabled {
+	if n == nil || !n.Enabled || n.Drain {
 		return false
 	}
 	if n.Local {
@@ -195,7 +201,7 @@ func (m *nodeManager) run(ctx context.Context) {
 		case <-t.C:
 		}
 		m.collectLocal()
-		m.p.m.sample(m.p.DNS.Total(), m.p.proxiedShare(30*time.Second))
+		m.p.m.sample(m.p.DNS.Total()+m.edgeQueries.Load(), m.p.proxiedShare(30*time.Second))
 		m.mu.Lock()
 		list := make([]*remoteNode, 0, len(m.remote))
 		for _, r := range m.remote {
@@ -280,8 +286,9 @@ func (m *nodeManager) tick(ctx context.Context, r *remoteNode) {
 		}
 		r.mu.Lock()
 		r.pushed = cfg.Version
+		name := r.name
 		r.mu.Unlock()
-		m.p.Log.Info("config applied", "comp", "node:"+r.name, "version", cfg.Version)
+		m.p.Log.Info("config applied", "comp", "node:"+name, "version", cfg.Version)
 	}
 	start := time.Now()
 	poll, err := c.Poll(cctx, seq)
@@ -295,6 +302,8 @@ func (m *nodeManager) tick(ctx context.Context, r *remoteNode) {
 	r.wasDown = false
 	recovered := r.unhealthy
 	r.unhealthy = false
+	firstSeen := !r.seenOnce
+	r.seenOnce = true
 	r.failCount = 0
 	r.seq = poll.Seq
 	r.lastSeen = time.Now()
@@ -306,8 +315,10 @@ func (m *nodeManager) tick(ctx context.Context, r *remoteNode) {
 	r.spark.add(poll.Stats.L7Up + poll.Stats.L7Down + poll.Stats.L4Up + poll.Stats.L4Down)
 	name := r.name
 	r.mu.Unlock()
-	if recovered {
-		m.p.Log.Info("node healthy again", "comp", "node:"+name)
+	if recovered || firstSeen {
+		if recovered {
+			m.p.Log.Info("node healthy again", "comp", "node:"+name)
+		}
 		go m.p.Rebuild()
 	}
 	if back {
@@ -323,6 +334,9 @@ func (m *nodeManager) tick(ctx context.Context, r *remoteNode) {
 		}
 		e.NodeID = r.id
 		m.p.Logs.AddConn(e)
+	}
+	if len(poll.Queries) > 0 {
+		m.edgeQueries.Add(int64(len(poll.Queries)))
 	}
 	for _, q := range poll.Queries {
 		if q.CC == "" {
@@ -379,8 +393,13 @@ func (m *nodeManager) live(n *store.Node) Live {
 		for _, a := range engine.LocalAddrs() {
 			addrs = append(addrs, a.String())
 		}
+		var xst *xray.Status
+		if m.p.Xray != nil {
+			st := m.p.Xray.Status()
+			xst = &st
+		}
 		return Live{Status: "ok", LastSeen: time.Now().Unix(), Version: versionString(), Started: m.p.Started.Unix(), Addrs: addrs,
-			Open: m.local.open, L4Maps: m.local.maps, Spark: m.local.spark.get(), Synced: true, Docker: dockerImage()}
+			Open: m.local.open, L4Maps: m.local.maps, Spark: m.local.spark.get(), Synced: true, Docker: dockerImage(), Xray: xst}
 	}
 	if !n.Enabled {
 		return Live{Status: "off", Spark: []int64{}}
@@ -396,7 +415,8 @@ func (m *nodeManager) live(n *store.Node) Live {
 	defer r.mu.Unlock()
 	l := Live{Version: r.hello.Version, Started: r.hello.Started, Addrs: r.hello.Addrs, Error: r.err, Open: r.open, L4Maps: r.maps,
 		Spark: r.spark.get(), Synced: r.pushed == r.cfg.Version, Latency: float64(r.latency.Microseconds()) / 1000,
-		Updating: r.updating, UpdErr: r.updErr, Docker: r.hello.Docker || (r.hello.Version == "" && n.Info.Docker)}
+		Updating: r.updating, UpdErr: r.updErr, Docker: r.hello.Docker || (r.hello.Version == "" && n.Info.Docker),
+		Xray: r.hello.Xray, Sys: r.hello.Sys}
 	if l.Version == "" {
 		l.Version, l.Addrs = n.Info.Version, n.Info.Addrs
 	}
@@ -417,15 +437,85 @@ func (m *nodeManager) live(n *store.Node) Live {
 	return l
 }
 
-func (m *nodeManager) restart(ctx context.Context, id int64) error {
+func (m *nodeManager) clientFor(id int64) (*node.Client, error) {
 	r := m.get(id)
 	if r == nil {
-		return errors.New("node is not connected")
+		return nil, errors.New("node is not connected")
 	}
 	r.mu.Lock()
 	c := r.client
 	r.mu.Unlock()
+	if c == nil {
+		return nil, errors.New("node is not connected")
+	}
+	return c, nil
+}
+
+func (m *nodeManager) restart(ctx context.Context, id int64) error {
+	c, err := m.clientFor(id)
+	if err != nil {
+		return err
+	}
 	return c.Restart(ctx)
+}
+
+func (m *nodeManager) xrayTest(ctx context.Context, nodeID int64, tag string) ([]xray.TestResult, error) {
+	c, err := m.clientFor(nodeID)
+	if err != nil {
+		return nil, err
+	}
+	return c.XrayTest(ctx, tag)
+}
+
+func (m *nodeManager) xrayRestart(ctx context.Context, nodeID int64) error {
+	c, err := m.clientFor(nodeID)
+	if err != nil {
+		return err
+	}
+	return c.XrayRestart(ctx)
+}
+
+func (m *nodeManager) xrayLogs(ctx context.Context, nodeID int64, lines int) ([]xray.LogLine, error) {
+	c, err := m.clientFor(nodeID)
+	if err != nil {
+		return nil, err
+	}
+	return c.XrayLogs(ctx, lines)
+}
+
+func (m *nodeManager) dnsLookup(ctx context.Context, nodeID int64, req node.DNSLookupRequest) (node.DNSLookupResult, error) {
+	c, err := m.clientFor(nodeID)
+	if err != nil {
+		return node.DNSLookupResult{}, err
+	}
+	return c.DNSLookup(ctx, req)
+}
+
+func (m *nodeManager) dnsFlushAll(ctx context.Context) {
+	m.mu.Lock()
+	list := make([]*remoteNode, 0, len(m.remote))
+	for _, r := range m.remote {
+		list = append(list, r)
+	}
+	m.mu.Unlock()
+	var wg sync.WaitGroup
+	for _, r := range list {
+		r.mu.Lock()
+		c := r.client
+		hasDNS := r.cfg.DNS != nil && r.cfg.DNS.Enabled
+		r.mu.Unlock()
+		if c == nil || !hasDNS {
+			continue
+		}
+		wg.Add(1)
+		go func(cl *node.Client) {
+			defer wg.Done()
+			cctx, cancel := context.WithTimeout(ctx, 5*time.Second)
+			defer cancel()
+			_ = cl.DNSFlush(cctx)
+		}(c)
+	}
+	wg.Wait()
 }
 
 // ingestStats stores a node's counters: traffic rollups and client usage.

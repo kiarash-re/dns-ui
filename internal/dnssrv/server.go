@@ -361,41 +361,65 @@ func (s *Server) remember(key mapKey, name string) {
 
 // Answer builds the reply to one query from a client. It is shared by every listener.
 func (s *Server) Answer(ctx context.Context, r *dns.Msg, client netip.Addr, proto string) *dns.Msg {
-	if r == nil || len(r.Question) != 1 || r.Response {
+	m, _, _ := s.answer(ctx, r, client, proto, true)
+	return m
+}
+
+// Lookup runs a diagnostic DNS lookup without recording it in query logs or mutating L4 mappings.
+func (s *Server) Lookup(ctx context.Context, name string, qtype uint16, client netip.Addr) (*dns.Msg, *GroupRule, int64, int64) {
+	start := time.Now()
+	if qtype == 0 {
+		qtype = dns.TypeA
+	}
+	q := new(dns.Msg)
+	q.SetQuestion(dns.Fqdn(strings.TrimSpace(name)), qtype)
+	m, g, nodeID := s.answer(ctx, q, client, "diag", false)
+	return m, g, nodeID, time.Since(start).Milliseconds()
+}
+
+func (s *Server) answer(ctx context.Context, r *dns.Msg, client netip.Addr, proto string, record bool) (*dns.Msg, *GroupRule, int64) {
+	if r == nil {
+		return nil, nil, 0
+	}
+	if len(r.Question) != 1 || r.Response {
 		m := new(dns.Msg)
 		m.SetRcode(r, dns.RcodeFormatError)
-		return m
+		return m, nil, 0
 	}
 	start := time.Now()
-	s.total.Add(1)
+	if record {
+		s.total.Add(1)
+	}
 	q := r.Question[0]
 	p := s.policy.Load()
 	entry := logs.Query{TS: start.UnixMilli(), Client: client.String(), Name: strings.TrimSuffix(strings.ToLower(q.Name), "."), Type: q.Qtype, Proto: proto}
-	if s.country != nil {
+	if s.country != nil && client.IsValid() {
 		entry.CC = s.country(client)
 	}
-	defer func() {
-		entry.MS = int(time.Since(start).Milliseconds())
-		if s.logs != nil {
-			s.logs.AddQuery(entry)
-		}
-		if s.onQuery != nil {
-			s.onQuery(entry)
-		}
-	}()
+	if record {
+		defer func() {
+			entry.MS = int(time.Since(start).Milliseconds())
+			if s.logs != nil {
+				s.logs.AddQuery(entry)
+			}
+			if s.onQuery != nil {
+				s.onQuery(entry)
+			}
+		}()
+	}
 
 	cl, ok := p.Client(client)
 	if !ok {
 		m := new(dns.Msg)
 		m.SetRcode(r, dns.RcodeRefused)
 		entry.Rcode = dns.RcodeRefused
-		return m
+		return m, nil, 0
 	}
 
 	if gid := p.Matcher.Match(q.Name); gid != 0 && cl.Allows(gid) {
 		if g := p.Groups[gid]; g != nil {
-			if m, handled := s.group(ctx, r, p, g, client, &entry); handled {
-				return m
+			if m, handled := s.group(ctx, r, p, g, client, &entry, record); handled {
+				return m, g, entry.NodeID
 			}
 		}
 	}
@@ -406,19 +430,19 @@ func (s *Server) Answer(ctx context.Context, r *dns.Msg, client netip.Addr, prot
 		m.SetRcode(r, dns.RcodeServerFailure)
 		entry.Rcode = dns.RcodeServerFailure
 		entry.Answer = "upstream failed"
-		return m
+		return m, nil, 0
 	}
 	m.RecursionAvailable = true
 	entry.Cache = cached
 	entry.Rcode = m.Rcode
 	entry.Answer = firstAnswer(m)
-	return m
+	return m, nil, 0
 }
 
 // group answers a name that belongs to a DNS group. handled=false sends it upstream.
-func (s *Server) group(ctx context.Context, r *dns.Msg, p *Policy, g *GroupRule, client netip.Addr, e *logs.Query) (*dns.Msg, bool) {
+func (s *Server) group(ctx context.Context, r *dns.Msg, p *Policy, g *GroupRule, client netip.Addr, e *logs.Query, doMap bool) (*dns.Msg, bool) {
 	q := r.Question[0]
-	t := g.PickTarget(p.Targets)
+	t := g.PickTargetFor(p.Targets, q.Qtype)
 	if t == nil {
 		return nil, false
 	}
@@ -434,10 +458,10 @@ func (s *Server) group(ctx context.Context, r *dns.Msg, p *Policy, g *GroupRule,
 		if g.Layer == logs.L4 {
 			ip = g.Pool
 			hdr.Ttl = 30
-			if s.mapper != nil && client.Is4() {
+			if doMap && s.mapper != nil && client.Is4() {
 				// one mapping per client and group: a name of the group other than the last
 				// one looked up must re-point it
-				key, name := mapKey{g.ID, client}, strings.TrimSuffix(q.Name, ".")
+				key, name := mapKey{g.ID, client}, strings.ToLower(strings.TrimSuffix(q.Name, "."))
 				if v, ok := s.recent.Load(key); !ok || v.(mapSeen).name != name || time.Since(v.(mapSeen).at) > 60*time.Second {
 					if err := s.mapL4(ctx, g, client, name); err != nil {
 						s.l4fail.Add(1)

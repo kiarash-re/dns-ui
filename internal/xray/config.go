@@ -160,7 +160,7 @@ func BuildConfig(cfg Settings, internalPass string) ([]byte, string, error) {
 			"loglevel": cfg.LogLevel,
 		},
 		"dns": map[string]any{
-			"servers": []string{"1.1.1.1", "8.8.8.8"},
+			"servers": []string{"localhost", "https+local://1.1.1.1/dns-query", "8.8.8.8"},
 		},
 		"inbounds":  inbounds,
 		"outbounds": outbounds,

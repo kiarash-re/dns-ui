@@ -1,6 +1,7 @@
 package xray
 
 import (
+	"context"
 	"fmt"
 	"net"
 	"os"
@@ -24,6 +25,11 @@ const (
 // routing so ONLY packets explicitly marked with XrayMark by dns-ui's nftables rules enter the
 // TUN device. Host SSH, panel, DNS and direct traffic are never affected.
 func SetupTUNRoute(tunName, tunAddr string) error {
+	return SetupTUNRouteContext(context.Background(), tunName, tunAddr)
+}
+
+// SetupTUNRouteContext is like SetupTUNRoute but stops waiting if ctx is cancelled.
+func SetupTUNRouteContext(ctx context.Context, tunName, tunAddr string) error {
 	if runtime.GOOS != "linux" {
 		return nil
 	}
@@ -40,7 +46,11 @@ func SetupTUNRoute(tunName, tunAddr string) error {
 			found = true
 			break
 		}
-		time.Sleep(100 * time.Millisecond)
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-time.After(100 * time.Millisecond):
+		}
 	}
 	if !found {
 		return fmt.Errorf("TUN interface %s did not appear (check /dev/net/tun and CAP_NET_ADMIN)", tunName)
@@ -51,12 +61,18 @@ func SetupTUNRoute(tunName, tunAddr string) error {
 	if out, err := exec.Command("ip", "link", "set", "dev", tunName, "up").CombinedOutput(); err != nil {
 		return fmt.Errorf("ip link set %s up: %s", tunName, strings.TrimSpace(string(out)))
 	}
-	// Route table 254 sends marked L4 flows into the TUN device.
+	// Disable reverse path filtering on the TUN device so policy-routed return traffic is not dropped.
+	_ = os.WriteFile("/proc/sys/net/ipv4/conf/"+tunName+"/rp_filter", []byte("0"), 0o644)
+	// Route table RouteTable sends marked L4 flows into the TUN device.
 	if out, err := exec.Command("ip", "route", "replace", "default", "dev", tunName, "table", fmt.Sprint(RouteTable)).CombinedOutput(); err != nil {
 		return fmt.Errorf("ip route replace table %d: %s", RouteTable, strings.TrimSpace(string(out)))
 	}
-	// Remove any previous copy of the rule before adding it.
-	_ = exec.Command("ip", "rule", "del", "fwmark", XrayMark, "lookup", fmt.Sprint(RouteTable)).Run()
+	// Remove any previous copies of the rule before adding it.
+	for i := 0; i < 10; i++ {
+		if exec.Command("ip", "rule", "del", "fwmark", XrayMark, "lookup", fmt.Sprint(RouteTable)).Run() != nil {
+			break
+		}
+	}
 	if out, err := exec.Command("ip", "rule", "add", "fwmark", XrayMark, "lookup", fmt.Sprint(RouteTable), "pref", RulePref).CombinedOutput(); err != nil {
 		return fmt.Errorf("ip rule add: %s", strings.TrimSpace(string(out)))
 	}
@@ -68,7 +84,11 @@ func CleanupTUNRoute(tunName string) {
 	if runtime.GOOS != "linux" {
 		return
 	}
-	_ = exec.Command("ip", "rule", "del", "fwmark", XrayMark, "lookup", fmt.Sprint(RouteTable)).Run()
+	for i := 0; i < 10; i++ {
+		if exec.Command("ip", "rule", "del", "fwmark", XrayMark, "lookup", fmt.Sprint(RouteTable)).Run() != nil {
+			break
+		}
+	}
 	_ = exec.Command("ip", "route", "flush", "table", fmt.Sprint(RouteTable)).Run()
 	if tunName != "" {
 		_ = exec.Command("ip", "link", "set", "dev", tunName, "down").Run()

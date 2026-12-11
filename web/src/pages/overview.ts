@@ -53,8 +53,9 @@ start(async () => {
       const owners = K2 ? Object.keys(K2.by).length : 0, only = m.global || owners <= 1;
       const sub = m.global ? m.sub : scope !== 'all' ? (v ? Math.round(v / (total || 1) * 100) + '% of all servers' : (owners === 1 && K2 && !(scope in K2.by) ? 'not on this server' : 'nothing on this server')) : (only ? (m.sub || '') : vals.filter(Boolean).length + ' servers');
       const share = only ? '' : '<div class="share">' + S.map((x, i) => vals[i] ? '<i style="flex:' + vals[i] + ';background:' + col(i) + '"' + (scope !== 'all' && scope !== String(x.id) ? ' class="dim"' : '') + '></i>' : '').join('') + '</div>';
-      const tip = only ? '' : '<div class="rb-tip">' + S.map((x, i) => '<div><i style="background:' + col(i) + '"></i><span>' + esc(x.local ? 'This server' : x.name) + '</span><b>' + num(vals[i], m.dec) + (m.unit && !m.pct ? ' ' + m.unit : '') + '</b></div>').join('')
-        + '<div class="tot"><i></i><span>Total</span><b>' + num(total, m.dec) + (m.unit && !m.pct ? ' ' + m.unit : '') + '</b></div>' + (S.some(x => x.late) ? '<small>Late servers show their last numbers</small>' : '') + '</div>';
+      const unitSuffix = m.unit ? (m.pct ? m.unit : ' ' + m.unit) : '';
+      const tip = only ? '' : '<div class="rb-tip">' + S.map((x, i) => '<div><i style="background:' + col(i) + '"></i><span>' + esc(x.local ? 'This server' : x.name) + '</span><b>' + num(vals[i], m.dec) + unitSuffix + '</b></div>').join('')
+        + '<div class="tot"><i></i><span>Total</span><b>' + num(total, m.dec) + unitSuffix + '</b></div>' + (S.some(x => x.late) ? '<small>Late servers show their last numbers</small>' : '') + '</div>';
       return '<div class="rb"><div class="kpi-l">' + m.label + '</div><div class="kpi-v"' + (m.warn && v ? ' style="color:var(--warn)"' : '') + '>' + num(v, m.dec) + (m.unit ? '<small>' + m.unit + '</small>' : '') + '</div>'
         + '<div class="rb-sub">' + esc(sub || '') + '</div>' + share + '<svg data-k="' + m.k + '"></svg>' + tip + '</div>';
     }).join('');
@@ -115,7 +116,7 @@ start(async () => {
   }
   await loadOverview();
   setInterval(() => { if (!document.hidden) loadOverview(); }, 3000);
-  setInterval(async () => { try { nodes = await get('nodes'); } catch { /* ignore */ } }, 30000);
+  setInterval(async () => { if (document.hidden) return; try { nodes = await get('nodes'); } catch { /* ignore */ } }, 30000);
 
   // ---------- live log ----------
   const body = $('log'), bar = $('log-pg') as HTMLElement & { _bound?: boolean; _o?: any };

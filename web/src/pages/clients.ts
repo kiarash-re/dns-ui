@@ -1,4 +1,4 @@
-import { $, bytes, closeModals, confirmBox, copyText, del, esc, fail, flag, get, icon, openModal, patch, post, put, start, toast } from '../common';
+import { $, busy, bytes, closeModals, confirmBox, copyText, del, esc, fail, flag, get, icon, openModal, patch, post, put, start, toast } from '../common';
 
 interface Group { id: number; name: string }
 interface Client {
@@ -58,6 +58,7 @@ start(async st => {
     $<HTMLSelectElement>('c-reset').value = c ? c.reset : 'month';
     v('c-exp').value = c ? c.expires : '';
     $('c-reset-use').hidden = !c;
+    $('c-rotate-key').hidden = !c;
     drawScope(); drawGrp();
   }
   document.addEventListener('click', async e => {
@@ -93,7 +94,7 @@ start(async st => {
   });
   v('c-grp-q').addEventListener('focus', () => { drawList(); $('c-grp-list').hidden = false; });
   v('c-grp-q').addEventListener('input', () => { drawList(); $('c-grp-list').hidden = false; });
-  $('c-save').addEventListener('click', async () => {
+  $('c-save').addEventListener('click', () => busy($('c-save'), async () => {
     const body = {
       name: v('c-name').value, enabled: v('c-on').checked,
       ips: $<HTMLTextAreaElement>('c-ips').value.split(/[\s,]+/).filter(Boolean),
@@ -106,9 +107,23 @@ start(async st => {
       await (self ? put('clients/' + self.id, body) : post('clients', body));
       closeModals(); toast(body.name + ' saved'); await load();
     } catch (er) { fail(er); }
-  });
+  }));
   $('c-reset-use').addEventListener('click', async () => {
     if (!self) return;
-    try { await post('clients/' + self.id + '/reset'); closeModals(); toast('Usage of ' + self.name + ' reset'); await load(); } catch (er) { fail(er); }
+    if (!await confirmBox('Reset usage for ' + self.name + '?', 'The recorded traffic counter for this client will be set back to 0.', 'Reset usage', true)) {
+      openModal('m-client');
+      return;
+    }
+    await busy($('c-reset-use'), async () => {
+      try { await post('clients/' + self!.id + '/reset'); closeModals(); toast('Usage of ' + self!.name + ' reset'); await load(); } catch (er) { fail(er); }
+    });
   });
+  $('c-rotate-key').addEventListener('click', () => busy($('c-rotate-key'), async () => {
+    if (!self) return;
+    try {
+      const r = await post<{ portal_url: string }>('clients/' + self.id + '/key', { rotate: true });
+      await copyText(r.portal_url);
+      toast('Portal key rotated and new link copied for ' + self.name);
+    } catch (er) { fail(er); }
+  }));
 });

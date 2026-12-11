@@ -1,4 +1,4 @@
-import { $, closeModals, confirmBox, del, esc, fail, flag, get, icon, openModal, patch, post, put, short, start, toast } from '../common';
+import { $, busy, closeModals, confirmBox, del, esc, fail, flag, get, icon, openModal, patch, post, put, short, start, toast } from '../common';
 
 interface Port { proto: string; from: number | ''; to?: number | '' }
 interface Group {
@@ -6,9 +6,13 @@ interface Group {
   node_id: number; node_ids?: number[]; all_nodes?: boolean;
   pool_ip: string; pool_auto: boolean; ports: Port[]; xray_outbound?: string; queries_24h: number;
 }
-interface Node { id: number; name: string; local: boolean; enabled: boolean; l7: boolean; l4: boolean; xray?: boolean; pool: string[]; cc: string; joined: boolean }
+interface Node { id: number; name: string; local: boolean; enabled: boolean; l7: boolean; l4: boolean; dns?: boolean; xray?: boolean; pool: string[]; cc: string; joined: boolean }
 interface Clash { row: number; mine: Port; theirs: Port; group: string; pool: string }
 interface Check { ok: boolean; error?: string; pool?: string; pools: { ip: string; groups: number; clashes: Clash[] | null }[]; alt: Record<string, string>; invalid?: number[] }
+interface LookupResult {
+  name: string; type: string; rcode: string; answers: string[];
+  group?: string; group_id?: number; node_id?: number; layer?: string; ms: number; error?: string;
+}
 
 const PNAME: Record<string, string> = { tcp: 'TCP', udp: 'UDP', both: 'TCP+UDP' };
 const portText = (r: Port) => PNAME[r.proto] + ' ' + r.from + (r.to && r.to !== r.from ? '-' + r.to : '');
@@ -53,7 +57,11 @@ start(async () => {
       + '<td><span class="tag ' + (g.layer === 'L7' ? 'tag--l7' : 'tag--l4') + '">' + g.layer + '</span></td>'
       + '<td>' + fwdHtml(g) + '</td>'
       + '<td class="r mono">' + short(g.queries_24h) + '</td>'
-      + '<td class="r"><button class="icon-btn" data-edit="' + i + '" aria-label="Edit">' + icon('i-edit', 'icon-16') + '</button><button class="icon-btn danger" data-del="' + i + '" aria-label="Delete">' + icon('i-trash', 'icon-16') + '</button></td></tr>').join('')
+      + '<td class="r" style="white-space:nowrap">'
+      + '<button class="icon-btn" data-up="' + i + '"' + (i === 0 || q ? ' disabled' : '') + ' title="' + (q ? 'Clear search to reorder' : 'Move up') + '" aria-label="Move up">' + icon('i-up', 'icon-15') + '</button>'
+      + '<button class="icon-btn" data-down="' + i + '"' + (i === groups.length - 1 || q ? ' disabled' : '') + ' title="' + (q ? 'Clear search to reorder' : 'Move down') + '" aria-label="Move down">' + icon('i-down', 'icon-15') + '</button>'
+      + '<button class="icon-btn" data-edit="' + i + '" aria-label="Edit">' + icon('i-edit', 'icon-16') + '</button>'
+      + '<button class="icon-btn danger" data-del="' + i + '" aria-label="Delete">' + icon('i-trash', 'icon-16') + '</button></td></tr>').join('')
       : '<tr><td colspan="7" class="empty">' + (groups.length ? 'No group matches' : 'No DNS groups yet. Add one with the domains that need a foreign address.') + '</td></tr>';
   }
   async function load() {
@@ -284,7 +292,7 @@ start(async () => {
     drawLayer();
     drawXraySelect(g ? (g.xray_outbound || '') : '');
   }
-  $('f-save').addEventListener('click', async () => {
+  $('f-save').addEventListener('click', e => {
     const pend = $<HTMLInputElement>('f-dom-q'); if (pend.value.trim()) pend.dispatchEvent(new Event('blur'));
     if (layer === 'L7' && !allNodes && selectedNodes.length === 0) {
       fail('Choose at least one Layer 7 node or enable All L7 nodes');
@@ -300,14 +308,92 @@ start(async () => {
       ports: layer === 'L4' ? ports.filter(portOk).map(p => ({ proto: p.proto, from: +p.from, to: +(p.to || 0) })) : [],
       xray_outbound: xrayAllowed ? sel('f-xray').value : '',
     };
-    try {
+    busy(e.currentTarget as HTMLElement, async () => {
       await (self ? put('groups/' + self.id, body) : post('groups', body));
       closeModals(); toast(body.name + ' saved'); await load();
-    } catch (er) { fail(er); }
+    }).catch(fail);
   });
+
+  // ---- flush cache & lookup (dig) ----
+  $('b-flush').addEventListener('click', e => busy(e.currentTarget as HTMLElement, async () => {
+    await post('dns/flush');
+    toast('DNS cache flushed');
+  }).catch(fail));
+
+  function populateLookupNodes() {
+    const localNode = nodes.find(n => n.local);
+    const localId = localNode ? localNode.id : 0;
+    const edgeDns = nodes.filter(n => !n.local && n.dns);
+    const prev = sel('lk-node').value;
+    sel('lk-node').innerHTML = '<option value="' + localId + '">This server (panel)</option>'
+      + edgeDns.map(n => '<option value="' + n.id + '"' + (n.enabled ? '' : ' disabled') + '>' + esc(n.name) + (n.enabled ? '' : ' (off)') + '</option>').join('');
+    if (prev && Array.from(sel('lk-node').options).some(o => o.value === prev)) sel('lk-node').value = prev;
+    else sel('lk-node').value = String(localId);
+  }
+
+  $('b-lookup').addEventListener('click', () => {
+    populateLookupNodes();
+    $('lk-res').hidden = true;
+    openModal('m-lookup');
+  });
+
+  async function runLookup(btn: HTMLElement) {
+    const name = $<HTMLInputElement>('lk-name').value.trim();
+    if (!name) { fail('Enter a domain name to look up'); return; }
+    const type = sel('lk-type').value || 'A';
+    const node_id = +sel('lk-node').value || 0;
+    const client = $<HTMLInputElement>('lk-client').value.trim();
+    await busy(btn, async () => {
+      const payload: { name: string; type: string; node_id: number; client?: string } = { name, type, node_id };
+      if (client) payload.client = client;
+      const r = await post<LookupResult>('dns/lookup', payload);
+      const rcodeOk = r.rcode === 'NOERROR';
+      const grpHtml = r.group
+        ? '<b>' + esc(r.group) + '</b>' + (r.layer ? ' <span class="tag ' + (r.layer === 'L7' ? 'tag--l7' : 'tag--l4') + '">' + esc(r.layer) + '</span>' : '')
+        : '<span class="muted">Upstream (no group match)</span>';
+      const ansText = r.answers && r.answers.length ? r.answers.join('\n') : '(no answers)';
+      const errHtml = r.error ? '<div class="callout err">' + icon('i-alert', 'icon-16') + '<div>' + esc(r.error) + '</div></div>' : '';
+      const resEl = $('lk-res');
+      resEl.innerHTML = '<div class="lk-res">'
+        + '<div class="lk-head">'
+        + '<span class="badge ' + (rcodeOk ? 'ok' : 'err') + '">' + esc(r.rcode || (r.error ? 'ERROR' : 'OK')) + '</span>'
+        + '<span class="mono" style="color:var(--text-3)">' + esc(r.name || name) + ' · ' + esc(r.type || type) + '</span>'
+        + '<span class="mono" style="margin-left:auto;color:var(--text-2)">' + Math.round(r.ms) + ' ms</span>'
+        + '</div>'
+        + '<div style="font-size:calc(12.5px*var(--fs));color:var(--text-2)">Group: ' + grpHtml + '</div>'
+        + errHtml
+        + '<div class="lk-ans">' + esc(ansText) + '</div>'
+        + '</div>';
+      resEl.hidden = false;
+    }).catch(fail);
+  }
+
+  $('lk-run').addEventListener('click', e => { runLookup(e.currentTarget as HTMLElement); });
+  for (const id of ['lk-name', 'lk-client']) {
+    $(id).addEventListener('keydown', e => {
+      if (e.key === 'Enter') { e.preventDefault(); runLookup($('lk-run')); }
+    });
+  }
+
+  async function moveGroup(idx: number, delta: number, btn: HTMLElement) {
+    const target = idx + delta;
+    if (target < 0 || target >= groups.length) return;
+    const next = groups.slice();
+    const tmp = next[idx];
+    next[idx] = next[target];
+    next[target] = tmp;
+    await busy(btn, async () => {
+      await post('groups/order', { ids: next.map(g => g.id) });
+      groups = next;
+      draw();
+      await load();
+    }).catch(fail);
+  }
 
   document.addEventListener('click', async e => {
     const t = e.target as HTMLElement;
+    const up = t.closest<HTMLElement>('[data-up]'); if (up) { moveGroup(+up.getAttribute('data-up')!, -1, up); return; }
+    const dn = t.closest<HTMLElement>('[data-down]'); if (dn) { moveGroup(+dn.getAttribute('data-down')!, 1, dn); return; }
     const ed = t.closest('[data-edit]'); if (ed) { fill(groups[+ed.getAttribute('data-edit')!]); openModal('m-group'); return; }
     const dl = t.closest('[data-del]');
     if (dl) {

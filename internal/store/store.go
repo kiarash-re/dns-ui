@@ -101,6 +101,9 @@ var migrations = []string{
 	UPDATE nodes SET xray = 1 WHERE local = 1;
 	ALTER TABLE groups ADD COLUMN node_ids TEXT NOT NULL DEFAULT '[]';
 	ALTER TABLE groups ADD COLUMN all_nodes INTEGER NOT NULL DEFAULT 0;`,
+	`ALTER TABLE nodes ADD COLUMN drain INTEGER NOT NULL DEFAULT 0;
+	CREATE INDEX IF NOT EXISTS clients_auth_key ON clients(auth_key);
+	CREATE INDEX IF NOT EXISTS sessions_expires ON sessions(expires);`,
 }
 
 func migrate(db *sql.DB) error {

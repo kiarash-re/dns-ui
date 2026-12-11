@@ -70,6 +70,11 @@ function showMsg(text: string, kind: 'ok' | 'err' | '') {
   el.hidden = false;
 }
 
+class RpcError extends Error {
+  status: number;
+  constructor(status: number, msg: string) { super(msg); this.status = status; }
+}
+
 async function rpc<T = any>(path: string, key: string): Promise<T> {
   const r = await fetch(path, {
     method: 'POST',
@@ -79,7 +84,7 @@ async function rpc<T = any>(path: string, key: string): Promise<T> {
   const txt = await r.text();
   let data: any = null;
   try { data = txt ? JSON.parse(txt) : null; } catch { /* ignore */ }
-  if (!r.ok) throw new Error((data && data.error) || txt || r.statusText);
+  if (!r.ok) throw new RpcError(r.status, (data && data.error) || txt || r.statusText);
   return data as T;
 }
 
@@ -130,6 +135,8 @@ function boot() {
     const items: PortalDNSServer[] = servers && servers.length
       ? servers
       : (fallbackIP ? [{ label: 'Primary DNS', ip: fallbackIP }] : []);
+    const ipsSummary = items.map(s => s.ip).filter(Boolean).slice(0, 2).join(' / ') || 'the DNS IPs above';
+    document.querySelectorAll<HTMLElement>('[data-dns-list]').forEach(el => { el.textContent = ipsSummary; });
     if (!items.length) {
       const empty = document.createElement('div');
       empty.className = 'p-empty';
@@ -208,11 +215,15 @@ function boot() {
     $('p-exp').textContent = s.expires || 'Never';
   }
 
-  async function refresh() {
-    if (!key) { showKeyView(); return; }
-    showMsg('', '');
+  let accountDisabled = false;
+  let authenticated = false;
+
+  async function refresh(keepMsg = false) {
+    if (!key) { authenticated = false; showKeyView(); return; }
+    if (!keepMsg) showMsg('', '');
     try {
       const s = await rpc<PortalStatus>('api/status', key);
+      authenticated = true;
       $('v-key').hidden = true;
       $('v-main').hidden = false;
       $('p-name').textContent = s.name;
@@ -223,23 +234,31 @@ function boot() {
       const badge = $('p-badge');
       const btn = $<HTMLButtonElement>('p-reg-btn');
       if (!s.enabled || s.blocked) {
+        accountDisabled = true;
         badge.className = 'p-badge err';
         badge.textContent = 'Account disabled or over limit';
         btn.disabled = true;
       } else if (s.matched) {
+        accountDisabled = false;
         badge.className = 'p-badge ok';
         badge.textContent = 'Connected · Your IP is active';
         btn.disabled = false;
         btn.textContent = 'Re-register My IP';
       } else {
+        accountDisabled = false;
         badge.className = 'p-badge warn';
         badge.textContent = 'IP changed · Tap below to update';
         btn.disabled = false;
         btn.textContent = 'Register My Current IP';
       }
     } catch (e: any) {
-      showMsg(e && e.message ? e.message : String(e), 'err');
-      showKeyView();
+      const msg = e && e.message ? e.message : String(e);
+      showMsg(msg, 'err');
+      const authErr = e instanceof RpcError && (e.status === 401 || e.status === 403 || e.status === 404);
+      if (!authenticated || authErr) {
+        authenticated = false;
+        showKeyView();
+      }
     }
   }
 
@@ -260,18 +279,20 @@ function boot() {
     showMsg('', '');
     try {
       const r = await rpc<{ registered_ip: string }>('api/register', key);
+      await refresh(true);
       showMsg('IP ' + r.registered_ip + ' registered successfully.', 'ok');
-      await refresh();
     } catch (e: any) {
       showMsg(e && e.message ? e.message : String(e), 'err');
     } finally {
-      btn.disabled = false;
+      if (!accountDisabled) btn.disabled = false;
     }
   });
 
   $('p-refresh').addEventListener('click', () => refresh());
   $('p-forget').addEventListener('click', () => {
     key = '';
+    authenticated = false;
+    accountDisabled = false;
     try { localStorage.removeItem(KEY_STORE); } catch { /* ignore */ }
     showMsg('', '');
     showKeyView();

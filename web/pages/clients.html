@@ -40,7 +40,7 @@
         </div>
         <section class="c-card flush">
           <table class="lt">
-            <thead><tr><th style="width:56px"></th><th>Name</th><th>IPs</th><th>DNS groups</th><th>Usage</th><th>After limit</th><th>Expires</th><th style="width:80px"></th></tr></thead>
+            <thead><tr><th style="width:56px"></th><th>Name</th><th>IPs</th><th>DNS groups</th><th>Usage</th><th>After limit</th><th>Expires</th><th style="width:110px"></th></tr></thead>
             <tbody id="rows"><tr><td colspan="8" class="empty">Loading…</td></tr></tbody>
           </table>
         </section>
@@ -74,7 +74,7 @@
       <div class="frow"><label>Reset usage</label><div><select class="select" id="c-reset"><option value="never">Never</option><option value="month" selected>Every month</option><option value="week">Every week</option><option value="day">Every day</option></select></div></div>
       <div class="frow"><label for="c-exp">Expires</label><div><input class="input mono" id="c-exp" type="date"></div></div>
     </div>
-    <div class="dialog-foot"><button class="btn btn--ghost" id="c-reset-use" hidden><svg class="icon icon-14"><use href="#i-refresh"></use></svg>Reset usage</button><span style="flex:1"></span><button class="btn" data-close>Cancel</button><button class="btn btn--primary" id="c-save">Save</button></div>
+    <div class="dialog-foot" style="flex-wrap:wrap"><button class="btn btn--ghost" id="c-reset-use" hidden><svg class="icon icon-14"><use href="#i-refresh"></use></svg>Reset usage</button><button class="btn btn--ghost" id="c-rotate-key" hidden><svg class="icon icon-14"><use href="#i-key"></use></svg>Rotate portal key</button><span style="flex:1"></span><button class="btn" data-close>Cancel</button><button class="btn btn--primary" id="c-save">Save</button></div>
   </div>
 </div>
 

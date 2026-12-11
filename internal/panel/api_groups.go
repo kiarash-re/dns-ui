@@ -80,18 +80,20 @@ func (p *Panel) reserved(n *store.Node) []store.Port {
 	if n.Local {
 		gen := config.LoadGeneral(p.DB)
 		out = append(out, store.Port{Proto: "tcp", From: gen.Port})
-		for _, l := range config.LoadDNS(p.DB).Listeners {
-			if !l.Enabled {
-				continue
-			}
-			switch l.Proto {
-			case "udp", "doq":
-				out = append(out, store.Port{Proto: "udp", From: l.Port})
-			case "tcp", "dot":
-				out = append(out, store.Port{Proto: "tcp", From: l.Port})
-			case "doh":
-				if l.Port != 0 {
+		if dcfg := config.LoadDNS(p.DB); dcfg.PanelDNS {
+			for _, l := range dcfg.Listeners {
+				if !l.Enabled {
+					continue
+				}
+				switch l.Proto {
+				case "udp", "doq":
+					out = append(out, store.Port{Proto: "udp", From: l.Port})
+				case "tcp", "dot":
 					out = append(out, store.Port{Proto: "tcp", From: l.Port})
+				case "doh":
+					if l.Port != 0 {
+						out = append(out, store.Port{Proto: "tcp", From: l.Port})
+					}
 				}
 			}
 		}

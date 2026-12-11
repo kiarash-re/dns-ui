@@ -4,8 +4,10 @@ import (
 	"bufio"
 	"context"
 	"crypto/rand"
+	"crypto/sha256"
 	"encoding/binary"
 	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -30,16 +32,20 @@ type Manager struct {
 	onSave  func(Settings) // optional callback when failover switches active tag or tests update delays
 	pass    string         // internal password for local SOCKS5 inbound
 
-	mu        sync.Mutex
-	cfg       Settings
-	cmd       *exec.Cmd
-	cancelRun context.CancelFunc
-	running   bool
-	started   time.Time
-	activeTag string
-	lastErr   string
-	restarts  int
-	stopping  bool
+	mu               sync.Mutex
+	cfg              Settings
+	cmd              *exec.Cmd
+	cancelRun        context.CancelFunc
+	running          bool
+	started          time.Time
+	activeTag        string
+	failoverTag      string
+	lastErr          string
+	restarts         int
+	stopping         bool
+	installedChecked bool
+	installedVer     string
+	installedOK      bool
 
 	logMu    sync.Mutex
 	logLines []LogLine
@@ -63,12 +69,39 @@ func (m *Manager) Dir() string        { return m.dir }
 func (m *Manager) BinPath() string    { return filepath.Join(m.dir, "xray") }
 func (m *Manager) ConfigPath() string { return filepath.Join(m.dir, "config.json") }
 
+// EffectiveConfigHash returns a deterministic SHA-256 hash of cfg with volatile fields
+// (DelayMS, LastCheck, LastError, Subscriptions, MirrorURL) stripped so remote nodes do not
+// restart Xray when delay tests or subscription syncs update metadata.
+func EffectiveConfigHash(cfg Settings) string {
+	cfg.Normalize()
+	cfg.MirrorURL = ""
+	cfg.Subscriptions = nil
+	obs := make([]Outbound, len(cfg.Outbounds))
+	for i, o := range cfg.Outbounds {
+		o.DelayMS = 0
+		o.LastCheck = 0
+		o.LastError = ""
+		obs[i] = o
+	}
+	cfg.Outbounds = obs
+	b, _ := json.Marshal(cfg)
+	sum := sha256.Sum256(b)
+	return hex.EncodeToString(sum[:])
+}
+
 // Apply stores new settings and starts, stops or restarts Xray accordingly.
 func (m *Manager) Apply(cfg Settings) error {
 	cfg.Normalize()
+	cfg.Outbounds = append([]Outbound(nil), cfg.Outbounds...)
+	cfg.Subscriptions = append([]Subscription(nil), cfg.Subscriptions...)
 	m.mu.Lock()
+	oldTUN := m.cfg.TUNName
 	m.cfg = cfg
+	m.failoverTag = ""
 	m.mu.Unlock()
+	if oldTUN != "" && oldTUN != cfg.TUNName {
+		CleanupTUNRoute(oldTUN)
+	}
 	if !cfg.Enabled {
 		m.Stop()
 		return nil
@@ -76,11 +109,14 @@ func (m *Manager) Apply(cfg Settings) error {
 	return m.Restart()
 }
 
-// Settings returns a copy of the current settings.
+// Settings returns a deep copy of the current settings.
 func (m *Manager) Settings() Settings {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	return m.cfg
+	cp := m.cfg
+	cp.Outbounds = append([]Outbound(nil), m.cfg.Outbounds...)
+	cp.Subscriptions = append([]Subscription(nil), m.cfg.Subscriptions...)
+	return cp
 }
 
 // ValidateConfig checks cfg with `xray run -test` without touching the running process.
@@ -122,6 +158,9 @@ func (m *Manager) Start() error {
 		return nil
 	}
 	cfg := m.cfg
+	cfg.Outbounds = append([]Outbound(nil), m.cfg.Outbounds...)
+	cfg.Subscriptions = append([]Subscription(nil), m.cfg.Subscriptions...)
+	failoverTag := m.failoverTag
 	m.mu.Unlock()
 
 	if _, ok := m.InstalledVersion(); !ok {
@@ -129,7 +168,16 @@ func (m *Manager) Start() error {
 		m.setErr(err.Error())
 		return err
 	}
-	data, activeTag, err := BuildConfig(cfg, m.pass)
+	buildCfg := cfg
+	if (buildCfg.ActiveTag == "" || buildCfg.ActiveTag == "auto") && failoverTag != "" {
+		for _, o := range buildCfg.Outbounds {
+			if o.Enabled && o.Tag == failoverTag && len(o.RawJSON) > 0 {
+				buildCfg.ActiveTag = failoverTag
+				break
+			}
+		}
+	}
+	data, activeTag, err := BuildConfig(buildCfg, m.pass)
 	if err != nil {
 		m.setErr(err.Error())
 		return err
@@ -188,7 +236,10 @@ func (m *Manager) spawnOnce(ctx context.Context, cfg Settings) error {
 
 	// Configure TUN policy routing in background once the device comes up.
 	go func() {
-		if err := SetupTUNRoute(cfg.TUNName, cfg.TUNAddr); err != nil {
+		if err := SetupTUNRouteContext(ctx, cfg.TUNName, cfg.TUNAddr); err != nil {
+			if ctx.Err() != nil {
+				return
+			}
 			m.appendLog("[dns-ui] TUN setup warning: " + err.Error())
 			if m.log != nil {
 				m.log.Warn("xray TUN setup", "comp", "xray", "err", err)

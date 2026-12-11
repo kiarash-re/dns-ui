@@ -24,21 +24,24 @@ import (
 	"github.com/Sir-MmD/dns-ui/internal/config"
 	"github.com/Sir-MmD/dns-ui/internal/store"
 	"github.com/Sir-MmD/dns-ui/internal/webui"
+	"github.com/Sir-MmD/dns-ui/internal/xray"
 )
 
 const sessionCookie = "dns-ui-session"
 
 type webServer struct {
-	p      *Panel
-	mu     sync.Mutex
-	srvs   []*http.Server
-	lns    []net.Listener
-	base   string
-	tls    bool
-	fails  sync.Map // tryKey -> *failCount
-	swept  time.Time
-	totp   sync.Map // admin id -> last two-factor time step used, so a code works once
-	static fs.FS
+	p           *Panel
+	mu          sync.Mutex
+	srvs        []*http.Server
+	lns         []net.Listener
+	base        string
+	tls         bool
+	fails       sync.Map // tryKey -> *failCount
+	swept       time.Time
+	totp        sync.Map // admin id -> last two-factor time step used, so a code works once
+	static      fs.FS
+	xrayDelayMu sync.RWMutex
+	xrayDelays  map[int64]map[string]xray.TestResult
 }
 
 type failCount struct {
@@ -64,9 +67,11 @@ func (w *webServer) start() error {
 		w.base += "/"
 	}
 	var doh *config.Listener
-	for i := range dns.Listeners {
-		if l := dns.Listeners[i]; l.Proto == "doh" && l.Enabled {
-			doh = &dns.Listeners[i]
+	if dns.PanelDNS {
+		for i := range dns.Listeners {
+			if l := dns.Listeners[i]; l.Proto == "doh" && l.Enabled {
+				doh = &dns.Listeners[i]
+			}
 		}
 	}
 	cert := w.p.Cert()

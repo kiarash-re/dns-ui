@@ -104,6 +104,8 @@ func (m *Manager) TestAll(ctx context.Context) []TestResult {
 		}
 	}
 	updated := m.cfg
+	updated.Outbounds = append([]Outbound(nil), m.cfg.Outbounds...)
+	updated.Subscriptions = append([]Subscription(nil), m.cfg.Subscriptions...)
 	m.mu.Unlock()
 	if m.onSave != nil {
 		m.onSave(updated)
@@ -175,10 +177,20 @@ func (m *Manager) RunFailoverLoop(ctx context.Context) {
 					m.log.Warn("xray failover switched outbound", "comp", "xray", "from", active, "to", b.Tag, "delay_ms", br.DelayMS)
 				}
 				m.mu.Lock()
-				m.cfg.ActiveTag = b.Tag
+				var shouldSave bool
+				if m.cfg.ActiveTag == "" || m.cfg.ActiveTag == "auto" {
+					m.failoverTag = b.Tag
+					m.activeTag = b.Tag
+				} else {
+					m.cfg.ActiveTag = b.Tag
+					m.activeTag = b.Tag
+					shouldSave = true
+				}
 				updated := m.cfg
+				updated.Outbounds = append([]Outbound(nil), m.cfg.Outbounds...)
+				updated.Subscriptions = append([]Subscription(nil), m.cfg.Subscriptions...)
 				m.mu.Unlock()
-				if m.onSave != nil {
+				if shouldSave && m.onSave != nil {
 					m.onSave(updated)
 				}
 				_ = m.Restart()

@@ -4,6 +4,10 @@ import (
 	"archive/zip"
 	"bytes"
 	"context"
+	"crypto/hmac"
+	"crypto/sha256"
+	"crypto/tls"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -41,8 +45,9 @@ func expectedAssetName() (string, error) {
 }
 
 // httpClientForMirror returns an http.Client and URL transformer supporting either:
-//   - a proxy URL (http://..., https://..., socks5://...) if mirrorURL looks like a proxy (host:port without trailing slash or socks5://), or
-//   - a URL prefix mirror (e.g. https://ghfast.top/) prepended to GitHub URLs.
+//   - a proxy URL (http://..., https://..., socks5://..., socks5h://...) applied to all requests, or
+//   - a URL prefix mirror (e.g. https://ghfast.top/) prepended ONLY to github.com / raw.githubusercontent.com URLs
+//     (never to api.github.com or non-GitHub URLs).
 func httpClientForMirror(mirrorURL string, timeout time.Duration) (*http.Client, func(string) string) {
 	m := strings.TrimSpace(mirrorURL)
 	tr := &http.Transport{
@@ -52,16 +57,22 @@ func httpClientForMirror(mirrorURL string, timeout time.Duration) (*http.Client,
 	if m != "" {
 		lower := strings.ToLower(m)
 		if strings.HasPrefix(lower, "socks5://") || strings.HasPrefix(lower, "socks5h://") {
-			if pu, err := url.Parse(m); err == nil {
+			if pu, err := url.Parse(m); err == nil && pu.Host != "" {
 				tr.Proxy = http.ProxyURL(pu)
 			}
-		} else if pu, err := url.Parse(m); err == nil && pu.Port() != "" && (pu.Path == "" || pu.Path == "/") && !strings.HasSuffix(m, "/") {
-			// Looks like an HTTP proxy such as http://127.0.0.1:10809
+		} else if pu, err := url.Parse(m); err == nil && (pu.Scheme == "http" || pu.Scheme == "https") && pu.Port() != "" && (pu.Path == "" || pu.Path == "/") && !strings.HasSuffix(m, "/") {
+			// Looks like an HTTP/HTTPS proxy such as http://127.0.0.1:10809
 			tr.Proxy = http.ProxyURL(pu)
 		} else {
 			// URL prefix mirror such as https://ghfast.top/
 			prefix := strings.TrimRight(m, "/") + "/"
-			rewrite = func(u string) string { return prefix + u }
+			rewrite = func(u string) string {
+				lu := strings.ToLower(u)
+				if strings.HasPrefix(lu, "https://github.com/") || strings.HasPrefix(lu, "https://raw.githubusercontent.com/") {
+					return prefix + u
+				}
+				return u
+			}
 		}
 	}
 	return &http.Client{Transport: tr, Timeout: timeout}, rewrite
@@ -122,8 +133,16 @@ func ListReleases(ctx context.Context, mirrorURL string) ([]Release, error) {
 	return out, nil
 }
 
-// InstalledVersion runs `xray version` on the managed binary and parses the version string.
+// InstalledVersion runs `xray version` on the managed binary and caches the result.
 func (m *Manager) InstalledVersion() (string, bool) {
+	m.mu.Lock()
+	if m.installedChecked && m.installedOK {
+		ver := m.installedVer
+		m.mu.Unlock()
+		return ver, true
+	}
+	m.mu.Unlock()
+
 	bin := m.BinPath()
 	if _, err := os.Stat(bin); err != nil {
 		return "", false
@@ -132,7 +151,13 @@ func (m *Manager) InstalledVersion() (string, bool) {
 	if err != nil {
 		return "", false
 	}
-	return parseXrayVersionOutput(string(out)), true
+	ver := parseXrayVersionOutput(string(out))
+	m.mu.Lock()
+	m.installedVer = ver
+	m.installedOK = true
+	m.installedChecked = true
+	m.mu.Unlock()
+	return ver, true
 }
 
 func parseXrayVersionOutput(s string) string {
@@ -201,6 +226,62 @@ func (m *Manager) InstallVersion(ctx context.Context, tag, mirrorURL string) (st
 	return m.installBytes(data, wantAsset)
 }
 
+// InstallFromURL downloads an Xray-core binary or .zip archive from rawURL, optionally verifies
+// its SHA-256 hex digest, and installs it.
+func (m *Manager) InstallFromURL(ctx context.Context, rawURL, expectedSHA256 string) (string, error) {
+	rawURL = strings.TrimSpace(rawURL)
+	if rawURL == "" {
+		return "", errors.New("install URL is empty")
+	}
+	expectedSHA256 = strings.TrimSpace(expectedSHA256)
+	var want []byte
+	if expectedSHA256 != "" {
+		var err error
+		want, err = hex.DecodeString(expectedSHA256)
+		if err != nil || len(want) != sha256.Size {
+			return "", errors.New("invalid expected SHA-256")
+		}
+	}
+	tr := &http.Transport{
+		Proxy: http.ProxyFromEnvironment,
+		// When a SHA-256 digest is supplied (e.g. panel-hosted binary), the digest proves integrity
+		// even if the panel uses a self-signed TLS certificate.
+		TLSClientConfig: &tls.Config{InsecureSkipVerify: len(want) > 0},
+	}
+	client := &http.Client{Transport: tr, Timeout: 5 * time.Minute}
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, rawURL, nil)
+	if err != nil {
+		return "", err
+	}
+	req.Header.Set("User-Agent", "dns-ui")
+	resp, err := client.Do(req)
+	if err != nil {
+		return "", fmt.Errorf("download Xray: %w", err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != 200 {
+		return "", fmt.Errorf("download returned HTTP %d", resp.StatusCode)
+	}
+	data, err := io.ReadAll(io.LimitReader(resp.Body, 128<<20))
+	if err != nil {
+		return "", fmt.Errorf("read binary: %w", err)
+	}
+	if len(data) < 1024 {
+		return "", errors.New("downloaded file is too small to be Xray-core")
+	}
+	if len(want) > 0 {
+		sum := sha256.Sum256(data)
+		if !hmac.Equal(sum[:], want) {
+			return "", errors.New("downloaded Xray binary SHA-256 mismatch")
+		}
+	}
+	filename := "xray"
+	if u, err := url.Parse(rawURL); err == nil && u.Path != "" {
+		filename = filepath.Base(u.Path)
+	}
+	return m.installBytes(data, filename)
+}
+
 // InstallUploaded installs Xray-core from a user-uploaded .zip archive or raw xray binary.
 func (m *Manager) InstallUploaded(r io.Reader, filename string) (string, error) {
 	data, err := io.ReadAll(io.LimitReader(r, 128<<20))
@@ -266,7 +347,13 @@ func (m *Manager) installBytes(data []byte, filename string) (string, error) {
 		os.Remove(tmp)
 		return "", err
 	}
-	if wasRunning {
+	m.mu.Lock()
+	m.installedVer = ver
+	m.installedOK = true
+	m.installedChecked = true
+	enabled := m.cfg.Enabled
+	m.mu.Unlock()
+	if wasRunning || enabled {
 		_ = m.Start()
 	}
 	return ver, nil

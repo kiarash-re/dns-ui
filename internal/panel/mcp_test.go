@@ -355,3 +355,53 @@ func TestMCPToolsV050(t *testing.T) {
 		t.Fatalf("expected panel_dns=false in get_dns_status, got %v", dnsStatus["panel_dns"])
 	}
 }
+
+func TestMCPSaveClientPreservesAuthKeyAndAuthIP(t *testing.T) {
+	w, tok := newMCPTestWeb(t)
+	h := w.api()
+
+	apiCfg := config.LoadAPI(w.p.DB)
+	apiCfg.MCPEnabled = true
+	apiCfg.MCPReadOnly = false
+	w.p.DB.PutJSON(config.KeyAPI, apiCfg)
+
+	seed := &store.Client{
+		Name:      "Alice",
+		Enabled:   true,
+		IPs:       []string{"198.51.100.20"},
+		AllGroups: true,
+		Groups:    []int64{},
+		LimitGB:   10,
+		SpeedMbps: 5,
+		Reset:     "month",
+		AuthKey:   "portal-key-keep-me",
+		AuthIP:    "198.51.100.20",
+	}
+	if err := w.p.DB.SaveClient(seed); err != nil {
+		t.Fatalf("seed client: %v", err)
+	}
+
+	txt, isErr, rpcErr := mcpCallTool(t, h, tok, "save_client", map[string]any{
+		"id":       seed.ID,
+		"name":     "Alice Updated",
+		"ips":      []string{"198.51.100.20", "198.51.100.21"},
+		"limit_gb": 25,
+	})
+	if isErr || rpcErr != "" {
+		t.Fatalf("save_client edit failed: %s %s", txt, rpcErr)
+	}
+
+	after, err := w.p.DB.Client(seed.ID)
+	if err != nil {
+		t.Fatalf("reload client: %v", err)
+	}
+	if after.Name != "Alice Updated" || after.LimitGB != 25 {
+		t.Fatalf("expected updated fields, got %+v", after)
+	}
+	if after.AuthKey != "portal-key-keep-me" {
+		t.Fatalf("auth_key was wiped on save_client edit: got %q", after.AuthKey)
+	}
+	if after.AuthIP != "198.51.100.20" {
+		t.Fatalf("auth_ip was wiped on save_client edit: got %q", after.AuthIP)
+	}
+}

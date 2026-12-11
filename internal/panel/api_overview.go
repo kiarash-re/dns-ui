@@ -94,7 +94,7 @@ func (w *webServer) overview(rw http.ResponseWriter, r *http.Request) {
 	th := 0
 	if s, err := p.snapshot(); err == nil {
 		seen := map[string]bool{}
-		for _, t := range p.usage.throttles(s) {
+		for _, t := range p.usage.compute(s) {
 			seen[t.CIDR] = true
 		}
 		if s.gen.Whitelist {
@@ -163,7 +163,7 @@ func (w *webServer) overview(rw http.ResponseWriter, r *http.Request) {
 			if x.Port == 0 {
 				x.Port = gen.Port
 			}
-			x.Up = running && l.Enabled
+			x.Up = running && l.Enabled && dcfg.PanelDNS
 		}
 		for _, s := range ls {
 			if s.Proto == l.Proto {
@@ -182,15 +182,20 @@ func (w *webServer) overview(rw http.ResponseWriter, r *http.Request) {
 		top = top[:6]
 	}
 
+	var localID int64
+	if local != nil {
+		localID = local.ID
+	}
+
 	writeJSON(rw, map[string]any{
 		"servers":   servers,
 		"kpi":       k,
 		"throttled": th,
 		"hist":      hist,
 		"mix":       map[string]any{"l7": mix[logs.L7], "l4": mix[logs.L4], "direct": mix[logs.Direct], "total": total, "nx": nx, "p50": pct(.5), "p95": pct(.95)},
-		"dns":       map[string]any{"running": running, "since": since.Unix(), "listeners": listeners},
+		"dns":       map[string]any{"running": running, "since": since.Unix(), "stopped": dcfg.Stopped, "panel_dns": dcfg.PanelDNS, "listeners": listeners},
 		"host":      map[string]any{"name": host, "os": osName(), "arch": runtime.GOARCH, "cpu": cpu, "cpus": runtime.NumCPU(), "ram_used": used, "ram_total": totalMem, "disk_used": disk - free, "disk_total": disk, "net_bps": netBps},
 		"top_sni":   top,
-		"local":     local.ID,
+		"local":     localID,
 	})
 }

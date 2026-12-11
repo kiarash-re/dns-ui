@@ -1,4 +1,4 @@
-import { $, esc, fail, get, icon, start, toast } from '../common';
+import { $, copyText, esc, fail, get, icon, start, toast } from '../common';
 
 interface Param { name: string; in: string; type: string; required?: boolean; desc: string }
 interface Route {
@@ -21,7 +21,9 @@ function curl(base: string, r: Route): string {
   if (r.upload) {
     (r.params || []).filter(p => p.in === 'form').forEach(p => parts.push('-F ' + sh(p.name + (p.type === 'file' ? '=@dns-ui-backup.tar.zst' : '=…'))));
   } else if (r.body) {
-    parts.push("-H 'Content-Type: application/json'", '-d ' + sh(JSON.stringify(JSON.parse(r.body))));
+    let body = r.body;
+    try { body = JSON.stringify(JSON.parse(r.body)); } catch { /* keep raw body */ }
+    parts.push("-H 'Content-Type: application/json'", '-d ' + sh(body));
   }
   if (r.file) parts.push('-OJ');
   return parts.join(' ') + ' \\\n  ' + sh(url);
@@ -79,7 +81,7 @@ start(async () => {
   }
 
   $('q').addEventListener('input', draw);
-  $('base-copy').addEventListener('click', () => navigator.clipboard.writeText(base).then(() => toast('Base URL copied'), () => toast('Select it and copy it', 'err')));
+  $('base-copy').addEventListener('click', () => copyText(base).then(() => toast('Base URL copied'), () => toast('Select it and copy it', 'err')));
   $('list').addEventListener('click', async e => {
     const t = e.target as HTMLElement;
     const call = t.closest<HTMLElement>('.call');
@@ -89,7 +91,7 @@ start(async () => {
     const cp = t.closest<HTMLElement>('[data-copy]');
     if (cp) {
       const text = cp.parentElement!.textContent || '';
-      navigator.clipboard.writeText(text).then(() => toast('Copied'), () => toast('Select it and copy it', 'err'));
+      copyText(text).then(() => toast('Copied'), () => toast('Select it and copy it', 'err'));
       return;
     }
     const tr = t.closest<HTMLButtonElement>('[data-try]');

@@ -40,11 +40,12 @@ type Panel struct {
 	Xray    *xray.Manager
 	Started time.Time
 
-	nodes    *nodeManager
-	web      *webServer
-	cfgVer   atomic.Int64
-	buildMu  sync.Mutex
-	portalMu sync.Mutex
+	nodes      *nodeManager
+	web        *webServer
+	cfgVer     atomic.Int64
+	buildMu    sync.Mutex
+	lastDNSKey string
+	portalMu   sync.Mutex
 	certMu   sync.RWMutex
 	cert     *tls.Certificate
 	selfCert *tls.Certificate
@@ -95,8 +96,10 @@ func (p *Panel) Run(ctx context.Context) error {
 	p.Xray = xray.NewManager(p.Dir, filepath.Join(p.Dir, "geo"), p.Log.With("comp", "xray"), func(s xray.Settings) {
 		p.DB.PutJSON(config.KeyXray, s)
 	})
-	if err := p.Xray.Apply(config.LoadXray(p.DB)); err != nil {
-		p.Log.Warn("xray startup", "comp", "xray", "err", err)
+	if local != nil && local.Xray {
+		if err := p.Xray.Apply(config.LoadXray(p.DB)); err != nil {
+			p.Log.Warn("xray startup", "comp", "xray", "err", err)
+		}
 	}
 	defer p.Xray.Stop()
 	go p.Xray.RunFailoverLoop(ctx)
@@ -119,9 +122,15 @@ func (p *Panel) Run(ctx context.Context) error {
 	p.nodes = newNodeManager(p)
 	p.Geo.OnChange(func(f *geo.Files) {
 		p.Log.Info("geo files loaded", "comp", "geo", "version", f.Version)
-		p.Rebuild()
+		if ns, err := p.DB.Nodes(); err == nil {
+		p.nodes.sync(ns)
+	}
+	p.Rebuild()
 	})
 
+	if ns, err := p.DB.Nodes(); err == nil {
+		p.nodes.sync(ns)
+	}
 	p.Rebuild()
 	dcfg := config.LoadDNS(p.DB)
 	if !dcfg.Stopped && dcfg.PanelDNS {
@@ -245,3 +254,15 @@ func (p *Panel) requestRestart() {
 
 // RestartRequested is signalled when the panel should exit so systemd starts it again.
 func (p *Panel) RestartRequested() <-chan struct{} { return p.restart }
+
+// FlushDNSCache empties the panel's DNS cache and flushes all connected DNS Edge nodes.
+func (p *Panel) FlushDNSCache(ctx context.Context) {
+	if p.DNS != nil {
+		if r := p.DNS.Resolver(); r != nil {
+			r.Flush()
+		}
+	}
+	if p.nodes != nil {
+		p.nodes.dnsFlushAll(ctx)
+	}
+}

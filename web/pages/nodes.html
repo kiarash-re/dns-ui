@@ -21,6 +21,8 @@
 .n-stats span{ white-space:nowrap; overflow:hidden; text-overflow:ellipsis; display:block; font-family:var(--font-mono); font-size:calc(12.5px*var(--fs)); font-weight:600; margin-top:2px; }
 .n-pool{ font-size:calc(12px*var(--fs)); color:var(--text-3); }
 .n-pool span{ font-family:var(--font-mono); color:var(--text-2); }
+.n-sys{ font-family:var(--font-mono); font-size:calc(11.5px*var(--fs)); color:var(--text-3); display:flex; align-items:center; gap:6px; flex-wrap:wrap; }
+.n-sys b{ color:var(--text-2); font-weight:600; }
 .node .spark{ height:28px; }
 .n-foot{ display:flex; align-items:center; gap:4px; border-top:1px solid var(--border); padding-top:10px; margin-top:auto; }
 .n-foot .grow{ flex:1; font-size:calc(11.5px*var(--fs)); color:var(--text-3); }
@@ -69,6 +71,7 @@
     <div class="dialog-head"><h2 id="n-title">Add node</h2><button class="icon-btn" data-close aria-label="Close"><svg class="icon icon-16"><use href="#i-x"></use></svg></button></div>
     <div class="dialog-body">
       <div class="frow"><label class="mid">Enabled</label><div><label class="switch"><input type="checkbox" id="n-on" checked><i></i></label></div></div>
+      <div class="frow" id="n-drain-row"><label class="mid" for="n-drain">Drain mode</label><div><label class="switch"><input type="checkbox" id="n-drain"><i></i></label><div class="hint">Stops sending new DNS answers to this node while keeping active connections alive.</div></div></div>
       <div class="frow"><label for="n-name">Name</label><div><input class="input" id="n-name" placeholder="fra-02"></div></div>
       <div class="frow"><label for="n-addr">Address</label><div><input class="input mono" id="n-addr" placeholder="198.51.100.50"></div></div>
       <div class="frow"><label>Layers</label><div>

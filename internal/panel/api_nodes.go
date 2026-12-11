@@ -170,6 +170,7 @@ func (w *webServer) saveNode(rw http.ResponseWriter, r *http.Request) {
 	n.Enabled = in.Enabled || n.Local
 	n.L7, n.L4 = in.L7, in.L4
 	n.Xray = in.Xray
+	n.Drain = in.Drain
 	if !n.Local {
 		n.DNS = in.DNS
 	}

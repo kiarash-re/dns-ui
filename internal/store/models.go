@@ -104,6 +104,7 @@ type Node struct {
 	L4          bool     `json:"l4"`
 	DNS         bool     `json:"dns"`
 	Xray        bool     `json:"xray"`
+	Drain       bool     `json:"drain"`
 	Pool        []string `json:"pool"`
 	CertSerial  string   `json:"-"`
 	CertExpires int64    `json:"cert_expires"`
@@ -135,16 +136,16 @@ type Client struct {
 
 // ---- nodes ----
 
-const nodeCols = `id,name,local,enabled,addr,addr6,api_port,l7,l4,dns,xray,pool,cert_serial,cert_expires,join_hash,join_expires,joined,info,created`
+const nodeCols = `id,name,local,enabled,addr,addr6,api_port,l7,l4,dns,xray,drain,pool,cert_serial,cert_expires,join_hash,join_expires,joined,info,created`
 
 func scanNode(sc interface{ Scan(...any) error }) (*Node, error) {
 	var n Node
-	var local, en, l7, l4, dnsFlag, xrayFlag, joined int
+	var local, en, l7, l4, dnsFlag, xrayFlag, drainFlag, joined int
 	var pool, info string
-	if err := sc.Scan(&n.ID, &n.Name, &local, &en, &n.Addr, &n.Addr6, &n.APIPort, &l7, &l4, &dnsFlag, &xrayFlag, &pool, &n.CertSerial, &n.CertExpires, &n.JoinHash, &n.JoinExpires, &joined, &info, &n.Created); err != nil {
+	if err := sc.Scan(&n.ID, &n.Name, &local, &en, &n.Addr, &n.Addr6, &n.APIPort, &l7, &l4, &dnsFlag, &xrayFlag, &drainFlag, &pool, &n.CertSerial, &n.CertExpires, &n.JoinHash, &n.JoinExpires, &joined, &info, &n.Created); err != nil {
 		return nil, err
 	}
-	n.Local, n.Enabled, n.L7, n.L4, n.DNS, n.Xray, n.Joined = local == 1, en == 1, l7 == 1, l4 == 1, dnsFlag == 1, xrayFlag == 1, joined == 1
+	n.Local, n.Enabled, n.L7, n.L4, n.DNS, n.Xray, n.Drain, n.Joined = local == 1, en == 1, l7 == 1, l4 == 1, dnsFlag == 1, xrayFlag == 1, drainFlag == 1, joined == 1
 	unjs(pool, &n.Pool)
 	unjs(info, &n.Info)
 	if n.Pool == nil {
@@ -192,8 +193,8 @@ func (d *DB) SaveNode(n *Node) error {
 	}
 	if n.ID == 0 {
 		n.Created = now()
-		res, err := d.W.Exec(`INSERT INTO nodes(name,local,enabled,addr,addr6,api_port,l7,l4,dns,xray,pool,cert_serial,cert_expires,join_hash,join_expires,joined,info,created)
-			VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`, n.Name, b2i(n.Local), b2i(n.Enabled), n.Addr, n.Addr6, n.APIPort, b2i(n.L7), b2i(n.L4), b2i(n.DNS), b2i(n.Xray), js(n.Pool),
+		res, err := d.W.Exec(`INSERT INTO nodes(name,local,enabled,addr,addr6,api_port,l7,l4,dns,xray,drain,pool,cert_serial,cert_expires,join_hash,join_expires,joined,info,created)
+			VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`, n.Name, b2i(n.Local), b2i(n.Enabled), n.Addr, n.Addr6, n.APIPort, b2i(n.L7), b2i(n.L4), b2i(n.DNS), b2i(n.Xray), b2i(n.Drain), js(n.Pool),
 			n.CertSerial, n.CertExpires, n.JoinHash, n.JoinExpires, b2i(n.Joined), js(n.Info), n.Created)
 		if err != nil {
 			return uniq(err, "a node with this name exists")
@@ -201,8 +202,8 @@ func (d *DB) SaveNode(n *Node) error {
 		n.ID, _ = res.LastInsertId()
 		return nil
 	}
-	_, err := d.W.Exec(`UPDATE nodes SET name=?,enabled=?,addr=?,addr6=?,api_port=?,l7=?,l4=?,dns=?,xray=?,pool=?,join_hash=?,join_expires=?,joined=?,info=? WHERE id=?`,
-		n.Name, b2i(n.Enabled), n.Addr, n.Addr6, n.APIPort, b2i(n.L7), b2i(n.L4), b2i(n.DNS), b2i(n.Xray), js(n.Pool), n.JoinHash, n.JoinExpires, b2i(n.Joined), js(n.Info), n.ID)
+	_, err := d.W.Exec(`UPDATE nodes SET name=?,enabled=?,addr=?,addr6=?,api_port=?,l7=?,l4=?,dns=?,xray=?,drain=?,pool=?,join_hash=?,join_expires=?,joined=?,info=? WHERE id=?`,
+		n.Name, b2i(n.Enabled), n.Addr, n.Addr6, n.APIPort, b2i(n.L7), b2i(n.L4), b2i(n.DNS), b2i(n.Xray), b2i(n.Drain), js(n.Pool), n.JoinHash, n.JoinExpires, b2i(n.Joined), js(n.Info), n.ID)
 	return uniq(err, "a node with this name exists")
 }
 

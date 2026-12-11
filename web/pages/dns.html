@@ -41,6 +41,10 @@
 .check .mono{ font-size:calc(12px*var(--fs)); }
 .check a{ color:var(--accent); cursor:pointer; text-decoration:underline; }
 .btn[disabled]{ opacity:.45; pointer-events:none; }
+.icon-btn[disabled]{ opacity:.3; pointer-events:none; }
+.lk-res{ margin-top:12px; padding:12px 14px; border-radius:10px; background:var(--surface-2); border:1px solid var(--border); display:flex; flex-direction:column; gap:10px; }
+.lk-head{ display:flex; align-items:center; gap:8px; flex-wrap:wrap; font-size:calc(12.5px*var(--fs)); }
+.lk-ans{ font-family:var(--font-mono); font-size:calc(12.5px*var(--fs)); line-height:1.6; background:var(--bg); border:1px solid var(--border); border-radius:8px; padding:8px 10px; white-space:pre-wrap; word-break:break-all; }
 .l7-all{ display:grid; grid-template-columns:18px 1fr; gap:8px; align-items:start; padding:8px 10px; border-radius:9px; background:var(--surface-2); border:1px solid var(--border); cursor:pointer; }
 .l7-all input{ accent-color:var(--accent); width:15px; height:15px; margin:2px 0 0; }
 .l7-all b{ display:block; font-size:calc(13px*var(--fs)); font-weight:600; }
@@ -72,13 +76,15 @@
         <h1>DNS</h1>
         <div class="btn-row">
           <label class="search"><svg class="icon icon-16"><use href="#i-search"></use></svg><input id="q" placeholder="Search" aria-label="Search groups"></label>
+          <button class="btn" id="b-lookup"><svg class="icon icon-14"><use href="#i-terminal"></use></svg>Test lookup</button>
+          <button class="btn" id="b-flush"><svg class="icon icon-14"><use href="#i-refresh"></use></svg>Flush cache</button>
           <button class="btn btn--primary" data-modal="m-group" data-new><svg class="icon icon-14"><use href="#i-plus"></use></svg>New group</button>
         </div>
       </div>
 
       <section class="c-card flush">
         <table class="lt">
-          <thead><tr><th style="width:56px"></th><th>Name</th><th>Domains</th><th>Layer</th><th>Forward to</th><th class="r">Queries · 24h</th><th style="width:80px"></th></tr></thead>
+          <thead><tr><th style="width:56px"></th><th>Name</th><th>Domains</th><th>Layer</th><th>Forward to</th><th class="r">Queries · 24h</th><th style="width:136px"></th></tr></thead>
           <tbody id="rows"><tr><td colspan="7" class="empty">Loading…</td></tr></tbody>
         </table>
       </section>
@@ -128,6 +134,28 @@
       </div></div>
     </div>
     <div class="dialog-foot"><button class="btn" data-close>Cancel</button><button class="btn btn--primary" id="f-save">Save</button></div>
+  </div>
+</div>
+
+<!-- Test Lookup (dig) Modal -->
+<div class="modal" id="m-lookup" hidden>
+  <div class="dialog" role="dialog" aria-modal="true" aria-labelledby="lk-title">
+    <div class="dialog-head"><h2 id="lk-title">Test DNS Lookup (dig)</h2><button class="icon-btn" data-close aria-label="Close"><svg class="icon icon-16"><use href="#i-x"></use></svg></button></div>
+    <div class="dialog-body">
+      <div class="frow"><label for="lk-name">Domain</label><div><input class="input mono" id="lk-name" placeholder="xboxlive.com" autocomplete="off" spellcheck="false"></div></div>
+      <div class="frow"><label for="lk-type">Record type</label><div>
+        <select class="select mono" id="lk-type" style="max-width:140px">
+          <option value="A">A</option>
+          <option value="AAAA">AAAA</option>
+          <option value="TXT">TXT</option>
+          <option value="CNAME">CNAME</option>
+        </select>
+      </div></div>
+      <div class="frow"><label for="lk-node">DNS server</label><div><select class="select" id="lk-node"></select></div></div>
+      <div class="frow"><label for="lk-client">Client IP</label><div><input class="input mono" id="lk-client" placeholder="Optional, e.g. 203.0.113.5" autocomplete="off" spellcheck="false"><div class="hint">Simulates a query from this client IP (for whitelist or per-client testing).</div></div></div>
+      <div id="lk-res" hidden></div>
+    </div>
+    <div class="dialog-foot"><button class="btn" data-close>Close</button><button class="btn btn--primary" id="lk-run"><svg class="icon icon-14"><use href="#i-terminal"></use></svg>Run lookup</button></div>
   </div>
 </div>
 

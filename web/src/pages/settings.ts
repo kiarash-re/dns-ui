@@ -1,4 +1,4 @@
-import { $, ago, bytes, closeModals, confirmBox, copyText, dateOnly, del, esc, fail, get, icon, openModal, post, put, refreshStatus, start, toast } from '../common';
+import { $, ago, busy, bytes, closeModals, confirmBox, copyText, dateOnly, del, esc, fail, get, icon, openModal, post, put, refreshStatus, start, toast } from '../common';
 import { bindSvc, refresh as refreshDns } from '../svc';
 
 interface Listener { proto: string; ip: string; port: number; path?: string; enabled: boolean }
@@ -69,7 +69,11 @@ start(async () => {
   fillGeneral();
   get('logs/info').then(i => { logInfo = i; $('ret-size').textContent = bytes(i.size); retDraw(); }).catch(() => { /* ignore */ });
   inp('ret').addEventListener('change', () => {
-    if (inp('ret').checked) { saveGeneral({ retention: true }).catch(fail); retDraw(); return; }
+    if (inp('ret').checked) {
+      retDraw();
+      saveGeneral({ retention: true }).catch(e => { inp('ret').checked = false; retDraw(); fail(e); });
+      return;
+    }
     inp('ret').checked = true;
     if (logInfo) {
       $('keep-grow').textContent = bytes(logInfo.per_month);
@@ -79,7 +83,22 @@ start(async () => {
     openModal('m-keep');
   });
   document.addEventListener('click', e => {
-    if ((e.target as HTMLElement).closest('[data-keep-ok]')) { inp('ret').checked = false; retDraw(); saveGeneral({ retention: false }).catch(fail); }
+    if ((e.target as HTMLElement).closest('[data-keep-ok]')) {
+      inp('ret').checked = false;
+      retDraw();
+      saveGeneral({ retention: false }).catch(er => { inp('ret').checked = true; retDraw(); fail(er); });
+    }
+  });
+  $('p-restart').addEventListener('click', async () => {
+    if (!await confirmBox('Restart panel?', 'The panel will restart and briefly disconnect. Active services will restart with it.', 'Restart', true)) return;
+    await busy($('p-restart'), async () => {
+      try {
+        await post('panel/restart');
+        toast('Restarting panel…');
+        const wait = async () => { try { await get('status'); location.reload(); } catch { setTimeout(wait, 2000); } };
+        setTimeout(wait, 2500);
+      } catch (e) { fail(e); }
+    });
   });
 
   // ---- SSL ----
@@ -151,11 +170,11 @@ start(async () => {
     sel('geo-int').value = String(g.settings.interval_h);
   }
   fillGeo().catch(fail);
-  $('geo-now').addEventListener('click', async () => {
+  $('geo-now').addEventListener('click', () => busy($('geo-now'), async () => {
     const b = $('geo-now'); b.classList.add('spin');
     try { const r = await post<{ version: string; changed: boolean }>('geo/update'); toast(r.changed ? 'Geo files updated to ' + r.version + ', loaded live' : 'Already the newest files (' + r.version + ')'); fillGeo(); }
     catch (e) { fail(e); } finally { b.classList.remove('spin'); }
-  });
+  }));
 
   // ---- backup ----
   $('rs-pick').addEventListener('click', () => $('rs-file').click());
@@ -216,14 +235,14 @@ start(async () => {
     },
   }, null, 2);
   $('mcp-snippet').textContent = mcpSnippet;
-  const saveAPI = (msg: string) => put('settings/api', {
+  const saveAPI = (el: HTMLInputElement, msg: string) => put('settings/api', {
     enabled: inp('api-on').checked,
     mcp_enabled: inp('mcp-on').checked,
     mcp_read_only: inp('mcp-ro').checked,
-  }).then(() => toast(msg)).catch(fail);
-  inp('api-on').addEventListener('change', () => saveAPI(inp('api-on').checked ? 'API on' : 'API off'));
-  inp('mcp-on').addEventListener('change', () => saveAPI(inp('mcp-on').checked ? 'MCP server on' : 'MCP server off'));
-  inp('mcp-ro').addEventListener('change', () => saveAPI(inp('mcp-ro').checked ? 'MCP read-only mode on' : 'MCP write tools enabled'));
+  }).then(() => toast(msg)).catch(e => { el.checked = !el.checked; fail(e); });
+  inp('api-on').addEventListener('change', () => saveAPI(inp('api-on'), inp('api-on').checked ? 'API on' : 'API off'));
+  inp('mcp-on').addEventListener('change', () => saveAPI(inp('mcp-on'), inp('mcp-on').checked ? 'MCP server on' : 'MCP server off'));
+  inp('mcp-ro').addEventListener('change', () => saveAPI(inp('mcp-ro'), inp('mcp-ro').checked ? 'MCP read-only mode on' : 'MCP write tools enabled'));
   $('api-copy').addEventListener('click', () => copyText(inp('api-url').value).then(() => toast('Copied')));
   $('mcp-copy').addEventListener('click', () => copyText(mcpUrl).then(() => toast('MCP URL copied')));
   $('mcp-snip-copy').addEventListener('click', () => copyText(mcpSnippet).then(() => toast('MCP config copied')));
@@ -238,14 +257,14 @@ start(async () => {
     inp('t-name').value = ''; sel('t-exp').value = '0'; $('t-out-row').hidden = true; $('t-create').hidden = false; $('t-cancel').textContent = 'Cancel';
     openModal('m-token');
   });
-  $('t-create').addEventListener('click', async () => {
+  $('t-create').addEventListener('click', () => busy($('t-create'), async () => {
     try {
       const r = await post<{ secret: string }>('tokens', { name: inp('t-name').value, days: +sel('t-exp').value });
       $('t-out').textContent = r.secret; $('t-out-row').hidden = false; $('t-create').hidden = true; $('t-cancel').textContent = 'Done';
       fillTokens();
     } catch (e) { fail(e); }
-  });
-  $('t-copy').addEventListener('click', () => navigator.clipboard.writeText($('t-out').textContent || '').then(() => toast('Token copied')));
+  }));
+  $('t-copy').addEventListener('click', () => copyText($('t-out').textContent || '').then(() => toast('Token copied')));
   document.addEventListener('click', async e => {
     const b = (e.target as HTMLElement).closest('[data-revoke]'); if (!b) return;
     if (await confirmBox('Revoke ' + b.getAttribute('data-name') + '?', 'Programs using this token lose access at once.', 'Revoke')) {
@@ -270,13 +289,13 @@ start(async () => {
     inp('up-nodes').checked = u.nodes_too; inp('up-daily').checked = u.check_daily;
   }
   get('update').then(r => { docker = !!r.docker; fillUpdate(r.settings, r.available, r.current, r.built); }).catch(fail);
-  const saveUpd = () => put('settings/update', { nodes_too: inp('up-nodes').checked, check_daily: inp('up-daily').checked }).catch(fail);
-  inp('up-nodes').addEventListener('change', saveUpd); inp('up-daily').addEventListener('change', saveUpd);
-  $('upd-check').addEventListener('click', async () => {
+  const saveUpd = (el: HTMLInputElement) => put('settings/update', { nodes_too: inp('up-nodes').checked, check_daily: inp('up-daily').checked }).catch(e => { el.checked = !el.checked; fail(e); });
+  inp('up-nodes').addEventListener('change', () => saveUpd(inp('up-nodes'))); inp('up-daily').addEventListener('change', () => saveUpd(inp('up-daily')));
+  $('upd-check').addEventListener('click', () => busy($('upd-check'), async () => {
     const b = $('upd-check'); b.classList.add('spin');
     try { const r = await post('update/check'); fillUpdate(r.settings, r.available, r.current); if (r.error) toast(r.error, 'err'); refreshStatus(); }
     catch (e) { fail(e); } finally { b.classList.remove('spin'); }
-  });
+  }));
   $('up-go').addEventListener('click', () => { $('upd-ask').hidden = false; $('upd-steps').hidden = true; openModal('m-update'); });
   $('upd-go').addEventListener('click', async () => {
     const b = $<HTMLButtonElement>('upd-go'), steps = document.querySelectorAll('#upd-steps li');
@@ -293,15 +312,23 @@ start(async () => {
   });
 
   // ---- account ----
-  let secret = '';
+  let secret = '', totpUrl = '';
   inp('ac-user').value = S.account.username; inp('ac-2fa').checked = S.account.totp;
   inp('ac-2fa').addEventListener('change', async () => {
     if (inp('ac-2fa').checked && !S.account.totp) {
-      try { const r = await post<{ secret: string; url: string }>('account/totp'); secret = r.secret; $('ac-secret').textContent = r.secret; $('ac-2fa-setup').hidden = false; inp('ac-code').focus(); }
-      catch (e) { fail(e); inp('ac-2fa').checked = false; }
+      try {
+        const r = await post<{ secret: string; url: string }>('account/totp');
+        secret = r.secret; totpUrl = r.url || '';
+        $('ac-secret').textContent = r.secret;
+        $('ac-uri').textContent = totpUrl;
+        $('ac-2fa-setup').hidden = false;
+        inp('ac-code').focus();
+      } catch (e) { fail(e); inp('ac-2fa').checked = false; }
     } else $('ac-2fa-setup').hidden = true;
   });
-  $('ac-save').addEventListener('click', async () => {
+  $('ac-secret-copy').addEventListener('click', () => copyText(secret).then(() => toast('Secret copied')));
+  $('ac-uri-copy').addEventListener('click', () => copyText(totpUrl).then(() => toast('otpauth URI copied')));
+  $('ac-save').addEventListener('click', () => busy($('ac-save'), async () => {
     const body: Record<string, unknown> = { username: inp('ac-user').value, current: inp('ac-cur').value, password: inp('ac-new').value, totp: inp('ac-2fa').checked };
     if (inp('ac-2fa').checked && !S.account.totp) { body.secret = secret; body.code = inp('ac-code').value; }
     try {
@@ -310,7 +337,7 @@ start(async () => {
       inp('ac-cur').value = ''; inp('ac-new').value = ''; $('ac-2fa-setup').hidden = true;
       toast('Account saved');
     } catch (e) { fail(e); }
-  });
+  }));
 
   // ---- save buttons ----
   document.addEventListener('click', async e => {

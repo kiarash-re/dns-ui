@@ -168,6 +168,8 @@ func (l *nftL4) apply(cfg Config, allowed func(client netip.Addr, gid int64) boo
 			l.active = false
 		}
 		l.groups = map[int64]bool{}
+		l.last = map[string][2]int64{}
+		l.lastAcc = map[string]int64{}
 		return nil
 	}
 	if _, err := exec.LookPath("nft"); err != nil {
@@ -207,6 +209,7 @@ func (l *nftL4) apply(cfg Config, allowed func(client netip.Addr, gid int64) boo
 	l.active = true
 	l.groups = groups
 	l.last = map[string][2]int64{}
+	l.lastAcc = map[string]int64{}
 	return nil
 }
 

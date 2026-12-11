@@ -19,10 +19,12 @@
 .x-row{ display:flex; gap:8px; align-items:center; flex-wrap:wrap; }
 .x-row .select, .x-row .input{ width:auto; min-width:180px; }
 .x-log{ background:var(--surface-2); border:1px solid var(--border); border-radius:10px; padding:10px 12px; font-family:var(--font-mono); font-size:calc(11.5px*var(--fs)); line-height:1.5; max-height:280px; overflow:auto; white-space:pre-wrap; word-break:break-all; color:var(--text-2); }
-.x-delay{ font-family:var(--font-mono); font-size:calc(11.5px*var(--fs)); font-weight:600; padding:2px 7px; border-radius:6px; display:inline-block; }
+.x-delay{ font-family:var(--font-mono); font-size:calc(11.5px*var(--fs)); font-weight:600; padding:2px 7px; border-radius:6px; display:inline-block; white-space:nowrap; }
 .x-delay.ok{ background:var(--ok-weak); color:var(--ok, #16a34a); }
 .x-delay.bad{ background:var(--error-weak); color:var(--error); }
 .x-delay.none{ background:var(--surface-2); color:var(--text-3); }
+.x-delays{ display:flex; flex-wrap:wrap; gap:4px; }
+.x-node-err{ max-width:220px; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; color:var(--error); font-family:var(--font-mono); font-size:calc(11.5px*var(--fs)); }
 .x-tabs{ display:flex; gap:6px; margin-bottom:12px; }
 .x-tabs button{ padding:6px 12px; border-radius:8px; border:1px solid var(--border); background:transparent; color:var(--text-2); cursor:pointer; font-size:calc(12.5px*var(--fs)); font-weight:600; }
 .x-tabs button.on{ background:var(--accent-weak); border-color:var(--accent); color:var(--accent); }
@@ -56,6 +58,17 @@ textarea.x-ta{ width:100%; min-height:150px; font-family:var(--font-mono); font-
       </div>
       <div id="st-err" class="x-err" hidden></div>
 
+      <!-- Xray Nodes Fleet -->
+      <section class="c-card flush x-sec" id="x-nodes-sec">
+        <div class="x-head">
+          <h2><svg class="icon icon-16"><use href="#i-server"></use></svg>Xray Nodes</h2>
+        </div>
+        <table class="lt">
+          <thead><tr><th>Node</th><th>Status</th><th>Version</th><th>Active Tag</th><th>Error</th><th style="width:88px"></th></tr></thead>
+          <tbody id="x-nodes-rows"><tr><td colspan="6" class="empty">Loading…</td></tr></tbody>
+        </table>
+      </section>
+
       <!-- Version Manager (PasarGuard-style) -->
       <section class="c-card flush x-sec">
         <div class="x-head">
@@ -78,6 +91,7 @@ textarea.x-ta{ width:100%; min-height:150px; font-family:var(--font-mono); font-
         <div class="x-head">
           <h2><svg class="icon icon-16"><use href="#i-route"></use></svg>Outbounds</h2>
           <div class="btn-row">
+            <select class="select" id="x-test-node" aria-label="Delay test target" style="width:auto;min-width:160px"><option value="all">All Xray nodes</option></select>
             <button class="btn" id="ob-test-all"><svg class="icon icon-14"><use href="#i-activity"></use></svg>Test all delays</button>
             <button class="btn btn--primary" id="ob-add"><svg class="icon icon-14"><use href="#i-plus"></use></svg>Add outbound</button>
           </div>
@@ -125,10 +139,11 @@ textarea.x-ta{ width:100%; min-height:150px; font-family:var(--font-mono); font-
       </section>
 
       <!-- Live Logs -->
-      <section class="c-card flush x-sec">
+      <section class="c-card flush x-sec" id="x-logs-sec">
         <div class="x-head">
           <h2><svg class="icon icon-16"><use href="#i-terminal"></use></svg>Live Xray Logs</h2>
           <div class="btn-row">
+            <select class="select" id="l-node" aria-label="Log node" style="width:auto;min-width:150px"><option value="local">This server</option></select>
             <label style="display:inline-flex;align-items:center;gap:6px;font-size:calc(12.5px*var(--fs));cursor:pointer"><input type="checkbox" id="l-auto"> Auto-refresh</label>
             <button class="btn" id="l-refresh"><svg class="icon icon-14"><use href="#i-refresh"></use></svg>Refresh</button>
           </div>
@@ -154,7 +169,7 @@ textarea.x-ta{ width:100%; min-height:150px; font-family:var(--font-mono); font-
       <div class="frow"><label for="ob-name">Name</label><div><input class="input" id="ob-name" placeholder="DE Reality (optional for URI)"></div></div>
       <div class="frow"><label for="ob-tag">Tag</label><div><input class="input mono" id="ob-tag" placeholder="auto-generated if empty"></div></div>
       <div class="frow"><label for="ob-prio">Priority</label><div><input class="input mono" type="number" id="ob-prio" value="1" style="max-width:120px"><div class="hint">Lower number = higher priority for auto-select and failover.</div></div></div>
-      <div class="frow" id="ob-uri-row"><label for="ob-uri">Share Link</label><div><textarea class="x-ta" id="ob-uri" placeholder="vless://..., vmess://..., trojan://..., ss://..., or wireguard://..."></textarea></div></div>
+      <div class="frow" id="ob-uri-row"><label for="ob-uri">Share Link</label><div><textarea class="x-ta" id="ob-uri" placeholder="vless://... (paste one or multiple links, one per line)"></textarea><div class="hint">Supports VLESS, VMess, Trojan, Shadowsocks, and WireGuard. Paste multiple links (one per line) to bulk import.</div></div></div>
       <div class="frow" id="ob-json-row" hidden><label for="ob-json">Outbound JSON</label><div><textarea class="x-ta" id="ob-json" placeholder='{"protocol": "vless", "settings": {...}, "streamSettings": {...}}'></textarea></div></div>
     </div>
     <div class="dialog-foot"><button class="btn" data-close>Cancel</button><button class="btn btn--primary" id="ob-save">Validate &amp; Save</button></div>

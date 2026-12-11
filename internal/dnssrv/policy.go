@@ -5,6 +5,8 @@ import (
 	"sort"
 	"sync/atomic"
 
+	"github.com/miekg/dns"
+
 	"github.com/Sir-MmD/dns-ui/internal/match"
 )
 
@@ -31,6 +33,12 @@ type GroupRule struct {
 // PickTarget chooses a target node for this group using Round-Robin across healthy targets.
 // If all configured targets are down, it falls back to Round-Robin across all configured targets.
 func (g *GroupRule) PickTarget(targets map[int64]*Target) *Target {
+	return g.PickTargetFor(targets, 0)
+}
+
+// PickTargetFor chooses a target node for this group, preferring healthy targets that have an
+// address matching qtype (Addr4 for TypeA, Addr6 for TypeAAAA).
+func (g *GroupRule) PickTargetFor(targets map[int64]*Target, qtype uint16) *Target {
 	ids := g.NodeIDs
 	if len(ids) == 0 {
 		if g.NodeID > 0 {
@@ -41,7 +49,19 @@ func (g *GroupRule) PickTarget(targets map[int64]*Target) *Target {
 	if len(ids) == 1 {
 		return targets[ids[0]]
 	}
-	healthy := make([]*Target, 0, len(ids))
+	hasAddr := func(t *Target) bool {
+		switch qtype {
+		case dns.TypeA:
+			return t.Addr4.IsValid()
+		case dns.TypeAAAA:
+			return t.Addr6.IsValid()
+		default:
+			return true
+		}
+	}
+	healthyMatch := make([]*Target, 0, len(ids))
+	healthyAny := make([]*Target, 0, len(ids))
+	allMatch := make([]*Target, 0, len(ids))
 	all := make([]*Target, 0, len(ids))
 	for _, id := range ids {
 		t := targets[id]
@@ -49,12 +69,26 @@ func (g *GroupRule) PickTarget(targets map[int64]*Target) *Target {
 			continue
 		}
 		all = append(all, t)
+		matched := hasAddr(t)
+		if matched {
+			allMatch = append(allMatch, t)
+		}
 		if t.Up {
-			healthy = append(healthy, t)
+			healthyAny = append(healthyAny, t)
+			if matched {
+				healthyMatch = append(healthyMatch, t)
+			}
 		}
 	}
-	pool := healthy
-	if len(pool) == 0 {
+	var pool []*Target
+	switch {
+	case len(healthyMatch) > 0:
+		pool = healthyMatch
+	case len(healthyAny) > 0:
+		pool = healthyAny
+	case len(allMatch) > 0:
+		pool = allMatch
+	default:
 		pool = all
 	}
 	if len(pool) == 0 {

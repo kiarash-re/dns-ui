@@ -1,7 +1,9 @@
 package panel
 
 import (
+	"fmt"
 	"net/netip"
+	"strings"
 	"time"
 
 	"github.com/Sir-MmD/dns-ui/internal/config"
@@ -144,14 +146,18 @@ func (p *Panel) Rebuild() {
 		ccs = append(ccs, engine.ClientConf{ID: c.ID, IPs: c.IPs, All: c.AllGroups, Groups: c.Groups, Blocked: cr.Blocked})
 	}
 	p.DNS.SetPolicy(pol)
-	cache := 0
-	if s.dns.Cache {
-		cache = 50000
-	}
-	if r, err := resolver.New(s.dns.Upstreams, cache); err == nil {
-		p.DNS.SetResolver(r)
-	} else {
-		p.Log.Error("bad upstream", "comp", "dns", "err", err)
+	dnsKey := fmt.Sprintf("%t|%s", s.dns.Cache, strings.Join(s.dns.Upstreams, ","))
+	if dnsKey != p.lastDNSKey {
+		cache := 0
+		if s.dns.Cache {
+			cache = 50000
+		}
+		if r, err := resolver.New(s.dns.Upstreams, cache); err == nil {
+			p.DNS.SetResolver(r)
+			p.lastDNSKey = dnsKey
+		} else {
+			p.Log.Error("bad upstream", "comp", "dns", "err", err)
+		}
 	}
 	p.Log.Info("rules loaded", "comp", "dns", "groups", len(pol.Groups), "rules", pol.Matcher.Rules)
 

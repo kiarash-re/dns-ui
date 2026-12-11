@@ -174,11 +174,15 @@ start(async () => {
   // ---------- audit and system ----------
   function simpleList(o: { path: string; body: HTMLElement; bar: HTMLElement; q: HTMLInputElement; chips: HTMLElement; chipKey: string; chipNames: [string, string][]; render: (r: any) => string; empty: string; extra?: () => Record<string, string>; onCounts?: (r: any) => void }) {
     let page = 1, size = 20, chip = '', cursors: number[] = [0], rows: any[] = [];
-    async function load() {
-      const p = new URLSearchParams({ limit: String(size), before: String(cursors[page - 1] || 0), q: o.q.value.trim() });
+    function queryParams(limit: number, before = 0): URLSearchParams {
+      const p = new URLSearchParams({ limit: String(limit), before: String(before), q: o.q.value.trim() });
       if (chip) p.set(o.chipKey, chip);
       const ex = o.extra ? o.extra() : {};
       Object.keys(ex).forEach(k => { if (ex[k]) p.set(k, ex[k]); });
+      return p;
+    }
+    async function load() {
+      const p = queryParams(size, cursors[page - 1] || 0);
       try {
         const r = await get(o.path + '?' + p.toString());
         rows = r.rows;
@@ -196,7 +200,7 @@ start(async () => {
     let t = 0;
     o.q.addEventListener('input', () => { clearTimeout(t); t = window.setTimeout(() => { page = 1; cursors = [0]; load(); }, 300); });
     load();
-    return { reload: () => { page = 1; cursors = [0]; load(); }, rows: () => rows };
+    return { reload: () => { page = 1; cursors = [0]; load(); }, rows: () => rows, params: (limit = 5000) => queryParams(limit, 0) };
   }
   const RESULT: Record<string, string> = { ok: 'pill--ok', saved: 'pill--ok', sent: 'pill--ok', failed: 'pill--error', blocked: 'pill--error', retry: 'pill--warn' };
   let audit: ReturnType<typeof simpleList> | null = null, sys: ReturnType<typeof simpleList> | null = null;
@@ -245,7 +249,9 @@ start(async () => {
         toast('Preparing the file…');
         await downloadPost('logs/' + tab + '/export', { filter: f, format }, 'dns-ui-' + tab + '.' + format);
       } else {
-        const r = await get('logs/' + tab + '?limit=5000');
+        const src = tab === 'audit' ? audit : sys;
+        const qs = src ? src.params(5000).toString() : 'limit=5000';
+        const r = await get('logs/' + tab + '?' + qs);
         const rows = (r.rows as any[]).map(x => tab === 'audit'
           ? { time: dateTime(x.ts * 1000), event: x.event, details: x.details, country: x.cc, from: x.ip, result: x.result }
           : { time: dateTime(x.ts), level: x.level, component: x.comp, message: x.msg });
@@ -261,5 +267,4 @@ start(async () => {
 
   const h0 = location.hash.slice(1);
   show(h0 && tabs.querySelector('[data-t="' + h0 + '"]') ? h0 : 'dns');
-  void audit;
 });

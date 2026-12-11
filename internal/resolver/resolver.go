@@ -134,6 +134,13 @@ func (r *Resolver) CacheLen() int {
 	return r.cache.Len()
 }
 
+// Flush empties the resolver cache.
+func (r *Resolver) Flush() {
+	if r != nil && r.cache != nil {
+		r.cache.Flush()
+	}
+}
+
 // Exchange answers q from the cache or the upstreams. cached reports a cache hit.
 func (r *Resolver) Exchange(ctx context.Context, q *dns.Msg) (resp *dns.Msg, cached bool, err error) {
 	if len(q.Question) != 1 {
@@ -197,7 +204,10 @@ func (r *Resolver) one(ctx context.Context, u *Upstream, q *dns.Msg) (*dns.Msg, 
 		if err != nil {
 			return nil, err
 		}
-		req, _ := http.NewRequestWithContext(ctx, http.MethodPost, u.url, bytes.NewReader(b))
+		req, err := http.NewRequestWithContext(ctx, http.MethodPost, u.url, bytes.NewReader(b))
+		if err != nil {
+			return nil, err
+		}
 		req.Header.Set("Content-Type", "application/dns-message")
 		req.Header.Set("Accept", "application/dns-message")
 		resp, err := r.http.Do(req)

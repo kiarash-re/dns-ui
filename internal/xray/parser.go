@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net"
 	"net/url"
 	"strconv"
 	"strings"
@@ -181,7 +182,14 @@ func parseTrojan(raw string) (*Outbound, error) {
 	if err != nil {
 		return nil, fmt.Errorf("trojan URI: %w", err)
 	}
-	pass := u.User.Username()
+	var pass string
+	if u.User != nil {
+		if p, ok := u.User.Password(); ok {
+			pass = u.User.Username() + ":" + p
+		} else {
+			pass = u.User.Username()
+		}
+	}
 	host := u.Hostname()
 	port, err := strconv.Atoi(u.Port())
 	if pass == "" || host == "" || err != nil || port <= 0 || port > 65535 {
@@ -221,8 +229,10 @@ func parseTrojan(raw string) (*Outbound, error) {
 }
 
 func parseVMess(raw string) (*Outbound, error) {
-	payload := strings.TrimPrefix(raw, "vmess://")
-	payload = strings.TrimPrefix(payload, "VMESS://")
+	payload := raw
+	if strings.HasPrefix(strings.ToLower(payload), "vmess://") {
+		payload = payload[len("vmess://"):]
+	}
 	data, err := decodeBase64Flexible(payload)
 	if err != nil {
 		return nil, fmt.Errorf("vmess base64: %w", err)
@@ -386,7 +396,10 @@ func parseWireGuard(raw string) (*Outbound, error) {
 	if err != nil {
 		return nil, fmt.Errorf("wireguard URI: %w", err)
 	}
-	privKey := u.User.Username()
+	var privKey string
+	if u.User != nil {
+		privKey = strings.ReplaceAll(u.User.Username(), " ", "+")
+	}
 	host := u.Hostname()
 	port, err := strconv.Atoi(u.Port())
 	q := u.Query()
@@ -394,6 +407,7 @@ func parseWireGuard(raw string) (*Outbound, error) {
 	if pubKey == "" {
 		pubKey = q.Get("publicKey")
 	}
+	pubKey = strings.ReplaceAll(pubKey, " ", "+")
 	if privKey == "" || pubKey == "" || host == "" || err != nil || port <= 0 || port > 65535 {
 		return nil, errors.New("wireguard URI missing private key, publickey, host or valid port")
 	}
@@ -417,7 +431,7 @@ func parseWireGuard(raw string) (*Outbound, error) {
 		"peers": []any{
 			map[string]any{
 				"publicKey": pubKey,
-				"endpoint":  fmt.Sprintf("%s:%d", host, port),
+				"endpoint":  net.JoinHostPort(host, strconv.Itoa(port)),
 			},
 		},
 	}
@@ -451,6 +465,9 @@ func buildStreamSettings(q url.Values, host string) map[string]any {
 	netType := strings.ToLower(q.Get("type"))
 	if netType == "" {
 		netType = "tcp"
+	}
+	if netType == "splithttp" {
+		netType = "xhttp"
 	}
 	ss := map[string]any{"network": netType}
 	sec := strings.ToLower(q.Get("security"))
