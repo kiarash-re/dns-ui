@@ -4,7 +4,9 @@ import (
 	"context"
 	"crypto/hmac"
 	"crypto/sha256"
+	"encoding/json"
 	"fmt"
+	"io"
 	"net/http"
 	"net/netip"
 	"strconv"
@@ -560,14 +562,13 @@ func (w *webServer) nodeGeoUpdate(rw http.ResponseWriter, r *http.Request) {
 }
 
 func (w *webServer) nodeMapL4Relay(rw http.ResponseWriter, r *http.Request) {
+	body, err := io.ReadAll(http.MaxBytesReader(rw, r.Body, 4096))
 	var req node.RelayMapL4Request
-	if err := readJSON(r, &req); err != nil {
-		writeErr(rw, 400, err.Error())
+	if err != nil || json.Unmarshal(body, &req) != nil {
+		writeErr(rw, 400, "invalid relay request")
 		return
 	}
-	want := w.p.relayToken(req.NodeID)
-	got := r.Header.Get("X-Node-Relay")
-	if want == "" || !hmac.Equal([]byte(got), []byte(want)) {
+	if !w.relayAuth.Authorized(req.NodeID, w.p.relayToken(req.NodeID), node.RelayMapL4Path, r, body, time.Now()) {
 		writeErr(rw, 403, "unauthorized relay")
 		return
 	}
@@ -604,14 +605,13 @@ func (w *webServer) nodeMapL4Relay(rw http.ResponseWriter, r *http.Request) {
 }
 
 func (w *webServer) nodeLearnRelay(rw http.ResponseWriter, r *http.Request) {
+	body, err := io.ReadAll(http.MaxBytesReader(rw, r.Body, 4096))
 	var req node.RelayLearnRequest
-	if err := readJSON(r, &req); err != nil {
-		writeErr(rw, 400, err.Error())
+	if err != nil || json.Unmarshal(body, &req) != nil {
+		writeErr(rw, 400, "invalid relay request")
 		return
 	}
-	want := w.p.relayToken(req.NodeID)
-	got := r.Header.Get("X-Node-Relay")
-	if want == "" || !hmac.Equal([]byte(got), []byte(want)) {
+	if !w.relayAuth.Authorized(req.NodeID, w.p.relayToken(req.NodeID), node.RelayLearnPath, r, body, time.Now()) {
 		writeErr(rw, 403, "unauthorized relay")
 		return
 	}

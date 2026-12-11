@@ -18,19 +18,19 @@ import (
 
 // Live is what the panel knows about a node right now (not stored).
 type Live struct {
-	Status   string         `json:"status"` // ok, warn, down, pending (not joined), off
-	LastSeen int64          `json:"last_seen"`
-	Latency  float64        `json:"latency_ms"`
-	Error    string         `json:"error,omitempty"`
-	Version  string         `json:"version,omitempty"`
-	Started  int64          `json:"started,omitempty"`
-	Addrs    []string       `json:"addrs,omitempty"`
-	Open     int64          `json:"open"`
-	L4Maps   int            `json:"l4_maps"`
-	Spark    []int64        `json:"spark"` // bytes per 30 s, oldest first
-	Synced   bool           `json:"synced"`
-	Updating bool           `json:"updating,omitempty"`     // moving to the panel's version right now
-	UpdErr   string         `json:"update_error,omitempty"` // the last update attempt failed with this
+	Status     string         `json:"status"` // ok, warn, down, pending (not joined), off
+	LastSeen   int64          `json:"last_seen"`
+	Latency    float64        `json:"latency_ms"`
+	Error      string         `json:"error,omitempty"`
+	Version    string         `json:"version,omitempty"`
+	Started    int64          `json:"started,omitempty"`
+	Addrs      []string       `json:"addrs,omitempty"`
+	Open       int64          `json:"open"`
+	L4Maps     int            `json:"l4_maps"`
+	Spark      []int64        `json:"spark"` // bytes per 30 s, oldest first
+	Synced     bool           `json:"synced"`
+	Updating   bool           `json:"updating,omitempty"`     // moving to the panel's version right now
+	UpdErr     string         `json:"update_error,omitempty"` // the last update attempt failed with this
 	Docker     bool           `json:"docker,omitempty"`       // runs in the Docker image: updated by pulling it
 	Xray       *xray.Status   `json:"xray,omitempty"`
 	Sys        *node.SysStats `json:"sys,omitempty"`
@@ -40,33 +40,66 @@ type Live struct {
 }
 
 type remoteNode struct {
-	mu       sync.Mutex
-	id       int64
-	name     string
-	host     string
-	port     int
-	client   *node.Client
-	cfg      engine.Config
-	pushed   int64
-	seq      int64
-	lastSeen time.Time
-	since    time.Time // when the panel started watching it: a node down from the start counts from here
-	latency  time.Duration
-	hello    node.Hello
-	err      string
-	busy     bool
-	open     int64
-	maps     int
+	syncGate  chan struct{} // serializes config writes and their confirmation polls
+	mu        sync.Mutex
+	id        int64
+	name      string
+	host      string
+	port      int
+	client    *node.Client
+	cfg       engine.Config
+	pushed    int64
+	seq       int64
+	lastSeen  time.Time
+	since     time.Time // when the panel started watching it: a node down from the start counts from here
+	latency   time.Duration
+	hello     node.Hello
+	err       string
+	busy      bool
+	open      int64
+	maps      int
 	spark     sparkline
 	wasDown   bool
 	unhealthy bool
 	seenOnce  bool
 	failCount int
 	renewTry  time.Time // last certificate renewal attempt
-	updTry   time.Time // last update to the panel's version (see nodeupdate.go)
-	updating bool
-	updErr   string
+	updTry    time.Time // last update to the panel's version (see nodeupdate.go)
+	updating  bool
+	updErr    string
 }
+
+func newRemoteNode(id int64) *remoteNode {
+	return &remoteNode{id: id, since: time.Now(), syncGate: make(chan struct{}, 1)}
+}
+
+func (r *remoteNode) lockSync(ctx context.Context) error {
+	select {
+	case r.syncGate <- struct{}{}:
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
+
+func (r *remoteNode) unlockSync() { <-r.syncGate }
+
+// synced is called with r.mu held. The node must confirm the same config we sent.
+func (r *remoteNode) synced() bool {
+	return r.cfg.Version != 0 && r.pushed == r.cfg.Version && r.hello.Config == r.cfg.Version && r.err == ""
+}
+
+func (r *remoteNode) observeHello(hello node.Hello) {
+	if r.seenOnce && (r.hello.Started != hello.Started || r.hello.Version != hello.Version) {
+		// An older binary may have persisted the same config version without the new fields.
+		r.pushed = 0
+	} else if hello.Errors == "" && hello.Config != r.pushed {
+		r.pushed = 0
+	}
+	r.hello, r.err = hello, hello.Errors
+}
+
+const nodeHealthyAge = 12 * time.Second
 
 type sparkline struct {
 	vals  []int64
@@ -103,10 +136,9 @@ type nodeManager struct {
 	remote      map[int64]*remoteNode
 	edgeQueries atomic.Int64
 	// one node update at a time (nodeupdate.go)
-	updMu            sync.Mutex
-	updRunning       bool
-	updLast          time.Time
-	updateAllRunning atomic.Bool
+	updMu      sync.Mutex
+	updRunning bool
+	updLast    time.Time
 	local      struct {
 		sync.Mutex
 		spark sparkline
@@ -131,7 +163,7 @@ func (m *nodeManager) sync(nodes []*store.Node) {
 		seen[n.ID] = true
 		r := m.remote[n.ID]
 		if r == nil {
-			r = &remoteNode{since: time.Now(), id: n.ID}
+			r = newRemoteNode(n.ID)
 			m.remote[n.ID] = r
 		}
 		r.mu.Lock()
@@ -155,7 +187,7 @@ func (m *nodeManager) setConfig(n *store.Node, cfg engine.Config) {
 	m.mu.Lock()
 	r := m.remote[n.ID]
 	if r == nil {
-		r = &remoteNode{since: time.Now(), id: n.ID}
+		r = newRemoteNode(n.ID)
 		m.remote[n.ID] = r
 	}
 	m.mu.Unlock()
@@ -245,6 +277,10 @@ func (m *nodeManager) tick(ctx context.Context, r *remoteNode) {
 		r.busy = false
 		r.mu.Unlock()
 	}()
+	if err := r.lockSync(ctx); err != nil {
+		return
+	}
+	defer r.unlockSync()
 	r.mu.Lock()
 	c, cfg, pushed, seq := r.client, r.cfg, r.pushed, r.seq
 	r.mu.Unlock()
@@ -252,6 +288,10 @@ func (m *nodeManager) tick(ctx context.Context, r *remoteNode) {
 	defer cancel()
 	fail := func(err error) {
 		r.mu.Lock()
+		if r.client != c {
+			r.mu.Unlock()
+			return
+		}
 		r.err = err.Error()
 		r.failCount++
 		ref := r.lastSeen
@@ -283,13 +323,17 @@ func (m *nodeManager) tick(ctx context.Context, r *remoteNode) {
 			if !isConnErr(err) {
 				// the node took the config but reported problems applying it
 				r.mu.Lock()
-				r.pushed = cfg.Version
+				if r.client == c {
+					r.pushed = cfg.Version
+				}
 				r.mu.Unlock()
 			}
 			return
 		}
 		r.mu.Lock()
-		r.pushed = cfg.Version
+		if r.client == c {
+			r.pushed = cfg.Version
+		}
 		name := r.name
 		r.mu.Unlock()
 		m.p.Log.Info("config applied", "comp", "node:"+name, "version", cfg.Version)
@@ -302,18 +346,21 @@ func (m *nodeManager) tick(ctx context.Context, r *remoteNode) {
 	}
 	lat := time.Since(start)
 	r.mu.Lock()
+	if r.client != c {
+		r.mu.Unlock()
+		return
+	}
 	back := r.wasDown
 	r.wasDown = false
 	recovered := r.unhealthy
 	r.unhealthy = false
 	firstSeen := !r.seenOnce
+	r.observeHello(poll.Hello)
 	r.seenOnce = true
 	r.failCount = 0
 	r.seq = poll.Seq
 	r.lastSeen = time.Now()
 	r.latency = lat
-	r.hello = poll.Hello
-	r.err = poll.Hello.Errors
 	r.open = poll.Stats.Open
 	r.maps = poll.Stats.L4Maps
 	r.spark.add(poll.Stats.L7Up + poll.Stats.L7Down + poll.Stats.L4Up + poll.Stats.L4Down)
@@ -431,7 +478,7 @@ func (m *nodeManager) live(n *store.Node) Live {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	l := Live{Version: r.hello.Version, Started: r.hello.Started, Addrs: r.hello.Addrs, Error: r.err, Open: r.open, L4Maps: r.maps,
-		Spark: r.spark.get(), Synced: r.pushed == r.cfg.Version, Latency: float64(r.latency.Microseconds()) / 1000,
+		Spark: r.spark.get(), Synced: r.synced(), Latency: float64(r.latency.Microseconds()) / 1000,
 		Updating: r.updating, UpdErr: r.updErr, Docker: r.hello.Docker || (r.hello.Version == "" && n.Info.Docker),
 		Xray: r.hello.Xray, Sys: r.hello.Sys,
 		GeoVersion: r.hello.GeoVersion, DNSRunning: r.hello.DNSRunning, DNSTotal: r.hello.DNSTotal}
@@ -445,7 +492,7 @@ func (m *nodeManager) live(n *store.Node) Live {
 	}
 	since := time.Since(time.Unix(l.LastSeen, 0))
 	switch {
-	case l.LastSeen > 0 && since < 12*time.Second:
+	case l.LastSeen > 0 && since < nodeHealthyAge:
 		l.Status = "ok"
 	case l.LastSeen > 0 && since < 60*time.Second:
 		l.Status = "warn"
@@ -541,44 +588,31 @@ func (m *nodeManager) forceSync(ctx context.Context, id int64) error {
 	if r == nil {
 		return errors.New("node is not connected")
 	}
+	if err := r.lockSync(ctx); err != nil {
+		return err
+	}
+	defer r.unlockSync()
 	r.mu.Lock()
-	c, cfg, seq := r.client, r.cfg, r.seq
+	c, cfg := r.client, r.cfg
 	r.mu.Unlock()
 	if c == nil {
 		return errors.New("node is not connected")
 	}
-	if cfg.Version != 0 {
-		if err := c.PutConfig(ctx, cfg); err != nil {
-			r.mu.Lock()
-			r.err = err.Error()
-			r.mu.Unlock()
-			return err
-		}
-		r.mu.Lock()
-		r.pushed = cfg.Version
-		r.mu.Unlock()
+	if cfg.Version == 0 {
+		return errors.New("node configuration is not ready")
 	}
-	start := time.Now()
-	poll, err := c.Poll(ctx, seq)
+	err := c.PutConfig(ctx, cfg)
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.client != c {
+		return errors.New("node connection changed during sync")
+	}
 	if err != nil {
-		r.mu.Lock()
 		r.err = err.Error()
-		r.mu.Unlock()
 		return err
 	}
-	r.mu.Lock()
-	r.seq = poll.Seq
-	r.lastSeen = time.Now()
-	r.latency = time.Since(start)
-	r.hello = poll.Hello
-	r.err = poll.Hello.Errors
-	r.open = poll.Stats.Open
-	r.maps = poll.Stats.L4Maps
-	r.failCount = 0
-	r.unhealthy = false
-	r.wasDown = false
-	r.seenOnce = true
-	r.mu.Unlock()
+	// The scheduled poll confirms the config and ingests all of its telemetry.
+	r.pushed = cfg.Version
 	return nil
 }
 

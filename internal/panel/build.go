@@ -209,10 +209,6 @@ func (p *Panel) Rebuild() {
 			}
 		}
 	}
-	var panelURL string
-	if p.web != nil {
-		panelURL = p.web.baseURL(nil)
-	}
 	edgeDNS := &engine.DNSConfig{
 		Enabled:             !s.dns.Stopped,
 		TTL:                 s.dns.TTL,
@@ -226,7 +222,7 @@ func (p *Panel) Rebuild() {
 		TLSCertPEM:          tlsCertPEM,
 		TLSKeyPEM:           tlsKeyPEM,
 		AutoLearnTTLH:       s.dns.AutoLearnTTLH,
-		PanelURL:            panelURL,
+		PanelURL:            panelBaseURL(s.gen, p.Cert() != nil, nil),
 	}
 
 	xcfg := config.LoadXray(p.DB)
@@ -239,7 +235,7 @@ func (p *Panel) Rebuild() {
 	for _, n := range s.nodes {
 		cfg := engine.Config{Version: ver, NodeID: n.ID, L7: n.Enabled && n.L7, L4: n.Enabled && n.L4, Pool: n.Pool,
 			GlobalBypassDomains: s.dns.GlobalBypassDomains,
-			Whitelist: s.gen.Whitelist, Clients: ccs, Throttle: throttle, Upstreams: s.dns.Upstreams, Geo: p.Geo.Get().Version,
+			Whitelist:           s.gen.Whitelist, Clients: ccs, Throttle: throttle, Upstreams: s.dns.Upstreams, Geo: p.Geo.Get().Version,
 			XrayEnabled: n.Enabled && n.Xray && xcfg.Enabled, XrayKillSwitch: xcfg.KillSwitch, XrayTUN: xcfg.TUNName}
 		if !n.Local {
 			cfg.Trusted = trusted

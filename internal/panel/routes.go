@@ -188,7 +188,7 @@ func (w *webServer) routes() []route {
 			Desc:    "Starts a sequential rolling update of all online non-Docker nodes running an older version than the panel.",
 			Returns: `{"ok": true, "queued": ["node-nl", "node-de"]}`, h: w.updateAllNodes},
 		{Method: "POST", Path: "/nodes/{id}/sync", Group: "Nodes", Title: "Force sync a node", Auth: admin,
-			Desc:    "Pushes the current config immediately and polls fresh state from the node (or rebuilds locally).",
+			Desc:    "Pushes the current config immediately (or rebuilds locally). The next scheduled poll confirms the node state.",
 			Params:  []param{idParam}, Returns: okJSON, h: w.syncNode},
 		{Method: "POST", Path: "/nodes/{id}/geo", Group: "Nodes", Title: "Update geo files on a node", Auth: admin,
 			Desc:    "Downloads the newest geosite.dat and geoip.dat on the specified local or remote node.",
@@ -209,9 +209,9 @@ func (w *webServer) routes() []route {
 		{Method: "POST", Path: "/node/join", Group: "Nodes", Title: "Join (used by node.sh)", Auth: "node",
 			Desc: "Called by a new node with its install token, not by API clients. The token's secret never travels: both sides prove they hold it with an HMAC of the request and of the answer.", h: w.nodeJoin},
 		{Method: "POST", Path: "/node/mapl4", Group: "Nodes", Title: "Relay L4 mapping (used by Edge DNS nodes)", Auth: "node",
-			Desc: "Called by an Edge DNS node with its X-Node-Relay HMAC token to install an L4 mapping on a target forwarding node.", Returns: okJSON, h: w.nodeMapL4Relay},
+			Desc: "Called by an Edge DNS node with a timestamped X-Node-Relay request signature to install an L4 mapping on a target forwarding node.", Returns: okJSON, h: w.nodeMapL4Relay},
 		{Method: "POST", Path: "/node/learn", Group: "Nodes", Title: "Relay learned client IP (used by Edge DNS nodes)", Auth: "node",
-			Desc: "Called by an Edge DNS node with its X-Node-Relay HMAC token to propagate an auto-learned DoH/DoT client IP.", Returns: okJSON, h: w.nodeLearnRelay},
+			Desc: "Called by an Edge DNS node with a timestamped X-Node-Relay request signature to propagate an auto-learned DoH/DoT client IP.", Returns: okJSON, h: w.nodeLearnRelay},
 
 		// ---- xray tunnel ----
 		{Method: "GET", Path: "/xray", Group: "Xray tunnel", Title: "Xray state and settings", Auth: admin,

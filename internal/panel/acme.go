@@ -122,6 +122,22 @@ func renewDue(notBefore, notAfter, now time.Time) bool {
 	return !now.Before(notAfter.Add(-before))
 }
 
+func acmeCertificateCurrent(cert *x509.Certificate, method, host string, now time.Time) bool {
+	if cert == nil || cert.VerifyHostname(host) != nil || renewDue(cert.NotBefore, cert.NotAfter, now) {
+		return false
+	}
+	if method != "cf" || config.IsIP(host) {
+		return true
+	}
+	wildcard := "*." + strings.TrimSuffix(host, ".")
+	for _, name := range cert.DNSNames {
+		if strings.EqualFold(strings.TrimSuffix(name, "."), wildcard) {
+			return true
+		}
+	}
+	return false
+}
+
 // obtain gets a new certificate for the panel domain and loads it.
 func (a *acmeState) obtain(ctx context.Context) error {
 	a.mu.Lock()
@@ -285,6 +301,7 @@ func (a *acmeState) obtain(ctx context.Context) error {
 	}
 	a.p.DB.Audit(store.AuditEntry{Kind: "system", Event: "Certificate issued", Details: host + ", " + how})
 	a.p.Log.Info("certificate issued", "comp", "acme", "domain", host)
+	a.p.Rebuild()
 	return nil
 }
 
@@ -388,9 +405,8 @@ func cloudflareTXT(ctx context.Context, token, name, value string) (func(), erro
 	}, nil
 }
 
-// renew gets a certificate when there is none, when it is for another address than the panel's,
-// or in the last third of its life (see renewDue). It runs every hour. Certificates that are
-// not renewed here (your own, or auto-renew off) get a warning in their last 14 days.
+// renew checks for missing or expiring certificates and missing host or wildcard coverage.
+// Certificates managed outside auto-renew get a warning in their last 14 days.
 func (a *acmeState) renew(ctx context.Context) {
 	s := config.LoadSSL(a.p.DB)
 	info := a.p.certInfo()
@@ -405,7 +421,7 @@ func (a *acmeState) renew(ctx context.Context) {
 		return // nothing to ask for until the panel has an address
 	}
 	c := a.p.Cert()
-	if x := leaf(c); x != nil && info.Domain == host && !renewDue(x.NotBefore, x.NotAfter, time.Now()) {
+	if acmeCertificateCurrent(leaf(c), s.Method, host, time.Now()) {
 		return
 	}
 	err := a.obtain(ctx)

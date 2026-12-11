@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"encoding/pem"
 	"errors"
 	"io"
 	"log/slog"
@@ -12,6 +13,7 @@ import (
 	"net/netip"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -22,17 +24,22 @@ import (
 func TestNodeMapperRelayMapL4(t *testing.T) {
 	var (
 		mu       sync.Mutex
-		gotHdr   string
 		gotPath  string
 		gotBody  RelayMapL4Request
 		respCode = http.StatusOK
 		respBody = `{"ok":true}`
 	)
+	const key = "test-relay-key"
+	var auth RelayAuthorizer
 	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		b, err := io.ReadAll(r.Body)
+		if err != nil || !auth.Authorized(7, key, RelayMapL4Path, r, b, time.Now()) {
+			http.Error(w, "relay proof failed", http.StatusForbidden)
+			return
+		}
 		mu.Lock()
-		gotHdr = r.Header.Get("X-Node-Relay")
 		gotPath = r.URL.Path
-		_ = json.NewDecoder(r.Body).Decode(&gotBody)
+		_ = json.Unmarshal(b, &gotBody)
 		code := respCode
 		body := respBody
 		mu.Unlock()
@@ -41,12 +48,8 @@ func TestNodeMapperRelayMapL4(t *testing.T) {
 	}))
 	defer ts.Close()
 
-	s := &Server{
-		state:      State{ID: 7, Name: "edge-7"},
-		relayURL:   ts.URL,
-		relayToken: "secret-relay-tok",
-		relayHTTP:  ts.Client(),
-	}
+	s := &Server{state: State{ID: 7, Name: "edge-7"}}
+	s.setRelay(ts.URL, key, "")
 	m := nodeMapper{s: s}
 
 	pool := netip.MustParseAddr("198.18.0.10")
@@ -58,9 +61,6 @@ func TestNodeMapperRelayMapL4(t *testing.T) {
 	mu.Lock()
 	if gotPath != "/api/v1/node/mapl4" {
 		t.Fatalf("path = %q, want /api/v1/node/mapl4", gotPath)
-	}
-	if gotHdr != "secret-relay-tok" {
-		t.Fatalf("X-Node-Relay = %q, want secret-relay-tok", gotHdr)
 	}
 	if gotBody.NodeID != 7 || gotBody.TargetNodeID != 9 || gotBody.GroupID != 3 ||
 		gotBody.Pool != pool.String() || gotBody.Client != client.String() || gotBody.Name != "game.example.com" {
@@ -79,11 +79,79 @@ func TestNodeMapperRelayMapL4(t *testing.T) {
 	}
 
 	// Missing relay configuration should fail with a descriptive error.
-	s.relayMu.Lock()
-	s.relayToken = ""
-	s.relayMu.Unlock()
+	s.setRelay(ts.URL, "", "")
 	if err := m.MapL4(context.Background(), 9, 3, pool, client, "game.example.com"); err == nil {
 		t.Fatal("expected error when relay token is empty")
+	}
+}
+
+func TestRelayAuthorization(t *testing.T) {
+	const key = "test-relay-key"
+	now := time.Unix(1_800_000_000, 0)
+	body := []byte("{\"node_id\":7}")
+	req := httptest.NewRequest(http.MethodPost, RelayMapL4Path, nil)
+	proof := signRelay(key, req.Method, RelayMapL4Path, body, now)
+
+	var auth RelayAuthorizer
+	for _, tc := range []struct {
+		name   string
+		proof  string
+		method string
+		action string
+		body   []byte
+	}{
+		{"raw key", key, http.MethodPost, RelayMapL4Path, body},
+		{"wrong method", proof, http.MethodGet, RelayMapL4Path, body},
+		{"wrong action", proof, http.MethodPost, RelayLearnPath, body},
+		{"changed body", proof, http.MethodPost, RelayMapL4Path, []byte("{\"node_id\":8}")},
+		{"expired", signRelay(key, http.MethodPost, RelayMapL4Path, body, now.Add(-time.Minute)), http.MethodPost, RelayMapL4Path, body},
+		{"early", signRelay(key, http.MethodPost, RelayMapL4Path, body, now.Add(time.Minute)), http.MethodPost, RelayMapL4Path, body},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			req.Method = tc.method
+			req.Header.Set(RelayAuthorizationHeader, tc.proof)
+			if auth.Authorized(7, key, tc.action, req, tc.body, now) {
+				t.Fatal("invalid proof accepted")
+			}
+		})
+	}
+	req.Method = http.MethodPost
+	req.Header.Set(RelayAuthorizationHeader, proof)
+	if !auth.Authorized(7, key, RelayMapL4Path, req, body, now) {
+		t.Fatal("valid proof rejected")
+	}
+	if auth.Authorized(7, key, RelayMapL4Path, req, body, now) {
+		t.Fatal("replayed proof accepted")
+	}
+}
+
+func TestRelayHTTPSVerificationAndRedirect(t *testing.T) {
+	const key = "test-relay-key"
+	var redirected atomic.Bool
+	ts := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/elsewhere" {
+			redirected.Store(true)
+			return
+		}
+		http.Redirect(w, r, "/elsewhere", http.StatusTemporaryRedirect)
+	}))
+	defer ts.Close()
+	s := &Server{}
+	s.setRelay(ts.URL, key, "")
+	if resp, err := s.relayRequest(context.Background(), RelayLearnPath, RelayLearnRequest{}); err == nil {
+		resp.Body.Close()
+		t.Fatal("untrusted TLS certificate accepted")
+	}
+
+	cert := pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: ts.Certificate().Raw})
+	s.setRelay(ts.URL, key, string(cert))
+	resp, err := s.relayRequest(context.Background(), RelayLearnPath, RelayLearnRequest{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusTemporaryRedirect || redirected.Load() {
+		t.Fatalf("relay followed redirect, final status %d", resp.StatusCode)
 	}
 }
 

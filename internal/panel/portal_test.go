@@ -5,6 +5,7 @@ import (
 	"encoding/xml"
 	"net/http"
 	"net/http/httptest"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -337,8 +338,13 @@ func TestPortalMobileConfig(t *testing.T) {
 	if stRec.Code != http.StatusOK {
 		t.Fatalf("status failed: %d %s", stRec.Code, stRec.Body.String())
 	}
-	if strings.Contains(stRec.Body.String(), c1.AuthKey) || strings.Contains(stRec.Body.String(), "198.51.100.1") {
-		t.Fatalf("status leaked auth_key or static IP: %s", stRec.Body.String())
+	if strings.Contains(stRec.Body.String(), c1.AuthKey) {
+		t.Fatal("status leaked the client auth key")
+	}
+	for _, ip := range c1.IPs {
+		if strings.Contains(stRec.Body.String(), strconv.Quote(ip)) {
+			t.Fatal("status leaked a static client IP")
+		}
 	}
 	var st map[string]any
 	if err := json.Unmarshal(stRec.Body.Bytes(), &st); err != nil {

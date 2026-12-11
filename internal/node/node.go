@@ -252,10 +252,11 @@ type Server struct {
 	geoBusy        atomic.Bool
 	started        time.Time
 
-	relayMu    sync.RWMutex
-	relayURL   string
-	relayToken string
-	relayHTTP  *http.Client
+	relayMu   sync.RWMutex
+	relayURL  string
+	relayKey  string
+	relayCert string
+	relayHTTP *http.Client
 
 	mu          sync.Mutex
 	events      []logs.Conn
@@ -281,19 +282,10 @@ func Run(ctx context.Context, dir string, log *slog.Logger) error {
 	}
 	logBuf := NewLogBuffer(log.Handler(), defaultLogBufCap)
 	log = slog.New(logBuf)
-	relayHTTP := &http.Client{
-		Timeout: 2500 * time.Millisecond,
-		Transport: &http.Transport{
-			TLSClientConfig:     &tls.Config{InsecureSkipVerify: true},
-			MaxIdleConnsPerHost: 4,
-			IdleConnTimeout:     2 * time.Minute,
-		},
-	}
-	s := &Server{dir: nd, log: log, logBuf: logBuf, relayHTTP: relayHTTP, started: time.Now()}
+	s := &Server{dir: nd, log: log, logBuf: logBuf, started: time.Now()}
 	if err := json.Unmarshal(sb, &s.state); err != nil {
 		return err
 	}
-	s.relayURL = strings.TrimRight(strings.TrimSpace(s.state.Panel), "/")
 	gs, err := geo.Open(filepath.Join(dir, "geo"), false)
 	if err != nil {
 		log.Warn("geo files unavailable", "err", err)
@@ -716,19 +708,6 @@ func (s *Server) country(a netip.Addr) string {
 }
 
 func (s *Server) onDNSLearn(clientID int64, ip netip.Addr) {
-	s.relayMu.RLock()
-	u, tok := s.relayURL, s.relayToken
-	hc := s.relayHTTP
-	s.relayMu.RUnlock()
-	if u == "" || tok == "" {
-		return
-	}
-	if hc == nil {
-		hc = &http.Client{
-			Timeout:   2500 * time.Millisecond,
-			Transport: &http.Transport{TLSClientConfig: &tls.Config{InsecureSkipVerify: true}},
-		}
-	}
 	maxDevices := 0
 	if s.dns != nil {
 		if pol := s.dns.Policy(); pol != nil {
@@ -746,14 +725,7 @@ func (s *Server) onDNSLearn(clientID int64, ip netip.Addr) {
 	go func() {
 		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 		defer cancel()
-		b, _ := json.Marshal(payload)
-		req, err := http.NewRequestWithContext(ctx, http.MethodPost, strings.TrimRight(u, "/")+"/api/v1/node/learn", bytes.NewReader(b))
-		if err != nil {
-			return
-		}
-		req.Header.Set("Content-Type", "application/json")
-		req.Header.Set("X-Node-Relay", tok)
-		resp, err := hc.Do(req)
+		resp, err := s.relayRequest(ctx, RelayLearnPath, payload)
 		if err != nil {
 			if s.log != nil {
 				s.log.Debug("relay learn failed", "err", err)
@@ -772,22 +744,7 @@ func (m nodeMapper) MapL4(ctx context.Context, nodeID, groupID int64, pool, clie
 		_, err := m.s.eng.MapL4(ctx, groupID, client, name)
 		return err
 	}
-	m.s.relayMu.RLock()
-	u, tok := m.s.relayURL, m.s.relayToken
-	hc := m.s.relayHTTP
-	m.s.relayMu.RUnlock()
-	if u == "" || tok == "" {
-		return fmt.Errorf("Layer 4 group %d targets remote node %d: panel relay not configured", groupID, nodeID)
-	}
-	if hc == nil {
-		hc = &http.Client{
-			Timeout:   2500 * time.Millisecond,
-			Transport: &http.Transport{TLSClientConfig: &tls.Config{InsecureSkipVerify: true}},
-		}
-	}
-	rctx, cancel := context.WithTimeout(ctx, 2500*time.Millisecond)
-	defer cancel()
-	body, _ := json.Marshal(RelayMapL4Request{
+	resp, err := m.s.relayRequest(ctx, RelayMapL4Path, RelayMapL4Request{
 		NodeID:       m.s.state.ID,
 		TargetNodeID: nodeID,
 		GroupID:      groupID,
@@ -795,13 +752,6 @@ func (m nodeMapper) MapL4(ctx context.Context, nodeID, groupID int64, pool, clie
 		Client:       client.String(),
 		Name:         name,
 	})
-	req, err := http.NewRequestWithContext(rctx, http.MethodPost, strings.TrimRight(u, "/")+"/api/v1/node/mapl4", bytes.NewReader(body))
-	if err != nil {
-		return err
-	}
-	req.Header.Set("Content-Type", "application/json")
-	req.Header.Set("X-Node-Relay", tok)
-	resp, err := hc.Do(req)
 	if err != nil {
 		return fmt.Errorf("relay mapl4 to panel: %w", err)
 	}
@@ -921,6 +871,7 @@ func (s *Server) applyXray(cfg engine.Config) error {
 
 func (s *Server) applyDNS(cfg engine.Config) error {
 	if cfg.DNS == nil || !cfg.DNS.Enabled {
+		s.setRelay("", "", "")
 		s.mu.Lock()
 		on := s.dnsOn
 		s.dnsOn = false
@@ -986,10 +937,7 @@ func (s *Server) applyDNS(cfg engine.Config) error {
 	if relayURL == "" {
 		relayURL = strings.TrimRight(strings.TrimSpace(s.state.Panel), "/")
 	}
-	s.relayMu.Lock()
-	s.relayURL = relayURL
-	s.relayToken = dc.RelayToken
-	s.relayMu.Unlock()
+	s.setRelay(relayURL, dc.RelayToken, dc.TLSCertPEM)
 
 	var certHash string
 	if dc.TLSCertPEM != "" && dc.TLSKeyPEM != "" {

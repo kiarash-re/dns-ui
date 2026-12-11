@@ -22,6 +22,7 @@ import (
 	"time"
 
 	"github.com/Sir-MmD/dns-ui/internal/config"
+	"github.com/Sir-MmD/dns-ui/internal/node"
 	"github.com/Sir-MmD/dns-ui/internal/store"
 	"github.com/Sir-MmD/dns-ui/internal/webui"
 	"github.com/Sir-MmD/dns-ui/internal/xray"
@@ -31,6 +32,7 @@ const sessionCookie = "dns-ui-session"
 
 type webServer struct {
 	p           *Panel
+	relayAuth   node.RelayAuthorizer
 	mu          sync.Mutex
 	srvs        []*http.Server
 	lns         []net.Listener
@@ -59,13 +61,7 @@ func (w *webServer) start() error {
 	defer w.mu.Unlock()
 	gen := config.LoadGeneral(w.p.DB)
 	dns := config.LoadDNS(w.p.DB)
-	w.base = gen.Path
-	if !strings.HasPrefix(w.base, "/") {
-		w.base = "/" + w.base
-	}
-	if !strings.HasSuffix(w.base, "/") {
-		w.base += "/"
-	}
+	w.base = panelBasePath(gen.Path)
 	var doh *config.Listener
 	if dns.PanelDNS {
 		for i := range dns.Listeners {
@@ -203,9 +199,22 @@ func (w *webServer) restart() {
 
 // baseURL is the panel address nodes and links use.
 func (w *webServer) baseURL(r *http.Request) string {
-	gen := config.LoadGeneral(w.p.DB)
+	return panelBaseURL(config.LoadGeneral(w.p.DB), w.p.Cert() != nil, r)
+}
+
+func panelBasePath(path string) string {
+	if !strings.HasPrefix(path, "/") {
+		path = "/" + path
+	}
+	if !strings.HasSuffix(path, "/") {
+		path += "/"
+	}
+	return path
+}
+
+func panelBaseURL(gen config.General, tls bool, r *http.Request) string {
 	scheme := "http"
-	if w.tls {
+	if tls {
 		scheme = "https"
 	}
 	host := gen.Domain
@@ -220,7 +229,7 @@ func (w *webServer) baseURL(r *http.Request) string {
 			host, _ = PublicAddrs()
 		}
 	}
-	return fmt.Sprintf("%s://%s%s", scheme, net.JoinHostPort(host, strconv.Itoa(gen.Port)), w.base)
+	return fmt.Sprintf("%s://%s%s", scheme, net.JoinHostPort(host, strconv.Itoa(gen.Port)), panelBasePath(gen.Path))
 }
 
 func securityHeaders(h http.Handler) http.Handler {

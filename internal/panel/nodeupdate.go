@@ -3,6 +3,7 @@ package panel
 import (
 	"context"
 	"errors"
+	"fmt"
 	"runtime"
 	"time"
 
@@ -17,9 +18,10 @@ import (
 // catches up when it is back. The panel's own binary serves nodes of its CPU type; other ones
 // get the release from GitHub, checked against its sha256sums.txt.
 const (
-	updateSettle = 30 * time.Second // the panel runs this long first, so a broken release stays put
-	updateGap    = 20 * time.Second // between two node updates: one node at a time
-	updateRetry  = time.Hour        // after a failed attempt, or one the node did not take
+	updateSettle       = 30 * time.Second // the panel runs this long first, so a broken release stays put
+	updateGap          = 20 * time.Second // between two node updates: one node at a time
+	updateRetry        = time.Hour        // after a failed attempt, or one the node did not take
+	updateReadyTimeout = 90 * time.Second
 )
 
 // syncVersion starts an update of r when it runs another version than the panel. A node in
@@ -27,7 +29,9 @@ const (
 func (m *nodeManager) syncVersion(r *remoteNode, ver, arch string, docker bool) {
 	if ver == versionString() || docker {
 		r.mu.Lock()
-		r.updErr = ""
+		if !r.updating && (docker || r.synced()) {
+			r.updErr = ""
+		}
 		r.mu.Unlock()
 		return
 	}
@@ -55,25 +59,36 @@ func (m *nodeManager) updateSlot(now bool) bool {
 	return true
 }
 
-// updateNode tells the node to fetch the panel's version, check its SHA-256 and restart. It
-// holds the slot from updateSlot and frees it when done.
-func (m *nodeManager) updateNode(r *remoteNode, arch, from string) error {
+func (m *nodeManager) releaseUpdateSlot() {
+	m.updMu.Lock()
+	m.updRunning, m.updLast = false, time.Now()
+	m.updMu.Unlock()
+}
+
+func (m *nodeManager) updateNode(r *remoteNode, arch, from string) {
+	defer m.releaseUpdateSlot()
+	_ = m.updateNodeAndWait(r, arch, from)
+}
+
+// updateNodeAndWait runs while the caller owns the fleet update slot. The node must report
+// the new version and confirm current configuration before the update is recorded as successful.
+func (m *nodeManager) updateNodeAndWait(r *remoteNode, arch, from string) error {
 	r.mu.Lock()
-	r.updating, r.updTry = true, time.Now()
+	r.updating, r.updTry, r.updErr = true, time.Now(), ""
 	c, name := r.client, r.name
+	if r.hello.Arch != "" {
+		arch = r.hello.Arch
+	}
 	r.mu.Unlock()
 	defer func() {
 		r.mu.Lock()
 		r.updating = false
 		r.mu.Unlock()
-		m.updMu.Lock()
-		m.updRunning, m.updLast = false, time.Now()
-		m.updMu.Unlock()
 	}()
 	if arch == "" {
 		arch = runtime.GOARCH
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), 8*time.Minute)
+	ctx, cancel := context.WithTimeout(m.p.ctx, 8*time.Minute)
 	defer cancel()
 	err := errors.New("node is not connected")
 	if c != nil {
@@ -82,22 +97,46 @@ func (m *nodeManager) updateNode(r *remoteNode, arch, from string) error {
 			err = c.Update(ctx, m.p.web.baseURL(nil)+"dl/dns-ui-linux-"+arch, sum)
 		}
 	}
-	msg := ""
-	if err != nil {
-		msg = err.Error()
+	want := versionString()
+	if err == nil {
+		err = m.waitForNodeUpdate(r, want)
 	}
-	r.mu.Lock()
-	r.updErr = msg
-	r.mu.Unlock()
-	details := name + ", " + from + " to " + versionString()
+	details := name + ", " + from + " to " + want
 	if err != nil {
+		r.mu.Lock()
+		r.updErr = err.Error()
+		r.mu.Unlock()
 		m.p.Log.Warn("node update failed", "comp", "node:"+name, "err", err)
-		m.p.DB.Audit(store.AuditEntry{Kind: "node", Event: "Node update failed", Details: details + ": " + msg, Result: "failed"})
+		m.p.DB.Audit(store.AuditEntry{Kind: "node", Event: "Node update failed", Details: details + ": " + err.Error(), Result: "failed"})
 		return err
 	}
-	m.p.Log.Info("node updated", "comp", "node:"+name, "version", versionString())
+	m.p.Log.Info("node updated", "comp", "node:"+name, "version", want)
 	m.p.DB.Audit(store.AuditEntry{Kind: "node", Event: "Node updated", Details: details})
 	return nil
+}
+
+func (m *nodeManager) waitForNodeUpdate(r *remoteNode, want string) error {
+	ctx, cancel := context.WithTimeout(m.p.ctx, updateReadyTimeout)
+	defer cancel()
+	t := time.NewTicker(2 * time.Second)
+	defer t.Stop()
+	for {
+		if m.get(r.id) != r {
+			return errors.New("node disconnected while updating")
+		}
+		r.mu.Lock()
+		ver, msg, synced := r.hello.Version, r.err, r.synced()
+		healthy := !r.lastSeen.IsZero() && time.Since(r.lastSeen) < nodeHealthyAge && !r.unhealthy
+		r.mu.Unlock()
+		if healthy && synced && ver == want {
+			return nil
+		}
+		select {
+		case <-ctx.Done():
+			return fmt.Errorf("waiting for healthy, synced %s (version %q, healthy %t, synced %t, node error %q): %w", want, ver, healthy, synced, msg, ctx.Err())
+		case <-t.C:
+		}
+	}
 }
 
 // dockerImage reports whether this panel runs in the Docker image.
@@ -107,12 +146,12 @@ func dockerImage() bool { return version.Docker() }
 // sequentially (one at a time), waiting up to 90s for each node to come back online on the
 // panel's version before starting the next.
 func (m *nodeManager) updateAllOutdated() ([]string, error) {
-	if !m.updateAllRunning.CompareAndSwap(false, true) {
-		return nil, errors.New("a rolling update is already running")
+	if !m.updateSlot(true) {
+		return nil, errors.New("another node update is already running")
 	}
 	nodes, err := m.p.DB.Nodes()
 	if err != nil {
-		m.updateAllRunning.Store(false)
+		m.releaseUpdateSlot()
 		return nil, err
 	}
 	type item struct {
@@ -137,36 +176,23 @@ func (m *nodeManager) updateAllOutdated() ([]string, error) {
 		queued = append(queued, n.Name)
 	}
 	if len(todo) == 0 {
-		m.updateAllRunning.Store(false)
+		m.releaseUpdateSlot()
 		return []string{}, nil
 	}
 	go func() {
-		defer m.updateAllRunning.Store(false)
+		defer m.releaseUpdateSlot()
 		for _, it := range todo {
-			// Wait up to 60s to acquire the single-node update slot.
-			deadline := time.Now().Add(60 * time.Second)
-			acquired := false
-			for time.Now().Before(deadline) {
-				if m.updateSlot(true) {
-					acquired = true
-					break
-				}
-				time.Sleep(time.Second)
+			var err error
+			if m.get(it.node.ID) != it.rn || m.live(it.node).Status != "ok" {
+				err = errors.New("node went offline before its update")
+			} else {
+				err = m.updateNodeAndWait(it.rn, it.arch, it.ver)
 			}
-			if !acquired {
-				continue
-			}
-			if err := m.updateNode(it.rn, it.arch, it.ver); err != nil {
-				continue
-			}
-			// Wait up to 90s for the node to return online running wantVer before proceeding.
-			waitUntil := time.Now().Add(90 * time.Second)
-			for time.Now().Before(waitUntil) {
-				time.Sleep(2 * time.Second)
-				lv := m.live(it.node)
-				if lv.Status == "ok" && lv.Version == wantVer {
-					break
-				}
+			if err != nil {
+				details := it.node.Name + ": " + err.Error()
+				m.p.Log.Warn("rolling node update stopped", "node", it.node.Name, "err", err)
+				m.p.DB.Audit(store.AuditEntry{Kind: "node", Event: "Rolling node update stopped", Details: details, Result: "failed"})
+				return
 			}
 		}
 	}()

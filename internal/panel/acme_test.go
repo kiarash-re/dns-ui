@@ -1,6 +1,7 @@
 package panel
 
 import (
+	"crypto/x509"
 	"testing"
 	"time"
 )
@@ -26,5 +27,33 @@ func TestRenewDue(t *testing.T) {
 		if got := renewDue(nb, na, na.Add(-c.left)); got != c.want {
 			t.Errorf("%s: renewDue = %v, want %v", c.name, got, c.want)
 		}
+	}
+}
+
+func TestACMECertificateCurrent(t *testing.T) {
+	now := time.Date(2026, 12, 11, 0, 0, 0, 0, time.UTC)
+	const host = "dns.example.com"
+	for _, tc := range []struct {
+		name   string
+		method string
+		names  []string
+		want   bool
+	}{
+		{name: "existing Cloudflare apex", method: "cf", names: []string{host}},
+		{name: "Cloudflare wildcard and apex", method: "cf", names: []string{"*." + host, host}, want: true},
+		{name: "single named child", method: "cf", names: []string{host, "child." + host}},
+		{name: "wildcard without apex", method: "cf", names: []string{"*." + host}},
+		{name: "HTTP apex", method: "http", names: []string{host}, want: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cert := &x509.Certificate{
+				DNSNames:  tc.names,
+				NotBefore: now.Add(-time.Hour),
+				NotAfter:  now.Add(90 * 24 * time.Hour),
+			}
+			if got := acmeCertificateCurrent(cert, tc.method, host, now); got != tc.want {
+				t.Fatalf("acmeCertificateCurrent = %t, want %t", got, tc.want)
+			}
+		})
 	}
 }
