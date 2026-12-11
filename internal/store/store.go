@@ -267,6 +267,43 @@ func (d *DB) DeleteSetting(key string) error {
 	return err
 }
 
+// DBStats summarizes database engine, pooling, hypertable, and compression metadata.
+type DBStats struct {
+	Engine                 string `json:"db_engine"`
+	PgBouncer              bool   `json:"pgbouncer"`
+	Hypertables            int    `json:"hypertables"`
+	Chunks                 int    `json:"chunks"`
+	CompressionBeforeBytes int64  `json:"compression_before_bytes"`
+	CompressionAfterBytes  int64  `json:"compression_after_bytes"`
+}
+
+// Stats returns database engine, pooling, hypertable, and compression metadata.
+func (d *DB) Stats(ctx context.Context) DBStats {
+	st := DBStats{
+		Engine:    "postgresql",
+		PgBouncer: d.Config.PgBouncer,
+	}
+	if !d.TimescaleDB {
+		return st
+	}
+	st.Engine = "timescaledb"
+	_ = d.Pool.QueryRow(ctx,
+		`SELECT COUNT(*) FROM timescaledb_information.hypertables WHERE hypertable_schema = current_schema()`,
+	).Scan(&st.Hypertables)
+	_ = d.Pool.QueryRow(ctx,
+		`SELECT COUNT(*) FROM timescaledb_information.chunks WHERE hypertable_schema = current_schema()`,
+	).Scan(&st.Chunks)
+	_ = d.Pool.QueryRow(ctx, `
+		SELECT
+			COALESCE(SUM(s.before_compression_total_bytes), 0)::bigint,
+			COALESCE(SUM(s.after_compression_total_bytes), 0)::bigint
+		FROM timescaledb_information.hypertables h
+		CROSS JOIN LATERAL hypertable_compression_stats(format('%I.%I', h.hypertable_schema, h.hypertable_name)::regclass) s
+		WHERE h.hypertable_schema = current_schema() AND h.compression_enabled
+	`).Scan(&st.CompressionBeforeBytes, &st.CompressionAfterBytes)
+	return st
+}
+
 // DatabaseSize returns the current PostgreSQL database size in bytes.
 func (d *DB) DatabaseSize(ctx context.Context) (int64, error) {
 	var size int64

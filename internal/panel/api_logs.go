@@ -288,8 +288,24 @@ func (w *webServer) logInfo(rw http.ResponseWriter, r *http.Request) {
 	}
 	audit, _ := w.p.DB.AuditCount(ctx)
 	warn, _ := w.p.DB.SyslogWarnCountSince(ctx, time.Now().Add(-24*time.Hour))
-	writeJSON(rw, map[string]any{"retention": gen.Retention, "size": size, "free": free, "per_month": size / int64(days) * 30,
-		"dns": counts["dns"], "conn": counts["conn"], "audit": audit, "sys_warn": warn, "dropped": w.p.Logs.Dropped()})
+	dbStats := w.p.DB.Stats(ctx)
+	writeJSON(rw, map[string]any{
+		"retention":                gen.Retention,
+		"size":                     size,
+		"free":                     free,
+		"per_month":                size / int64(days) * 30,
+		"dns":                      counts["dns"],
+		"conn":                     counts["conn"],
+		"audit":                    audit,
+		"sys_warn":                 warn,
+		"dropped":                  w.p.Logs.Dropped(),
+		"db_engine":                dbStats.Engine,
+		"pgbouncer":                dbStats.PgBouncer,
+		"hypertables":              dbStats.Hypertables,
+		"chunks":                   dbStats.Chunks,
+		"compression_before_bytes": dbStats.CompressionBeforeBytes,
+		"compression_after_bytes":  dbStats.CompressionAfterBytes,
+	})
 }
 
 func (w *webServer) auditList(rw http.ResponseWriter, r *http.Request) {

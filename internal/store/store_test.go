@@ -568,3 +568,44 @@ func TestPlainPGFallbackAndBatchedDelete(t *testing.T) {
 		t.Fatalf("expected error for disallowed column")
 	}
 }
+
+func TestDBStats(t *testing.T) {
+	ctx := context.Background()
+
+	t.Run("timescaledb", func(t *testing.T) {
+		db := OpenTestDB(t)
+		if !db.HasTimescaleDB() {
+			t.Skip("TimescaleDB extension not available on test PostgreSQL instance")
+		}
+		st := db.Stats(ctx)
+		if st.Engine != "timescaledb" {
+			t.Fatalf("Engine = %q, want %q", st.Engine, "timescaledb")
+		}
+		if st.Hypertables != 5 {
+			t.Fatalf("Hypertables = %d, want 5", st.Hypertables)
+		}
+		if st.Chunks < 0 {
+			t.Fatalf("Chunks = %d, want >= 0", st.Chunks)
+		}
+		if st.CompressionBeforeBytes < 0 || st.CompressionAfterBytes < 0 {
+			t.Fatalf("negative compression stats: before=%d after=%d", st.CompressionBeforeBytes, st.CompressionAfterBytes)
+		}
+	})
+
+	t.Run("plain_pg_fallback", func(t *testing.T) {
+		db := OpenTestDB(t, func(c *Config) {
+			c.DisableTimescale = true
+			c.PgBouncer = true
+		})
+		st := db.Stats(ctx)
+		if st.Engine != "postgresql" {
+			t.Fatalf("Engine = %q, want %q", st.Engine, "postgresql")
+		}
+		if !st.PgBouncer {
+			t.Fatalf("PgBouncer = false, want true")
+		}
+		if st.Hypertables != 0 || st.Chunks != 0 || st.CompressionBeforeBytes != 0 || st.CompressionAfterBytes != 0 {
+			t.Fatalf("unexpected non-zero timescale stats in plain PG mode: %+v", st)
+		}
+	})
+}

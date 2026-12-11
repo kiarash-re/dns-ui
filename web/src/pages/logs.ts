@@ -31,7 +31,12 @@ start(async () => {
   async function info() {
     try {
       const i = await get('logs/info');
-      $('ret-t').textContent = (i.retention ? 'Last 1 month kept' : 'All history kept') + ' · ' + bytes(i.size);
+      const parts: string[] = [];
+      if (i.db_engine) parts.push(i.db_engine === 'timescaledb' ? 'TimescaleDB' : 'PostgreSQL');
+      parts.push(i.retention ? 'Last 1 month kept' : 'All history kept');
+      parts.push(bytes(i.size));
+      if (i.dropped > 0) parts.push(short(i.dropped) + ' dropped');
+      $('ret-t').textContent = parts.join(' · ');
       $('n-dns').textContent = short(i.dns); $('n-conn').textContent = short(i.conn); $('n-audit').textContent = short(i.audit);
       $('n-sys').textContent = i.sys_warn ? i.sys_warn + ' warn' : '';
     } catch { /* ignore */ }

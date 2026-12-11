@@ -13,6 +13,14 @@ export LC_ALL=C
 REPO=kiarash-re/dns-ui
 BIN=/usr/local/bin/dns-ui
 DIR=/etc/dns-ui
+DB_DIR=${DNS_UI_DB_DIR:-/opt/dns-ui-db}
+DB_MODE=''
+DB_URL=''
+DB_DIRECT_URL=''
+DB_PGBOUNCER=''
+DB_USER=''
+DB_NAME=''
+DB_PASSWORD=''
 
 if [ -t 1 ] && [ -z "${NO_COLOR:-}" ]; then
   BOLD=$'\e[1m' BLUE=$'\e[1;34m' RED=$'\e[1;31m' YELLOW=$'\e[1;33m' OFF=$'\e[0m'
@@ -30,8 +38,10 @@ label() { printf '%s%-12s%s %s\n' "$BOLD" "$1" "$OFF" "$2"; }
 
 # answers come from the terminal (fd 3), also when the script itself arrives on stdin
 # (curl | bash)
-if ! { : </dev/tty; } 2>/dev/null; then die "install.sh asks questions: run it in a terminal"; fi
-exec 3</dev/tty
+if [ "${DNS_UI_NONINTERACTIVE:-}" != 1 ]; then
+  if ! { : </dev/tty; } 2>/dev/null; then die "install.sh asks questions: run it in a terminal"; fi
+  exec 3</dev/tty
+fi
 
 # ask PROMPT [secret]: reads one answer into REPLY; Ctrl-D cancels
 ask() {
@@ -170,6 +180,12 @@ free_port() {
   done
   echo 2053
 }
+redact_dsn() {
+  sed -E 's#(postgres(ql)?://[^:@/]+):[^@]+@#\1:***@#g' <<<"$1"
+}
+is_pgbouncer_url() {
+  [[ $1 =~ :6432(/|$|\?) ]]
+}
 
 # --- checks --------------------------------------------------------------------------------
 
@@ -189,10 +205,16 @@ if ! command -v curl >/dev/null 2>&1; then
 fi
 
 # an existing install is updated and keeps its data
-OLD='' ROLE=''
-if [ -f "$DIR/dns-ui.db" ] || [ -f "$DIR/node/node.json" ]; then
-  ROLE=panel
-  if [ -f "$DIR/node/node.json" ]; then ROLE=node; fi
+OLD='' ROLE='' LEGACY_SQLITE=''
+if [ -f "$DIR/database.env" ] || [ -f "$DIR/pki/ca.crt" ] || [ -f "$DIR/dns-ui.db" ] || [ -f "$DIR/node/node.json" ]; then
+  if [ -f "$DIR/node/node.json" ]; then
+    ROLE=node
+  else
+    ROLE=panel
+  fi
+  if [ "$ROLE" = panel ] && [ -f "$DIR/dns-ui.db" ] && [ ! -f "$DIR/database.env" ]; then
+    LEGACY_SQLITE=1
+  fi
   OLD=$("$BIN" version 2>/dev/null | awk '{ print $2 }') || true
   OLD=${OLD:-unknown}
 fi
@@ -254,10 +276,70 @@ valid_ipv4() {
 }
 valid_domain() { [[ ${#1} -le 253 && $1 =~ ^([a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$ ]]; }
 
+# DB_MODE (docker or external), DB_URL and DB_PGBOUNCER for a new panel or legacy SQLite upgrade
+ask_database() {
+  if [ -n "${DNS_UI_DATABASE_URL:-}" ]; then
+    [[ $DNS_UI_DATABASE_URL =~ ^postgres(ql)?://.+ ]] || die "invalid DNS_UI_DATABASE_URL"
+    DB_MODE=external
+    DB_URL=$DNS_UI_DATABASE_URL
+    DB_PGBOUNCER=${DNS_UI_DB_PGBOUNCER:-$(is_pgbouncer_url "$DB_URL" && echo true || echo false)}
+    return
+  fi
+  if [ "${DNS_UI_DB_MODE:-}" = docker ] || [ "${DNS_UI_NONINTERACTIVE:-}" = 1 ]; then
+    DB_MODE=docker
+    return
+  fi
+  echo
+  msg "Database (PostgreSQL 17 + TimescaleDB)"
+  printf '   1) Auto-setup Docker stack (TimescaleDB PG17 + PgBouncer in %s)\n   2) Use an existing external PostgreSQL URL (DNS_UI_DATABASE_URL)\n\n' "$DB_DIR"
+  while :; do
+    ask "Enter a number (default=1): "
+    case ${REPLY:-1} in
+      1) DB_MODE=docker; return ;;
+      2) DB_MODE=external; break ;;
+      *) error "invalid value: $REPLY" ;;
+    esac
+  done
+  echo
+  while :; do
+    ask "Enter the PostgreSQL URL (postgres://...): " secret
+    DB_URL=$REPLY
+    [[ $DB_URL =~ ^postgres(ql)?://.+ ]] && break
+    error "invalid PostgreSQL URL (expected postgres://... or postgresql://...)"
+  done
+  DB_PGBOUNCER=${DNS_UI_DB_PGBOUNCER:-$(is_pgbouncer_url "$DB_URL" && echo true || echo false)}
+}
+
 # USER_NAME, PASS, PORT and WPATH for a new install
 MODE=random USER_NAME='' PASS='' PORT='' WPATH=''
 ask_signin() {
   local def
+  def=$(free_port)
+  if [ "${DNS_UI_NONINTERACTIVE:-}" = 1 ]; then
+    if [ -n "${DNS_UI_USERNAME:-}" ] || [ -n "${DNS_UI_PASSWORD:-}" ] ||
+      [ -n "${DNS_UI_PORT:-}" ] || [ -n "${DNS_UI_PATH:-}" ]; then
+      MODE=manual
+    else
+      MODE=random
+    fi
+    USER_NAME=${DNS_UI_USERNAME:-$(rand 10)}
+    PASS=${DNS_UI_PASSWORD:-$(rand 16)}
+    PORT=${DNS_UI_PORT:-$def}
+    WPATH=${DNS_UI_PATH:-/$(rand 12)/}
+    [[ $WPATH == /* ]] || WPATH=/$WPATH
+    [[ $WPATH == */ ]] || WPATH=$WPATH/
+    [[ $USER_NAME =~ ^[^[:space:]]+$ ]] || die "DNS_UI_USERNAME cannot be empty or have spaces"
+    if [ "$(printf '%s' "$PASS" | LC_ALL=C.UTF-8 wc -m 2>/dev/null || echo ${#PASS})" -lt 8 ]; then
+      die "DNS_UI_PASSWORD is too short (8 characters or more)"
+    fi
+    if [ ${#PASS} -gt 72 ]; then die "DNS_UI_PASSWORD is too long (72 bytes at most)"; fi
+    if ! [[ $PORT =~ ^[0-9]{1,5}$ ]] || ((10#$PORT < 1 || 10#$PORT > 65535)); then
+      die "invalid DNS_UI_PORT: $PORT"
+    fi
+    PORT=$((10#$PORT))
+    [[ $WPATH =~ ^/[A-Za-z0-9._~/-]*$ ]] || die "invalid DNS_UI_PATH: $WPATH"
+    return
+  fi
   echo
   msg "Sign-in and panel address"
   printf '   1) random username, password, port and path\n   2) enter them myself\n\n'
@@ -269,7 +351,6 @@ ask_signin() {
       *) error "invalid value: $REPLY" ;;
     esac
   done
-  def=$(free_port)
   if [ "$MODE" = random ]; then
     USER_NAME=$(rand 10) PASS=$(rand 16) PORT=$def WPATH=/$(rand 12)/
     return
@@ -319,6 +400,25 @@ SSL_MODE=none SSL_HOST='' SSL_EMAIL=''
 ask_ssl() {
   local ip res
   ip=$(server_ip)
+  if [ "${DNS_UI_NONINTERACTIVE:-}" = 1 ]; then
+    SSL_MODE=${DNS_UI_SSL_MODE:-none}
+    SSL_HOST=${DNS_UI_SSL_HOST:-}
+    SSL_EMAIL=${DNS_UI_SSL_EMAIL:-}
+    case $SSL_MODE in
+      none) return ;;
+      domain)
+        SSL_HOST=$(tr '[:upper:]' '[:lower:]' <<<"$SSL_HOST" | tr -d '[:space:]')
+        valid_domain "$SSL_HOST" || die "invalid DNS_UI_SSL_HOST: $SSL_HOST"
+        return
+        ;;
+      ip)
+        SSL_HOST=${SSL_HOST:-$ip}
+        valid_ipv4 "$SSL_HOST" || die "invalid DNS_UI_SSL_HOST: $SSL_HOST"
+        return
+        ;;
+      *) die "invalid DNS_UI_SSL_MODE: $SSL_MODE" ;;
+    esac
+  fi
   echo
   msg "HTTPS for the panel"
   printf '   1) none, plain HTTP\n   2) Let'"'"'s Encrypt for a domain\n   3) Let'"'"'s Encrypt for this server'"'"'s IP address%s\n\n' "${ip:+ ($ip)}"
@@ -373,6 +473,16 @@ confirm() {
     label "Download:" "$(human "$SIZE")"
   fi
   label "Install to:" "$BIN (data in $DIR)"
+  if [ -n "$DB_MODE" ]; then
+    if [ "$DB_MODE" = docker ]; then
+      label "Database:" "Docker TimescaleDB PG17 + PgBouncer ($DB_DIR)"
+    else
+      label "Database:" "external ($(redact_dsn "$DB_URL"))"
+    fi
+  fi
+  if [ -n "$LEGACY_SQLITE" ]; then
+    label "Migration:" "legacy SQLite ($DIR/dns-ui.db) -> PostgreSQL"
+  fi
   if [ -z "$OLD" ]; then
     if [ "$MODE" = random ]; then
       label "Sign-in:" "random, shown when the install ends"
@@ -392,6 +502,9 @@ confirm() {
   if [ "$SSL_MODE" != none ]; then
     echo
     warn "Let's Encrypt checks this server on port 80: keep it open"
+  fi
+  if [ "${DNS_UI_NONINTERACTIVE:-}" = 1 ]; then
+    return
   fi
   echo
   if [ -n "$OLD" ]; then
@@ -413,11 +526,206 @@ if [ -n "$OLD" ] && [ -z "$FILE" ] && [ "$OLD" != unknown ]; then
   fi
   msg "DNS-UI $OLD is installed ($ROLE), $VERSION is available"
 fi
+if [ -z "$OLD" ] || [ -n "$LEGACY_SQLITE" ]; then
+  ask_database
+fi
 if [ -z "$OLD" ]; then
   ask_signin
   ask_ssl
 fi
 confirm
+
+# --- database ------------------------------------------------------------------------------
+
+ensure_docker() {
+  if ! command -v docker >/dev/null 2>&1 || ! docker compose version >/dev/null 2>&1; then
+    msg "Installing Docker..."
+    if command -v apt-get >/dev/null 2>&1; then
+      quiet "apt-get update" apt-get update -qq
+      if ! env DEBIAN_FRONTEND=noninteractive apt-get install -y -qq docker.io docker-compose-v2 >"$TMP/log" 2>&1; then
+        pkg_install docker.io docker-compose-plugin
+      elif ! docker compose version >/dev/null 2>&1; then
+        pkg_install docker-compose-plugin
+      fi
+    elif command -v dnf >/dev/null 2>&1 || command -v yum >/dev/null 2>&1; then
+      pkg_install docker docker-compose-plugin
+    else
+      die "install docker and docker compose v2 yourself, then run this again"
+    fi
+  fi
+  quiet "starting docker" systemctl enable --now docker
+  docker compose version >/dev/null 2>&1 || die "docker compose v2 is required"
+}
+
+setup_docker_db() {
+  local k v mem_kb mem_mb shared_buffers effective_cache_size maintenance_work_mem ready=''
+  mkdir -p "$DB_DIR" /var/lib/postgresql/dns-ui
+  chmod 700 "$DB_DIR"
+  if [ -f "$DB_DIR/.env" ]; then
+    while IFS='=' read -r k v; do
+      v=${v%\"}; v=${v#\"}; v=${v%\'}; v=${v#\'}
+      case $k in
+        DB_USER) DB_USER=$v ;;
+        DB_NAME) DB_NAME=$v ;;
+        DB_PASSWORD) DB_PASSWORD=$v ;;
+      esac
+    done <"$DB_DIR/.env"
+  fi
+  if [ -z "$DB_PASSWORD" ]; then
+    DB_USER=${DB_USER:-dnsui}
+    DB_NAME=${DB_NAME:-dnsui}
+    DB_PASSWORD=$(rand 28)
+    (
+      umask 077
+      cat >"$DB_DIR/.env" <<EOF
+DB_USER=$DB_USER
+DB_NAME=$DB_NAME
+DB_PASSWORD=$DB_PASSWORD
+EOF
+    )
+    chmod 600 "$DB_DIR/.env"
+  else
+    DB_USER=${DB_USER:-dnsui}
+    DB_NAME=${DB_NAME:-dnsui}
+  fi
+
+  mem_kb=$(awk '/^MemTotal:/ { print $2; exit }' /proc/meminfo 2>/dev/null || echo 0)
+  [[ $mem_kb =~ ^[0-9]+$ ]] || mem_kb=0
+  mem_mb=$((mem_kb / 1024))
+  if [ "$mem_mb" -ge 3500 ]; then
+    shared_buffers=1GB
+    effective_cache_size=3GB
+    maintenance_work_mem=256MB
+  elif [ "$mem_mb" -ge 1800 ]; then
+    shared_buffers=512MB
+    effective_cache_size=1536MB
+    maintenance_work_mem=256MB
+  else
+    shared_buffers=256MB
+    effective_cache_size=768MB
+    maintenance_work_mem=128MB
+  fi
+
+  cat >"$DB_DIR/compose.yaml" <<EOF
+services:
+  timescaledb:
+    image: timescale/timescaledb:latest-pg17
+    container_name: dnsui-timescaledb
+    restart: always
+    shm_size: 1gb
+    environment:
+      POSTGRES_USER: \${DB_USER}
+      POSTGRES_PASSWORD: \${DB_PASSWORD}
+      POSTGRES_DB: \${DB_NAME}
+    command:
+      - postgres
+      - -c
+      - shared_buffers=$shared_buffers
+      - -c
+      - effective_cache_size=$effective_cache_size
+      - -c
+      - work_mem=16MB
+      - -c
+      - maintenance_work_mem=$maintenance_work_mem
+      - -c
+      - max_connections=300
+      - -c
+      - wal_buffers=16MB
+      - -c
+      - checkpoint_completion_target=0.9
+      - -c
+      - random_page_cost=1.1
+      - -c
+      - effective_io_concurrency=200
+      - -c
+      - timescaledb.max_background_workers=8
+    ports:
+      - "127.0.0.1:5432:5432"
+    volumes:
+      - /var/lib/postgresql/dns-ui:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -q -U \${DB_USER} -d \${DB_NAME}"]
+      interval: 5s
+      timeout: 5s
+      retries: 12
+    networks:
+      - pg_backend
+
+  pgbouncer:
+    image: edoburu/pgbouncer:latest
+    container_name: dnsui-pgbouncer
+    restart: always
+    environment:
+      DB_HOST: timescaledb
+      DB_PORT: 5432
+      DB_USER: \${DB_USER}
+      DB_PASSWORD: \${DB_PASSWORD}
+      DB_NAME: \${DB_NAME}
+      LISTEN_PORT: 6432
+      POOL_MODE: transaction
+      MAX_CLIENT_CONN: 500
+      DEFAULT_POOL_SIZE: 40
+      RESERVE_POOL_SIZE: 15
+      AUTH_TYPE: scram-sha-256
+      SERVER_RESET_QUERY: "DISCARD ALL"
+      IGNORE_STARTUP_PARAMETERS: extra_float_digits
+      LOG_CONNECTIONS: 0
+      LOG_DISCONNECTIONS: 0
+      LOG_POOLER_ERRORS: 1
+      VERBOSE: 0
+    ports:
+      - "127.0.0.1:6432:6432"
+    depends_on:
+      timescaledb:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD-SHELL", "pgrep -f pgbouncer > /dev/null"]
+      interval: 5s
+      timeout: 5s
+      retries: 12
+    networks:
+      - pg_backend
+
+networks:
+  pg_backend:
+    driver: bridge
+EOF
+
+  quiet "starting TimescaleDB and PgBouncer" docker compose -f "$DB_DIR/compose.yaml" up -d
+  for _ in $(seq 1 30); do
+    if docker exec dnsui-timescaledb pg_isready -q -U "$DB_USER" -d "$DB_NAME" >/dev/null 2>&1 &&
+      [ "$(docker inspect -f '{{.State.Running}}' dnsui-pgbouncer 2>/dev/null || true)" = true ]; then
+      ready=1
+      break
+    fi
+    sleep 2
+  done
+  if [ -z "$ready" ]; then
+    error "TimescaleDB or PgBouncer did not become ready within 60s:"
+    docker compose -f "$DB_DIR/compose.yaml" logs --tail 30 >&2 || true
+    exit 1
+  fi
+  DB_URL="postgres://${DB_USER}:${DB_PASSWORD}@127.0.0.1:6432/${DB_NAME}?sslmode=disable"
+  DB_DIRECT_URL="postgres://${DB_USER}:${DB_PASSWORD}@127.0.0.1:5432/${DB_NAME}?sslmode=disable"
+  DB_PGBOUNCER=true
+}
+
+write_database_env() {
+  (
+    umask 077
+    cat >"$DIR/database.env" <<EOF
+DNS_UI_DATABASE_URL=$DB_URL
+DNS_UI_DB_PGBOUNCER=${DB_PGBOUNCER:-false}
+DNS_UI_DB_MAX_CONNS=25
+DNS_UI_DB_MIN_CONNS=4
+DNS_UI_DB_MAX_CONN_LIFETIME=30m
+DNS_UI_DB_MAX_CONN_IDLE_TIME=5m
+DNS_UI_DB_HEALTH_CHECK_PERIOD=30s
+DNS_UI_DB_CONNECT_TIMEOUT=10s
+EOF
+  )
+  chmod 600 "$DIR/database.env"
+}
 
 # --- install -------------------------------------------------------------------------------
 
@@ -445,21 +753,61 @@ if [ -z "$FILE" ]; then
 fi
 
 n=2
-[ -n "$OLD" ] || n=3
+[ -z "$DB_MODE" ] || n=$((n + 1))
+[ -z "$LEGACY_SQLITE" ] || n=$((n + 1))
+[ -n "$OLD" ] || n=$((n + 1))
+step=0
 msg "Installing DNS-UI $VERSION..."
-echo "(1/$n) Copying the binary to $BIN..."
+step=$((step + 1))
+echo "($step/$n) Copying the binary to $BIN..."
 systemctl stop dns-ui >/dev/null 2>&1 || true
 install -m 755 "$TMP/dns-ui" "$BIN"
 mkdir -p "$DIR"
 chmod 700 "$DIR"
-echo "(2/$n) Writing the systemd service..."
+if [ -n "$DB_MODE" ]; then
+  bak=''
+  if [ -n "$LEGACY_SQLITE" ]; then
+    bak="$DIR/dns-ui.db.pre-pg-$(date +%Y%m%d-%H%M%S).bak"
+    cp -p "$DIR/dns-ui.db" "$bak"
+    chmod 600 "$bak"
+    if [ -f "$DIR/dns-ui.db-wal" ]; then
+      cp -p "$DIR/dns-ui.db-wal" "${bak}-wal"
+      chmod 600 "${bak}-wal"
+    fi
+    if [ -f "$DIR/dns-ui.db-shm" ]; then
+      cp -p "$DIR/dns-ui.db-shm" "${bak}-shm"
+      chmod 600 "${bak}-shm"
+    fi
+  fi
+  step=$((step + 1))
+  echo "($step/$n) Configuring the PostgreSQL database..."
+  if [ "$DB_MODE" = docker ]; then
+    ensure_docker
+    setup_docker_db
+  fi
+  write_database_env
+  if [ -n "$LEGACY_SQLITE" ]; then
+    step=$((step + 1))
+    echo "($step/$n) Migrating legacy SQLite data to PostgreSQL..."
+    if ! "$BIN" migrate-db --sqlite "$DIR/dns-ui.db" --dsn "${DB_DIRECT_URL:-$DB_URL}" \
+      --include-logs --logs-days 31 >"$TMP/log" 2>&1; then
+      error "SQLite to PostgreSQL migration failed:"
+      cat "$TMP/log" >&2
+      error "your SQLite backup is preserved at $bak"
+      exit 1
+    fi
+  fi
+fi
+step=$((step + 1))
+echo "($step/$n) Writing the systemd service..."
 cat >/etc/systemd/system/dns-ui.service <<'UNIT'
 [Unit]
 Description=DNS-UI
-After=network-online.target
-Wants=network-online.target
+After=network-online.target docker.service
+Wants=network-online.target docker.service
 
 [Service]
+EnvironmentFile=-/etc/dns-ui/database.env
 ExecStart=/usr/local/bin/dns-ui run
 Restart=always
 RestartSec=2
@@ -471,7 +819,8 @@ WantedBy=multi-user.target
 UNIT
 systemctl daemon-reload
 if [ -z "$OLD" ]; then
-  echo "(3/$n) Saving the sign-in and panel address..."
+  step=$((step + 1))
+  echo "($step/$n) Saving the sign-in and panel address..."
   # the password goes in the environment, which ps does not show to other users
   DNS_UI_PASSWORD=$PASS quiet "saving the sign-in" "$BIN" setting --username "$USER_NAME" \
     --port "$PORT" --path "$WPATH"

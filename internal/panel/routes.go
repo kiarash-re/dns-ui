@@ -333,8 +333,8 @@ func (w *webServer) routes() []route {
 			Body:   `{"rotate": false}`, Returns: `{"auth_key": "…", "portal_url": "https://panel.example.com:2053/connect#…"}`, h: w.clientAuthKey},
 
 		// ---- logs ----
-		{Method: "GET", Path: "/logs/info", Group: "Logs", Title: "Log storage", Auth: admin, Desc: "Database size, free disk, growth per month, row counts and warnings of the last 24 hours.",
-			Returns: `{"retention": true, "size": 734003200, "free": 21474836480, "per_month": 2202009600, "dns": 1834420, "conn": 52311, "audit": 412, "sys_warn": 2, "dropped": 0}`, h: w.logInfo},
+		{Method: "GET", Path: "/logs/info", Group: "Logs", Title: "Log storage", Auth: admin, Desc: "Database engine, pooling, size, compression, free disk, growth per month, row counts, dropped entries and warnings of the last 24 hours.",
+			Returns: `{"retention": true, "size": 734003200, "free": 21474836480, "per_month": 2202009600, "dns": 1834420, "conn": 52311, "audit": 412, "sys_warn": 2, "dropped": 0, "db_engine": "timescaledb", "pgbouncer": false, "hypertables": 5, "chunks": 12, "compression_before_bytes": 524288000, "compression_after_bytes": 62914560}`, h: w.logInfo},
 		{Method: "GET", Path: "/logs/live", Group: "Logs", Title: "Live DNS queries", Auth: admin, Desc: "The newest DNS queries, oldest first. Call again with after set to the last id to get only new ones.",
 			Params:  []param{p("after", "query", "integer", false, "id of the last query you have"), p("n", "query", "integer", false, "how many, up to 2000 (default 500)")},
 			Returns: `[{"id": 99120, "ts": 1796559600123, "client": "198.51.100.7", "cc": "IR", "name": "www.netflix.com", "type": 1, "type_name": "A", "group_id": 3, "node_id": 2, "layer": 1, "layer_name": "L7", "rcode": 0, "rcode_name": "NOERROR", "cache": false, "answer": "203.0.113.11", "ms": 3, "proto": "udp"}]`, h: w.logLive},

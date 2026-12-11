@@ -78,9 +78,12 @@
               <div class="set-foot" data-public hidden><button class="btn btn--primary" data-save="general">Save</button></div>
             </div>
             <div class="set-card">
-              <div class="set-title">Logs</div>
+              <div class="set-title">Database &amp; Logs</div>
+              <div class="set-row"><div><b>Database engine</b><small id="db-sub">PostgreSQL connection and pooling status.</small></div><div class="ctl"><span class="pill pill--off" id="db-engine">-</span><span class="pill pill--info" id="db-pgb" hidden>PgBouncer</span></div></div>
+              <div class="set-row"><div><b>Database size</b><small>DNS queries, connections, rollups, audit and system logs.</small></div><div class="ctl"><span class="mono" style="font-size:calc(12.5px*var(--fs));color:var(--text-2)" id="ret-size">-</span></div></div>
+              <div class="set-row" id="db-ts-row" hidden><div><b>Hypertables &amp; compression</b><small>TimescaleDB time-series partitioning and automatic compression.</small></div><div class="ctl"><span class="mono" style="font-size:calc(12.5px*var(--fs));color:var(--text-2)" id="db-ts-val">-</span></div></div>
+              <div class="set-row"><div><b>Dropped log entries</b><small>Async writer buffer drops since panel start.</small></div><div class="ctl"><span class="pill pill--ok mono" id="db-dropped">0</span></div></div>
               <div class="set-row"><div><b>Delete logs older than 1 month</b><small id="ret-note">Keeps the database small. Turn off to keep every log forever.</small></div><div class="ctl"><label class="switch"><input type="checkbox" id="ret" checked aria-label="Delete logs older than 1 month"><i></i></label></div></div>
-              <div class="set-row"><div><b>Database size</b><small>DNS queries, connections, audit and system logs in dns-ui.db</small></div><div class="ctl"><span class="mono" style="font-size:calc(12.5px*var(--fs));color:var(--text-2)" id="ret-size">-</span></div></div>
             </div>
           </section>
 
@@ -237,7 +240,7 @@
   <div class="dialog" role="dialog" aria-modal="true" aria-labelledby="keep-t" style="max-width:460px">
     <div class="dialog-head"><h2 id="keep-t">Keep every log forever?</h2><button class="icon-btn" data-close aria-label="Close"><svg class="icon icon-16"><use href="#i-x"></use></svg></button></div>
     <div class="dialog-body">
-      <div class="callout warn" style="margin-bottom:12px"><svg class="icon icon-16"><use href="#i-alert"></use></svg><div>At the current traffic the logs grow by about <b id="keep-grow">-</b> a month, and nothing is ever removed. The database file and every backup keep growing until the disk is full.</div></div>
+      <div class="callout warn" style="margin-bottom:12px"><svg class="icon icon-16"><use href="#i-alert"></use></svg><div>At the current traffic the logs grow by about <b id="keep-grow">-</b> a month, and nothing is ever removed. The database and every backup keep growing until the disk is full.</div></div>
       <p style="font-size:calc(13px*var(--fs));color:var(--text-2);line-height:1.5;margin-bottom:12px">Free disk space now: <b class="mono" style="color:var(--text)" id="keep-free">-</b><span id="keep-months"></span>.</p>
     </div>
     <div class="dialog-foot"><button class="btn" data-close>Keep deleting</button><button class="btn btn--danger-solid" data-close data-keep-ok>Keep everything</button></div>

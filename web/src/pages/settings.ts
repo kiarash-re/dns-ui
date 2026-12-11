@@ -33,7 +33,12 @@ start(async () => {
   go(location.hash.slice(1) || 'general');
 
   let S: Settings = await get<Settings>('settings');
-  let logInfo: { retention: boolean; size: number; free: number; per_month: number } | null = null;
+  let logInfo: {
+    retention: boolean; size: number; free: number; per_month: number;
+    dropped?: number; db_engine?: string; pgbouncer?: boolean;
+    hypertables?: number; chunks?: number;
+    compression_before_bytes?: number; compression_after_bytes?: number;
+  } | null = null;
 
   // ---- general ----
   // the mode is switched from the top bar; here only the rows for the current one show
@@ -67,7 +72,32 @@ start(async () => {
     refreshStatus();
   }
   fillGeneral();
-  get('logs/info').then(i => { logInfo = i; $('ret-size').textContent = bytes(i.size); retDraw(); }).catch(() => { /* ignore */ });
+  get('logs/info').then(i => {
+    logInfo = i;
+    const isTS = i.db_engine === 'timescaledb';
+    const eng = $('db-engine');
+    eng.textContent = isTS ? 'TimescaleDB' : 'PostgreSQL';
+    eng.className = 'pill ' + (isTS ? 'pill--ok' : 'pill--info');
+    $('db-pgb').hidden = !i.pgbouncer;
+    $('db-sub').textContent = i.pgbouncer ? 'Connected via PgBouncer transaction pooler.' : 'Direct PostgreSQL connection pool.';
+    $('ret-size').textContent = bytes(i.size) + (i.free ? ' · ' + bytes(i.free) + ' free' : '');
+    $('db-ts-row').hidden = !isTS;
+    if (isTS) {
+      let tsText = `${i.hypertables ?? 0} hypertables · ${i.chunks ?? 0} chunks`;
+      if ((i.compression_before_bytes ?? 0) > 0) {
+        const saved = Math.max(0, Math.round((1 - (i.compression_after_bytes || 0) / i.compression_before_bytes!) * 100));
+        tsText += ` · ${bytes(i.compression_before_bytes!)} → ${bytes(i.compression_after_bytes || 0)} (${saved}% saved)`;
+      } else {
+        tsText += ' · compression pending';
+      }
+      $('db-ts-val').textContent = tsText;
+    }
+    const dropped = i.dropped ?? 0;
+    const dr = $('db-dropped');
+    dr.textContent = dropped.toLocaleString('en-US');
+    dr.className = 'pill mono ' + (dropped > 0 ? 'pill--warn' : 'pill--ok');
+    retDraw();
+  }).catch(() => { /* ignore */ });
   inp('ret').addEventListener('change', () => {
     if (inp('ret').checked) {
       retDraw();
