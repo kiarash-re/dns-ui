@@ -273,10 +273,11 @@ func (w *webServer) names() nameMaps {
 
 func (w *webServer) logInfo(rw http.ResponseWriter, r *http.Request) {
 	gen := config.LoadGeneral(w.p.DB)
-	size := fileSize(w.p.DB.Path)
+	ctx := r.Context()
+	size, _ := w.p.DB.DatabaseSize(ctx)
 	free, _ := diskFree(w.p.Dir)
 	// growth: bytes per day over the days kept so far
-	days := len(w.p.Logs.Tables("dns"))
+	days, _ := w.p.DB.LogSpanDays(ctx)
 	if days < 1 {
 		days = 1
 	}
@@ -285,9 +286,8 @@ func (w *webServer) logInfo(rw http.ResponseWriter, r *http.Request) {
 		n, _, _ := w.p.Logs.Count(kind, logs.Filter{}, 10000000)
 		counts[kind] = n
 	}
-	var audit, warn int
-	w.p.DB.R.QueryRow(`SELECT COUNT(*) FROM audit`).Scan(&audit)
-	w.p.DB.R.QueryRow(`SELECT COUNT(*) FROM syslog WHERE level IN ('warn','error') AND ts>?`, time.Now().Add(-24*time.Hour).UnixMilli()).Scan(&warn)
+	audit, _ := w.p.DB.AuditCount(ctx)
+	warn, _ := w.p.DB.SyslogWarnCountSince(ctx, time.Now().Add(-24*time.Hour))
 	writeJSON(rw, map[string]any{"retention": gen.Retention, "size": size, "free": free, "per_month": size / int64(days) * 30,
 		"dns": counts["dns"], "conn": counts["conn"], "audit": audit, "sys_warn": warn, "dropped": w.p.Logs.Dropped()})
 }
@@ -299,47 +299,16 @@ func (w *webServer) auditList(rw http.ResponseWriter, r *http.Request) {
 	if limit <= 0 || limit > 5000 {
 		limit = 50
 	}
-	where, args := []string{"1"}, []any{}
-	if before > 0 {
-		where = append(where, "id<?")
-		args = append(args, before)
-	}
-	if k := q.Get("kind"); k != "" {
-		where = append(where, "kind=?")
-		args = append(args, k)
-	}
-	if s := strings.TrimSpace(q.Get("q")); s != "" {
-		where = append(where, "(event LIKE ? OR details LIKE ? OR ip LIKE ?)")
-		like := "%" + s + "%"
-		args = append(args, like, like, like)
-	}
-	rows, err := w.p.DB.R.Query(`SELECT id,ts,kind,event,details,ip,cc,result FROM audit WHERE `+strings.Join(where, " AND ")+` ORDER BY id DESC LIMIT ?`, append(args, limit+1)...)
+	out, next, counts, err := w.p.DB.ListAudit(r.Context(), before, q.Get("kind"), strings.TrimSpace(q.Get("q")), limit)
 	if err != nil {
 		writeErr(rw, 500, err.Error())
 		return
 	}
-	defer rows.Close()
-	out := []store.AuditEntry{}
-	for rows.Next() {
-		var e store.AuditEntry
-		rows.Scan(&e.ID, &e.TS, &e.Kind, &e.Event, &e.Details, &e.IP, &e.CC, &e.Result)
-		out = append(out, e)
+	if out == nil {
+		out = []store.AuditEntry{}
 	}
-	var next int64
-	if len(out) > limit {
-		out = out[:limit]
-		next = out[limit-1].ID
-	}
-	counts := map[string]int{}
-	cr, err := w.p.DB.R.Query(`SELECT kind, COUNT(*) FROM audit GROUP BY kind`)
-	if err == nil {
-		for cr.Next() {
-			var k string
-			var n int
-			cr.Scan(&k, &n)
-			counts[k] = n
-		}
-		cr.Close()
+	if counts == nil {
+		counts = map[string]int{}
 	}
 	writeJSON(rw, map[string]any{"rows": out, "next": next, "counts": counts})
 }
@@ -351,59 +320,19 @@ func (w *webServer) sysList(rw http.ResponseWriter, r *http.Request) {
 	if limit <= 0 || limit > 5000 {
 		limit = 50
 	}
-	where, args := []string{"1"}, []any{}
-	if before > 0 {
-		where = append(where, "id<?")
-		args = append(args, before)
-	}
-	if l := q.Get("level"); l != "" {
-		where = append(where, "level=?")
-		args = append(args, l)
-	}
-	if c := q.Get("comp"); c != "" {
-		where = append(where, "comp=?")
-		args = append(args, c)
-	}
-	if s := strings.TrimSpace(q.Get("q")); s != "" {
-		where = append(where, "msg LIKE ?")
-		args = append(args, "%"+s+"%")
-	}
-	rows, err := w.p.DB.R.Query(`SELECT id,ts,level,comp,msg FROM syslog WHERE `+strings.Join(where, " AND ")+` ORDER BY id DESC LIMIT ?`, append(args, limit+1)...)
+	out, next, counts, comps, err := w.p.DB.ListSyslog(r.Context(), before, q.Get("level"), q.Get("comp"), strings.TrimSpace(q.Get("q")), limit)
 	if err != nil {
 		writeErr(rw, 500, err.Error())
 		return
 	}
-	defer rows.Close()
-	out := []store.SysEntry{}
-	for rows.Next() {
-		var e store.SysEntry
-		rows.Scan(&e.ID, &e.TS, &e.Level, &e.Comp, &e.Msg)
-		out = append(out, e)
+	if out == nil {
+		out = []store.SysEntry{}
 	}
-	var next int64
-	if len(out) > limit {
-		out = out[:limit]
-		next = out[limit-1].ID
+	if counts == nil {
+		counts = map[string]int{}
 	}
-	counts := map[string]int{}
-	comps := []string{}
-	cr, err := w.p.DB.R.Query(`SELECT level, COUNT(*) FROM syslog GROUP BY level`)
-	if err == nil {
-		for cr.Next() {
-			var k string
-			var n int
-			cr.Scan(&k, &n)
-			counts[k] = n
-		}
-		cr.Close()
-	}
-	if cr, err := w.p.DB.R.Query(`SELECT DISTINCT comp FROM syslog ORDER BY comp`); err == nil {
-		for cr.Next() {
-			var c string
-			cr.Scan(&c)
-			comps = append(comps, c)
-		}
-		cr.Close()
+	if comps == nil {
+		comps = []string{}
 	}
 	writeJSON(rw, map[string]any{"rows": out, "next": next, "counts": counts, "comps": comps})
 }

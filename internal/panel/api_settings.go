@@ -165,6 +165,11 @@ func (w *webServer) putSettings(rw http.ResponseWriter, r *http.Request) {
 		}
 		w.p.DB.PutJSON(config.KeyGeneral, v)
 		w.audit(r, "change", "Settings changed", "General"+changed(old, v), "saved")
+		if v.Retention != old.Retention {
+			if err := w.p.DB.SyncRetentionPolicy(r.Context(), v.Retention, w.p.DB.Config.RetentionDays); err != nil {
+				w.p.Log.Warn("sync retention policy failed", "comp", "logs", "err", err)
+			}
+		}
 		if v.Whitelist != old.Whitelist || v.PublicLimitGB != old.PublicLimitGB || v.PublicSpeedMbps != old.PublicSpeedMbps {
 			w.p.Rebuild()
 		}
@@ -814,14 +819,4 @@ func diskFree(path string) (free, total uint64) {
 		return 0, 0
 	}
 	return st.Bavail * uint64(st.Bsize), st.Blocks * uint64(st.Bsize)
-}
-
-func fileSize(path string) int64 {
-	var n int64
-	for _, s := range []string{"", "-wal"} {
-		if st, err := os.Stat(path + s); err == nil {
-			n += st.Size()
-		}
-	}
-	return n
 }

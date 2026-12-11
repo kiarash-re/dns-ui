@@ -1,6 +1,7 @@
 package panel
 
 import (
+	"context"
 	"fmt"
 	"net/netip"
 	"sort"
@@ -26,12 +27,17 @@ func newUsageTracker(p *Panel) *usageTracker {
 	return &usageTracker{p: p, pending: map[string]int64{}}
 }
 
+const maxPendingPublicIPs = 100_000
+
 func (u *usageTracker) add(m map[string]int64) {
 	if len(m) == 0 {
 		return
 	}
 	u.mu.Lock()
 	for ip, b := range m {
+		if _, ok := u.pending[ip]; !ok && len(u.pending) >= maxPendingPublicIPs {
+			continue
+		}
 		u.pending[ip] += b
 	}
 	u.mu.Unlock()
@@ -62,13 +68,9 @@ func (u *usageTracker) flush() {
 			u.p.DB.AddClientUsage(byClient)
 		} else {
 			per := period(time.Now())
-			tx, err := u.p.DB.W.Begin()
-			if err == nil {
-				for ip, b := range pending {
-					tx.Exec(`INSERT INTO public_usage(ip,period,bytes) VALUES(?,?,?) ON CONFLICT DO UPDATE SET bytes=bytes+excluded.bytes`, ip, per, b)
-				}
-				tx.Commit()
-			}
+			flushCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+			_ = u.p.DB.AddPublicUsage(flushCtx, per, pending)
+			cancel()
 		}
 	}
 	u.resets()
@@ -125,7 +127,9 @@ func (u *usageTracker) resets() {
 			u.p.Log.Info("usage period reset", "comp", "clients", "client", c.Name)
 		}
 	}
-	u.p.DB.W.Exec(`DELETE FROM public_usage WHERE period<?`, period(now.AddDate(0, -2, 0)))
+	pruneCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	_ = u.p.DB.PrunePublicUsage(pruneCtx, period(now.AddDate(0, -2, 0)))
+	cancel()
 }
 
 // throttles lists the addresses slowed down after their limit and remembers the list, so
@@ -151,14 +155,13 @@ func (u *usageTracker) compute(s *snapshot) []engine.Throttle {
 			}
 		}
 	} else if s.gen.PublicLimitGB > 0 && s.gen.PublicSpeedMbps > 0 {
-		rows, err := u.p.DB.R.Query(`SELECT ip FROM public_usage WHERE period=? AND bytes>=?`, period(time.Now()), int64(s.gen.PublicLimitGB*1e9))
+		qCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		ips, err := u.p.DB.PublicUsageOverLimit(qCtx, period(time.Now()), int64(s.gen.PublicLimitGB*1e9))
+		cancel()
 		if err == nil {
-			for rows.Next() {
-				var ip string
-				rows.Scan(&ip)
+			for _, ip := range ips {
 				out = append(out, engine.Throttle{CIDR: ip, Bps: int64(s.gen.PublicSpeedMbps * 125000)})
 			}
-			rows.Close()
 		}
 	}
 	sort.Slice(out, func(i, j int) bool { return out[i].CIDR < out[j].CIDR })

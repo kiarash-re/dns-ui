@@ -34,21 +34,26 @@ func (h *sysHandler) run(ctx context.Context) {
 		if len(batch) == 0 {
 			return
 		}
-		tx, err := h.db.W.Begin()
-		if err != nil {
-			return
-		}
-		for _, e := range batch {
-			tx.Exec(`INSERT INTO syslog(ts,level,comp,msg) VALUES(?,?,?,?)`, e.TS, e.Level, e.Comp, e.Msg)
-		}
-		tx.Commit()
+		flushCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		_ = h.db.InsertSyslogBatch(flushCtx, batch)
+		cancel()
 		batch = batch[:0]
 	}
 	for {
 		select {
 		case <-ctx.Done():
-			flush()
-			return
+			for {
+				select {
+				case e := <-h.ch:
+					batch = append(batch, e)
+					if len(batch) >= 500 {
+						flush()
+					}
+				default:
+					flush()
+					return
+				}
+			}
 		case e := <-h.ch:
 			batch = append(batch, e)
 			if len(batch) > 500 {

@@ -84,6 +84,52 @@ and `DNS_UI_EMAIL` turn on HTTPS. Layer 4 needs IP forwarding on the host:
 - Update: `docker compose pull && docker compose up -d`
 - Nodes: the **Add node** dialog also shows a `docker run` command for the node
 
+## Database (PostgreSQL + TimescaleDB)
+
+DNS-UI stores configuration, state, and time-series logs in **PostgreSQL 17** with **TimescaleDB** (hypertables for `dns_logs`, `conn_logs`, `roll_dns`, `roll_traffic`, and `syslog`).
+
+`compose.yaml` includes a tuned `timescaledb` (`timescale/timescaledb:latest-pg17`) service listening on `127.0.0.1:5432` and an optional `pgbouncer` (`profiles: ["pgbouncer"]`) transaction-mode pooler on `127.0.0.1:6432`. Set `POSTGRES_PASSWORD` before starting in production.
+
+### PgBouncer (transaction mode)
+
+To route connections through PgBouncer in transaction pool mode, enable the `pgbouncer` profile and set `DNS_UI_DB_PGBOUNCER=true` (switches `pgx` to simple-protocol / statement-cache-free mode):
+
+```sh
+DNS_UI_DATABASE_URL="postgres://dnsui:${POSTGRES_PASSWORD}@127.0.0.1:6432/dnsui?sslmode=disable" \
+DNS_UI_DB_PGBOUNCER=true \
+docker compose --profile pgbouncer up -d
+```
+
+### Database environment variables
+
+| Variable | Default | Description |
+|---|---|---|
+| `DNS_UI_DATABASE_URL` | *(required)* | PostgreSQL connection string (`postgres://user:pass@host:5432/db?sslmode=...`) |
+| `DNS_UI_DB_MAX_CONNS` | `25` | Maximum open connections in the `pgxpool` |
+| `DNS_UI_DB_MIN_CONNS` | `5` | Minimum idle connections kept warm |
+| `DNS_UI_DB_MAX_CONN_LIFETIME` | `30m` | Maximum lifetime of a pooled connection |
+| `DNS_UI_DB_MAX_CONN_IDLE_TIME` | `5m` | Idle timeout before closing extra connections |
+| `DNS_UI_DB_HEALTH_CHECK_PERIOD` | `30s` | Interval for background pool health checks |
+| `DNS_UI_DB_CONNECT_TIMEOUT` | `5s` | Dial / connect timeout |
+| `DNS_UI_DB_PGBOUNCER` | `false` | Set `true` when connecting through PgBouncer in transaction pool mode |
+
+### Migrating from SQLite (`dns-ui.db`)
+
+To migrate an existing SQLite database into PostgreSQL / TimescaleDB, run `dns-ui migrate-db` (safe to re-run — all table imports are idempotent and verify destination row counts):
+
+```sh
+# Preview row counts without writing to PostgreSQL
+dns-ui migrate-db \
+  --from /etc/dns-ui/dns-ui.db \
+  --to "$DNS_UI_DATABASE_URL" \
+  --dry-run
+
+# Run the migration (imports config, state, and the last 31 days of logs by default; use --logs-days=0 for all)
+dns-ui migrate-db \
+  --from /etc/dns-ui/dns-ui.db \
+  --to "$DNS_UI_DATABASE_URL"
+```
+
 ## Adding a node
 
 In the panel, open **Nodes > Add node** and run the command it shows as root on

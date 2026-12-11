@@ -40,10 +40,11 @@ type Panel struct {
 	Xray    *xray.Manager
 	Started time.Time
 
-	nodes      *nodeManager
-	web        *webServer
-	cfgVer     atomic.Int64
-	buildMu    sync.Mutex
+	nodes       *nodeManager
+	web         *webServer
+	cfgVer      atomic.Int64
+	localNodeID atomic.Int64
+	buildMu     sync.Mutex
 	lastDNSKey string
 	portalMu   sync.Mutex
 	certMu   sync.RWMutex
@@ -59,10 +60,19 @@ type Panel struct {
 
 // Open prepares the panel from dir (database, geo files, CA). It does not start listeners.
 func Open(dir string) (*Panel, error) {
+	cfg, err := store.ConfigFromEnv(dir)
+	if err != nil {
+		return nil, fmt.Errorf("database config: %w", err)
+	}
+	return OpenWithConfig(dir, cfg)
+}
+
+// OpenWithConfig prepares the panel from dir using the provided database config.
+func OpenWithConfig(dir string, cfg store.Config) (*Panel, error) {
 	if err := os.MkdirAll(dir, 0o700); err != nil {
 		return nil, err
 	}
-	db, err := store.Open(filepath.Join(dir, "dns-ui.db"))
+	db, err := store.Open(context.Background(), cfg, nil)
 	if err != nil {
 		return nil, fmt.Errorf("database: %w", err)
 	}
@@ -75,7 +85,20 @@ func Open(dir string) (*Panel, error) {
 // Run starts every part and blocks until ctx ends.
 func (p *Panel) Run(ctx context.Context) error {
 	p.ctx = ctx
-	go p.sys.run(ctx)
+
+	// Start syslog writer first; shut it down last so all shutdown logs are flushed.
+	sysCtx, sysCancel := context.WithCancel(context.Background())
+	var sysWG sync.WaitGroup
+	sysWG.Add(1)
+	go func() {
+		defer sysWG.Done()
+		p.sys.run(sysCtx)
+	}()
+	defer func() {
+		sysCancel()
+		sysWG.Wait()
+	}()
+
 	var err error
 	if p.Geo, err = geo.Open(filepath.Join(p.Dir, "geo"), true); err != nil {
 		return err
@@ -86,11 +109,30 @@ func (p *Panel) Run(ctx context.Context) error {
 	if err := p.ensureLocalNode(); err != nil {
 		return err
 	}
+
 	p.Logs = logs.New(p.DB, 50000, p.Log.With("comp", "logs"))
-	go p.Logs.Run(ctx)
+	logsCtx, logsCancel := context.WithCancel(context.Background())
+	var logsWG sync.WaitGroup
+	logsWG.Add(1)
+	go func() {
+		defer logsWG.Done()
+		p.Logs.Run(logsCtx)
+	}()
+	defer func() {
+		logsCancel()
+		logsWG.Wait()
+	}()
+
 	p.usage = newUsageTracker(p)
 	p.acme = newACME(p)
 	p.loadCert()
+
+	workersCtx, workersCancel := context.WithCancel(ctx)
+	var workersWG sync.WaitGroup
+	defer func() {
+		workersCancel()
+		workersWG.Wait()
+	}()
 
 	local, _ := p.DB.LocalNode()
 	p.Xray = xray.NewManager(p.Dir, filepath.Join(p.Dir, "geo"), p.Log.With("comp", "xray"), func(s xray.Settings) {
@@ -102,7 +144,11 @@ func (p *Panel) Run(ctx context.Context) error {
 		}
 	}
 	defer p.Xray.Stop()
-	go p.Xray.RunFailoverLoop(ctx)
+	workersWG.Add(1)
+	go func() {
+		defer workersWG.Done()
+		p.Xray.RunFailoverLoop(workersCtx)
+	}()
 
 	p.Engine = engine.New(engine.Options{
 		Log: p.Log.With("comp", "engine"),
@@ -123,9 +169,9 @@ func (p *Panel) Run(ctx context.Context) error {
 	p.Geo.OnChange(func(f *geo.Files) {
 		p.Log.Info("geo files loaded", "comp", "geo", "version", f.Version)
 		if ns, err := p.DB.Nodes(); err == nil {
-		p.nodes.sync(ns)
-	}
-	p.Rebuild()
+			p.nodes.sync(ns)
+		}
+		p.Rebuild()
 	})
 
 	if ns, err := p.DB.Nodes(); err == nil {
@@ -149,9 +195,16 @@ func (p *Panel) Run(ctx context.Context) error {
 	defer p.web.stop()
 	// after p.web is set: a certificate renewal restarts the web server, and a node update
 	// gives the node the panel's download address
-	go p.nodes.run(ctx)
-	go p.jobs(ctx)
-	p.DB.W.Exec(`DELETE FROM settings WHERE key='pending_node_update'`) // the old one-shot node update
+	workersWG.Add(2)
+	go func() {
+		defer workersWG.Done()
+		p.nodes.run(workersCtx)
+	}()
+	go func() {
+		defer workersWG.Done()
+		p.jobs(workersCtx)
+	}()
+	p.DB.DeleteSetting("pending_node_update") // the old one-shot node update
 	p.Log.Info("panel started", "comp", "panel", "port", config.LoadGeneral(p.DB).Port)
 	<-ctx.Done()
 	return nil
@@ -196,11 +249,16 @@ func (p *Panel) ensureLocalNode() error {
 			n.Addr, n.Addr6 = PublicAddrs()
 			p.DB.SaveNode(n)
 		}
+		p.localNodeID.Store(n.ID)
 		return nil
 	}
 	v4, v6 := PublicAddrs()
 	n = &store.Node{Name: "This server", Local: true, Enabled: true, Addr: v4, Addr6: v6, L7: true, L4: true, Xray: true, Joined: true, Pool: []string{}}
-	return p.DB.SaveNode(n)
+	if err := p.DB.SaveNode(n); err != nil {
+		return err
+	}
+	p.localNodeID.Store(n.ID)
+	return nil
 }
 
 // Cert returns the panel certificate (nil when the panel has none yet).
@@ -237,7 +295,7 @@ func (p *Panel) loadCert() error {
 type mapper struct{ p *Panel }
 
 func (m mapper) MapL4(ctx context.Context, nodeID, groupID int64, pool, client netip.Addr, name string) error {
-	if n, err := m.p.DB.LocalNode(); err == nil && n.ID == nodeID {
+	if m.p.localNodeID.Load() == nodeID {
 		_, err := m.p.Engine.MapL4(ctx, groupID, client, name)
 		return err
 	}

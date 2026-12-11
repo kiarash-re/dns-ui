@@ -15,9 +15,11 @@ import (
 
 func newPortalTestWeb(t *testing.T) (*webServer, *store.Client, *store.Client) {
 	t.Helper()
-	p, err := Open(t.TempDir())
+	cfg, cleanup := store.TestDBConfig(t)
+	t.Cleanup(cleanup)
+	p, err := OpenWithConfig(t.TempDir(), cfg)
 	if err != nil {
-		t.Fatalf("Open: %v", err)
+		t.Fatalf("OpenWithConfig: %v", err)
 	}
 	t.Cleanup(func() { p.Close() })
 

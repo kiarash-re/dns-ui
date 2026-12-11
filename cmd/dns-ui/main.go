@@ -21,6 +21,7 @@ import (
 
 	"github.com/Sir-MmD/dns-ui/internal/config"
 	"github.com/Sir-MmD/dns-ui/internal/mcp"
+	"github.com/Sir-MmD/dns-ui/internal/migrate"
 	"github.com/Sir-MmD/dns-ui/internal/node"
 	"github.com/Sir-MmD/dns-ui/internal/panel"
 	"github.com/Sir-MmD/dns-ui/internal/store"
@@ -63,6 +64,8 @@ func main() {
 		err = setting(args[1:])
 	case "mcp":
 		err = runMCPBridge(args[1:])
+	case "migrate-db", "migrate":
+		err = runMigrateDB(args[1:])
 	case "node":
 		if len(args) >= 2 && args[1] == "join" {
 			// the token comes in DNS_UI_JOIN (node.sh), or as the next argument
@@ -108,9 +111,9 @@ func run() error {
 	// menu's Restart in a container, where there is no systemctl)
 	hup := make(chan os.Signal, 1)
 	signal.Notify(hup, syscall.SIGHUP)
-	fresh := !fileExists(filepath.Join(dir, "dns-ui.db")) && !node.IsJoined(dir)
+	freshNode := !node.IsJoined(dir) && !fileExists(filepath.Join(dir, "pki", "ca.crt"))
 	// a container joins its panel on its first start: what node.sh does on a server
-	if tok := os.Getenv("DNS_UI_JOIN"); tok != "" && fresh {
+	if tok := os.Getenv("DNS_UI_JOIN"); tok != "" && freshNode {
 		st, err := node.Join(dir, tok, 0, false)
 		if err != nil {
 			return fmt.Errorf("joining the panel (DNS_UI_JOIN): %w", err)
@@ -136,13 +139,6 @@ func run() error {
 		}
 		return err
 	}
-	// a container's first start takes its settings from the environment, as install.sh's
-	// questions do on a server
-	if fresh {
-		if err := firstStartEnv(); err != nil {
-			return err
-		}
-	}
 	if err := panel.ApplyStagedRestore(dir); err != nil {
 		return fmt.Errorf("restore: %w", err)
 	}
@@ -151,6 +147,13 @@ func run() error {
 		return err
 	}
 	defer p.Close()
+	if p.DB.AdminCount() == 0 {
+		// a container's first start takes its settings from the environment, as install.sh's
+		// questions do on a server
+		if err := firstStartEnv(p.DB); err != nil {
+			return err
+		}
+	}
 	if p.DB.AdminCount() == 0 {
 		// first start without the installer or DNS_UI_USERNAME: a random login, printed once
 		// to the journal (or docker logs)
@@ -190,7 +193,7 @@ func fileExists(p string) bool { _, err := os.Stat(p); return err == nil }
 
 // firstStartEnv applies the DNS_UI_* settings of a new container: sign-in, panel address and
 // HTTPS. Later starts leave them alone, so a changed password stays changed.
-func firstStartEnv() error {
+func firstStartEnv(db *store.DB) error {
 	in := settingsIn{user: os.Getenv("DNS_UI_USERNAME"), pass: os.Getenv("DNS_UI_PASSWORD"), path: os.Getenv("DNS_UI_PATH"),
 		domain: os.Getenv("DNS_UI_DOMAIN"), ssl: os.Getenv("DNS_UI_SSL"), email: os.Getenv("DNS_UI_EMAIL")}
 	if v := os.Getenv("DNS_UI_PORT"); v != "" {
@@ -210,7 +213,7 @@ func firstStartEnv() error {
 		in.ssl = "http" // a domain or IP for the panel means Let's Encrypt
 	}
 	in.first = true
-	if err := applySettings(in); err != nil {
+	if err := applySettingsDB(db, in); err != nil {
 		return fmt.Errorf("first start settings: %w", err)
 	}
 	fmt.Fprintln(os.Stderr, "First start: the DNS_UI_* settings are applied.")
@@ -225,7 +228,7 @@ func openDB() (*store.DB, error) {
 	if err := os.MkdirAll(dir, 0o700); err != nil {
 		return nil, err
 	}
-	return store.Open(filepath.Join(dir, "dns-ui.db"))
+	return store.OpenEnv(context.Background(), dir, nil)
 }
 
 // settingsIn is what `dns-ui setting` (install.sh) and the DNS_UI_* first start variables set.
@@ -258,12 +261,16 @@ func setting(args []string) error {
 }
 
 func applySettings(in settingsIn) error {
-	user, pass, port, path, domain, sslMethod, email, reset2fa, show := &in.user, &in.pass, &in.port, &in.path, &in.domain, &in.ssl, &in.email, &in.reset2fa, &in.show
 	db, err := openDB()
 	if err != nil {
 		return err
 	}
 	defer db.Close()
+	return applySettingsDB(db, in)
+}
+
+func applySettingsDB(db *store.DB, in settingsIn) error {
+	user, pass, port, path, domain, sslMethod, email, reset2fa, show := &in.user, &in.pass, &in.port, &in.path, &in.domain, &in.ssl, &in.email, &in.reset2fa, &in.show
 	if *user != "" || *pass != "" {
 		a, err := db.FirstAdmin()
 		u, pw := *user, *pass
@@ -401,6 +408,45 @@ func runMCPBridge(args []string) error {
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
 	return mcp.RunStdioBridge(ctx, *endpoint, *token, *insecure, os.Stdin, os.Stdout)
+}
+
+func runMigrateDB(args []string) error {
+	dir := dataDir()
+	defaultDSN := ""
+	if cfg, err := store.ConfigFromEnv(dir); err == nil {
+		defaultDSN = cfg.URL
+	}
+	fs := flag.NewFlagSet("migrate-db", flag.ExitOnError)
+	sqlitePath := fs.String("sqlite", filepath.Join(dir, "dns-ui.db"), "path to legacy SQLite dns-ui.db")
+	dsn := fs.String("dsn", defaultDSN, "PostgreSQL connection string (default from DNS_UI_DATABASE_URL or database.env)")
+	includeLogs := fs.Bool("include-logs", true, "migrate historical DNS, connection, and syslog tables")
+	logsDays := fs.Int("logs-days", 31, "number of most recent log days to migrate (0 for all)")
+	batchSize := fs.Int("batch-size", 5000, "rows per copy batch")
+	dryRun := fs.Bool("dry-run", false, "read and report source counts without writing to PostgreSQL")
+	fs.Parse(args)
+
+	if *dsn == "" {
+		return errors.New("PostgreSQL DSN is required (pass --dsn, set DNS_UI_DATABASE_URL, or configure database.env)")
+	}
+	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
+	defer stop()
+
+	rep, err := migrate.Run(ctx, migrate.Options{
+		SQLitePath:  *sqlitePath,
+		DSN:         *dsn,
+		IncludeLogs: *includeLogs,
+		LogsDays:    *logsDays,
+		BatchSize:   *batchSize,
+		DryRun:      *dryRun,
+	})
+	if err != nil {
+		return err
+	}
+	fmt.Printf("%-16s %12s %12s %12s\n", "TABLE", "SOURCE", "DEST", "INSERTED")
+	for _, t := range rep.Tables {
+		fmt.Printf("%-16s %12d %12d %12d\n", t.Table, t.Source, t.Dest, t.Inserted)
+	}
+	return nil
 }
 
 // ---- menu (pacman style, like build.sh and install.sh) ----
@@ -776,7 +822,7 @@ func looksLikeData(dir string) bool {
 	if filepath.Clean(dir) == "/etc/dns-ui" {
 		return true
 	}
-	for _, f := range []string{"dns-ui.db", "node/node.json"} {
+	for _, f := range []string{"pki/ca.crt", "database.env", "dns-ui.db", "node/node.json"} {
 		if _, err := os.Stat(filepath.Join(dir, f)); err == nil {
 			return true
 		}

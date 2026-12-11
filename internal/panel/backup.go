@@ -4,10 +4,12 @@ import (
 	"archive/tar"
 	"bufio"
 	"bytes"
+	"context"
 	"crypto/aes"
 	"crypto/cipher"
 	"crypto/rand"
 	"encoding/binary"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -16,13 +18,15 @@ import (
 	"strings"
 	"time"
 
+	"github.com/jackc/pgx/v5"
 	"github.com/klauspost/compress/zstd"
 	"golang.org/x/crypto/scrypt"
 
-	"github.com/Sir-MmD/dns-ui/internal/store"
+	"github.com/Sir-MmD/dns-ui/internal/migrate"
 )
 
-// Backups are one .tar.zst with the database (logs included), the node CA and the SSL files.
+// Backups are one .tar.zst with a consistent PostgreSQL JSON snapshot (backup.json),
+// the node CA (pki/) and the SSL files (ssl/).
 // With a password the archive is encrypted: "DNSUIENC1", salt, then AES-256-GCM chunks.
 
 const encMagic = "DNSUIENC1"
@@ -36,17 +40,499 @@ func BackupName(encrypted bool) string {
 	return n
 }
 
-// WriteBackup streams a backup to w.
-func (p *Panel) WriteBackup(w io.Writer, password string) error {
-	tmp, err := os.MkdirTemp(p.Dir, ".backup-")
+// ---- v2 PostgreSQL snapshot schema ----
+
+type backupSnapshot struct {
+	Version     int               `json:"version"`
+	CreatedAt   time.Time         `json:"created_at"`
+	Settings    []snapSetting     `json:"settings"`
+	Admins      []snapAdmin       `json:"admins"`
+	Sessions    []snapSession     `json:"sessions"`
+	APITokens   []snapAPIToken    `json:"api_tokens"`
+	Nodes       []snapNode        `json:"nodes"`
+	Groups      []snapGroup       `json:"groups"`
+	Clients     []snapClient      `json:"clients"`
+	PublicUsage []snapPublicUsage `json:"public_usage"`
+	Audit       []snapAudit       `json:"audit"`
+	RollDNS     []snapRollDNS     `json:"roll_dns"`
+	RollTraffic []snapRollTraffic `json:"roll_traffic"`
+}
+
+type snapSetting struct {
+	Key   string          `json:"key"`
+	Value json.RawMessage `json:"value"`
+}
+
+type snapAdmin struct {
+	ID         int64     `json:"id"`
+	Username   string    `json:"username"`
+	PassHash   string    `json:"pass_hash"`
+	TOTPSecret string    `json:"totp_secret"`
+	Theme      string    `json:"theme"`
+	Created    time.Time `json:"created"`
+}
+
+type snapSession struct {
+	TokenHash string    `json:"token_hash"`
+	AdminID   int64     `json:"admin_id"`
+	Created   time.Time `json:"created"`
+	ExpiresAt time.Time `json:"expires_at"`
+	IP        string    `json:"ip"`
+}
+
+type snapAPIToken struct {
+	ID        int64      `json:"id"`
+	Name      string     `json:"name"`
+	TokenHash string     `json:"token_hash"`
+	Last4     string     `json:"last4"`
+	Created   time.Time  `json:"created"`
+	LastUsed  *time.Time `json:"last_used,omitempty"`
+	ExpiresAt *time.Time `json:"expires_at,omitempty"`
+}
+
+type snapNode struct {
+	ID          int64           `json:"id"`
+	Name        string          `json:"name"`
+	Local       bool            `json:"local"`
+	Enabled     bool            `json:"enabled"`
+	Addr        string          `json:"addr"`
+	Addr6       string          `json:"addr6"`
+	APIPort     int             `json:"api_port"`
+	L7          bool            `json:"l7"`
+	L4          bool            `json:"l4"`
+	DNS         bool            `json:"dns"`
+	Xray        bool            `json:"xray"`
+	Drain       bool            `json:"drain"`
+	Pool        json.RawMessage `json:"pool"`
+	CertSerial  string          `json:"cert_serial"`
+	CertExpires *time.Time      `json:"cert_expires,omitempty"`
+	JoinHash    string          `json:"join_hash"`
+	JoinExpires *time.Time      `json:"join_expires,omitempty"`
+	Joined      bool            `json:"joined"`
+	Info        json.RawMessage `json:"info"`
+	Created     time.Time       `json:"created"`
+}
+
+type snapGroup struct {
+	ID           int64           `json:"id"`
+	Name         string          `json:"name"`
+	Enabled      bool            `json:"enabled"`
+	Position     int             `json:"position"`
+	Domains      json.RawMessage `json:"domains"`
+	Geosite      json.RawMessage `json:"geosite"`
+	Layer        string          `json:"layer"`
+	NodeID       int64           `json:"node_id"`
+	NodeIDs      json.RawMessage `json:"node_ids"`
+	AllNodes     bool            `json:"all_nodes"`
+	PoolIP       string          `json:"pool_ip"`
+	PoolAuto     bool            `json:"pool_auto"`
+	Ports        json.RawMessage `json:"ports"`
+	XrayOutbound string          `json:"xray_outbound"`
+	Created      time.Time       `json:"created"`
+	Updated      time.Time       `json:"updated"`
+}
+
+type snapClient struct {
+	ID          int64           `json:"id"`
+	Name        string          `json:"name"`
+	Enabled     bool            `json:"enabled"`
+	IPs         json.RawMessage `json:"ips"`
+	AllGroups   bool            `json:"all_groups"`
+	GroupIDs    json.RawMessage `json:"group_ids"`
+	LimitGB     float64         `json:"limit_gb"`
+	SpeedMbps   float64         `json:"speed_mbps"`
+	Reset       string          `json:"reset"`
+	Expires     string          `json:"expires"`
+	UsedBytes   int64           `json:"used_bytes"`
+	PeriodStart *time.Time      `json:"period_start,omitempty"`
+	AuthKey     string          `json:"auth_key"`
+	AuthIP      string          `json:"auth_ip"`
+	Created     time.Time       `json:"created"`
+}
+
+type snapPublicUsage struct {
+	IP     string `json:"ip"`
+	Period string `json:"period"`
+	Bytes  int64  `json:"bytes"`
+}
+
+type snapAudit struct {
+	ID      int64     `json:"id"`
+	TS      time.Time `json:"ts"`
+	Kind    string    `json:"kind"`
+	Event   string    `json:"event"`
+	Details string    `json:"details"`
+	IP      string    `json:"ip"`
+	CC      string    `json:"cc"`
+	Result  string    `json:"result"`
+}
+
+type snapRollDNS struct {
+	Bucket  time.Time `json:"bucket"`
+	NodeID  int64     `json:"node_id"`
+	GroupID int64     `json:"group_id"`
+	Layer   int16     `json:"layer"`
+	CC      string    `json:"cc"`
+	Rcode   int16     `json:"rcode"`
+	N       int64     `json:"n"`
+	MS      int64     `json:"ms"`
+	Hits    int64     `json:"hits"`
+	Slow    int64     `json:"slow"`
+}
+
+type snapRollTraffic struct {
+	Bucket time.Time `json:"bucket"`
+	NodeID int64     `json:"node_id"`
+	Layer  int16     `json:"layer"`
+	Up     int64     `json:"up"`
+	Down   int64     `json:"down"`
+	Conns  int64     `json:"conns"`
+}
+
+func jsonOrDefault(raw json.RawMessage, def string) string {
+	if len(raw) == 0 {
+		return def
+	}
+	return string(raw)
+}
+
+func (p *Panel) exportSnapshot(ctx context.Context) (*backupSnapshot, error) {
+	tx, err := p.DB.Pool.BeginTx(ctx, pgx.TxOptions{
+		IsoLevel:   pgx.RepeatableRead,
+		AccessMode: pgx.ReadOnly,
+	})
+	if err != nil {
+		return nil, err
+	}
+	defer tx.Rollback(ctx)
+
+	snap := &backupSnapshot{
+		Version:   2,
+		CreatedAt: time.Now().UTC(),
+	}
+
+	// settings
+	rows, err := tx.Query(ctx, `SELECT key, value::text FROM settings ORDER BY key`)
+	if err != nil {
+		return nil, fmt.Errorf("settings: %w", err)
+	}
+	for rows.Next() {
+		var r snapSetting
+		var val string
+		if err := rows.Scan(&r.Key, &val); err != nil {
+			rows.Close()
+			return nil, err
+		}
+		r.Value = json.RawMessage(val)
+		snap.Settings = append(snap.Settings, r)
+	}
+	if err := rows.Err(); err != nil {
+		rows.Close()
+		return nil, err
+	}
+	rows.Close()
+
+	// admins
+	rows, err = tx.Query(ctx, `SELECT id, username, pass_hash, totp_secret, theme, created FROM admins ORDER BY id`)
+	if err != nil {
+		return nil, fmt.Errorf("admins: %w", err)
+	}
+	for rows.Next() {
+		var r snapAdmin
+		if err := rows.Scan(&r.ID, &r.Username, &r.PassHash, &r.TOTPSecret, &r.Theme, &r.Created); err != nil {
+			rows.Close()
+			return nil, err
+		}
+		snap.Admins = append(snap.Admins, r)
+	}
+	if err := rows.Err(); err != nil {
+		rows.Close()
+		return nil, err
+	}
+	rows.Close()
+
+	// sessions
+	rows, err = tx.Query(ctx, `SELECT token_hash, admin_id, created, expires_at, ip FROM sessions ORDER BY created`)
+	if err != nil {
+		return nil, fmt.Errorf("sessions: %w", err)
+	}
+	for rows.Next() {
+		var r snapSession
+		if err := rows.Scan(&r.TokenHash, &r.AdminID, &r.Created, &r.ExpiresAt, &r.IP); err != nil {
+			rows.Close()
+			return nil, err
+		}
+		snap.Sessions = append(snap.Sessions, r)
+	}
+	if err := rows.Err(); err != nil {
+		rows.Close()
+		return nil, err
+	}
+	rows.Close()
+
+	// api_tokens
+	rows, err = tx.Query(ctx, `SELECT id, name, token_hash, last4, created, last_used, expires_at FROM api_tokens ORDER BY id`)
+	if err != nil {
+		return nil, fmt.Errorf("api_tokens: %w", err)
+	}
+	for rows.Next() {
+		var r snapAPIToken
+		if err := rows.Scan(&r.ID, &r.Name, &r.TokenHash, &r.Last4, &r.Created, &r.LastUsed, &r.ExpiresAt); err != nil {
+			rows.Close()
+			return nil, err
+		}
+		snap.APITokens = append(snap.APITokens, r)
+	}
+	if err := rows.Err(); err != nil {
+		rows.Close()
+		return nil, err
+	}
+	rows.Close()
+
+	// nodes
+	rows, err = tx.Query(ctx, `SELECT id, name, local, enabled, addr, addr6, api_port, l7, l4, dns, xray, drain, pool::text, cert_serial, cert_expires, join_hash, join_expires, joined, info::text, created FROM nodes ORDER BY id`)
+	if err != nil {
+		return nil, fmt.Errorf("nodes: %w", err)
+	}
+	for rows.Next() {
+		var r snapNode
+		var pool, info string
+		if err := rows.Scan(&r.ID, &r.Name, &r.Local, &r.Enabled, &r.Addr, &r.Addr6, &r.APIPort, &r.L7, &r.L4, &r.DNS, &r.Xray, &r.Drain, &pool, &r.CertSerial, &r.CertExpires, &r.JoinHash, &r.JoinExpires, &r.Joined, &info, &r.Created); err != nil {
+			rows.Close()
+			return nil, err
+		}
+		r.Pool = json.RawMessage(pool)
+		r.Info = json.RawMessage(info)
+		snap.Nodes = append(snap.Nodes, r)
+	}
+	if err := rows.Err(); err != nil {
+		rows.Close()
+		return nil, err
+	}
+	rows.Close()
+
+	// groups
+	rows, err = tx.Query(ctx, `SELECT id, name, enabled, position, domains::text, geosite::text, layer, node_id, node_ids::text, all_nodes, pool_ip, pool_auto, ports::text, xray_outbound, created, updated FROM groups ORDER BY id`)
+	if err != nil {
+		return nil, fmt.Errorf("groups: %w", err)
+	}
+	for rows.Next() {
+		var r snapGroup
+		var domains, geosite, nodeIDs, ports string
+		if err := rows.Scan(&r.ID, &r.Name, &r.Enabled, &r.Position, &domains, &geosite, &r.Layer, &r.NodeID, &nodeIDs, &r.AllNodes, &r.PoolIP, &r.PoolAuto, &ports, &r.XrayOutbound, &r.Created, &r.Updated); err != nil {
+			rows.Close()
+			return nil, err
+		}
+		r.Domains = json.RawMessage(domains)
+		r.Geosite = json.RawMessage(geosite)
+		r.NodeIDs = json.RawMessage(nodeIDs)
+		r.Ports = json.RawMessage(ports)
+		snap.Groups = append(snap.Groups, r)
+	}
+	if err := rows.Err(); err != nil {
+		rows.Close()
+		return nil, err
+	}
+	rows.Close()
+
+	// clients
+	rows, err = tx.Query(ctx, `SELECT id, name, enabled, ips::text, all_groups, group_ids::text, limit_gb, speed_mbps, reset, expires, used_bytes, period_start, auth_key, auth_ip, created FROM clients ORDER BY id`)
+	if err != nil {
+		return nil, fmt.Errorf("clients: %w", err)
+	}
+	for rows.Next() {
+		var r snapClient
+		var ips, groupIDs string
+		if err := rows.Scan(&r.ID, &r.Name, &r.Enabled, &ips, &r.AllGroups, &groupIDs, &r.LimitGB, &r.SpeedMbps, &r.Reset, &r.Expires, &r.UsedBytes, &r.PeriodStart, &r.AuthKey, &r.AuthIP, &r.Created); err != nil {
+			rows.Close()
+			return nil, err
+		}
+		r.IPs = json.RawMessage(ips)
+		r.GroupIDs = json.RawMessage(groupIDs)
+		snap.Clients = append(snap.Clients, r)
+	}
+	if err := rows.Err(); err != nil {
+		rows.Close()
+		return nil, err
+	}
+	rows.Close()
+
+	// public_usage
+	rows, err = tx.Query(ctx, `SELECT ip, period, bytes FROM public_usage ORDER BY period, ip`)
+	if err != nil {
+		return nil, fmt.Errorf("public_usage: %w", err)
+	}
+	for rows.Next() {
+		var r snapPublicUsage
+		if err := rows.Scan(&r.IP, &r.Period, &r.Bytes); err != nil {
+			rows.Close()
+			return nil, err
+		}
+		snap.PublicUsage = append(snap.PublicUsage, r)
+	}
+	if err := rows.Err(); err != nil {
+		rows.Close()
+		return nil, err
+	}
+	rows.Close()
+
+	// audit
+	rows, err = tx.Query(ctx, `SELECT id, ts, kind, event, details, ip, cc, result FROM audit ORDER BY id`)
+	if err != nil {
+		return nil, fmt.Errorf("audit: %w", err)
+	}
+	for rows.Next() {
+		var r snapAudit
+		if err := rows.Scan(&r.ID, &r.TS, &r.Kind, &r.Event, &r.Details, &r.IP, &r.CC, &r.Result); err != nil {
+			rows.Close()
+			return nil, err
+		}
+		snap.Audit = append(snap.Audit, r)
+	}
+	if err := rows.Err(); err != nil {
+		rows.Close()
+		return nil, err
+	}
+	rows.Close()
+
+	// roll_dns
+	rows, err = tx.Query(ctx, `SELECT bucket, node_id, group_id, layer, cc, rcode, n, ms, hits, slow FROM roll_dns ORDER BY bucket`)
+	if err != nil {
+		return nil, fmt.Errorf("roll_dns: %w", err)
+	}
+	for rows.Next() {
+		var r snapRollDNS
+		if err := rows.Scan(&r.Bucket, &r.NodeID, &r.GroupID, &r.Layer, &r.CC, &r.Rcode, &r.N, &r.MS, &r.Hits, &r.Slow); err != nil {
+			rows.Close()
+			return nil, err
+		}
+		snap.RollDNS = append(snap.RollDNS, r)
+	}
+	if err := rows.Err(); err != nil {
+		rows.Close()
+		return nil, err
+	}
+	rows.Close()
+
+	// roll_traffic
+	rows, err = tx.Query(ctx, `SELECT bucket, node_id, layer, up, down, conns FROM roll_traffic ORDER BY bucket`)
+	if err != nil {
+		return nil, fmt.Errorf("roll_traffic: %w", err)
+	}
+	for rows.Next() {
+		var r snapRollTraffic
+		if err := rows.Scan(&r.Bucket, &r.NodeID, &r.Layer, &r.Up, &r.Down, &r.Conns); err != nil {
+			rows.Close()
+			return nil, err
+		}
+		snap.RollTraffic = append(snap.RollTraffic, r)
+	}
+	if err := rows.Err(); err != nil {
+		rows.Close()
+		return nil, err
+	}
+	rows.Close()
+
+	return snap, nil
+}
+
+func (p *Panel) importSnapshot(ctx context.Context, snap *backupSnapshot) error {
+	tx, err := p.DB.Pool.BeginTx(ctx, pgx.TxOptions{})
 	if err != nil {
 		return err
 	}
-	defer os.RemoveAll(tmp)
-	snap := filepath.Join(tmp, "dns-ui.db")
-	// a consistent copy while the panel keeps writing
-	if _, err := p.DB.W.Exec(`VACUUM INTO ?`, snap); err != nil {
+	defer tx.Rollback(ctx)
+
+	if _, err := tx.Exec(ctx, `TRUNCATE settings, admins, sessions, api_tokens, nodes, groups, clients, public_usage, audit, roll_dns, roll_traffic RESTART IDENTITY CASCADE`); err != nil {
+		return fmt.Errorf("truncate: %w", err)
+	}
+
+	for _, r := range snap.Settings {
+		if _, err := tx.Exec(ctx, `INSERT INTO settings(key, value) VALUES($1, $2::jsonb)`, r.Key, jsonOrDefault(r.Value, "{}")); err != nil {
+			return fmt.Errorf("settings %s: %w", r.Key, err)
+		}
+	}
+	for _, r := range snap.Admins {
+		if _, err := tx.Exec(ctx, `INSERT INTO admins(id, username, pass_hash, totp_secret, theme, created) VALUES($1,$2,$3,$4,$5,$6)`,
+			r.ID, r.Username, r.PassHash, r.TOTPSecret, r.Theme, r.Created); err != nil {
+			return fmt.Errorf("admins %d: %w", r.ID, err)
+		}
+	}
+	for _, r := range snap.Sessions {
+		if _, err := tx.Exec(ctx, `INSERT INTO sessions(token_hash, admin_id, created, expires_at, ip) VALUES($1,$2,$3,$4,$5)`,
+			r.TokenHash, r.AdminID, r.Created, r.ExpiresAt, r.IP); err != nil {
+			return fmt.Errorf("sessions: %w", err)
+		}
+	}
+	for _, r := range snap.APITokens {
+		if _, err := tx.Exec(ctx, `INSERT INTO api_tokens(id, name, token_hash, last4, created, last_used, expires_at) VALUES($1,$2,$3,$4,$5,$6,$7)`,
+			r.ID, r.Name, r.TokenHash, r.Last4, r.Created, r.LastUsed, r.ExpiresAt); err != nil {
+			return fmt.Errorf("api_tokens %d: %w", r.ID, err)
+		}
+	}
+	for _, r := range snap.Nodes {
+		if _, err := tx.Exec(ctx, `INSERT INTO nodes(id, name, local, enabled, addr, addr6, api_port, l7, l4, dns, xray, drain, pool, cert_serial, cert_expires, join_hash, join_expires, joined, info, created) VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13::jsonb,$14,$15,$16,$17,$18,$19::jsonb,$20)`,
+			r.ID, r.Name, r.Local, r.Enabled, r.Addr, r.Addr6, r.APIPort, r.L7, r.L4, r.DNS, r.Xray, r.Drain, jsonOrDefault(r.Pool, "[]"), r.CertSerial, r.CertExpires, r.JoinHash, r.JoinExpires, r.Joined, jsonOrDefault(r.Info, "{}"), r.Created); err != nil {
+			return fmt.Errorf("nodes %d: %w", r.ID, err)
+		}
+	}
+	for _, r := range snap.Groups {
+		if _, err := tx.Exec(ctx, `INSERT INTO groups(id, name, enabled, position, domains, geosite, layer, node_id, node_ids, all_nodes, pool_ip, pool_auto, ports, xray_outbound, created, updated) VALUES($1,$2,$3,$4,$5::jsonb,$6::jsonb,$7,$8,$9::jsonb,$10,$11,$12,$13::jsonb,$14,$15,$16)`,
+			r.ID, r.Name, r.Enabled, r.Position, jsonOrDefault(r.Domains, "[]"), jsonOrDefault(r.Geosite, "[]"), r.Layer, r.NodeID, jsonOrDefault(r.NodeIDs, "[]"), r.AllNodes, r.PoolIP, r.PoolAuto, jsonOrDefault(r.Ports, "[]"), r.XrayOutbound, r.Created, r.Updated); err != nil {
+			return fmt.Errorf("groups %d: %w", r.ID, err)
+		}
+	}
+	for _, r := range snap.Clients {
+		if _, err := tx.Exec(ctx, `INSERT INTO clients(id, name, enabled, ips, all_groups, group_ids, limit_gb, speed_mbps, reset, expires, used_bytes, period_start, auth_key, auth_ip, created) VALUES($1,$2,$3,$4::jsonb,$5,$6::jsonb,$7,$8,$9,$10,$11,$12,$13,$14,$15)`,
+			r.ID, r.Name, r.Enabled, jsonOrDefault(r.IPs, "[]"), r.AllGroups, jsonOrDefault(r.GroupIDs, "[]"), r.LimitGB, r.SpeedMbps, r.Reset, r.Expires, r.UsedBytes, r.PeriodStart, r.AuthKey, r.AuthIP, r.Created); err != nil {
+			return fmt.Errorf("clients %d: %w", r.ID, err)
+		}
+	}
+	for _, r := range snap.PublicUsage {
+		if _, err := tx.Exec(ctx, `INSERT INTO public_usage(ip, period, bytes) VALUES($1,$2,$3)`, r.IP, r.Period, r.Bytes); err != nil {
+			return fmt.Errorf("public_usage: %w", err)
+		}
+	}
+	for _, r := range snap.Audit {
+		if _, err := tx.Exec(ctx, `INSERT INTO audit(id, ts, kind, event, details, ip, cc, result) VALUES($1,$2,$3,$4,$5,$6,$7,$8)`,
+			r.ID, r.TS, r.Kind, r.Event, r.Details, r.IP, r.CC, r.Result); err != nil {
+			return fmt.Errorf("audit %d: %w", r.ID, err)
+		}
+	}
+	for _, r := range snap.RollDNS {
+		if _, err := tx.Exec(ctx, `INSERT INTO roll_dns(bucket, node_id, group_id, layer, cc, rcode, n, ms, hits, slow) VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10)`,
+			r.Bucket, r.NodeID, r.GroupID, r.Layer, r.CC, r.Rcode, r.N, r.MS, r.Hits, r.Slow); err != nil {
+			return fmt.Errorf("roll_dns: %w", err)
+		}
+	}
+	for _, r := range snap.RollTraffic {
+		if _, err := tx.Exec(ctx, `INSERT INTO roll_traffic(bucket, node_id, layer, up, down, conns) VALUES($1,$2,$3,$4,$5,$6)`,
+			r.Bucket, r.NodeID, r.Layer, r.Up, r.Down, r.Conns); err != nil {
+			return fmt.Errorf("roll_traffic: %w", err)
+		}
+	}
+
+	for _, tbl := range []string{"admins", "api_tokens", "nodes", "groups", "clients", "audit"} {
+		q := fmt.Sprintf(`SELECT setval(pg_get_serial_sequence('%s', 'id'), COALESCE((SELECT MAX(id) FROM %s), 1), (SELECT COUNT(*) > 0 FROM %s))`, tbl, tbl, tbl)
+		if _, err := tx.Exec(ctx, q); err != nil {
+			return fmt.Errorf("reset sequence %s: %w", tbl, err)
+		}
+	}
+
+	return tx.Commit(ctx)
+}
+
+// WriteBackup streams a backup to w.
+func (p *Panel) WriteBackup(w io.Writer, password string) error {
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
+	defer cancel()
+	snap, err := p.exportSnapshot(ctx)
+	if err != nil {
 		return fmt.Errorf("database snapshot: %w", err)
+	}
+	snapBytes, err := json.Marshal(snap)
+	if err != nil {
+		return fmt.Errorf("encode snapshot: %w", err)
 	}
 	var out io.Writer = w
 	var enc *encWriter
@@ -62,6 +548,17 @@ func (p *Panel) WriteBackup(w io.Writer, password string) error {
 		return err
 	}
 	tw := tar.NewWriter(zw)
+	if err := tw.WriteHeader(&tar.Header{
+		Name:    "backup.json",
+		Mode:    0o600,
+		Size:    int64(len(snapBytes)),
+		ModTime: snap.CreatedAt,
+	}); err != nil {
+		return err
+	}
+	if _, err := tw.Write(snapBytes); err != nil {
+		return err
+	}
 	add := func(path, name string) error {
 		f, err := os.Open(path)
 		if err != nil {
@@ -79,9 +576,6 @@ func (p *Panel) WriteBackup(w io.Writer, password string) error {
 			return err
 		}
 		_, err = io.Copy(tw, f)
-		return err
-	}
-	if err := add(snap, "dns-ui.db"); err != nil {
 		return err
 	}
 	for _, d := range []string{"pki", "ssl"} {
@@ -140,7 +634,8 @@ func (p *Panel) Restore(r io.Reader, password string) error {
 	}
 	defer os.RemoveAll(tmp)
 	tr := tar.NewReader(zr)
-	found := false
+	foundJSON := false
+	foundSQLite := false
 	for {
 		h, err := tr.Next()
 		if errors.Is(err, io.EOF) {
@@ -153,7 +648,8 @@ func (p *Panel) Restore(r io.Reader, password string) error {
 			return fmt.Errorf("not a DNS-UI backup or a damaged one: %w", err)
 		}
 		name := filepath.Clean(h.Name)
-		if strings.HasPrefix(name, "..") || filepath.IsAbs(name) || !(name == "dns-ui.db" || strings.HasPrefix(name, "pki/") || strings.HasPrefix(name, "ssl/")) {
+		if strings.HasPrefix(name, "..") || filepath.IsAbs(name) ||
+			!(name == "backup.json" || name == "dns-ui.db" || strings.HasPrefix(name, "pki/") || strings.HasPrefix(name, "ssl/")) {
 			continue
 		}
 		dst := filepath.Join(tmp, name)
@@ -170,26 +666,60 @@ func (p *Panel) Restore(r io.Reader, password string) error {
 		if written += n; written > limit {
 			return errors.New("the backup does not fit in the free disk space")
 		}
-		if name == "dns-ui.db" {
-			found = true
+		switch name {
+		case "backup.json":
+			foundJSON = true
+		case "dns-ui.db":
+			foundSQLite = true
 		}
 	}
-	if !found {
+	if !foundJSON && !foundSQLite {
 		return errors.New("the backup has no database")
 	}
-	// make sure the database opens before replacing anything
-	test, err := store.Open(filepath.Join(tmp, "dns-ui.db"))
-	if err != nil {
-		return fmt.Errorf("the backup database does not open: %w", err)
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
+	defer cancel()
+
+	if foundJSON {
+		b, err := os.ReadFile(filepath.Join(tmp, "backup.json"))
+		if err != nil {
+			return fmt.Errorf("read backup snapshot: %w", err)
+		}
+		var snap backupSnapshot
+		if err := json.Unmarshal(b, &snap); err != nil {
+			return fmt.Errorf("invalid backup snapshot: %w", err)
+		}
+		if snap.Version != 2 {
+			return fmt.Errorf("unsupported backup version %d", snap.Version)
+		}
+		if len(snap.Admins) == 0 {
+			return errors.New("the backup has no admin account")
+		}
+		if err := p.importSnapshot(ctx, &snap); err != nil {
+			return fmt.Errorf("restore database: %w", err)
+		}
+		os.Remove(filepath.Join(tmp, "backup.json"))
+	} else {
+		sqlitePath := filepath.Join(tmp, "dns-ui.db")
+		adminCount, err := migrate.ValidateSQLite(sqlitePath)
+		if err != nil {
+			return fmt.Errorf("the backup database does not open: %w", err)
+		}
+		if adminCount == 0 {
+			return errors.New("the backup has no admin account")
+		}
+		if _, err := migrate.ImportSQLiteIntoPG(ctx, sqlitePath, p.DB, migrate.Options{
+			TruncateFirst: true,
+			IncludeLogs:   true,
+		}); err != nil {
+			return fmt.Errorf("import legacy backup: %w", err)
+		}
+		os.Remove(sqlitePath)
+		os.Remove(filepath.Join(tmp, "dns-ui.db-wal"))
+		os.Remove(filepath.Join(tmp, "dns-ui.db-shm"))
 	}
-	if test.AdminCount() == 0 {
-		test.Close()
-		return errors.New("the backup has no admin account")
-	}
-	test.Close()
-	os.Remove(filepath.Join(tmp, "dns-ui.db-wal"))
-	os.Remove(filepath.Join(tmp, "dns-ui.db-shm"))
-	// stage next to the live files; main swaps them in before the database is opened again
+
+	// stage pki/ and ssl/ next to the live files; main swaps them in on restart
 	stage := filepath.Join(p.Dir, "restore")
 	os.RemoveAll(stage)
 	if err := os.Rename(tmp, stage); err != nil {
@@ -200,22 +730,18 @@ func (p *Panel) Restore(r io.Reader, password string) error {
 	return nil
 }
 
-// ApplyStagedRestore moves a staged restore into place. main calls it before opening the panel.
+// ApplyStagedRestore moves staged pki/ and ssl/ directories into place. main calls it before opening the panel.
 func ApplyStagedRestore(dir string) error {
 	stage := filepath.Join(dir, "restore")
-	if _, err := os.Stat(filepath.Join(stage, "dns-ui.db")); err != nil {
+	if _, err := os.Stat(stage); err != nil {
 		return nil
-	}
-	for _, s := range []string{"dns-ui.db-wal", "dns-ui.db-shm"} {
-		os.Remove(filepath.Join(dir, s))
-	}
-	if err := os.Rename(filepath.Join(stage, "dns-ui.db"), filepath.Join(dir, "dns-ui.db")); err != nil {
-		return err
 	}
 	for _, d := range []string{"pki", "ssl"} {
 		if _, err := os.Stat(filepath.Join(stage, d)); err == nil {
 			os.RemoveAll(filepath.Join(dir, d))
-			os.Rename(filepath.Join(stage, d), filepath.Join(dir, d))
+			if err := os.Rename(filepath.Join(stage, d), filepath.Join(dir, d)); err != nil {
+				return err
+			}
 		}
 	}
 	return os.RemoveAll(stage)

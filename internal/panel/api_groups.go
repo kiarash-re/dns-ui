@@ -25,15 +25,9 @@ func (w *webServer) listGroups(rw http.ResponseWriter, r *http.Request) {
 		writeErr(rw, 500, err.Error())
 		return
 	}
-	counts := map[int64]int64{}
-	rows, err := w.p.DB.R.Query(`SELECT group_id, SUM(n) FROM roll_dns WHERE minute>=? AND group_id<>0 GROUP BY group_id`, time.Now().Add(-24*time.Hour).Unix())
-	if err == nil {
-		for rows.Next() {
-			var id, n int64
-			rows.Scan(&id, &n)
-			counts[id] = n
-		}
-		rows.Close()
+	counts, err := w.p.DB.GroupDNS24h(r.Context(), time.Now().Add(-24*time.Hour))
+	if err != nil {
+		counts = map[int64]int64{}
 	}
 	out := make([]groupOut, 0, len(gs))
 	for _, g := range gs {
@@ -421,8 +415,7 @@ func (w *webServer) getGroup(rw http.ResponseWriter, r *http.Request) {
 		writeErr(rw, 404, "no such group")
 		return
 	}
-	var n int64
-	w.p.DB.R.QueryRow(`SELECT COALESCE(SUM(n),0) FROM roll_dns WHERE minute>=? AND group_id=?`, time.Now().Add(-24*time.Hour).Unix(), g.ID).Scan(&n)
+	n, _ := w.p.DB.SingleGroupDNS24h(r.Context(), time.Now().Add(-24*time.Hour), g.ID)
 	writeJSON(rw, groupOut{g, n})
 }
 
@@ -619,8 +612,9 @@ func (w *webServer) orderGroups(rw http.ResponseWriter, r *http.Request) {
 		writeErr(rw, 400, err.Error())
 		return
 	}
-	for i, id := range in.IDs {
-		w.p.DB.W.Exec(`UPDATE groups SET position=? WHERE id=?`, i+1, id)
+	if err := w.p.DB.ReorderGroups(in.IDs); err != nil {
+		writeErr(rw, 500, err.Error())
+		return
 	}
 	w.p.Rebuild()
 	writeJSON(rw, map[string]bool{"ok": true})

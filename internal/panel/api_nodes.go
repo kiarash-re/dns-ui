@@ -55,16 +55,11 @@ func (w *webServer) nodeView(n *store.Node, groups []*store.Group, traffic map[i
 }
 
 func (w *webServer) traffic24h() map[int64]int64 {
-	out := map[int64]int64{}
-	rows, err := w.p.DB.R.Query(`SELECT node_id, SUM(up+down) FROM roll_traffic WHERE minute>=? GROUP BY node_id`, time.Now().Add(-24*time.Hour).Unix())
-	if err != nil {
-		return out
-	}
-	defer rows.Close()
-	for rows.Next() {
-		var id, b int64
-		rows.Scan(&id, &b)
-		out[id] = b
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	out, err := w.p.DB.Traffic24h(ctx, time.Now().Add(-24*time.Hour))
+	if err != nil || out == nil {
+		return map[int64]int64{}
 	}
 	return out
 }

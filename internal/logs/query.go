@@ -1,11 +1,13 @@
 package logs
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"sort"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/miekg/dns"
 )
@@ -28,17 +30,17 @@ type Filter struct {
 	To   int64  `json:"to"`
 }
 
-// Kind describes one log table family.
+// kind describes one log table family.
 type kind struct {
 	prefix string
+	table  string
 	cols   string
 	fields map[string]field
 	text   []string // columns searched by free text
 }
 
 type field struct {
-	col  string                   // column (or dictionary expression)
-	dict string                   // dict table + column when the field is dictionary encoded
+	col  string                   // column name
 	conv func(string) (any, bool) // value as stored
 	show func(any) string         // stored value back to the filter value
 }
@@ -56,53 +58,78 @@ func num(v string) (any, bool) {
 func layer(v string) (any, bool) {
 	switch strings.ToUpper(v) {
 	case "L7":
-		return L7, true
+		return int16(L7), true
 	case "L4":
-		return L4, true
+		return int16(L4), true
 	case "DIRECT":
-		return Direct, true
+		return int16(Direct), true
 	}
 	return nil, false
 }
 func qtype(v string) (any, bool) {
 	t, ok := dns.StringToType[strings.ToUpper(v)]
-	return int(t), ok
+	return int32(t), ok
 }
 func rcode(v string) (any, bool) {
 	r, ok := dns.StringToRcode[strings.ToUpper(v)]
-	return r, ok
+	return int16(r), ok
 }
 func cache(v string) (any, bool) {
 	switch strings.ToLower(v) {
 	case "hit":
-		return 1, true
+		return true, true
 	case "miss":
-		return 0, true
+		return false, true
 	}
 	return nil, false
 }
 
+func toInt64(v any) int64 {
+	switch n := v.(type) {
+	case int64:
+		return n
+	case int32:
+		return int64(n)
+	case int16:
+		return int64(n)
+	case int:
+		return int64(n)
+	case uint16:
+		return int64(n)
+	case uint32:
+		return int64(n)
+	case uint64:
+		return int64(n)
+	}
+	return 0
+}
+
 func showAny(v any) string { return fmt.Sprint(v) }
 func showLayer(v any) string {
-	n, _ := v.(int64)
-	return LayerName(int(n))
+	return LayerName(int(toInt64(v)))
 }
 func showType(v any) string {
-	n, _ := v.(int64)
+	n := toInt64(v)
 	if s, ok := dns.TypeToString[uint16(n)]; ok {
 		return s
 	}
 	return fmt.Sprint(n)
 }
 func showRcode(v any) string {
-	n, _ := v.(int64)
+	n := toInt64(v)
 	if s, ok := dns.RcodeToString[int(n)]; ok {
 		return s
 	}
 	return fmt.Sprint(n)
 }
 func showCache(v any) string {
-	if n, _ := v.(int64); n == 1 {
+	if b, ok := v.(bool); ok {
+		if b {
+			return "hit"
+		}
+		return "miss"
+	}
+	if toInt64(v) == 1 {
 		return "hit"
 	}
 	return "miss"
@@ -110,11 +137,12 @@ func showCache(v any) string {
 
 var dnsKind = kind{
 	prefix: "dns",
-	cols:   "t.id,t.ts,c.ip,t.cc,d.name,t.qtype,t.group_id,t.node_id,t.layer,t.rcode,t.cache,t.answer,t.ms,t.proto",
+	table:  "dns_logs",
+	cols:   "t.id,t.ts,t.client,t.cc,t.domain,t.qtype,t.group_id,t.node_id,t.layer,t.rcode,t.cache,t.answer,t.ms,t.proto",
 	fields: map[string]field{
 		"cc":     {col: "t.cc", conv: upper, show: showAny},
-		"client": {col: "t.client_id", dict: "dict_client.ip", conv: str, show: showAny},
-		"qname":  {col: "t.domain_id", dict: "dict_domain.name", conv: lower, show: showAny},
+		"client": {col: "t.client", conv: str, show: showAny},
+		"qname":  {col: "t.domain", conv: lower, show: showAny},
 		"group":  {col: "t.group_id", conv: num, show: showAny},
 		"mode":   {col: "t.layer", conv: layer, show: showLayer},
 		"node":   {col: "t.node_id", conv: num, show: showAny},
@@ -123,15 +151,16 @@ var dnsKind = kind{
 		"cache":  {col: "t.cache", conv: cache, show: showCache},
 		"proto":  {col: "t.proto", conv: lower, show: showAny},
 	},
-	text: []string{"d.name", "c.ip"},
+	text: []string{"t.domain", "t.client"},
 }
 
 var connKind = kind{
 	prefix: "conn",
-	cols:   "t.id,t.ts,t.end,t.layer,c.ip,t.cc,t.dest,t.port,t.proto,t.node_id,t.group_id,t.pool,t.up,t.down,t.result",
+	table:  "conn_logs",
+	cols:   "t.id,t.ts,t.end_ts,t.layer,t.client,t.cc,t.dest,t.port,t.proto,t.node_id,t.group_id,t.pool,t.up,t.down,t.result",
 	fields: map[string]field{
 		"cc":     {col: "t.cc", conv: upper, show: showAny},
-		"client": {col: "t.client_id", dict: "dict_client.ip", conv: str, show: showAny},
+		"client": {col: "t.client", conv: str, show: showAny},
 		"dest":   {col: "t.dest", conv: lower, show: showAny},
 		"layer":  {col: "t.layer", conv: layer, show: showLayer},
 		"node":   {col: "t.node_id", conv: num, show: showAny},
@@ -139,7 +168,7 @@ var connKind = kind{
 		"result": {col: "t.result", conv: lower, show: showAny},
 		"proto":  {col: "t.proto", conv: lower, show: showAny},
 	},
-	text: []string{"t.dest", "c.ip"},
+	text: []string{"t.dest", "t.client"},
 }
 
 func likeEsc(s string) string {
@@ -147,17 +176,25 @@ func likeEsc(s string) string {
 	return "%" + r.Replace(s) + "%"
 }
 
-// where builds the WHERE clause; skip leaves out the conditions on one field (value counts).
-func (k kind) where(f Filter, skip string) (string, []any, error) {
+type pgArgs struct {
+	args []any
+}
+
+func (a *pgArgs) add(v any) string {
+	a.args = append(a.args, v)
+	return fmt.Sprintf("$%d", len(a.args))
+}
+
+// where builds the WHERE clause with positional $1..$N placeholders;
+// skip leaves out the conditions on one field (value counts).
+func (k kind) where(f Filter, skip string) (string, *pgArgs, error) {
 	var parts []string
-	var args []any
+	a := &pgArgs{}
 	if f.From > 0 {
-		parts = append(parts, "t.id>=?")
-		args = append(args, f.From*1000)
+		parts = append(parts, "t.ts>="+a.add(time.UnixMilli(f.From).UTC())+" AND t.id>="+a.add(f.From*1000))
 	}
 	if f.To > 0 {
-		parts = append(parts, "t.id<?")
-		args = append(args, f.To*1000)
+		parts = append(parts, "t.ts<"+a.add(time.UnixMilli(f.To).UTC())+" AND t.id<"+a.add(f.To*1000))
 	}
 	for _, c := range f.F {
 		if c.K == skip {
@@ -171,8 +208,7 @@ func (k kind) where(f Filter, skip string) (string, []any, error) {
 			if c.Op == "<" {
 				op = "<"
 			}
-			parts = append(parts, "t.ms"+op+"?")
-			args = append(args, c.N)
+			parts = append(parts, "t.ms"+op+a.add(c.N))
 			continue
 		}
 		fd, ok := k.fields[c.K]
@@ -181,13 +217,7 @@ func (k kind) where(f Filter, skip string) (string, []any, error) {
 		}
 		var expr string
 		if c.Text != "" {
-			if fd.dict != "" {
-				tbl, col, _ := strings.Cut(fd.dict, ".")
-				expr = fmt.Sprintf("%s IN (SELECT id FROM %s WHERE %s LIKE ? ESCAPE '\\')", fd.col, tbl, col)
-			} else {
-				expr = fd.col + ` LIKE ? ESCAPE '\'`
-			}
-			args = append(args, likeEsc(strings.ToLower(c.Text)))
+			expr = fd.col + " ILIKE " + a.add(likeEsc(c.Text)) + ` ESCAPE '\'`
 		} else {
 			var vals []any
 			for _, v := range c.Vals {
@@ -199,16 +229,13 @@ func (k kind) where(f Filter, skip string) (string, []any, error) {
 				if c.Not {
 					continue
 				}
-				expr = "0"
+				expr = "FALSE"
 			} else {
-				ph := strings.TrimSuffix(strings.Repeat("?,", len(vals)), ",")
-				if fd.dict != "" {
-					tbl, col, _ := strings.Cut(fd.dict, ".")
-					expr = fmt.Sprintf("%s IN (SELECT id FROM %s WHERE %s IN (%s))", fd.col, tbl, col, ph)
-				} else {
-					expr = fd.col + " IN (" + ph + ")"
+				phs := make([]string, len(vals))
+				for i, v := range vals {
+					phs[i] = a.add(v)
 				}
-				args = append(args, vals...)
+				expr = fd.col + " IN (" + strings.Join(phs, ",") + ")"
 			}
 		}
 		if c.Not {
@@ -218,46 +245,19 @@ func (k kind) where(f Filter, skip string) (string, []any, error) {
 	}
 	if t := strings.TrimSpace(f.Text); t != "" {
 		var or []string
+		pat := likeEsc(t)
 		for _, col := range k.text {
-			or = append(or, col+` LIKE ? ESCAPE '\'`)
-			args = append(args, likeEsc(strings.ToLower(t)))
+			or = append(or, col+" ILIKE "+a.add(pat)+` ESCAPE '\'`)
 		}
 		if len(t) == 2 {
-			or = append(or, "t.cc=?")
-			args = append(args, strings.ToUpper(t))
+			or = append(or, "t.cc="+a.add(strings.ToUpper(t)))
 		}
 		parts = append(parts, "("+strings.Join(or, " OR ")+")")
 	}
 	if len(parts) == 0 {
-		return "1", nil, nil
+		return "TRUE", a, nil
 	}
-	return strings.Join(parts, " AND "), args, nil
-}
-
-func (k kind) from(table string) string {
-	if k.prefix == "dns" {
-		return table + " t JOIN dict_client c ON c.id=t.client_id JOIN dict_domain d ON d.id=t.domain_id"
-	}
-	return table + " t JOIN dict_client c ON c.id=t.client_id"
-}
-
-// tablesIn returns the day tables that can hold rows of the filter's time range below before.
-func (l *Logs) tablesIn(k kind, f Filter, before int64) []string {
-	var out []string
-	for _, t := range l.Tables(k.prefix) {
-		day := strings.TrimPrefix(t, k.prefix+"_")
-		if before > 0 && day > Day(before/1000) {
-			continue
-		}
-		if f.To > 0 && day > Day(f.To) {
-			continue
-		}
-		if f.From > 0 && day < Day(f.From) {
-			break
-		}
-		out = append(out, t)
-	}
-	return out
+	return strings.Join(parts, " AND "), a, nil
 }
 
 // ListDNS returns up to limit queries older than before (0 = newest), newest first, and the
@@ -265,12 +265,22 @@ func (l *Logs) tablesIn(k kind, f Filter, before int64) []string {
 func (l *Logs) ListDNS(f Filter, before int64, offset, limit int) ([]Query, int64, error) {
 	var out []Query
 	next, err := l.list(dnsKind, f, before, offset, limit, func(sc scanner) error {
-		var q Query
-		var cache int
-		if err := sc.Scan(&q.ID, &q.TS, &q.Client, &q.CC, &q.Name, &q.Type, &q.GroupID, &q.NodeID, &q.Layer, &q.Rcode, &cache, &q.Answer, &q.MS, &q.Proto); err != nil {
+		var (
+			q     Query
+			ts    time.Time
+			qtype int32
+			layer int16
+			rcode int16
+			ms    int32
+		)
+		if err := sc.Scan(&q.ID, &ts, &q.Client, &q.CC, &q.Name, &qtype, &q.GroupID, &q.NodeID, &layer, &rcode, &q.Cache, &q.Answer, &ms, &q.Proto); err != nil {
 			return err
 		}
-		q.Cache = cache == 1
+		q.TS = ts.UnixMilli()
+		q.Type = uint16(qtype)
+		q.Layer = int(layer)
+		q.Rcode = int(rcode)
+		q.MS = int(ms)
 		out = append(out, q)
 		return nil
 	})
@@ -281,10 +291,22 @@ func (l *Logs) ListDNS(f Filter, before int64, offset, limit int) ([]Query, int6
 func (l *Logs) ListConns(f Filter, before int64, offset, limit int) ([]Conn, int64, error) {
 	var out []Conn
 	next, err := l.list(connKind, f, before, offset, limit, func(sc scanner) error {
-		var c Conn
-		if err := sc.Scan(&c.ID, &c.TS, &c.End, &c.Layer, &c.Client, &c.CC, &c.Dest, &c.Port, &c.Proto, &c.NodeID, &c.GroupID, &c.Pool, &c.Up, &c.Down, &c.Result); err != nil {
+		var (
+			c     Conn
+			ts    time.Time
+			endTS *time.Time
+			layer int16
+			port  int32
+		)
+		if err := sc.Scan(&c.ID, &ts, &endTS, &layer, &c.Client, &c.CC, &c.Dest, &port, &c.Proto, &c.NodeID, &c.GroupID, &c.Pool, &c.Up, &c.Down, &c.Result); err != nil {
 			return err
 		}
+		c.TS = ts.UnixMilli()
+		if endTS != nil {
+			c.End = endTS.UnixMilli()
+		}
+		c.Layer = int(layer)
+		c.Port = int(port)
 		out = append(out, c)
 		return nil
 	})
@@ -297,52 +319,39 @@ func (l *Logs) list(k kind, f Filter, before int64, offset, limit int, row func(
 	if limit <= 0 || limit > 5000 {
 		limit = 50
 	}
-	w, args, err := k.where(f, "")
+	if offset < 0 {
+		offset = 0
+	}
+	w, a, err := k.where(f, "")
 	if err != nil {
 		return 0, err
 	}
+	cond := w
+	if before > 0 {
+		cond += " AND t.id<" + a.add(before) + " AND t.ts<=" + a.add(time.UnixMilli(before/1000).UTC().Add(5*time.Minute))
+	}
+	q := "SELECT " + k.cols + " FROM " + k.table + " t WHERE " + cond + " ORDER BY t.id DESC LIMIT " + a.add(limit+1) + " OFFSET " + a.add(offset)
+	rows, err := l.db.Pool.Query(context.Background(), q, a.args...)
+	if err != nil {
+		return 0, err
+	}
+	defer rows.Close()
+
 	got := 0
 	var last int64
-	for _, t := range l.tablesIn(k, f, before) {
-		cond := " WHERE " + w
-		a := append([]any{}, args...)
-		if before > 0 {
-			cond += " AND t.id<?"
-			a = append(a, before)
+	for rows.Next() {
+		if got == limit {
+			return last, nil
 		}
-		// page jumps: skip whole day tables first, then the rest inside one
-		if offset > 0 {
-			var n int
-			cq := "SELECT COUNT(*) FROM (SELECT 1 FROM " + k.from(t) + cond + " LIMIT ?)"
-			if err := l.db.R.QueryRow(cq, append(append([]any{}, a...), offset+1)...).Scan(&n); err != nil {
-				return 0, err
-			}
-			if n <= offset {
-				offset -= n
-				continue
-			}
-		}
-		q := "SELECT " + k.cols + " FROM " + k.from(t) + cond + " ORDER BY t.id DESC LIMIT ? OFFSET ?"
-		a = append(a, limit+1-got, offset)
-		offset = 0
-		rows, err := l.db.R.Query(q, a...)
-		if err != nil {
+		var id int64
+		if err := row(idScanner{rows, &id}); err != nil {
 			return 0, err
 		}
-		for rows.Next() {
-			if got == limit {
-				rows.Close()
-				return last, nil
-			}
-			var id int64
-			if err := row(idScanner{rows, &id}); err != nil {
-				rows.Close()
-				return 0, err
-			}
-			last = id
-			got++
-		}
-		rows.Close()
+		last = id
+		got++
+	}
+	if err := rows.Err(); err != nil {
+		return 0, err
 	}
 	return 0, nil
 }
@@ -369,23 +378,19 @@ func (l *Logs) Count(kindName string, f Filter, limit int) (int, bool, error) {
 	if err != nil {
 		return 0, false, err
 	}
-	w, args, err := k.where(f, "")
+	w, a, err := k.where(f, "")
 	if err != nil {
 		return 0, false, err
 	}
-	total := 0
-	for _, t := range l.tablesIn(k, f, 0) {
-		var n int
-		q := "SELECT COUNT(*) FROM (SELECT 1 FROM " + k.from(t) + " WHERE " + w + " LIMIT ?)"
-		if err := l.db.R.QueryRow(q, append(append([]any{}, args...), limit-total+1)...).Scan(&n); err != nil {
-			return 0, false, err
-		}
-		total += n
-		if total > limit {
-			return limit, true, nil
-		}
+	q := "SELECT COUNT(*) FROM (SELECT 1 FROM " + k.table + " t WHERE " + w + " LIMIT " + a.add(limit+1) + ") AS sub"
+	var n int
+	if err := l.db.Pool.QueryRow(context.Background(), q, a.args...).Scan(&n); err != nil {
+		return 0, false, err
 	}
-	return total, false, nil
+	if n > limit {
+		return limit, true, nil
+	}
+	return n, false, nil
 }
 
 // ValCount is one value of a field with the number of rows that have it.
@@ -401,44 +406,34 @@ func (l *Logs) Values(kindName, fk string, f Filter, scan int) ([]ValCount, erro
 	if err != nil {
 		return nil, err
 	}
-	var col string
-	var show func(any) string
-	switch {
-	case fk == "client":
-		col, show = "c.ip", showAny
-	case fk == "qname" && k.prefix == "dns":
-		col, show = "d.name", showAny
-	default:
-		fd, ok := k.fields[fk]
-		if !ok {
-			return nil, fmt.Errorf("unknown field %q", fk)
-		}
-		col, show = fd.col, fd.show
+	fd, ok := k.fields[fk]
+	if !ok {
+		return nil, fmt.Errorf("unknown field %q", fk)
 	}
-	w, args, err := k.where(f, fk)
+	w, a, err := k.where(f, fk)
 	if err != nil {
 		return nil, err
 	}
+	q := "SELECT v, COUNT(*) FROM (SELECT " + fd.col + " AS v FROM " + k.table + " t WHERE " + w + " ORDER BY t.id DESC LIMIT " + a.add(scan) + ") AS sub GROUP BY v"
+	rows, err := l.db.Pool.Query(context.Background(), q, a.args...)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
 	counts := map[string]int{}
-	left := scan
-	for _, t := range l.tablesIn(k, f, 0) {
-		q := "SELECT v, COUNT(*) FROM (SELECT " + col + " AS v FROM " + k.from(t) + " WHERE " + w + " ORDER BY t.id DESC LIMIT ?) GROUP BY v"
-		rows, err := l.db.R.Query(q, append(append([]any{}, args...), left)...)
-		if err != nil {
+	for rows.Next() {
+		var v any
+		var n int
+		if err := rows.Scan(&v, &n); err != nil {
 			return nil, err
 		}
-		for rows.Next() {
-			var v any
-			var n int
-			rows.Scan(&v, &n)
-			counts[show(v)] += n
-			left -= n
-		}
-		rows.Close()
-		if left <= 0 {
-			break
-		}
+		counts[fd.show(v)] += n
 	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+
 	out := make([]ValCount, 0, len(counts))
 	for v, n := range counts {
 		out = append(out, ValCount{v, n})
@@ -467,50 +462,63 @@ func (l *Logs) SummaryOf(kindName string, f Filter, scan int) (Summary, error) {
 	if err != nil {
 		return Summary{}, err
 	}
-	w, args, err := k.where(f, "")
+	w, a, err := k.where(f, "")
 	if err != nil {
 		return Summary{}, err
 	}
+	var q string
+	if k.prefix == "dns" {
+		q = "SELECT t.layer, t.ms, t.cc FROM " + k.table + " t WHERE " + w + " ORDER BY t.id DESC LIMIT " + a.add(scan)
+	} else {
+		q = "SELECT t.result, t.up+t.down, t.cc FROM " + k.table + " t WHERE " + w + " ORDER BY t.id DESC LIMIT " + a.add(scan)
+	}
+	rows, err := l.db.Pool.Query(context.Background(), q, a.args...)
+	if err != nil {
+		return Summary{}, err
+	}
+	defer rows.Close()
+
 	var s Summary
 	ccs := map[string]bool{}
 	var ms []int
-	left := scan
-	for _, t := range l.tablesIn(k, f, 0) {
-		var q string
+	for rows.Next() {
 		if k.prefix == "dns" {
-			q = "SELECT t.layer, t.ms, t.cc FROM " + k.from(t) + " WHERE " + w + " ORDER BY t.id DESC LIMIT ?"
-		} else {
-			q = "SELECT t.result, t.up+t.down, t.cc FROM " + k.from(t) + " WHERE " + w + " ORDER BY t.id DESC LIMIT ?"
-		}
-		rows, err := l.db.R.Query(q, append(append([]any{}, args...), left)...)
-		if err != nil {
-			return s, err
-		}
-		for rows.Next() {
-			var a any
-			var b int64
-			var cc string
-			rows.Scan(&a, &b, &cc)
+			var (
+				layer int16
+				msVal int32
+				cc    string
+			)
+			if err := rows.Scan(&layer, &msVal, &cc); err != nil {
+				return s, err
+			}
 			s.N++
 			ccs[cc] = true
-			if k.prefix == "dns" {
-				if n, _ := a.(int64); n != Direct {
-					s.Proxied++
-				}
-				ms = append(ms, int(b))
-			} else {
-				if r, _ := a.(string); r == "open" {
-					s.Open++
-				}
-				s.Bytes += b
+			if int(layer) != Direct {
+				s.Proxied++
 			}
+			ms = append(ms, int(msVal))
+		} else {
+			var (
+				result string
+				bytes  int64
+				cc     string
+			)
+			if err := rows.Scan(&result, &bytes, &cc); err != nil {
+				return s, err
+			}
+			s.N++
+			ccs[cc] = true
+			if result == "open" {
+				s.Open++
+			}
+			s.Bytes += bytes
 		}
-		rows.Close()
-		left = scan - s.N
-		if left <= 0 {
-			s.Capped = true
-			break
-		}
+	}
+	if err := rows.Err(); err != nil {
+		return s, err
+	}
+	if scan > 0 && s.N >= scan {
+		s.Capped = true
 	}
 	if len(ms) > 0 {
 		sort.Ints(ms)

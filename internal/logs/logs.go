@@ -1,22 +1,22 @@
-// Package logs stores DNS queries and proxied connections in the SQLite file and reads them back.
+// Package logs stores DNS queries and proxied connections in PostgreSQL/TimescaleDB and reads them back.
 //
-// Write path: events go to an in-memory ring (live view) and a channel drained by one writer
-// goroutine, which writes a transaction every 500 ms into day tables (dns_YYYYMMDD,
-// conn_YYYYMMDD) with dictionary-encoded names and client IPs, and updates per-minute rollups.
-// Read path: keyset pagination by id over the day tables in the time range (see query.go).
+// Write path: events go to an in-memory ring (live view) and a bounded channel drained by one writer
+// goroutine, which batches writes via PostgreSQL COPY and UNNEST rollup upserts.
+// Read path: keyset pagination by id with ts chunk-exclusion predicates (see query.go).
 package logs
 
 import (
 	"context"
-	"database/sql"
-	"fmt"
 	"log/slog"
+	"os"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
 
 	"github.com/Sir-MmD/dns-ui/internal/store"
+	"github.com/jackc/pgx/v5"
 )
 
 // Layers as stored.
@@ -84,60 +84,80 @@ type Traffic struct {
 	Conns  int64
 }
 
+const (
+	defaultBufferSize    = 65536
+	defaultBatchSize     = 5000
+	defaultFlushInterval = time.Second
+	defaultFlushTimeout  = 10 * time.Second
+	shutdownFlushTimeout = 15 * time.Second
+)
+
 // Logs is the log store.
 type Logs struct {
-	db      *store.DB
-	in      chan any
-	dns     *ring[Query]
-	conn    *ring[Conn]
-	lastMS  atomic.Int64
-	seq     atomic.Int64
-	mu      sync.Mutex
-	tables  map[string]bool
-	domains *dict
-	clients *dict
-	dropped atomic.Int64
-	log     *slog.Logger
+	db            *store.DB
+	in            chan any
+	dns           *ring[Query]
+	conn          *ring[Conn]
+	lastID        atomic.Int64
+	dropped       atomic.Int64
+	lastErrLog    atomic.Int64
+	batchSize     int
+	flushInterval time.Duration
+	flushTimeout  time.Duration
+	log           *slog.Logger
 }
 
-// New starts the writer. ringSize is the number of recent queries kept in memory.
+func envInt(key string, def int) int {
+	if s := strings.TrimSpace(os.Getenv(key)); s != "" {
+		if n, err := strconv.Atoi(s); err == nil && n > 0 {
+			return n
+		}
+	}
+	return def
+}
+
+func envDuration(key string, def time.Duration) time.Duration {
+	if s := strings.TrimSpace(os.Getenv(key)); s != "" {
+		if d, err := time.ParseDuration(s); err == nil && d > 0 {
+			return d
+		}
+	}
+	return def
+}
+
+// New creates the log store. ringSize is the number of recent queries kept in memory.
 func New(db *store.DB, ringSize int, log *slog.Logger) *Logs {
-	l := &Logs{
-		db:      db,
-		in:      make(chan any, 65536),
-		dns:     newRing[Query](ringSize),
-		conn:    newRing[Conn](ringSize / 4),
-		tables:  map[string]bool{},
-		domains: newDict(db, "dict_domain", "name", 200000),
-		clients: newDict(db, "dict_client", "ip", 100000),
-		log:     log,
+	if log == nil {
+		log = slog.Default()
 	}
-	rows, err := db.R.Query(`SELECT name FROM sqlite_master WHERE type='table' AND (name LIKE 'dns_2%' OR name LIKE 'conn_2%')`)
-	if err == nil {
-		for rows.Next() {
-			var n string
-			rows.Scan(&n)
-			l.tables[n] = true
-		}
-		rows.Close()
+	bufSize := envInt("DNS_UI_LOG_BUFFER_SIZE", defaultBufferSize)
+	batchSize := envInt("DNS_UI_LOG_BATCH_SIZE", defaultBatchSize)
+	flushInterval := envDuration("DNS_UI_LOG_FLUSH_INTERVAL", defaultFlushInterval)
+	return &Logs{
+		db:            db,
+		in:            make(chan any, bufSize),
+		dns:           newRing[Query](ringSize),
+		conn:          newRing[Conn](ringSize / 4),
+		batchSize:     batchSize,
+		flushInterval: flushInterval,
+		flushTimeout:  defaultFlushTimeout,
+		log:           log,
 	}
-	return l
 }
 
-// NextID returns a time-ordered unique id: unix ms * 1000 + a counter.
+// NextID returns a strictly monotonic, collision-free, time-ordered unique id.
 func (l *Logs) NextID(ms int64) int64 {
+	base := ms * 1000
 	for {
-		last := l.lastMS.Load()
-		if ms <= last {
-			ms = last
+		prev := l.lastID.Load()
+		next := base
+		if next <= prev {
+			next = prev + 1
 		}
-		if l.lastMS.CompareAndSwap(last, ms) {
-			break
+		if l.lastID.CompareAndSwap(prev, next) {
+			return next
 		}
 	}
-	n := l.seq.Add(1) % 1000
-	id := ms*1000 + n
-	return id
 }
 
 // AddQuery records a DNS query.
@@ -153,6 +173,9 @@ func (l *Logs) AddQuery(q Query) {
 // AddConn records a finished (or refused) connection.
 func (l *Logs) AddConn(c Conn) {
 	ms := time.Now().UnixMilli()
+	if c.TS == 0 {
+		c.TS = ms
+	}
 	c.ID = l.NextID(ms)
 	l.conn.push(c)
 	l.send(c)
@@ -182,18 +205,19 @@ func (l *Logs) RecentConns(after int64, n int) []Conn {
 // LastQueries returns the newest n queries in memory, newest first.
 func (l *Logs) LastQueries(n int) []Query { return l.dns.last(n) }
 
-// Run drains the channel until ctx ends.
+// Run drains the channel until ctx ends, then flushes all remaining buffered events.
 func (l *Logs) Run(ctx context.Context) {
-	t := time.NewTicker(500 * time.Millisecond)
+	t := time.NewTicker(l.flushInterval)
 	defer t.Stop()
-	var batch []any
-	flush := func() {
+	batch := make([]any, 0, l.batchSize)
+	flush := func(timeout time.Duration) {
 		if len(batch) == 0 {
 			return
 		}
-		if err := l.write(batch); err != nil {
-			l.log.Error("log write failed", "err", err, "rows", len(batch))
-		}
+		fctx, cancel := context.WithTimeout(context.Background(), timeout)
+		_ = l.write(fctx, batch)
+		cancel()
+		clear(batch)
 		batch = batch[:0]
 	}
 	for {
@@ -203,57 +227,27 @@ func (l *Logs) Run(ctx context.Context) {
 				select {
 				case v := <-l.in:
 					batch = append(batch, v)
+					if len(batch) >= l.batchSize {
+						flush(shutdownFlushTimeout)
+					}
 				default:
-					flush()
+					flush(shutdownFlushTimeout)
 					return
 				}
 			}
 		case v := <-l.in:
 			batch = append(batch, v)
-			if len(batch) >= 5000 {
-				flush()
+			if len(batch) >= l.batchSize {
+				flush(l.flushTimeout)
 			}
 		case <-t.C:
-			flush()
+			flush(l.flushTimeout)
 		}
 	}
 }
 
 // Day returns the YYYYMMDD of a unix ms time (UTC).
 func Day(ms int64) string { return time.UnixMilli(ms).UTC().Format("20060102") }
-
-func (l *Logs) ensure(tx *sql.Tx, kind, day string) (string, error) {
-	name := kind + "_" + day
-	l.mu.Lock()
-	ok := l.tables[name]
-	l.mu.Unlock()
-	if ok {
-		return name, nil
-	}
-	var ddl string
-	if kind == "dns" {
-		ddl = fmt.Sprintf(`CREATE TABLE IF NOT EXISTS %[1]s (id INTEGER PRIMARY KEY, ts INTEGER NOT NULL, client_id INTEGER NOT NULL,
-			domain_id INTEGER NOT NULL, cc TEXT NOT NULL, qtype INTEGER NOT NULL, group_id INTEGER NOT NULL, node_id INTEGER NOT NULL,
-			layer INTEGER NOT NULL, rcode INTEGER NOT NULL, cache INTEGER NOT NULL, answer TEXT NOT NULL, ms INTEGER NOT NULL, proto TEXT NOT NULL);
-			CREATE INDEX IF NOT EXISTS %[1]s_c ON %[1]s(client_id, id);
-			CREATE INDEX IF NOT EXISTS %[1]s_d ON %[1]s(domain_id, id);
-			CREATE INDEX IF NOT EXISTS %[1]s_g ON %[1]s(group_id, id);
-			CREATE INDEX IF NOT EXISTS %[1]s_e ON %[1]s(id) WHERE rcode<>0;
-			CREATE INDEX IF NOT EXISTS %[1]s_s ON %[1]s(id) WHERE ms>100;`, name)
-	} else {
-		ddl = fmt.Sprintf(`CREATE TABLE IF NOT EXISTS %[1]s (id INTEGER PRIMARY KEY, ts INTEGER NOT NULL, end INTEGER NOT NULL, layer INTEGER NOT NULL,
-			client_id INTEGER NOT NULL, cc TEXT NOT NULL, dest TEXT NOT NULL, port INTEGER NOT NULL, proto TEXT NOT NULL,
-			node_id INTEGER NOT NULL, group_id INTEGER NOT NULL, pool TEXT NOT NULL, up INTEGER NOT NULL, down INTEGER NOT NULL, result TEXT NOT NULL);
-			CREATE INDEX IF NOT EXISTS %[1]s_c ON %[1]s(client_id, id);`, name)
-	}
-	if _, err := tx.Exec(ddl); err != nil {
-		return "", err
-	}
-	l.mu.Lock()
-	l.tables[name] = true
-	l.mu.Unlock()
-	return name, nil
-}
 
 type rollKey struct {
 	minute, node, group int64
@@ -263,60 +257,39 @@ type rollKey struct {
 
 type rollVal struct{ n, ms, hits, slow int64 }
 
-func (l *Logs) write(batch []any) (err error) {
-	defer func() {
-		if err != nil {
-			// ids handed out inside a rolled back transaction are not valid
-			l.domains.reset()
-			l.clients.reset()
+func (l *Logs) logWriteErr(err error, rows int) {
+	now := time.Now().UnixNano()
+	prev := l.lastErrLog.Load()
+	if prev == 0 || now-prev >= int64(10*time.Second) {
+		if l.lastErrLog.CompareAndSwap(prev, now) {
+			l.log.Error("log write failed", "err", err, "rows", rows)
 		}
-	}()
-	tx, err := l.db.W.Begin()
-	if err != nil {
-		return err
 	}
-	defer tx.Rollback()
-	roll := map[rollKey]*rollVal{}
-	traffic := map[[3]int64]*Traffic{}
-	stmts := map[string]*sql.Stmt{}
-	stmt := func(table, q string) (*sql.Stmt, error) {
-		if s, ok := stmts[table]; ok {
-			return s, nil
-		}
-		s, err := tx.Prepare(fmt.Sprintf(q, table))
-		if err != nil {
-			return nil, err
-		}
-		stmts[table] = s
-		return s, nil
-	}
+}
+
+func (l *Logs) write(ctx context.Context, batch []any) error {
+	var (
+		dnsRows     []Query
+		connRows    []Conn
+		rollDNS     = map[rollKey]*rollVal{}
+		rollTraffic = map[[3]int64]*Traffic{}
+	)
 	for _, v := range batch {
 		switch e := v.(type) {
 		case Query:
-			t, err := l.ensure(tx, "dns", Day(e.ID/1000))
-			if err != nil {
-				return err
+			dnsRows = append(dnsRows, e)
+			k := rollKey{
+				minute: e.TS / 60000 * 60,
+				node:   e.NodeID,
+				group:  e.GroupID,
+				layer:  e.Layer,
+				rcode:  e.Rcode,
+				cc:     e.CC,
 			}
-			s, err := stmt(t, `INSERT OR IGNORE INTO %s(id,ts,client_id,domain_id,cc,qtype,group_id,node_id,layer,rcode,cache,answer,ms,proto) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)`)
-			if err != nil {
-				return err
-			}
-			cid, err := l.clients.id(tx, e.Client)
-			if err != nil {
-				return err
-			}
-			did, err := l.domains.id(tx, strings.ToLower(e.Name))
-			if err != nil {
-				return err
-			}
-			if _, err := s.Exec(e.ID, e.TS, cid, did, e.CC, e.Type, e.GroupID, e.NodeID, e.Layer, e.Rcode, b2i(e.Cache), e.Answer, e.MS, e.Proto); err != nil {
-				return err
-			}
-			k := rollKey{minute: e.TS / 60000 * 60, node: e.NodeID, group: e.GroupID, layer: e.Layer, rcode: e.Rcode, cc: e.CC}
-			r := roll[k]
+			r := rollDNS[k]
 			if r == nil {
 				r = &rollVal{}
-				roll[k] = r
+				rollDNS[k] = r
 			}
 			r.n++
 			r.ms += int64(e.MS)
@@ -327,119 +300,256 @@ func (l *Logs) write(batch []any) (err error) {
 				r.slow++
 			}
 		case Conn:
-			t, err := l.ensure(tx, "conn", Day(e.ID/1000))
-			if err != nil {
-				return err
-			}
-			s, err := stmt(t, `INSERT OR IGNORE INTO %s(id,ts,end,layer,client_id,cc,dest,port,proto,node_id,group_id,pool,up,down,result) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`)
-			if err != nil {
-				return err
-			}
-			cid, err := l.clients.id(tx, e.Client)
-			if err != nil {
-				return err
-			}
-			if _, err := s.Exec(e.ID, e.TS, e.End, e.Layer, cid, e.CC, e.Dest, e.Port, e.Proto, e.NodeID, e.GroupID, e.Pool, e.Up, e.Down, e.Result); err != nil {
-				return err
-			}
+			connRows = append(connRows, e)
 		case Traffic:
 			k := [3]int64{e.Minute, e.NodeID, int64(e.Layer)}
-			t := traffic[k]
-			if t == nil {
+			tr := rollTraffic[k]
+			if tr == nil {
 				c := e
 				c.Up, c.Down, c.Conns = 0, 0, 0
-				t = &c
-				traffic[k] = t
+				tr = &c
+				rollTraffic[k] = tr
 			}
-			t.Up += e.Up
-			t.Down += e.Down
-			t.Conns += e.Conns
+			tr.Up += e.Up
+			tr.Down += e.Down
+			tr.Conns += e.Conns
 		}
 	}
-	for k, r := range roll {
-		if _, err := tx.Exec(`INSERT INTO roll_dns(minute,node_id,group_id,layer,cc,rcode,n,ms,hits,slow) VALUES(?,?,?,?,?,?,?,?,?,?)
-			ON CONFLICT DO UPDATE SET n=n+excluded.n, ms=ms+excluded.ms, hits=hits+excluded.hits, slow=slow+excluded.slow`,
-			k.minute, k.node, k.group, k.layer, k.cc, k.rcode, r.n, r.ms, r.hits, r.slow); err != nil {
-			return err
+
+	if len(dnsRows) == 0 && len(connRows) == 0 && len(rollDNS) == 0 && len(rollTraffic) == 0 {
+		return nil
+	}
+
+	var (
+		rBuckets []time.Time
+		rNodes   []int64
+		rGroups  []int64
+		rLayers  []int16
+		rCCs     []string
+		rRcodes  []int16
+		rNs      []int64
+		rMSs     []int64
+		rHits    []int64
+		rSlows   []int64
+	)
+	if n := len(rollDNS); n > 0 {
+		rBuckets = make([]time.Time, 0, n)
+		rNodes = make([]int64, 0, n)
+		rGroups = make([]int64, 0, n)
+		rLayers = make([]int16, 0, n)
+		rCCs = make([]string, 0, n)
+		rRcodes = make([]int16, 0, n)
+		rNs = make([]int64, 0, n)
+		rMSs = make([]int64, 0, n)
+		rHits = make([]int64, 0, n)
+		rSlows = make([]int64, 0, n)
+		for k, r := range rollDNS {
+			rBuckets = append(rBuckets, time.Unix(k.minute, 0).UTC())
+			rNodes = append(rNodes, k.node)
+			rGroups = append(rGroups, k.group)
+			rLayers = append(rLayers, int16(k.layer))
+			rCCs = append(rCCs, k.cc)
+			rRcodes = append(rRcodes, int16(k.rcode))
+			rNs = append(rNs, r.n)
+			rMSs = append(rMSs, r.ms)
+			rHits = append(rHits, r.hits)
+			rSlows = append(rSlows, r.slow)
 		}
 	}
-	for _, t := range traffic {
-		if _, err := tx.Exec(`INSERT INTO roll_traffic(minute,node_id,layer,up,down,conns) VALUES(?,?,?,?,?,?)
-			ON CONFLICT DO UPDATE SET up=up+excluded.up, down=down+excluded.down, conns=conns+excluded.conns`,
-			t.Minute, t.NodeID, t.Layer, t.Up, t.Down, t.Conns); err != nil {
-			return err
+
+	var (
+		tBuckets []time.Time
+		tNodes   []int64
+		tLayers  []int16
+		tUps     []int64
+		tDowns   []int64
+		tConns   []int64
+	)
+	if n := len(rollTraffic); n > 0 {
+		tBuckets = make([]time.Time, 0, n)
+		tNodes = make([]int64, 0, n)
+		tLayers = make([]int16, 0, n)
+		tUps = make([]int64, 0, n)
+		tDowns = make([]int64, 0, n)
+		tConns = make([]int64, 0, n)
+		for _, tr := range rollTraffic {
+			tBuckets = append(tBuckets, time.Unix(tr.Minute, 0).UTC())
+			tNodes = append(tNodes, tr.NodeID)
+			tLayers = append(tLayers, int16(tr.Layer))
+			tUps = append(tUps, tr.Up)
+			tDowns = append(tDowns, tr.Down)
+			tConns = append(tConns, tr.Conns)
 		}
 	}
-	for _, s := range stmts {
-		s.Close()
+
+	err := l.db.WithWritePermit(ctx, func(ctx context.Context) error {
+		return store.RetryTx(ctx, l.db.Pool, 3, func(tx pgx.Tx) error {
+			if len(dnsRows) > 0 {
+				_, err := tx.CopyFrom(
+					ctx,
+					pgx.Identifier{"dns_logs"},
+					[]string{"id", "ts", "client", "cc", "domain", "qtype", "group_id", "node_id", "layer", "rcode", "cache", "answer", "ms", "proto"},
+					pgx.CopyFromSlice(len(dnsRows), func(i int) ([]any, error) {
+						e := dnsRows[i]
+						return []any{
+							e.ID,
+							time.UnixMilli(e.TS).UTC(),
+							e.Client,
+							e.CC,
+							strings.ToLower(e.Name),
+							int32(e.Type),
+							e.GroupID,
+							e.NodeID,
+							int16(e.Layer),
+							int16(e.Rcode),
+							e.Cache,
+							e.Answer,
+							int32(e.MS),
+							e.Proto,
+						}, nil
+					}),
+				)
+				if err != nil {
+					return err
+				}
+			}
+
+			if len(connRows) > 0 {
+				_, err := tx.CopyFrom(
+					ctx,
+					pgx.Identifier{"conn_logs"},
+					[]string{"id", "ts", "end_ts", "layer", "client", "cc", "dest", "port", "proto", "node_id", "group_id", "pool", "up", "down", "result"},
+					pgx.CopyFromSlice(len(connRows), func(i int) ([]any, error) {
+						e := connRows[i]
+						var endTS any
+						if e.End != 0 {
+							endTS = time.UnixMilli(e.End).UTC()
+						}
+						return []any{
+							e.ID,
+							time.UnixMilli(e.TS).UTC(),
+							endTS,
+							int16(e.Layer),
+							e.Client,
+							e.CC,
+							e.Dest,
+							int32(e.Port),
+							e.Proto,
+							e.NodeID,
+							e.GroupID,
+							e.Pool,
+							e.Up,
+							e.Down,
+							e.Result,
+						}, nil
+					}),
+				)
+				if err != nil {
+					return err
+				}
+			}
+
+			if len(rBuckets) > 0 {
+				_, err := tx.Exec(ctx, `
+					INSERT INTO roll_dns (bucket, node_id, group_id, layer, cc, rcode, n, ms, hits, slow)
+					SELECT * FROM UNNEST($1::timestamptz[], $2::bigint[], $3::bigint[], $4::smallint[], $5::text[], $6::smallint[], $7::bigint[], $8::bigint[], $9::bigint[], $10::bigint[])
+					ON CONFLICT (bucket, node_id, group_id, layer, cc, rcode) DO UPDATE SET
+						n = roll_dns.n + EXCLUDED.n,
+						ms = roll_dns.ms + EXCLUDED.ms,
+						hits = roll_dns.hits + EXCLUDED.hits,
+						slow = roll_dns.slow + EXCLUDED.slow`,
+					rBuckets, rNodes, rGroups, rLayers, rCCs, rRcodes, rNs, rMSs, rHits, rSlows,
+				)
+				if err != nil {
+					return err
+				}
+			}
+
+			if len(tBuckets) > 0 {
+				_, err := tx.Exec(ctx, `
+					INSERT INTO roll_traffic (bucket, node_id, layer, up, down, conns)
+					SELECT * FROM UNNEST($1::timestamptz[], $2::bigint[], $3::smallint[], $4::bigint[], $5::bigint[], $6::bigint[])
+					ON CONFLICT (bucket, node_id, layer) DO UPDATE SET
+						up = roll_traffic.up + EXCLUDED.up,
+						down = roll_traffic.down + EXCLUDED.down,
+						conns = roll_traffic.conns + EXCLUDED.conns`,
+					tBuckets, tNodes, tLayers, tUps, tDowns, tConns,
+				)
+				if err != nil {
+					return err
+				}
+			}
+
+			return nil
+		})
+	})
+	if err != nil {
+		l.dropped.Add(int64(len(batch)))
+		l.logWriteErr(err, len(batch))
+		return err
 	}
-	return tx.Commit()
+	return nil
 }
 
-func b2i(b bool) int {
-	if b {
-		return 1
-	}
-	return 0
-}
-
-// Prune drops day tables older than keepDays (0 keeps everything) and trims small tables.
+// Prune drops chunks (TimescaleDB) or deletes rows (plain PostgreSQL) older than keepDays (0 keeps everything).
 func (l *Logs) Prune(keepDays int) (int, error) {
 	if keepDays <= 0 {
 		return 0, nil
 	}
-	cut := time.Now().UTC().AddDate(0, 0, -keepDays).Format("20060102")
-	l.mu.Lock()
-	var drop []string
-	for t := range l.tables {
-		_, day, _ := strings.Cut(t, "_")
-		if day < cut {
-			drop = append(drop, t)
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
+	defer cancel()
+	cut := time.Now().UTC().AddDate(0, 0, -keepDays)
+
+	if l.db.TimescaleDB {
+		dropped := 0
+		for _, tbl := range []string{"dns_logs", "conn_logs", "roll_dns", "roll_traffic", "syslog"} {
+			rows, err := l.db.Pool.Query(ctx, `SELECT drop_chunks($1::regclass, older_than => $2::timestamptz)`, tbl, cut)
+			if err != nil {
+				return dropped, err
+			}
+			for rows.Next() {
+				var chunk string
+				if err := rows.Scan(&chunk); err != nil {
+					rows.Close()
+					return dropped, err
+				}
+				dropped++
+			}
+			if err := rows.Err(); err != nil {
+				rows.Close()
+				return dropped, err
+			}
+			rows.Close()
 		}
-	}
-	l.mu.Unlock()
-	for _, t := range drop {
-		if _, err := l.db.W.Exec(`DROP TABLE IF EXISTS ` + t); err != nil {
-			return 0, err
+		if _, err := l.db.BatchedDeleteBefore(ctx, "audit", "ts", cut, 10000, 50); err != nil {
+			return dropped, err
 		}
-		l.mu.Lock()
-		delete(l.tables, t)
-		l.mu.Unlock()
+		return dropped, nil
 	}
-	cutMS := time.Now().AddDate(0, 0, -keepDays).UnixMilli()
-	l.db.W.Exec(`DELETE FROM roll_dns WHERE minute<?`, cutMS/1000)
-	l.db.W.Exec(`DELETE FROM roll_traffic WHERE minute<?`, cutMS/1000)
-	l.db.W.Exec(`DELETE FROM audit WHERE ts<?`, cutMS/1000)
-	l.db.W.Exec(`DELETE FROM syslog WHERE ts<?`, cutMS)
-	if len(drop) > 0 {
-		// names and clients that no day table uses any more
-		l.domains.reset()
-		l.clients.reset()
-		l.db.W.Exec(`PRAGMA incremental_vacuum`)
+
+	targets := []struct {
+		table string
+		col   string
+	}{
+		{"dns_logs", "ts"},
+		{"conn_logs", "ts"},
+		{"roll_dns", "bucket"},
+		{"roll_traffic", "bucket"},
+		{"syslog", "ts"},
+		{"audit", "ts"},
 	}
-	return len(drop), nil
+	var total int64
+	for _, tgt := range targets {
+		n, err := l.db.BatchedDeleteBefore(ctx, tgt.table, tgt.col, cut, 10000, 50)
+		if err != nil {
+			return int(total), err
+		}
+		total += n
+	}
+	return int(total), nil
 }
 
-// Tables returns the day tables of a kind, newest first.
-func (l *Logs) Tables(kind string) []string {
-	l.mu.Lock()
-	defer l.mu.Unlock()
-	var out []string
-	for t := range l.tables {
-		if strings.HasPrefix(t, kind+"_") {
-			out = append(out, t)
-		}
-	}
-	// newest first
-	for i := 1; i < len(out); i++ {
-		for j := i; j > 0 && out[j] > out[j-1]; j-- {
-			out[j], out[j-1] = out[j-1], out[j]
-		}
-	}
-	return out
-}
-
-// Dropped is the number of events lost because the writer fell behind.
+// Dropped is the number of events lost because the writer fell behind or a write failed.
 func (l *Logs) Dropped() int64 { return l.dropped.Load() }
 
 // ---- ring buffer ----
@@ -508,51 +618,4 @@ func (r *ring[T]) after(after int64, n int, id func(T) int64) []T {
 		out[i], out[j] = out[j], out[i]
 	}
 	return out
-}
-
-// ---- dictionaries ----
-
-type dict struct {
-	db    *store.DB
-	table string
-	col   string
-	max   int
-	mu    sync.Mutex
-	ids   map[string]int64
-}
-
-func newDict(db *store.DB, table, col string, max int) *dict {
-	return &dict{db: db, table: table, col: col, max: max, ids: map[string]int64{}}
-}
-
-func (d *dict) reset() {
-	d.mu.Lock()
-	d.ids = map[string]int64{}
-	d.mu.Unlock()
-}
-
-func (d *dict) id(tx *sql.Tx, v string) (int64, error) {
-	d.mu.Lock()
-	id, ok := d.ids[v]
-	d.mu.Unlock()
-	if ok {
-		return id, nil
-	}
-	err := tx.QueryRow(`SELECT id FROM `+d.table+` WHERE `+d.col+`=?`, v).Scan(&id)
-	if err == sql.ErrNoRows {
-		res, err := tx.Exec(`INSERT INTO `+d.table+`(`+d.col+`) VALUES(?)`, v)
-		if err != nil {
-			return 0, err
-		}
-		id, _ = res.LastInsertId()
-	} else if err != nil {
-		return 0, err
-	}
-	d.mu.Lock()
-	if len(d.ids) >= d.max {
-		d.ids = map[string]int64{}
-	}
-	d.ids[v] = id
-	d.mu.Unlock()
-	return id, nil
 }

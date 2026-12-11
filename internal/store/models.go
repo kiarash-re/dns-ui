@@ -1,9 +1,12 @@
 package store
 
 import (
-	"database/sql"
+	"context"
 	"errors"
-	"strings"
+	"time"
+
+	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
 )
 
 // Port is one Layer 4 port row: protocol tcp, udp or both, a port and an optional last port.
@@ -140,14 +143,21 @@ const nodeCols = `id,name,local,enabled,addr,addr6,api_port,l7,l4,dns,xray,drain
 
 func scanNode(sc interface{ Scan(...any) error }) (*Node, error) {
 	var n Node
-	var local, en, l7, l4, dnsFlag, xrayFlag, drainFlag, joined int
-	var pool, info string
-	if err := sc.Scan(&n.ID, &n.Name, &local, &en, &n.Addr, &n.Addr6, &n.APIPort, &l7, &l4, &dnsFlag, &xrayFlag, &drainFlag, &pool, &n.CertSerial, &n.CertExpires, &n.JoinHash, &n.JoinExpires, &joined, &info, &n.Created); err != nil {
+	var pool, info []byte
+	var certExp, joinExp *time.Time
+	var created time.Time
+	if err := sc.Scan(
+		&n.ID, &n.Name, &n.Local, &n.Enabled, &n.Addr, &n.Addr6, &n.APIPort,
+		&n.L7, &n.L4, &n.DNS, &n.Xray, &n.Drain,
+		&pool, &n.CertSerial, &certExp, &n.JoinHash, &joinExp, &n.Joined, &info, &created,
+	); err != nil {
 		return nil, err
 	}
-	n.Local, n.Enabled, n.L7, n.L4, n.DNS, n.Xray, n.Drain, n.Joined = local == 1, en == 1, l7 == 1, l4 == 1, dnsFlag == 1, xrayFlag == 1, drainFlag == 1, joined == 1
-	unjs(pool, &n.Pool)
-	unjs(info, &n.Info)
+	n.CertExpires = nullTimeToUnix(certExp)
+	n.JoinExpires = nullTimeToUnix(joinExp)
+	n.Created = created.Unix()
+	unmarshalJSON(pool, &n.Pool)
+	unmarshalJSON(info, &n.Info)
 	if n.Pool == nil {
 		n.Pool = []string{}
 	}
@@ -155,7 +165,10 @@ func scanNode(sc interface{ Scan(...any) error }) (*Node, error) {
 }
 
 func (d *DB) Nodes() ([]*Node, error) {
-	rows, err := d.R.Query(`SELECT ` + nodeCols + ` FROM nodes ORDER BY local DESC, id`)
+	ctx, cancel := d.queryCtx()
+	defer cancel()
+
+	rows, err := d.Pool.Query(ctx, `SELECT `+nodeCols+` FROM nodes ORDER BY local DESC, id`)
 	if err != nil {
 		return nil, err
 	}
@@ -172,16 +185,22 @@ func (d *DB) Nodes() ([]*Node, error) {
 }
 
 func (d *DB) Node(id int64) (*Node, error) {
-	n, err := scanNode(d.R.QueryRow(`SELECT `+nodeCols+` FROM nodes WHERE id=?`, id))
-	if errors.Is(err, sql.ErrNoRows) {
+	ctx, cancel := d.queryCtx()
+	defer cancel()
+
+	n, err := scanNode(d.Pool.QueryRow(ctx, `SELECT `+nodeCols+` FROM nodes WHERE id = $1`, id))
+	if errors.Is(err, pgx.ErrNoRows) {
 		return nil, ErrNotFound
 	}
 	return n, err
 }
 
 func (d *DB) LocalNode() (*Node, error) {
-	n, err := scanNode(d.R.QueryRow(`SELECT ` + nodeCols + ` FROM nodes WHERE local=1`))
-	if errors.Is(err, sql.ErrNoRows) {
+	ctx, cancel := d.queryCtx()
+	defer cancel()
+
+	n, err := scanNode(d.Pool.QueryRow(ctx, `SELECT `+nodeCols+` FROM nodes WHERE local = TRUE LIMIT 1`))
+	if errors.Is(err, pgx.ErrNoRows) {
 		return nil, ErrNotFound
 	}
 	return n, err
@@ -191,32 +210,52 @@ func (d *DB) SaveNode(n *Node) error {
 	if n.Pool == nil {
 		n.Pool = []string{}
 	}
+	ctx, cancel := d.queryCtx()
+	defer cancel()
+
 	if n.ID == 0 {
 		n.Created = now()
-		res, err := d.W.Exec(`INSERT INTO nodes(name,local,enabled,addr,addr6,api_port,l7,l4,dns,xray,drain,pool,cert_serial,cert_expires,join_hash,join_expires,joined,info,created)
-			VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`, n.Name, b2i(n.Local), b2i(n.Enabled), n.Addr, n.Addr6, n.APIPort, b2i(n.L7), b2i(n.L4), b2i(n.DNS), b2i(n.Xray), b2i(n.Drain), js(n.Pool),
-			n.CertSerial, n.CertExpires, n.JoinHash, n.JoinExpires, b2i(n.Joined), js(n.Info), n.Created)
-		if err != nil {
-			return uniq(err, "a node with this name exists")
-		}
-		n.ID, _ = res.LastInsertId()
-		return nil
+		err := d.Pool.QueryRow(ctx, `INSERT INTO nodes(
+			name,local,enabled,addr,addr6,api_port,l7,l4,dns,xray,drain,
+			pool,cert_serial,cert_expires,join_hash,join_expires,joined,info,created
+		) VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12::jsonb,$13,$14,$15,$16,$17,$18::jsonb,$19)
+		RETURNING id`,
+			n.Name, n.Local, n.Enabled, n.Addr, n.Addr6, n.APIPort,
+			n.L7, n.L4, n.DNS, n.Xray, n.Drain,
+			marshalJSON(n.Pool), n.CertSerial, unixToNullTime(n.CertExpires),
+			n.JoinHash, unixToNullTime(n.JoinExpires), n.Joined, marshalJSON(n.Info), unixToTime(n.Created),
+		).Scan(&n.ID)
+		return uniq(err, "a node with this name exists")
 	}
-	_, err := d.W.Exec(`UPDATE nodes SET name=?,enabled=?,addr=?,addr6=?,api_port=?,l7=?,l4=?,dns=?,xray=?,drain=?,pool=?,join_hash=?,join_expires=?,joined=?,info=? WHERE id=?`,
-		n.Name, b2i(n.Enabled), n.Addr, n.Addr6, n.APIPort, b2i(n.L7), b2i(n.L4), b2i(n.DNS), b2i(n.Xray), b2i(n.Drain), js(n.Pool), n.JoinHash, n.JoinExpires, b2i(n.Joined), js(n.Info), n.ID)
+
+	_, err := d.Pool.Exec(ctx, `UPDATE nodes SET
+		name=$1,enabled=$2,addr=$3,addr6=$4,api_port=$5,l7=$6,l4=$7,dns=$8,xray=$9,drain=$10,
+		pool=$11::jsonb,join_hash=$12,join_expires=$13,joined=$14,info=$15::jsonb
+		WHERE id=$16`,
+		n.Name, n.Enabled, n.Addr, n.Addr6, n.APIPort,
+		n.L7, n.L4, n.DNS, n.Xray, n.Drain,
+		marshalJSON(n.Pool), n.JoinHash, unixToNullTime(n.JoinExpires),
+		n.Joined, marshalJSON(n.Info), n.ID,
+	)
 	return uniq(err, "a node with this name exists")
 }
 
 // SetNodeCert records a node's new certificate. SaveNode leaves these columns alone, so a
 // renewal is never undone by a save of an older copy of the node.
 func (d *DB) SetNodeCert(id int64, serial string, expires int64) error {
-	_, err := d.W.Exec(`UPDATE nodes SET cert_serial=?, cert_expires=? WHERE id=?`, serial, expires, id)
+	ctx, cancel := d.queryCtx()
+	defer cancel()
+
+	_, err := d.Pool.Exec(ctx, `UPDATE nodes SET cert_serial = $1, cert_expires = $2 WHERE id = $3`, serial, unixToNullTime(expires), id)
 	return err
 }
 
 // SetNodeInfo stores what a node reported without touching its settings.
 func (d *DB) SetNodeInfo(id int64, info NodeInfo) error {
-	_, err := d.W.Exec(`UPDATE nodes SET info=? WHERE id=?`, js(info), id)
+	ctx, cancel := d.queryCtx()
+	defer cancel()
+
+	_, err := d.Pool.Exec(ctx, `UPDATE nodes SET info = $1::jsonb WHERE id = $2`, marshalJSON(info), id)
 	return err
 }
 
@@ -234,7 +273,10 @@ func (d *DB) DeleteNode(id int64) error {
 			}
 		}
 	}
-	_, err = d.W.Exec(`DELETE FROM nodes WHERE id=? AND local=0`, id)
+	ctx, cancel := d.queryCtx()
+	defer cancel()
+
+	_, err = d.Pool.Exec(ctx, `DELETE FROM nodes WHERE id = $1 AND local = FALSE`, id)
 	return err
 }
 
@@ -244,16 +286,21 @@ const groupCols = `id,name,enabled,position,domains,geosite,layer,node_id,node_i
 
 func scanGroup(sc interface{ Scan(...any) error }) (*Group, error) {
 	var g Group
-	var en, auto, allNodes int
-	var doms, geo, ports, nodeIDs string
-	if err := sc.Scan(&g.ID, &g.Name, &en, &g.Position, &doms, &geo, &g.Layer, &g.NodeID, &nodeIDs, &allNodes, &g.PoolIP, &auto, &ports, &g.XrayOutbound, &g.Created, &g.Updated); err != nil {
+	var doms, geo, ports, nodeIDs []byte
+	var created, updated time.Time
+	if err := sc.Scan(
+		&g.ID, &g.Name, &g.Enabled, &g.Position,
+		&doms, &geo, &g.Layer, &g.NodeID, &nodeIDs, &g.AllNodes,
+		&g.PoolIP, &g.PoolAuto, &ports, &g.XrayOutbound, &created, &updated,
+	); err != nil {
 		return nil, err
 	}
-	g.Enabled, g.PoolAuto, g.AllNodes = en == 1, auto == 1, allNodes == 1
-	unjs(doms, &g.Domains)
-	unjs(geo, &g.Geosite)
-	unjs(ports, &g.Ports)
-	unjs(nodeIDs, &g.NodeIDs)
+	g.Created = created.Unix()
+	g.Updated = updated.Unix()
+	unmarshalJSON(doms, &g.Domains)
+	unmarshalJSON(geo, &g.Geosite)
+	unmarshalJSON(ports, &g.Ports)
+	unmarshalJSON(nodeIDs, &g.NodeIDs)
 	if g.Domains == nil {
 		g.Domains = []string{}
 	}
@@ -270,7 +317,10 @@ func scanGroup(sc interface{ Scan(...any) error }) (*Group, error) {
 }
 
 func (d *DB) Groups() ([]*Group, error) {
-	rows, err := d.R.Query(`SELECT ` + groupCols + ` FROM groups ORDER BY position, id`)
+	ctx, cancel := d.queryCtx()
+	defer cancel()
+
+	rows, err := d.Pool.Query(ctx, `SELECT `+groupCols+` FROM groups ORDER BY position, id`)
 	if err != nil {
 		return nil, err
 	}
@@ -287,8 +337,11 @@ func (d *DB) Groups() ([]*Group, error) {
 }
 
 func (d *DB) Group(id int64) (*Group, error) {
-	g, err := scanGroup(d.R.QueryRow(`SELECT `+groupCols+` FROM groups WHERE id=?`, id))
-	if errors.Is(err, sql.ErrNoRows) {
+	ctx, cancel := d.queryCtx()
+	defer cancel()
+
+	g, err := scanGroup(d.Pool.QueryRow(ctx, `SELECT `+groupCols+` FROM groups WHERE id = $1`, id))
+	if errors.Is(err, pgx.ErrNoRows) {
 		return nil, ErrNotFound
 	}
 	return g, err
@@ -296,29 +349,79 @@ func (d *DB) Group(id int64) (*Group, error) {
 
 func (d *DB) SaveGroup(g *Group) error {
 	g.Updated = now()
+	if g.Domains == nil {
+		g.Domains = []string{}
+	}
+	if g.Geosite == nil {
+		g.Geosite = []string{}
+	}
+	if g.Ports == nil {
+		g.Ports = []Port{}
+	}
 	if g.NodeIDs == nil {
 		g.NodeIDs = []int64{}
 	}
+
+	ctx, cancel := d.queryCtx()
+	defer cancel()
+
 	if g.ID == 0 {
 		g.Created = g.Updated
 		if g.Position == 0 {
-			d.R.QueryRow(`SELECT COALESCE(MAX(position),0)+1 FROM groups`).Scan(&g.Position)
+			_ = d.Pool.QueryRow(ctx, `SELECT COALESCE(MAX(position), 0) + 1 FROM groups`).Scan(&g.Position)
 		}
-		res, err := d.W.Exec(`INSERT INTO groups(name,enabled,position,domains,geosite,layer,node_id,node_ids,all_nodes,pool_ip,pool_auto,ports,xray_outbound,created,updated) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
-			g.Name, b2i(g.Enabled), g.Position, js(g.Domains), js(g.Geosite), g.Layer, g.NodeID, js(g.NodeIDs), b2i(g.AllNodes), g.PoolIP, b2i(g.PoolAuto), js(g.Ports), g.XrayOutbound, g.Created, g.Updated)
-		if err != nil {
-			return err
-		}
-		g.ID, _ = res.LastInsertId()
+		err := d.Pool.QueryRow(ctx, `INSERT INTO groups(
+			name,enabled,position,domains,geosite,layer,node_id,node_ids,all_nodes,
+			pool_ip,pool_auto,ports,xray_outbound,created,updated
+		) VALUES($1,$2,$3,$4::jsonb,$5::jsonb,$6,$7,$8::jsonb,$9,$10,$11,$12::jsonb,$13,$14,$15)
+		RETURNING id`,
+			g.Name, g.Enabled, g.Position,
+			marshalJSON(g.Domains), marshalJSON(g.Geosite), g.Layer,
+			g.NodeID, marshalJSON(g.NodeIDs), g.AllNodes,
+			g.PoolIP, g.PoolAuto, marshalJSON(g.Ports), g.XrayOutbound,
+			unixToTime(g.Created), unixToTime(g.Updated),
+		).Scan(&g.ID)
+		return uniq(err, "a group with this name exists")
+	}
+
+	_, err := d.Pool.Exec(ctx, `UPDATE groups SET
+		name=$1,enabled=$2,position=$3,domains=$4::jsonb,geosite=$5::jsonb,layer=$6,
+		node_id=$7,node_ids=$8::jsonb,all_nodes=$9,pool_ip=$10,pool_auto=$11,
+		ports=$12::jsonb,xray_outbound=$13,updated=$14
+		WHERE id=$15`,
+		g.Name, g.Enabled, g.Position,
+		marshalJSON(g.Domains), marshalJSON(g.Geosite), g.Layer,
+		g.NodeID, marshalJSON(g.NodeIDs), g.AllNodes,
+		g.PoolIP, g.PoolAuto, marshalJSON(g.Ports), g.XrayOutbound,
+		unixToTime(g.Updated), g.ID,
+	)
+	return uniq(err, "a group with this name exists")
+}
+
+// ReorderGroups updates group positions in a single round-trip according to the order of ids.
+func (d *DB) ReorderGroups(ids []int64) error {
+	if len(ids) == 0 {
 		return nil
 	}
-	_, err := d.W.Exec(`UPDATE groups SET name=?,enabled=?,position=?,domains=?,geosite=?,layer=?,node_id=?,node_ids=?,all_nodes=?,pool_ip=?,pool_auto=?,ports=?,xray_outbound=?,updated=? WHERE id=?`,
-		g.Name, b2i(g.Enabled), g.Position, js(g.Domains), js(g.Geosite), g.Layer, g.NodeID, js(g.NodeIDs), b2i(g.AllNodes), g.PoolIP, b2i(g.PoolAuto), js(g.Ports), g.XrayOutbound, g.Updated, g.ID)
+	positions := make([]int32, len(ids))
+	for i := range ids {
+		positions[i] = int32(i + 1)
+	}
+	ctx, cancel := d.queryCtx()
+	defer cancel()
+
+	_, err := d.Pool.Exec(ctx, `UPDATE groups AS g
+		SET position = u.pos
+		FROM UNNEST($1::bigint[], $2::int[]) AS u(id, pos)
+		WHERE g.id = u.id`, ids, positions)
 	return err
 }
 
 func (d *DB) DeleteGroup(id int64) error {
-	_, err := d.W.Exec(`DELETE FROM groups WHERE id=?`, id)
+	ctx, cancel := d.queryCtx()
+	defer cancel()
+
+	_, err := d.Pool.Exec(ctx, `DELETE FROM groups WHERE id = $1`, id)
 	return err
 }
 
@@ -328,14 +431,20 @@ const clientCols = `id,name,enabled,ips,all_groups,group_ids,limit_gb,speed_mbps
 
 func scanClient(sc interface{ Scan(...any) error }) (*Client, error) {
 	var c Client
-	var en, all int
-	var ips, grp string
-	if err := sc.Scan(&c.ID, &c.Name, &en, &ips, &all, &grp, &c.LimitGB, &c.SpeedMbps, &c.Reset, &c.Expires, &c.UsedBytes, &c.PeriodStart, &c.AuthKey, &c.AuthIP, &c.Created); err != nil {
+	var ips, grp []byte
+	var periodStart *time.Time
+	var created time.Time
+	if err := sc.Scan(
+		&c.ID, &c.Name, &c.Enabled, &ips, &c.AllGroups, &grp,
+		&c.LimitGB, &c.SpeedMbps, &c.Reset, &c.Expires,
+		&c.UsedBytes, &periodStart, &c.AuthKey, &c.AuthIP, &created,
+	); err != nil {
 		return nil, err
 	}
-	c.Enabled, c.AllGroups = en == 1, all == 1
-	unjs(ips, &c.IPs)
-	unjs(grp, &c.Groups)
+	c.PeriodStart = nullTimeToUnix(periodStart)
+	c.Created = created.Unix()
+	unmarshalJSON(ips, &c.IPs)
+	unmarshalJSON(grp, &c.Groups)
 	if c.IPs == nil {
 		c.IPs = []string{}
 	}
@@ -346,7 +455,10 @@ func scanClient(sc interface{ Scan(...any) error }) (*Client, error) {
 }
 
 func (d *DB) Clients() ([]*Client, error) {
-	rows, err := d.R.Query(`SELECT ` + clientCols + ` FROM clients ORDER BY id`)
+	ctx, cancel := d.queryCtx()
+	defer cancel()
+
+	rows, err := d.Pool.Query(ctx, `SELECT `+clientCols+` FROM clients ORDER BY id`)
 	if err != nil {
 		return nil, err
 	}
@@ -363,30 +475,52 @@ func (d *DB) Clients() ([]*Client, error) {
 }
 
 func (d *DB) Client(id int64) (*Client, error) {
-	c, err := scanClient(d.R.QueryRow(`SELECT `+clientCols+` FROM clients WHERE id=?`, id))
-	if errors.Is(err, sql.ErrNoRows) {
+	ctx, cancel := d.queryCtx()
+	defer cancel()
+
+	c, err := scanClient(d.Pool.QueryRow(ctx, `SELECT `+clientCols+` FROM clients WHERE id = $1`, id))
+	if errors.Is(err, pgx.ErrNoRows) {
 		return nil, ErrNotFound
 	}
 	return c, err
 }
 
 func (d *DB) SaveClient(c *Client) error {
+	if c.IPs == nil {
+		c.IPs = []string{}
+	}
+	if c.Groups == nil {
+		c.Groups = []int64{}
+	}
+
+	ctx, cancel := d.queryCtx()
+	defer cancel()
+
 	if c.ID == 0 {
 		c.Created = now()
 		if c.PeriodStart == 0 {
 			c.PeriodStart = c.Created
 		}
-		res, err := d.W.Exec(`INSERT INTO clients(name,enabled,ips,all_groups,group_ids,limit_gb,speed_mbps,reset,expires,used_bytes,period_start,auth_key,auth_ip,created) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
-			c.Name, b2i(c.Enabled), js(c.IPs), b2i(c.AllGroups), js(c.Groups), c.LimitGB, c.SpeedMbps, c.Reset, c.Expires, c.UsedBytes, c.PeriodStart, c.AuthKey, c.AuthIP, c.Created)
-		if err != nil {
-			return err
-		}
-		c.ID, _ = res.LastInsertId()
-		return nil
+		err := d.Pool.QueryRow(ctx, `INSERT INTO clients(
+			name,enabled,ips,all_groups,group_ids,limit_gb,speed_mbps,reset,expires,
+			used_bytes,period_start,auth_key,auth_ip,created
+		) VALUES($1,$2,$3::jsonb,$4,$5::jsonb,$6,$7,$8,$9,$10,$11,$12,$13,$14)
+		RETURNING id`,
+			c.Name, c.Enabled, marshalJSON(c.IPs), c.AllGroups, marshalJSON(c.Groups),
+			c.LimitGB, c.SpeedMbps, c.Reset, c.Expires,
+			c.UsedBytes, unixToNullTime(c.PeriodStart), c.AuthKey, c.AuthIP, unixToTime(c.Created),
+		).Scan(&c.ID)
+		return uniq(err, "a client with this name exists")
 	}
-	_, err := d.W.Exec(`UPDATE clients SET name=?,enabled=?,ips=?,all_groups=?,group_ids=?,limit_gb=?,speed_mbps=?,reset=?,expires=?,auth_key=?,auth_ip=? WHERE id=?`,
-		c.Name, b2i(c.Enabled), js(c.IPs), b2i(c.AllGroups), js(c.Groups), c.LimitGB, c.SpeedMbps, c.Reset, c.Expires, c.AuthKey, c.AuthIP, c.ID)
-	return err
+
+	_, err := d.Pool.Exec(ctx, `UPDATE clients SET
+		name=$1,enabled=$2,ips=$3::jsonb,all_groups=$4,group_ids=$5::jsonb,
+		limit_gb=$6,speed_mbps=$7,reset=$8,expires=$9,auth_key=$10,auth_ip=$11
+		WHERE id=$12`,
+		c.Name, c.Enabled, marshalJSON(c.IPs), c.AllGroups, marshalJSON(c.Groups),
+		c.LimitGB, c.SpeedMbps, c.Reset, c.Expires, c.AuthKey, c.AuthIP, c.ID,
+	)
+	return uniq(err, "a client with this name exists")
 }
 
 // ClientByAuthKey looks up a client by its self-registration key.
@@ -394,8 +528,11 @@ func (d *DB) ClientByAuthKey(key string) (*Client, error) {
 	if key == "" {
 		return nil, ErrNotFound
 	}
-	c, err := scanClient(d.R.QueryRow(`SELECT `+clientCols+` FROM clients WHERE auth_key=?`, key))
-	if errors.Is(err, sql.ErrNoRows) {
+	ctx, cancel := d.queryCtx()
+	defer cancel()
+
+	c, err := scanClient(d.Pool.QueryRow(ctx, `SELECT `+clientCols+` FROM clients WHERE auth_key = $1`, key))
+	if errors.Is(err, pgx.ErrNoRows) {
 		return nil, ErrNotFound
 	}
 	return c, err
@@ -403,47 +540,80 @@ func (d *DB) ClientByAuthKey(key string) (*Client, error) {
 
 // SetClientAuthKey updates a client's self-registration key.
 func (d *DB) SetClientAuthKey(id int64, key string) error {
-	_, err := d.W.Exec(`UPDATE clients SET auth_key=? WHERE id=?`, key, id)
+	ctx, cancel := d.queryCtx()
+	defer cancel()
+
+	_, err := d.Pool.Exec(ctx, `UPDATE clients SET auth_key = $1 WHERE id = $2`, key, id)
 	return err
 }
 
 // SetClientAuthIP updates a client's IP list and last self-registered IP.
 func (d *DB) SetClientAuthIP(id int64, ips []string, authIP string) error {
-	_, err := d.W.Exec(`UPDATE clients SET ips=?, auth_ip=? WHERE id=?`, js(ips), authIP, id)
+	if ips == nil {
+		ips = []string{}
+	}
+	ctx, cancel := d.queryCtx()
+	defer cancel()
+
+	_, err := d.Pool.Exec(ctx, `UPDATE clients SET ips = $1::jsonb, auth_ip = $2 WHERE id = $3`, marshalJSON(ips), authIP, id)
 	return err
 }
 
-// AddClientUsage adds bytes to clients' usage counters.
+// AddClientUsage adds bytes to clients' usage counters in a single UNNEST round-trip.
 func (d *DB) AddClientUsage(add map[int64]int64) error {
 	if len(add) == 0 {
 		return nil
 	}
-	tx, err := d.W.Begin()
-	if err != nil {
-		return err
-	}
-	for id, b := range add {
-		if _, err := tx.Exec(`UPDATE clients SET used_bytes=used_bytes+? WHERE id=?`, b, id); err != nil {
-			tx.Rollback()
-			return err
+	ids := make([]int64, 0, len(add))
+	deltas := make([]int64, 0, len(add))
+	for id, delta := range add {
+		if delta == 0 {
+			continue
 		}
+		ids = append(ids, id)
+		deltas = append(deltas, delta)
 	}
-	return tx.Commit()
+	if len(ids) == 0 {
+		return nil
+	}
+
+	ctx, cancel := d.queryCtx()
+	defer cancel()
+
+	return d.WithWritePermit(ctx, func(ctx context.Context) error {
+		return RetryTx(ctx, d.Pool, 3, func(tx pgx.Tx) error {
+			_, err := tx.Exec(ctx, `UPDATE clients AS c
+				SET used_bytes = c.used_bytes + u.delta
+				FROM UNNEST($1::bigint[], $2::bigint[]) AS u(id, delta)
+				WHERE c.id = u.id`, ids, deltas)
+			return err
+		})
+	})
 }
 
 // ResetClientUsage zeroes a client's counter and starts a new period.
 func (d *DB) ResetClientUsage(id int64) error {
-	_, err := d.W.Exec(`UPDATE clients SET used_bytes=0, period_start=? WHERE id=?`, now(), id)
+	ctx, cancel := d.queryCtx()
+	defer cancel()
+
+	_, err := d.Pool.Exec(ctx, `UPDATE clients SET used_bytes = 0, period_start = $1 WHERE id = $2`, time.Now().UTC(), id)
 	return err
 }
 
 func (d *DB) DeleteClient(id int64) error {
-	_, err := d.W.Exec(`DELETE FROM clients WHERE id=?`, id)
+	ctx, cancel := d.queryCtx()
+	defer cancel()
+
+	_, err := d.Pool.Exec(ctx, `DELETE FROM clients WHERE id = $1`, id)
 	return err
 }
 
 func uniq(err error, msg string) error {
-	if err != nil && strings.Contains(err.Error(), "UNIQUE") {
+	if err == nil {
+		return nil
+	}
+	var pgErr *pgconn.PgError
+	if errors.As(err, &pgErr) && pgErr.Code == "23505" {
 		return errors.New(msg)
 	}
 	return err

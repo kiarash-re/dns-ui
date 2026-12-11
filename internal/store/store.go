@@ -1,195 +1,320 @@
-// Package store keeps everything in one SQLite file (dns-ui.db): settings, admins, sessions,
-// API tokens, nodes, DNS groups, clients and the logs (see internal/logs).
+// Package store manages PostgreSQL / TimescaleDB persistence for settings, admins,
+// sessions, API tokens, nodes, DNS groups, clients, audit/system logs, and rollups.
 package store
 
 import (
 	"context"
-	"database/sql"
 	"encoding/json"
 	"errors"
 	"fmt"
-	"net/url"
+	"log/slog"
+	"math/rand/v2"
+	"sync"
 	"time"
 
-	_ "modernc.org/sqlite"
+	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
+	"github.com/jackc/pgx/v5/pgxpool"
 )
 
-// DB has one write connection (SQLite allows one writer) and a pool of readers (WAL mode).
+// DB wraps a pgx connection pool with write concurrency control, migrations, and
+// batched API token usage tracking.
 type DB struct {
-	W    *sql.DB
-	R    *sql.DB
-	Path string
+	Pool        *pgxpool.Pool
+	Config      Config
+	TimescaleDB bool
+	writeSem    chan struct{}
+	log         *slog.Logger
+
+	tokMu     sync.Mutex
+	tokUsed   map[int64]time.Time
+	tokStop   chan struct{}
+	tokDone   chan struct{}
+	closeOnce sync.Once
 }
 
 var ErrNotFound = errors.New("not found")
 
-func dsn(path string) string {
-	q := url.Values{}
-	for _, p := range []string{"journal_mode(WAL)", "synchronous(NORMAL)", "busy_timeout(8000)", "foreign_keys(ON)", "auto_vacuum(INCREMENTAL)"} {
-		q.Add("_pragma", p)
+// Open connects to PostgreSQL, detects TimescaleDB, runs idempotent migrations, and
+// starts background maintenance loops.
+func Open(ctx context.Context, cfg Config, log *slog.Logger) (*DB, error) {
+	if cfg.URL == "" {
+		return nil, errors.New("database URL is empty")
 	}
-	return "file:" + path + "?" + q.Encode()
+	if !cfg.PgBouncer && isPgBouncerURL(cfg.URL) {
+		cfg.PgBouncer = true
+	}
+	cfg = cfg.withDefaults()
+	if log == nil {
+		log = slog.Default()
+	}
+
+	poolCfg, err := pgxpool.ParseConfig(cfg.URL)
+	if err != nil {
+		return nil, fmt.Errorf("parse database url: %w", err)
+	}
+	poolCfg.MaxConns = cfg.MaxConns
+	poolCfg.MinConns = cfg.MinConns
+	poolCfg.MaxConnLifetime = cfg.MaxConnLifetime
+	poolCfg.MaxConnIdleTime = cfg.MaxConnIdleTime
+	poolCfg.HealthCheckPeriod = cfg.HealthCheckPeriod
+	poolCfg.ConnConfig.ConnectTimeout = cfg.ConnectTimeout
+	poolCfg.ConnConfig.DefaultQueryExecMode = cfg.QueryExecMode()
+
+	pool, err := pgxpool.NewWithConfig(ctx, poolCfg)
+	if err != nil {
+		return nil, fmt.Errorf("open database pool: %w", err)
+	}
+
+	pingCtx, cancel := context.WithTimeout(ctx, cfg.ConnectTimeout)
+	err = pool.Ping(pingCtx)
+	cancel()
+	if err != nil {
+		pool.Close()
+		return nil, fmt.Errorf("ping database: %w", err)
+	}
+
+	d := &DB{
+		Pool:     pool,
+		Config:   cfg,
+		writeSem: make(chan struct{}, cfg.MaxWriteConcurrency),
+		log:      log,
+		tokUsed:  make(map[int64]time.Time),
+		tokStop:  make(chan struct{}),
+		tokDone:  make(chan struct{}),
+	}
+
+	if !cfg.DisableTimescale {
+		d.TimescaleDB = d.detectTimescaleDB(ctx)
+	}
+
+	if err := d.migrate(ctx); err != nil {
+		pool.Close()
+		return nil, err
+	}
+
+	go d.tokenFlushLoop()
+	return d, nil
 }
 
-// Open opens (and creates or migrates) the database.
-func Open(path string) (*DB, error) {
-	w, err := sql.Open("sqlite", dsn(path))
+// OpenEnv loads Config from environment variables (or <dataDir>/database.env) and opens the DB.
+func OpenEnv(ctx context.Context, dataDir string, log *slog.Logger) (*DB, error) {
+	cfg, err := ConfigFromEnv(dataDir)
 	if err != nil {
 		return nil, err
 	}
-	w.SetMaxOpenConns(1)
-	if err := migrate(w); err != nil {
-		w.Close()
-		return nil, err
-	}
-	r, err := sql.Open("sqlite", dsn(path))
-	if err != nil {
-		w.Close()
-		return nil, err
-	}
-	r.SetMaxOpenConns(8)
-	return &DB{W: w, R: r, Path: path}, nil
+	return Open(ctx, cfg, log)
 }
 
+func (d *DB) detectTimescaleDB(ctx context.Context) bool {
+	var exists bool
+	if err := d.Pool.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM pg_extension WHERE extname = 'timescaledb')`).Scan(&exists); err == nil && exists {
+		return true
+	}
+	if _, err := d.Pool.Exec(ctx, `CREATE EXTENSION IF NOT EXISTS timescaledb`); err != nil {
+		d.log.Debug("timescaledb extension unavailable; falling back to plain PostgreSQL", "err", err)
+		return false
+	}
+	if err := d.Pool.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM pg_extension WHERE extname = 'timescaledb')`).Scan(&exists); err != nil {
+		return false
+	}
+	return exists
+}
+
+// Close flushes pending token usage updates and closes the connection pool.
+// It is safe to call Close multiple times.
 func (d *DB) Close() error {
-	d.R.Close()
-	return d.W.Close()
-}
+	d.closeOnce.Do(func() {
+		close(d.tokStop)
+		<-d.tokDone
 
-var migrations = []string{
-	`CREATE TABLE settings (key TEXT PRIMARY KEY, value TEXT NOT NULL);
-	CREATE TABLE admins (id INTEGER PRIMARY KEY, username TEXT NOT NULL UNIQUE, pass_hash TEXT NOT NULL,
-		totp_secret TEXT NOT NULL DEFAULT '', theme TEXT NOT NULL DEFAULT '', created INTEGER NOT NULL);
-	CREATE TABLE sessions (token_hash TEXT PRIMARY KEY, admin_id INTEGER NOT NULL REFERENCES admins(id) ON DELETE CASCADE,
-		created INTEGER NOT NULL, expires INTEGER NOT NULL, ip TEXT NOT NULL DEFAULT '');
-	CREATE TABLE api_tokens (id INTEGER PRIMARY KEY, name TEXT NOT NULL, token_hash TEXT NOT NULL UNIQUE, last4 TEXT NOT NULL,
-		created INTEGER NOT NULL, last_used INTEGER NOT NULL DEFAULT 0, expires INTEGER NOT NULL DEFAULT 0);
-	CREATE TABLE nodes (id INTEGER PRIMARY KEY, name TEXT NOT NULL UNIQUE, local INTEGER NOT NULL DEFAULT 0,
-		enabled INTEGER NOT NULL DEFAULT 1, addr TEXT NOT NULL DEFAULT '', addr6 TEXT NOT NULL DEFAULT '',
-		api_port INTEGER NOT NULL DEFAULT 0, l7 INTEGER NOT NULL DEFAULT 1, l4 INTEGER NOT NULL DEFAULT 0,
-		pool TEXT NOT NULL DEFAULT '[]', cert_serial TEXT NOT NULL DEFAULT '', cert_expires INTEGER NOT NULL DEFAULT 0,
-		join_hash TEXT NOT NULL DEFAULT '', join_expires INTEGER NOT NULL DEFAULT 0, joined INTEGER NOT NULL DEFAULT 0,
-		info TEXT NOT NULL DEFAULT '{}', created INTEGER NOT NULL);
-	CREATE TABLE groups (id INTEGER PRIMARY KEY, name TEXT NOT NULL, enabled INTEGER NOT NULL DEFAULT 1,
-		position INTEGER NOT NULL DEFAULT 0, domains TEXT NOT NULL DEFAULT '[]', geosite TEXT NOT NULL DEFAULT '[]',
-		layer TEXT NOT NULL DEFAULT 'L7', node_id INTEGER NOT NULL REFERENCES nodes(id), pool_ip TEXT NOT NULL DEFAULT '',
-		pool_auto INTEGER NOT NULL DEFAULT 1, ports TEXT NOT NULL DEFAULT '[]', created INTEGER NOT NULL, updated INTEGER NOT NULL);
-	CREATE TABLE clients (id INTEGER PRIMARY KEY, name TEXT NOT NULL, enabled INTEGER NOT NULL DEFAULT 1,
-		ips TEXT NOT NULL DEFAULT '[]', all_groups INTEGER NOT NULL DEFAULT 1, group_ids TEXT NOT NULL DEFAULT '[]',
-		limit_gb REAL NOT NULL DEFAULT 0, speed_mbps REAL NOT NULL DEFAULT 0, reset TEXT NOT NULL DEFAULT 'month',
-		expires TEXT NOT NULL DEFAULT '', used_bytes INTEGER NOT NULL DEFAULT 0, period_start INTEGER NOT NULL DEFAULT 0,
-		created INTEGER NOT NULL);
-	CREATE TABLE audit (id INTEGER PRIMARY KEY, ts INTEGER NOT NULL, kind TEXT NOT NULL, event TEXT NOT NULL,
-		details TEXT NOT NULL DEFAULT '', ip TEXT NOT NULL DEFAULT '', cc TEXT NOT NULL DEFAULT '', result TEXT NOT NULL DEFAULT 'ok');
-	CREATE INDEX audit_ts ON audit(ts);
-	CREATE TABLE syslog (id INTEGER PRIMARY KEY, ts INTEGER NOT NULL, level TEXT NOT NULL, comp TEXT NOT NULL, msg TEXT NOT NULL);
-	CREATE INDEX syslog_ts ON syslog(ts);
-	CREATE TABLE dict_domain (id INTEGER PRIMARY KEY, name TEXT NOT NULL UNIQUE);
-	CREATE TABLE dict_client (id INTEGER PRIMARY KEY, ip TEXT NOT NULL UNIQUE);
-	CREATE TABLE roll_dns (minute INTEGER NOT NULL, node_id INTEGER NOT NULL, group_id INTEGER NOT NULL, layer INTEGER NOT NULL,
-		cc TEXT NOT NULL, rcode INTEGER NOT NULL, n INTEGER NOT NULL, ms INTEGER NOT NULL, hits INTEGER NOT NULL, slow INTEGER NOT NULL,
-		PRIMARY KEY(minute, node_id, group_id, layer, cc, rcode)) WITHOUT ROWID;
-	CREATE TABLE roll_traffic (minute INTEGER NOT NULL, node_id INTEGER NOT NULL, layer INTEGER NOT NULL,
-		up INTEGER NOT NULL, down INTEGER NOT NULL, conns INTEGER NOT NULL,
-		PRIMARY KEY(minute, node_id, layer)) WITHOUT ROWID;`,
-	`CREATE TABLE public_usage (ip TEXT NOT NULL, period TEXT NOT NULL, bytes INTEGER NOT NULL, PRIMARY KEY(ip, period)) WITHOUT ROWID;`,
-	`ALTER TABLE groups ADD COLUMN xray_outbound TEXT NOT NULL DEFAULT '';`,
-	`ALTER TABLE clients ADD COLUMN auth_key TEXT NOT NULL DEFAULT '';
-	ALTER TABLE clients ADD COLUMN auth_ip TEXT NOT NULL DEFAULT '';`,
-	`ALTER TABLE nodes ADD COLUMN dns INTEGER NOT NULL DEFAULT 0;`,
-	`ALTER TABLE nodes ADD COLUMN xray INTEGER NOT NULL DEFAULT 0;
-	UPDATE nodes SET xray = 1 WHERE local = 1;
-	ALTER TABLE groups ADD COLUMN node_ids TEXT NOT NULL DEFAULT '[]';
-	ALTER TABLE groups ADD COLUMN all_nodes INTEGER NOT NULL DEFAULT 0;`,
-	`ALTER TABLE nodes ADD COLUMN drain INTEGER NOT NULL DEFAULT 0;
-	CREATE INDEX IF NOT EXISTS clients_auth_key ON clients(auth_key);
-	CREATE INDEX IF NOT EXISTS sessions_expires ON sessions(expires);`,
-}
+		flushCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		d.flushTokenUses(flushCtx)
+		cancel()
 
-func migrate(db *sql.DB) error {
-	if _, err := db.Exec(`CREATE TABLE IF NOT EXISTS schema_version (v INTEGER NOT NULL)`); err != nil {
-		return err
-	}
-	var v int
-	if err := db.QueryRow(`SELECT COALESCE(MAX(v),0) FROM schema_version`).Scan(&v); err != nil {
-		return err
-	}
-	for i := v; i < len(migrations); i++ {
-		tx, err := db.Begin()
-		if err != nil {
-			return err
-		}
-		if _, err := tx.Exec(migrations[i]); err != nil {
-			tx.Rollback()
-			return fmt.Errorf("migration %d: %w", i+1, err)
-		}
-		if _, err := tx.Exec(`INSERT INTO schema_version (v) VALUES (?)`, i+1); err != nil {
-			tx.Rollback()
-			return err
-		}
-		if err := tx.Commit(); err != nil {
-			return err
-		}
-	}
+		d.Pool.Close()
+	})
 	return nil
+}
+
+// HasTimescaleDB reports whether TimescaleDB hypertables and policies are active.
+func (d *DB) HasTimescaleDB() bool {
+	return d.TimescaleDB
+}
+
+// WithWritePermit bounds concurrent heavy write operations using the configured semaphore.
+func (d *DB) WithWritePermit(ctx context.Context, fn func(context.Context) error) error {
+	select {
+	case d.writeSem <- struct{}{}:
+		defer func() { <-d.writeSem }()
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+	return fn(ctx)
+}
+
+// RetryTx executes fn inside a PostgreSQL transaction, retrying transient serialization,
+// deadlock, and lock-timeout errors (SQLSTATE 40P01, 40001, 55P03) with jittered backoff.
+func RetryTx(ctx context.Context, pool *pgxpool.Pool, maxAttempts int, fn func(pgx.Tx) error) error {
+	if maxAttempts <= 0 {
+		maxAttempts = 3
+	}
+	var lastErr error
+	for attempt := 0; attempt < maxAttempts; attempt++ {
+		tx, err := pool.Begin(ctx)
+		if err != nil {
+			lastErr = err
+			if !isRetryablePGError(err) || attempt == maxAttempts-1 {
+				return err
+			}
+			if err := sleepBackoff(ctx, attempt); err != nil {
+				return err
+			}
+			continue
+		}
+
+		err = fn(tx)
+		if err == nil {
+			err = tx.Commit(ctx)
+		} else {
+			_ = tx.Rollback(ctx)
+		}
+		if err == nil {
+			return nil
+		}
+		lastErr = err
+		if !isRetryablePGError(err) || attempt == maxAttempts-1 {
+			return err
+		}
+		if err := sleepBackoff(ctx, attempt); err != nil {
+			return err
+		}
+	}
+	return lastErr
+}
+
+func isRetryablePGError(err error) bool {
+	var pgErr *pgconn.PgError
+	if !errors.As(err, &pgErr) {
+		return false
+	}
+	switch pgErr.Code {
+	case "40P01", "40001", "55P03":
+		return true
+	default:
+		return false
+	}
+}
+
+func sleepBackoff(ctx context.Context, attempt int) error {
+	base := 25 * time.Millisecond << attempt
+	jitter := time.Duration(rand.Int64N(int64(base/2) + 1))
+	t := time.NewTimer(base + jitter)
+	defer t.Stop()
+	select {
+	case <-t.C:
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
+
+func (d *DB) queryCtx() (context.Context, context.CancelFunc) {
+	timeout := d.Config.QueryTimeout
+	if timeout <= 0 {
+		timeout = 30 * time.Second
+	}
+	return context.WithTimeout(context.Background(), timeout)
 }
 
 // ---- settings: one JSON value per section ----
 
 // GetJSON reads a settings section into v. A missing key leaves v unchanged (defaults).
 func (d *DB) GetJSON(key string, v any) error {
-	var s string
-	err := d.R.QueryRow(`SELECT value FROM settings WHERE key=?`, key).Scan(&s)
-	if errors.Is(err, sql.ErrNoRows) {
+	ctx, cancel := d.queryCtx()
+	defer cancel()
+
+	var raw []byte
+	err := d.Pool.QueryRow(ctx, `SELECT value FROM settings WHERE key = $1`, key).Scan(&raw)
+	if errors.Is(err, pgx.ErrNoRows) {
 		return nil
 	}
 	if err != nil {
 		return err
 	}
-	return json.Unmarshal([]byte(s), v)
+	return json.Unmarshal(raw, v)
 }
 
-// PutJSON stores a settings section.
+// PutJSON stores a settings section as JSONB.
 func (d *DB) PutJSON(key string, v any) error {
 	b, err := json.Marshal(v)
 	if err != nil {
 		return err
 	}
-	_, err = d.W.Exec(`INSERT INTO settings(key,value) VALUES(?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value`, key, string(b))
+	ctx, cancel := d.queryCtx()
+	defer cancel()
+
+	_, err = d.Pool.Exec(ctx, `INSERT INTO settings(key, value) VALUES($1, $2::jsonb) ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value`, key, string(b))
 	return err
+}
+
+// DeleteSetting removes a settings key if it exists.
+func (d *DB) DeleteSetting(key string) error {
+	ctx, cancel := d.queryCtx()
+	defer cancel()
+
+	_, err := d.Pool.Exec(ctx, `DELETE FROM settings WHERE key = $1`, key)
+	return err
+}
+
+// DatabaseSize returns the current PostgreSQL database size in bytes.
+func (d *DB) DatabaseSize(ctx context.Context) (int64, error) {
+	var size int64
+	if err := d.Pool.QueryRow(ctx, `SELECT pg_database_size(current_database())`).Scan(&size); err != nil {
+		return 0, err
+	}
+	return size, nil
+}
+
+// LogSpanDays returns the number of days covered by dns_logs (at least 1).
+func (d *DB) LogSpanDays(ctx context.Context) (int, error) {
+	var days int
+	if err := d.Pool.QueryRow(ctx, `SELECT GREATEST(1, COALESCE(EXTRACT(DAY FROM NOW() - MIN(ts))::int + 1, 1)) FROM dns_logs`).Scan(&days); err != nil {
+		return 1, err
+	}
+	return days, nil
 }
 
 // ---- helpers ----
 
 func now() int64 { return time.Now().Unix() }
 
-func b2i(b bool) int {
-	if b {
-		return 1
-	}
-	return 0
+func unixToTime(sec int64) time.Time {
+	return time.Unix(sec, 0).UTC()
 }
 
-func js(v any) string {
+func unixToNullTime(sec int64) *time.Time {
+	if sec == 0 {
+		return nil
+	}
+	t := time.Unix(sec, 0).UTC()
+	return &t
+}
+
+func nullTimeToUnix(t *time.Time) int64 {
+	if t == nil {
+		return 0
+	}
+	return t.Unix()
+}
+
+func marshalJSON(v any) string {
 	b, _ := json.Marshal(v)
 	return string(b)
 }
 
-func unjs(s string, v any) {
-	if s != "" {
-		_ = json.Unmarshal([]byte(s), v)
+func unmarshalJSON(raw []byte, v any) {
+	if len(raw) > 0 {
+		_ = json.Unmarshal(raw, v)
 	}
-}
-
-// Tx runs fn in a write transaction.
-func (d *DB) Tx(ctx context.Context, fn func(*sql.Tx) error) error {
-	tx, err := d.W.BeginTx(ctx, nil)
-	if err != nil {
-		return err
-	}
-	if err := fn(tx); err != nil {
-		tx.Rollback()
-		return err
-	}
-	return tx.Commit()
 }

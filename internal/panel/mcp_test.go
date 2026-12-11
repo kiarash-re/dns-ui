@@ -14,9 +14,11 @@ import (
 func newMCPTestWeb(t *testing.T) (*webServer, string) {
 	t.Helper()
 	dir := t.TempDir()
-	p, err := Open(dir)
+	cfg, cleanup := store.TestDBConfig(t)
+	t.Cleanup(cleanup)
+	p, err := OpenWithConfig(dir, cfg)
 	if err != nil {
-		t.Fatalf("Open: %v", err)
+		t.Fatalf("OpenWithConfig: %v", err)
 	}
 	t.Cleanup(func() { p.Close() })
 	if err := p.DB.SetAdmin("admin", "secretpass123"); err != nil {

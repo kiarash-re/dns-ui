@@ -1034,15 +1034,11 @@ func (w *webServer) mcpGroups() ([]groupOut, error) {
 	if err != nil {
 		return nil, err
 	}
-	counts := map[int64]int64{}
-	rows, err := w.p.DB.R.Query(`SELECT group_id, SUM(n) FROM roll_dns WHERE minute>=? AND group_id<>0 GROUP BY group_id`, time.Now().Add(-24*time.Hour).Unix())
-	if err == nil {
-		for rows.Next() {
-			var id, n int64
-			rows.Scan(&id, &n)
-			counts[id] = n
-		}
-		rows.Close()
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	counts, err := w.p.DB.GroupDNS24h(ctx, time.Now().Add(-24*time.Hour))
+	if err != nil {
+		counts = map[int64]int64{}
 	}
 	out := make([]groupOut, 0, len(gs))
 	for _, g := range gs {
