@@ -327,8 +327,9 @@ func (w *webServer) registerMCPTools(s *mcp.Server) {
 			"node_id":       map[string]any{"type": "integer", "description": "Single target node ID (required for L4; optional for L7 when node_ids or all_nodes is set)"},
 			"node_ids":      map[string]any{"type": "array", "items": map[string]any{"type": "integer"}, "description": "Multiple target node IDs for L7 multi-node forwarding"},
 			"all_nodes":     map[string]any{"type": "boolean", "description": "Forward L7 group across all enabled L7 nodes"},
-			"domains":       map[string]any{"type": "array", "items": map[string]any{"type": "string"}},
-			"geosite":       map[string]any{"type": "array", "items": map[string]any{"type": "string"}},
+			"domains":         map[string]any{"type": "array", "items": map[string]any{"type": "string"}},
+			"exclude_domains": map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "description": "Optional domain rules excluded from this group"},
+			"geosite":         map[string]any{"type": "array", "items": map[string]any{"type": "string"}},
 			"ports":         map[string]any{"type": "array"},
 			"pool_auto":     map[string]any{"type": "boolean"},
 			"pool_ip":       map[string]any{"type": "string"},
@@ -479,23 +480,25 @@ func (w *webServer) registerMCPTools(s *mcp.Server) {
 			"ips":        map[string]any{"type": "array", "items": map[string]any{"type": "string"}},
 			"all_groups": map[string]any{"type": "boolean"},
 			"groups":     map[string]any{"type": "array", "items": map[string]any{"type": "integer"}},
-			"limit_gb":   map[string]any{"type": "number"},
-			"speed_mbps": map[string]any{"type": "number"},
-			"reset":      map[string]any{"type": "string", "enum": []string{"never", "month", "week", "day"}},
-			"expires":    map[string]any{"type": "string", "description": "YYYY-MM-DD or empty"},
-		}, "name", "ips"),
+			"limit_gb":    map[string]any{"type": "number"},
+			"speed_mbps":  map[string]any{"type": "number"},
+			"reset":       map[string]any{"type": "string", "enum": []string{"never", "month", "week", "day"}},
+			"expires":     map[string]any{"type": "string", "description": "YYYY-MM-DD or empty"},
+			"max_devices": map[string]any{"type": "integer", "description": "Max auto-learned DoH/DoT device IPs (1-100, default 3)"},
+		}, "name"),
 		Handler: func(ctx context.Context, raw json.RawMessage) (any, error) {
 			var in struct {
-				ID        int64    `json:"id"`
-				Name      string   `json:"name"`
-				Enabled   *bool    `json:"enabled"`
-				IPs       []string `json:"ips"`
-				AllGroups *bool    `json:"all_groups"`
-				Groups    []int64  `json:"groups"`
-				LimitGB   *float64 `json:"limit_gb"`
-				SpeedMbps *float64 `json:"speed_mbps"`
-				Reset     string   `json:"reset"`
-				Expires   *string  `json:"expires"`
+				ID         int64    `json:"id"`
+				Name       string   `json:"name"`
+				Enabled    *bool    `json:"enabled"`
+				IPs        []string `json:"ips"`
+				AllGroups  *bool    `json:"all_groups"`
+				Groups     []int64  `json:"groups"`
+				LimitGB    *float64 `json:"limit_gb"`
+				SpeedMbps  *float64 `json:"speed_mbps"`
+				Reset      string   `json:"reset"`
+				Expires    *string  `json:"expires"`
+				MaxDevices *int     `json:"max_devices"`
 			}
 			if err := json.Unmarshal(raw, &in); err != nil {
 				return nil, err
@@ -515,7 +518,16 @@ func (w *webServer) registerMCPTools(s *mcp.Server) {
 				}
 			}
 			c.Name = strings.TrimSpace(in.Name)
-			if c.Name == "" || len(in.IPs) == 0 {
+			allowEmptyIPs := config.LoadGeneral(w.p.DB).ClientPortal
+			if !allowEmptyIPs {
+				for _, l := range config.LoadDNS(w.p.DB).Listeners {
+					if l.Enabled && (l.Proto == "doh" || l.Proto == "dot") {
+						allowEmptyIPs = true
+						break
+					}
+				}
+			}
+			if c.Name == "" || (len(in.IPs) == 0 && !allowEmptyIPs) {
 				return nil, errors.New("name and at least one IP or CIDR are required")
 			}
 			var clean []string
@@ -594,6 +606,16 @@ func (w *webServer) registerMCPTools(s *mcp.Server) {
 					}
 				}
 				c.Expires = exp
+			}
+			if in.MaxDevices != nil {
+				if *in.MaxDevices < 0 || *in.MaxDevices > 100 {
+					return nil, errors.New("max_devices must be between 1 and 100")
+				}
+				if *in.MaxDevices == 0 {
+					c.MaxDevices = 3
+				} else {
+					c.MaxDevices = *in.MaxDevices
+				}
 			}
 			if err := w.p.DB.SaveClient(c); err != nil {
 				return nil, err
@@ -760,7 +782,7 @@ func (w *webServer) registerMCPTools(s *mcp.Server) {
 			if in.Drain != nil {
 				n.Drain = *in.Drain
 			}
-			if !n.L7 && !n.L4 && !n.DNS && !n.Xray {
+			if !n.Local && !n.L7 && !n.L4 && !n.DNS && !n.Xray {
 				return nil, errors.New("choose at least one role: l7, l4, dns, or xray")
 			}
 			if in.Pool != nil {

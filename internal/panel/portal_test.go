@@ -2,6 +2,7 @@ package panel
 
 import (
 	"encoding/json"
+	"encoding/xml"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -294,5 +295,128 @@ func TestPortalDNSServersAndQuota(t *testing.T) {
 	}
 	if unlim.LimitGB != 0 || unlim.RemainingBytes != -1 || unlim.Expires != "" {
 		t.Fatalf("expected unlimited quota fields, got limit=%v rem=%d expires=%q", unlim.LimitGB, unlim.RemainingBytes, unlim.Expires)
+	}
+}
+
+func TestPortalMobileConfig(t *testing.T) {
+	w, c1, _ := newPortalTestWeb(t)
+	h := w.portalHandler("/connect")
+
+	gen := config.LoadGeneral(w.p.DB)
+	gen.Domain = "dns.example.com"
+	gen.Port = 2053
+	w.p.DB.PutJSON(config.KeyGeneral, gen)
+
+	local := &store.Node{
+		Name: "This server", Local: true, Enabled: true, Joined: true,
+		Addr: "198.51.100.10", L7: true, L4: true, Pool: []string{},
+	}
+	if err := w.p.DB.SaveNode(local); err != nil {
+		t.Fatalf("SaveNode: %v", err)
+	}
+
+	dcfg := config.LoadDNS(w.p.DB)
+	for i := range dcfg.Listeners {
+		if dcfg.Listeners[i].Proto == "doh" {
+			dcfg.Listeners[i].Enabled = true
+			dcfg.Listeners[i].Port = 0
+			dcfg.Listeners[i].Path = "/dns-query"
+		}
+		if dcfg.Listeners[i].Proto == "dot" {
+			dcfg.Listeners[i].Enabled = true
+		}
+	}
+	w.p.DB.PutJSON(config.KeyDNS, dcfg)
+
+	// 1. /api/status exposes DoH/DoT metadata without leaking c.AuthKey or static c.IPs.
+	stReq := httptest.NewRequest(http.MethodPost, "/api/status", strings.NewReader(`{"key":"`+c1.AuthKey+`"}`))
+	stReq.RemoteAddr = "203.0.113.55:5000"
+	stReq.Header.Set("X-DNS-UI", "1")
+	stRec := httptest.NewRecorder()
+	h.ServeHTTP(stRec, stReq)
+	if stRec.Code != http.StatusOK {
+		t.Fatalf("status failed: %d %s", stRec.Code, stRec.Body.String())
+	}
+	if strings.Contains(stRec.Body.String(), c1.AuthKey) || strings.Contains(stRec.Body.String(), "198.51.100.1") {
+		t.Fatalf("status leaked auth_key or static IP: %s", stRec.Body.String())
+	}
+	var st map[string]any
+	if err := json.Unmarshal(stRec.Body.Bytes(), &st); err != nil {
+		t.Fatalf("unmarshal status: %v", err)
+	}
+	if st["doh_enabled"] != true || st["doh_base"] != "https://dns.example.com:2053/dns-query" ||
+		st["dot_enabled"] != true || st["dot_domain"] != "dns.example.com" ||
+		st["mobileconfig_available"] != true || st["max_devices"] != float64(3) {
+		t.Fatalf("unexpected status encrypted DNS fields: %+v", st)
+	}
+
+	// 2. Invalid key rejected with 401.
+	badReq := httptest.NewRequest(http.MethodGet, "/api/profile.mobileconfig?key=wrong-key", nil)
+	badReq.RemoteAddr = "203.0.113.56:5000"
+	badRec := httptest.NewRecorder()
+	h.ServeHTTP(badRec, badReq)
+	if badRec.Code != http.StatusUnauthorized {
+		t.Fatalf("expected 401 for invalid key, got %d", badRec.Code)
+	}
+
+	// 3. GET /api/profile.mobileconfig returns valid Apple XML plist with HTTPS DoH.
+	getReq := httptest.NewRequest(http.MethodGet, "/api/profile.mobileconfig?key="+c1.AuthKey, nil)
+	getReq.RemoteAddr = "203.0.113.55:5000"
+	getRec := httptest.NewRecorder()
+	h.ServeHTTP(getRec, getReq)
+	if getRec.Code != http.StatusOK {
+		t.Fatalf("GET mobileconfig failed: %d %s", getRec.Code, getRec.Body.String())
+	}
+	if ct := getRec.Header().Get("Content-Type"); ct != "application/x-apple-aspen-config" {
+		t.Fatalf("unexpected Content-Type: %q", ct)
+	}
+	if cd := getRec.Header().Get("Content-Disposition"); !strings.Contains(cd, "dns-ui.mobileconfig") {
+		t.Fatalf("unexpected Content-Disposition: %q", cd)
+	}
+	if cc := getRec.Header().Get("Cache-Control"); cc != "no-store" {
+		t.Fatalf("unexpected Cache-Control: %q", cc)
+	}
+	body := getRec.Body.String()
+	var parsed any
+	if err := xml.Unmarshal([]byte(body), &parsed); err != nil {
+		t.Fatalf("invalid XML plist: %v\n%s", err, body)
+	}
+	for _, want := range []string{
+		"com.apple.dnsSettings.managed",
+		"<string>HTTPS</string>",
+		"https://dns.example.com:2053/dns-query/" + c1.AuthKey,
+		"198.51.100.10",
+	} {
+		if !strings.Contains(body, want) {
+			t.Fatalf("mobileconfig missing %q:\n%s", want, body)
+		}
+	}
+
+	// 4. POST /api/profile.mobileconfig works too.
+	postReq := httptest.NewRequest(http.MethodPost, "/api/profile.mobileconfig", strings.NewReader(`{"key":"`+c1.AuthKey+`"}`))
+	postReq.RemoteAddr = "203.0.113.55:5000"
+	postRec := httptest.NewRecorder()
+	h.ServeHTTP(postRec, postReq)
+	if postRec.Code != http.StatusOK {
+		t.Fatalf("POST mobileconfig failed: %d %s", postRec.Code, postRec.Body.String())
+	}
+
+	// 5. When DoH is disabled and DoT is enabled, profile uses TLS with <lowercase_auth_key>.<domain>.
+	for i := range dcfg.Listeners {
+		if dcfg.Listeners[i].Proto == "doh" {
+			dcfg.Listeners[i].Enabled = false
+		}
+	}
+	w.p.DB.PutJSON(config.KeyDNS, dcfg)
+	dotReq := httptest.NewRequest(http.MethodGet, "/api/profile.mobileconfig?key="+c1.AuthKey, nil)
+	dotReq.RemoteAddr = "203.0.113.55:5000"
+	dotRec := httptest.NewRecorder()
+	h.ServeHTTP(dotRec, dotReq)
+	if dotRec.Code != http.StatusOK {
+		t.Fatalf("DoT mobileconfig failed: %d %s", dotRec.Code, dotRec.Body.String())
+	}
+	dotBody := dotRec.Body.String()
+	if !strings.Contains(dotBody, "<string>TLS</string>") || !strings.Contains(dotBody, strings.ToLower(c1.AuthKey)+".dns.example.com") {
+		t.Fatalf("expected DoT TLS profile, got:\n%s", dotBody)
 	}
 }

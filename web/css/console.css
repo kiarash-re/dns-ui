@@ -42,3 +42,9 @@
 .m-row .meter{ height:7px; border-radius:3px; } .m-row .meter>i{ border-radius:3px; }
 
 .kbd{ display:inline-block; font-family:var(--font-mono); font-size:calc(10.5px*var(--fs)); font-weight:600; padding:1px 6px; border-radius:5px; border:1px solid var(--border-strong); border-bottom-width:2px; color:var(--text-2); background:var(--surface); }
+
+/* RTL overrides */
+[dir="rtl"] .m-row span,[dir="rtl"] .pool-row b{ text-align:left; }
+[dir="rtl"] .led small{ margin-left:0; margin-right:auto; }
+[dir="rtl"] .pool-legend i{ margin-right:0; margin-left:5px; }
+[dir="rtl"] .kpi-v small{ margin-left:0; margin-right:3px; }

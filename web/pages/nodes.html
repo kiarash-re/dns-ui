@@ -8,24 +8,38 @@
 <link rel="stylesheet" href="assets/console.css">
 <link rel="stylesheet" href="assets/app.css">
 <style>
-.cards{ display:grid; grid-template-columns:repeat(auto-fill,minmax(300px,1fr)); gap:12px; }
-.node{ background:var(--surface); border:1px solid var(--border); border-radius:12px; padding:14px 16px; display:flex; flex-direction:column; gap:12px; }
+.section{ margin-bottom:20px; }
+.section-head{ display:flex; align-items:baseline; justify-content:space-between; gap:10px; margin-bottom:10px; padding-bottom:6px; border-bottom:1px solid var(--border); }
+.section-title{ font-size:calc(13.5px*var(--fs)); font-weight:700; letter-spacing:.02em; color:var(--text); display:inline-flex; align-items:center; gap:7px; margin:0; }
+.section-meta{ font-family:var(--font-mono); font-size:calc(11.5px*var(--fs)); color:var(--text-3); }
+.n-toolbar{ margin-bottom:16px; }
+.n-chips{ display:inline-flex; gap:6px; align-items:center; flex-wrap:wrap; }
+.n-sep{ width:1px; height:18px; background:var(--border); margin:0 2px; }
+.cards{ display:grid; grid-template-columns:repeat(auto-fill,minmax(320px,1fr)); gap:12px; }
+.node{ background:var(--surface); border:1px solid var(--border); border-radius:12px; padding:14px 16px; display:flex; flex-direction:column; gap:10px; }
 .node.warn{ border-color:color-mix(in srgb,var(--warn) 50%,var(--border)); }
-.n-head{ display:flex; align-items:center; gap:9px; }
+.node.off{ opacity:.72; }
+.n-head{ display:flex; align-items:center; gap:8px; flex-wrap:wrap; }
 .n-head b{ font-family:var(--font-mono); font-size:calc(14px*var(--fs)); font-weight:600; }
 .n-head .st{ font-size:calc(12px*var(--fs)); font-weight:600; display:inline-flex; align-items:center; gap:6px; margin-left:auto; }
-.n-addr{ font-family:var(--font-mono); font-size:calc(12.5px*var(--fs)); color:var(--text-2); display:flex; gap:6px; align-items:center; flex-wrap:wrap; }
+.n-addr{ font-family:var(--font-mono); font-size:calc(12.5px*var(--fs)); color:var(--text-2); display:flex; gap:5px; align-items:center; flex-wrap:wrap; }
 .n-stats{ display:grid; grid-template-columns:repeat(4,1fr); gap:6px; }
-.n-stats div{ background:var(--surface-2); border-radius:8px; padding:6px 8px; }
+.n-stats div{ background:var(--surface-2); border-radius:8px; padding:6px 8px; min-width:0; }
 .n-stats small{ display:block; font-size:calc(10.5px*var(--fs)); color:var(--text-3); }
 .n-stats span{ white-space:nowrap; overflow:hidden; text-overflow:ellipsis; display:block; font-family:var(--font-mono); font-size:calc(12.5px*var(--fs)); font-weight:600; margin-top:2px; }
+.n-ver{ display:flex; align-items:center; gap:4px; flex-wrap:wrap; }
 .n-pool{ font-size:calc(12px*var(--fs)); color:var(--text-3); }
 .n-pool span{ font-family:var(--font-mono); color:var(--text-2); }
 .n-sys{ font-family:var(--font-mono); font-size:calc(11.5px*var(--fs)); color:var(--text-3); display:flex; align-items:center; gap:6px; flex-wrap:wrap; }
 .n-sys b{ color:var(--text-2); font-weight:600; }
 .node .spark{ height:28px; }
-.n-foot{ display:flex; align-items:center; gap:4px; border-top:1px solid var(--border); padding-top:10px; margin-top:auto; }
-.n-foot .grow{ flex:1; font-size:calc(11.5px*var(--fs)); color:var(--text-3); }
+.n-actions{ display:flex; align-items:center; gap:3px; flex-wrap:wrap; padding-top:8px; border-top:1px solid var(--border); }
+.n-actions .icon-btn.is-on{ background:var(--warn-weak); color:var(--warn); border-color:color-mix(in srgb,var(--warn) 35%,transparent); }
+.n-actions .icon-btn.is-off{ color:var(--text-3); opacity:.6; }
+.n-actions .icon-btn.spin .icon{ animation:spin .8s linear infinite; }
+.n-actions .act-sp{ flex:1; }
+.n-foot{ display:flex; align-items:center; gap:6px; font-size:calc(11.5px*var(--fs)); color:var(--text-3); }
+.n-foot .grow{ flex:1; min-width:0; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
 .add-card{ border:1.5px dashed var(--border-strong); border-radius:12px; display:flex; flex-direction:column; align-items:center; justify-content:center; gap:6px; color:var(--text-3); font-size:calc(13px*var(--fs)); font-weight:600; min-height:220px; cursor:pointer; background:transparent; font-family:inherit; }
 .add-card:hover{ border-color:var(--accent); color:var(--accent); }
 .lay{ display:grid; grid-template-columns:18px 1fr; gap:8px; align-items:start; padding:8px 0; cursor:pointer; }
@@ -49,6 +63,31 @@
 .checks label{ display:inline-flex; align-items:center; gap:7px; cursor:pointer; }
 .checks input{ accent-color:var(--accent); width:15px; height:15px; }
 .tag--xray{ background:var(--accent-weak); color:var(--accent); }
+.badge.role-fd{ background:var(--ok-weak); color:var(--text-2); }
+.badge.role-ir{ background:var(--accent-weak); color:var(--accent); }
+.badge.role-cp{ background:var(--info-weak); color:var(--info); }
+.badge.role-dns{ background:color-mix(in srgb,var(--s2) 15%,transparent); color:var(--s2); }
+
+/* Node logs modal */
+.dialog--wide{ max-width:780px; }
+.nl-bar{ display:flex; align-items:center; gap:8px; flex-wrap:wrap; margin-bottom:10px; }
+.nl-bar .select{ width:auto; min-width:96px; min-height:30px; padding:4px 24px 4px 9px; font-size:calc(12px*var(--fs)); }
+.nl-auto{ display:inline-flex; align-items:center; gap:7px; font-size:calc(12px*var(--fs)); color:var(--text-2); margin-left:auto; cursor:pointer; }
+.x-log{ background:var(--bg); border:1px solid var(--border); border-radius:10px; padding:10px 12px; font-family:var(--font-mono); font-size:calc(11.5px*var(--fs)); line-height:1.55; max-height:420px; min-height:200px; overflow:auto; white-space:pre-wrap; word-break:break-all; color:var(--text-2); margin:0 0 12px; direction:ltr; text-align:left; }
+
+/* Node stats modal */
+.ns-meters{ background:var(--surface-2); border-radius:10px; padding:10px 14px; margin-bottom:12px; }
+.ns-meters .m-row{ grid-template-columns:56px 1fr 110px; }
+.ns-meters .meter{ background:var(--border); overflow:hidden; }
+.ns-meters .meter > i{ display:block; height:100%; background:var(--accent); transition:width .25s ease; }
+.ns-meters .meter > i.warn{ background:var(--warn); }
+.ns-meters .meter > i.err{ background:var(--error); }
+.ns-xray{ margin-top:12px; padding:10px 12px; border-radius:10px; background:var(--surface-2); border:1px solid var(--border); font-size:calc(12.5px*var(--fs)); display:flex; flex-direction:column; gap:6px; }
+.ns-xray-head{ display:flex; align-items:center; gap:8px; font-weight:600; }
+.ns-err{ font-family:var(--font-mono); font-size:calc(11.5px*var(--fs)); color:var(--error); word-break:break-word; }
+
+/* Xray update modal */
+.nx-cur{ padding:10px 12px; border-radius:10px; background:var(--surface-2); font-size:calc(12.5px*var(--fs)); margin-bottom:14px; display:flex; align-items:center; gap:8px; flex-wrap:wrap; }
 </style>
 </head>
 <body>
@@ -58,40 +97,143 @@
     <header data-topbar></header>
     <main class="content">
       <div class="head">
-        <h1>Nodes</h1>
-        <button class="btn btn--primary" data-modal="m-node" data-new><svg class="icon icon-14"><use href="#i-plus"></use></svg>Add node</button>
+        <h1 data-i18n="nodes.title">Nodes</h1>
+        <div class="btn-row">
+          <button class="btn" id="btn-update-all" hidden><svg class="icon icon-14"><use href="#i-download"></use></svg><span id="btn-update-all-t">Update all outdated</span></button>
+          <button class="btn btn--primary" data-modal="m-node" data-new><svg class="icon icon-14"><use href="#i-plus"></use></svg><span data-i18n="nodes.add_node">Add node</span></button>
+        </div>
       </div>
-      <div class="cards" id="cards"><div class="empty">Loading…</div></div>
-          </main>
+
+      <div class="toolbar n-toolbar">
+        <label class="search"><svg class="icon icon-16"><use href="#i-search"></use></svg><input id="n-q" placeholder="Filter by name or IP" aria-label="Filter nodes" data-i18n-placeholder="nodes.search_placeholder"></label>
+        <div class="n-chips" id="n-role-chips">
+          <button type="button" class="chip-f on" data-role="all" data-i18n="nodes.filter_all">All</button>
+          <button type="button" class="chip-f" data-role="dns" data-i18n="nodes.filter_dns">DNS</button>
+          <button type="button" class="chip-f" data-role="edge" data-i18n="nodes.filter_edge">Edge</button>
+        </div>
+        <span class="n-sep" aria-hidden="true"></span>
+        <div class="n-chips" id="n-status-chips">
+          <button type="button" class="chip-f" data-status="online" data-i18n="nodes.filter_online">Online</button>
+          <button type="button" class="chip-f" data-status="down" data-i18n="nodes.filter_down">Down</button>
+          <button type="button" class="chip-f" data-status="drain" data-i18n="nodes.filter_drain">Drain</button>
+          <button type="button" class="chip-f" data-status="outdated" data-i18n="nodes.filter_outdated">Outdated</button>
+        </div>
+      </div>
+
+      <div id="nodes-wrap"><div class="empty">Loading…</div></div>
+    </main>
   </div>
 </div>
 
+<!-- Add / Edit Node Modal -->
 <div class="modal" id="m-node" hidden>
   <div class="dialog" role="dialog" aria-modal="true" aria-labelledby="n-title">
     <div class="dialog-head"><h2 id="n-title">Add node</h2><button class="icon-btn" data-close aria-label="Close"><svg class="icon icon-16"><use href="#i-x"></use></svg></button></div>
     <div class="dialog-body">
-      <div class="frow"><label class="mid">Enabled</label><div><label class="switch"><input type="checkbox" id="n-on" checked><i></i></label></div></div>
-      <div class="frow" id="n-drain-row"><label class="mid" for="n-drain">Drain mode</label><div><label class="switch"><input type="checkbox" id="n-drain"><i></i></label><div class="hint">Stops sending new DNS answers to this node while keeping active connections alive.</div></div></div>
-      <div class="frow"><label for="n-name">Name</label><div><input class="input" id="n-name" placeholder="fra-02"></div></div>
-      <div class="frow"><label for="n-addr">Address</label><div><input class="input mono" id="n-addr" placeholder="198.51.100.50"></div></div>
-      <div class="frow"><label>Layers</label><div>
+      <div class="frow"><label class="mid" data-i18n="common.enabled">Enabled</label><div><label class="switch"><input type="checkbox" id="n-on" checked><i></i></label></div></div>
+      <div class="frow" id="n-drain-row"><label class="mid" for="n-drain" data-i18n="nodes.drain_mode">Drain mode</label><div><label class="switch"><input type="checkbox" id="n-drain"><i></i></label><div class="hint" data-i18n="nodes.drain_hint">Stops sending new DNS answers to this node while keeping active connections alive.</div></div></div>
+      <div class="frow"><label for="n-name" data-i18n="common.name">Name</label><div><input class="input" id="n-name" placeholder="fra-02"></div></div>
+      <div class="frow"><label for="n-addr" data-i18n="nodes.address">Address</label><div><input class="input mono" id="n-addr" placeholder="198.51.100.50"></div></div>
+      <div class="frow"><label data-i18n="nodes.layers">Layers</label><div>
         <label class="lay"><input type="checkbox" id="n-l7" checked><span><b>Layer 7</b><small>Forwards HTTPS and HTTP by name on ports 443 and 80 of the address above. Nothing else needed.</small></span></label>
         <label class="lay"><input type="checkbox" id="n-l4"><span><b>Layer 4</b><small>Forwards any port, TCP or UDP. Needs pool IPs: extra public IPv4 addresses on this server.</small></span></label>
-        <label class="lay" id="n-dns-row"><input type="checkbox" id="n-dns"><span><b>DNS Server (Edge)</b><small>Runs an independent Secondary DNS server on port 53 (UDP/TCP) synced from this panel. Survives panel restarts and sends query logs back.</small></span></label>
+        <label class="lay" id="n-dns-row"><input type="checkbox" id="n-dns"><span><b>DNS Server</b><small id="n-dns-hint">Runs an independent DNS server on port 53 (UDP/TCP) synced from this panel. Uncheck all roles on this server for Pure Control Plane mode.</small></span></label>
         <label class="lay" id="n-xray-row"><input type="checkbox" id="n-xray"><span><b>Xray-core</b><small>Runs Xray-core TUN/SOCKS5 on this node so DNS groups targeting it can route through Xray outbounds.</small></span></label>
       </div></div>
-      <div class="frow reveal" id="n-pool-row"><label>Pool IPs</label><div>
+      <div class="frow reveal" id="n-pool-row"><label data-i18n="nodes.pool_ips">Pool IPs</label><div>
         <div class="info" style="margin-bottom:10px"><svg class="icon icon-16"><use href="#i-layers"></use></svg><div>
           <ol style="margin:0"><li>Buy extra IPv4 addresses for this server from your hosting provider, or use the main address.</li><li>Tick or list them here.</li><li>The node adds them to its network interface and starts forwarding.</li></ol>
           Each pool IP serves many clients at once. On the main address, the ports this server uses itself (SSH, 80, 443, DNS and the panel or node port) stay reserved.</div></div>
         <div id="n-detected"></div>
         <div class="picker-box" id="poolbox"><span id="n-pool" style="display:contents"></span><input id="n-pool-q" class="mono" placeholder="203.0.113.20, then space" autocomplete="off" spellcheck="false"></div>
       </div></div>
-      <div class="frow" id="n-port-row"><label for="n-port">Node port</label><div><input class="input mono" id="n-port" value="2097" style="max-width:120px"><div class="hint">The panel reaches the node here (TCP, mTLS). Open it in the node's firewall.</div></div></div>
+      <div class="frow" id="n-port-row"><label for="n-port" data-i18n="nodes.node_port">Node port</label><div><input class="input mono" id="n-port" value="2097" style="max-width:120px"><div class="hint">The panel reaches the node here (TCP, mTLS). Open it in the node's firewall.</div></div></div>
       <div class="frow" id="n-cmd-row" hidden><label>Install</label><div><div class="code" id="n-cmd"><span id="n-cmd-t"></span><button class="copy" id="n-copy" aria-label="Copy"><svg class="icon icon-14"><use href="#i-copy"></use></svg></button></div><div class="hint" id="n-cmd-h">Run on the node as root. The token is valid for 30 minutes.</div></div></div>
       <div class="frow" id="n-dcmd-row" hidden><label>Or Docker</label><div><div class="code" id="n-dcmd"><span id="n-dcmd-t"></span><button class="copy" id="n-dcopy" aria-label="Copy"><svg class="icon icon-14"><use href="#i-copy"></use></svg></button></div><div class="hint">On a server with Docker instead: it runs the image of the panel's version and joins with the same token.</div></div></div>
     </div>
-    <div class="dialog-foot"><button class="btn btn--ghost" id="n-token" hidden><svg class="icon icon-14"><use href="#i-key"></use></svg>New install command</button><span style="flex:1"></span><button class="btn" data-close id="n-cancel">Cancel</button><button class="btn btn--primary" id="n-save">Save</button></div>
+    <div class="dialog-foot"><button class="btn btn--ghost" id="n-token" hidden><svg class="icon icon-14"><use href="#i-key"></use></svg>New install command</button><span style="flex:1"></span><button class="btn" data-close id="n-cancel" data-i18n="common.cancel">Cancel</button><button class="btn btn--primary" id="n-save" data-i18n="common.save">Save</button></div>
+  </div>
+</div>
+
+<!-- Live Node & Xray Logs Modal -->
+<div class="modal" id="m-node-logs" hidden>
+  <div class="dialog dialog--wide" role="dialog" aria-modal="true" aria-labelledby="nl-title">
+    <div class="dialog-head"><h2 id="nl-title">Node Logs</h2><button class="icon-btn" data-close aria-label="Close"><svg class="icon icon-16"><use href="#i-x"></use></svg></button></div>
+    <div class="dialog-body">
+      <div class="tabs" id="nl-tabs" style="margin-bottom:10px">
+        <button type="button" class="tab on" data-logtype="node" id="nl-tab-node">Node</button>
+        <button type="button" class="tab" data-logtype="xray" id="nl-tab-xray">Xray</button>
+      </div>
+      <div class="nl-bar">
+        <select class="select" id="nl-level" aria-label="Log level">
+          <option value="all">All levels</option>
+          <option value="info">Info</option>
+          <option value="warn">Warn</option>
+          <option value="error">Error</option>
+        </select>
+        <select class="select" id="nl-since" aria-label="Time range">
+          <option value="0">All time</option>
+          <option value="900">Last 15m</option>
+          <option value="3600">Last 1h</option>
+          <option value="21600">Last 6h</option>
+          <option value="86400">Last 24h</option>
+        </select>
+        <select class="select mono" id="nl-lines" aria-label="Line limit">
+          <option value="100">100 lines</option>
+          <option value="200" selected>200 lines</option>
+          <option value="500">500 lines</option>
+        </select>
+        <button type="button" class="btn" id="nl-refresh"><svg class="icon icon-14"><use href="#i-refresh"></use></svg>Refresh</button>
+        <label class="nl-auto"><span class="switch"><input type="checkbox" id="nl-auto"><i></i></span><span>Auto (3s)</span></label>
+      </div>
+      <pre class="x-log mono" id="nl-out" dir="ltr">Loading…</pre>
+    </div>
+    <div class="dialog-foot"><button class="btn" data-close data-i18n="common.close">Close</button></div>
+  </div>
+</div>
+
+<!-- Node Stats Modal -->
+<div class="modal" id="m-node-stats" hidden>
+  <div class="dialog" role="dialog" aria-modal="true" aria-labelledby="ns-title">
+    <div class="dialog-head"><h2 id="ns-title">Node Stats</h2><button class="icon-btn" data-close aria-label="Close"><svg class="icon icon-16"><use href="#i-x"></use></svg></button></div>
+    <div class="dialog-body" id="ns-body">
+      <div class="empty">Loading…</div>
+    </div>
+    <div class="dialog-foot">
+      <button type="button" class="btn" id="ns-refresh"><svg class="icon icon-14"><use href="#i-refresh"></use></svg>Refresh</button>
+      <span style="flex:1"></span>
+      <button class="btn" data-close data-i18n="common.close">Close</button>
+    </div>
+  </div>
+</div>
+
+<!-- Xray Core Update & Restart Modal -->
+<div class="modal" id="m-node-xray" hidden>
+  <div class="dialog" role="dialog" aria-modal="true" aria-labelledby="nx-title">
+    <div class="dialog-head"><h2 id="nx-title">Xray-core</h2><button class="icon-btn" data-close aria-label="Close"><svg class="icon icon-16"><use href="#i-x"></use></svg></button></div>
+    <div class="dialog-body">
+      <div class="nx-cur" id="nx-cur"></div>
+      <div class="frow">
+        <label for="nx-ver" data-i18n="nodes.xray_version">Version</label>
+        <div>
+          <select class="select mono" id="nx-ver"><option value="latest">latest</option></select>
+          <div class="hint" id="nx-ver-hint">Select a release version to install or update Xray-core on this node.</div>
+        </div>
+      </div>
+      <div class="frow">
+        <label for="nx-mirror" data-i18n="nodes.xray_mirror">Mirror URL</label>
+        <div>
+          <input class="input mono" id="nx-mirror" placeholder="Optional, e.g. https://ghfast.top/" autocomplete="off" spellcheck="false">
+          <div class="hint">Leave blank to use GitHub directly or the panel's configured Xray mirror.</div>
+        </div>
+      </div>
+    </div>
+    <div class="dialog-foot">
+      <button type="button" class="btn" id="nx-restart"><svg class="icon icon-14"><use href="#i-refresh"></use></svg><span data-i18n="nodes.restart_xray">Restart Xray</span></button>
+      <span style="flex:1"></span>
+      <button type="button" class="btn" data-close data-i18n="common.cancel">Cancel</button>
+      <button type="button" class="btn btn--primary" id="nx-update"><svg class="icon icon-14"><use href="#i-download"></use></svg><span data-i18n="nodes.install_update">Install / Update Xray</span></button>
+    </div>
   </div>
 </div>
 

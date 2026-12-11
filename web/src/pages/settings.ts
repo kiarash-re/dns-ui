@@ -6,7 +6,7 @@ interface Settings {
   general: { listen_ip: string; port: number; path: string; domain: string; whitelist: boolean; public_limit_gb: number; public_speed_mbps: number; retention: boolean; client_portal: boolean; portal_path: string };
   ssl: { method: string; email: string; http_port: number; cf_token: string; cert_path: string; key_path: string; auto_renew: boolean };
   cert: { domain: string; issuer: string; expires: number; days: number; valid: boolean; short: boolean };
-  dns: { panel_dns?: boolean; listeners: Listener[]; upstreams: string[]; cache: boolean; ttl: number };
+  dns: { panel_dns?: boolean; listeners: Listener[]; upstreams: string[]; cache: boolean; ttl: number; global_bypass_domains?: string[]; auto_learn_ttl_h?: number };
   geo: { interval_h: number };
   telegram: { enabled: boolean; token: string; chat_id: string; via: number; notify: { login: boolean; failed_login: boolean; node_down: boolean; cert_expiry: boolean }; backup: boolean; backup_interval_h: number; backup_password: string };
   api: { enabled: boolean; mcp_enabled: boolean; mcp_read_only: boolean };
@@ -14,6 +14,15 @@ interface Settings {
   account: { username: string; totp: boolean };
   base_url: string; server_ip: string; version: string; built: string;
 }
+
+const BYPASS_PRESETS: Record<string, string[]> = {
+  steam: ['*.steamcontent.com', '*.akamai.steamstatic.com', '*.cdn.steampipe.steamcontent.com'],
+  xbox: ['assets1.xboxlive.com', 'assets2.xboxlive.com', 'dlassets.xboxlive.com', 'xvcf1.xboxlive.com', 'xvcf2.xboxlive.com'],
+  playstation: ['gst.prod.dl.playstation.net', 'gs2.ww.prod.dl.playstation.net', '*.dl.playstation.net'],
+  epic: ['fastly-download.epicgames.com', 'cloudflare.epicgamescdn.com', 'download.epicgames.com', 'download2.epicgames.com', 'download3.epicgames.com', 'download4.epicgames.com'],
+  battlenet: ['level3.blizzard.com', 'blzddist1-a.akamaihd.net', 'blzddist2-a.akamaihd.net', '*.cdn.blizzard.com'],
+  riot: ['l3cdn.riotgames.com', 'riotgamespatcher-a.akamaihd.net', '*.dyn.riotcdn.net'],
+};
 
 const inp = (id: string) => $<HTMLInputElement>(id);
 const sel = (id: string) => $<HTMLSelectElement>(id);
@@ -178,6 +187,33 @@ start(async () => {
 
   // ---- DNS server ----
   bindSvc();
+  function bypassLines(): string[] {
+    return $<HTMLTextAreaElement>('d-bypass').value.split('\n').map(x => x.trim()).filter(Boolean);
+  }
+  function syncBypassChips() {
+    const set = new Set(bypassLines().map(x => x.toLowerCase()));
+    document.querySelectorAll<HTMLElement>('[data-bypass-preset]').forEach(btn => {
+      const k = btn.getAttribute('data-bypass-preset')!;
+      const doms = BYPASS_PRESETS[k] || [];
+      btn.classList.toggle('on', doms.length > 0 && doms.every(d => set.has(d.toLowerCase())));
+    });
+  }
+  $('d-bypass').addEventListener('input', syncBypassChips);
+  $('d-bypass-presets').addEventListener('click', e => {
+    const btn = (e.target as HTMLElement).closest<HTMLElement>('[data-bypass-preset]');
+    if (!btn) return;
+    const doms = BYPASS_PRESETS[btn.getAttribute('data-bypass-preset')!] || [];
+    if (!doms.length) return;
+    const cur = bypassLines();
+    const curLower = new Set(cur.map(x => x.toLowerCase()));
+    const allPresent = doms.every(d => curLower.has(d.toLowerCase()));
+    const domLower = new Set(doms.map(d => d.toLowerCase()));
+    const next = allPresent
+      ? cur.filter(x => !domLower.has(x.toLowerCase()))
+      : cur.concat(doms.filter(d => !curLower.has(d.toLowerCase())));
+    $<HTMLTextAreaElement>('d-bypass').value = next.join('\n');
+    syncBypassChips();
+  });
   function fillDNS() {
     inp('d-panel-dns').checked = S.dns.panel_dns !== false;
     $('lsn').innerHTML = S.dns.listeners.map((l, i) => '<tr><td><b>' + NAMES[l.proto][0] + '</b><small>' + NAMES[l.proto][1] + '</small></td>'
@@ -187,6 +223,9 @@ start(async () => {
       + '<td class="r"><label class="switch"><input type="checkbox" data-l="' + i + '" data-k="enabled"' + (l.enabled ? ' checked' : '') + (l.proto === 'doq' ? ' disabled title="Not available in this version"' : '') + ' aria-label="' + NAMES[l.proto][0] + '"><i></i></label></td></tr>').join('');
     $<HTMLTextAreaElement>('d-ups').value = S.dns.upstreams.join('\n');
     inp('d-cache').checked = S.dns.cache; inp('d-ttl').value = String(S.dns.ttl);
+    $<HTMLTextAreaElement>('d-bypass').value = (S.dns.global_bypass_domains || []).join('\n');
+    inp('d-learn-ttl').value = String(S.dns.auto_learn_ttl_h ?? 6);
+    syncBypassChips();
   }
   fillDNS();
   refreshDns();
@@ -382,7 +421,15 @@ start(async () => {
           const q = (k: string) => document.querySelector<HTMLInputElement>('[data-l="' + i + '"][data-k="' + k + '"]');
           return { proto: l.proto, ip: q('ip')!.value.trim(), port: +q('port')!.value, path: q('path') ? q('path')!.value.trim() : '', enabled: q('enabled')!.checked };
         });
-        const body = { panel_dns: inp('d-panel-dns').checked, listeners: ls, upstreams: $<HTMLTextAreaElement>('d-ups').value.split('\n').map(x => x.trim()).filter(Boolean), cache: inp('d-cache').checked, ttl: +inp('d-ttl').value || 60 };
+        const body = {
+          panel_dns: inp('d-panel-dns').checked,
+          listeners: ls,
+          upstreams: $<HTMLTextAreaElement>('d-ups').value.split('\n').map(x => x.trim()).filter(Boolean),
+          cache: inp('d-cache').checked,
+          ttl: +inp('d-ttl').value || 60,
+          global_bypass_domains: bypassLines(),
+          auto_learn_ttl_h: Math.max(1, +inp('d-learn-ttl').value || 6),
+        };
         const r = await put<{ warning?: string }>('settings/dns', body);
         S.dns = Object.assign(S.dns, body);
         if (r.warning) toast(r.warning, 'err'); else toast('Saved, listeners restarted');

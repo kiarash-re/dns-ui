@@ -46,12 +46,14 @@ type Listener struct {
 
 // DNS is Settings > DNS Server.
 type DNS struct {
-	Listeners []Listener `json:"listeners"`
-	Upstreams []string   `json:"upstreams"`
-	Cache     bool       `json:"cache"`
-	Stopped   bool       `json:"stopped"`   // stopped from the panel, stays stopped across restarts
-	PanelDNS  bool       `json:"panel_dns"` // run DNS listeners on the panel server itself (false = Panel-Only Mode)
-	TTL       int        `json:"ttl"`       // TTL of proxied answers, seconds
+	Listeners           []Listener `json:"listeners"`
+	Upstreams           []string   `json:"upstreams"`
+	Cache               bool       `json:"cache"`
+	Stopped             bool       `json:"stopped"`   // stopped from the panel, stays stopped across restarts
+	PanelDNS            bool       `json:"panel_dns"` // run DNS listeners on the panel server itself (false = Panel-Only Mode)
+	TTL                 int        `json:"ttl"`       // TTL of proxied answers, seconds
+	GlobalBypassDomains []string   `json:"global_bypass_domains"`
+	AutoLearnTTLH       int        `json:"auto_learn_ttl_h"`
 }
 
 // Geo is Settings > Geo files.
@@ -115,10 +117,12 @@ func DefaultDNS() DNS {
 			{Proto: "doh", IP: "0.0.0.0", Port: 0, Path: "/dns-query", Enabled: false},
 			{Proto: "doq", IP: "0.0.0.0", Port: 853, Enabled: false},
 		},
-		Upstreams: []string{"https://1.1.1.1/dns-query", "tls://8.8.8.8", "9.9.9.9"},
-		Cache:     true,
-		PanelDNS:  true,
-		TTL:       60,
+		Upstreams:           []string{"https://1.1.1.1/dns-query", "tls://8.8.8.8", "9.9.9.9"},
+		Cache:               true,
+		PanelDNS:            true,
+		TTL:                 60,
+		GlobalBypassDomains: []string{},
+		AutoLearnTTLH:       6,
 	}
 }
 
@@ -166,6 +170,12 @@ func LoadSSL(db *store.DB) SSL {
 func LoadDNS(db *store.DB) DNS {
 	v := DefaultDNS()
 	db.GetJSON(KeyDNS, &v)
+	if v.AutoLearnTTLH <= 0 {
+		v.AutoLearnTTLH = 6
+	}
+	if v.GlobalBypassDomains == nil {
+		v.GlobalBypassDomains = []string{}
+	}
 	return v
 }
 

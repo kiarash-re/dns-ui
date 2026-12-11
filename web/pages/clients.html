@@ -32,24 +32,24 @@
     <main class="content">
       <div id="on">
         <div class="head">
-          <h1>Clients</h1>
+          <h1 data-i18n="clients.title">Clients</h1>
           <div class="btn-row">
-            <label class="search"><svg class="icon icon-16"><use href="#i-search"></use></svg><input id="q" placeholder="Search name or IP" aria-label="Search clients"></label>
-            <button class="btn btn--primary" data-modal="m-client" data-new><svg class="icon icon-14"><use href="#i-plus"></use></svg>Add client</button>
+            <label class="search"><svg class="icon icon-16"><use href="#i-search"></use></svg><input id="q" placeholder="Search name or IP" data-i18n-placeholder="clients.search_placeholder" aria-label="Search clients"></label>
+            <button class="btn btn--primary" data-modal="m-client" data-new><svg class="icon icon-14"><use href="#i-plus"></use></svg><span data-i18n="clients.add_client">Add client</span></button>
           </div>
         </div>
         <section class="c-card flush">
           <table class="lt">
-            <thead><tr><th style="width:56px"></th><th>Name</th><th>IPs</th><th>DNS groups</th><th>Usage</th><th>After limit</th><th>Expires</th><th style="width:110px"></th></tr></thead>
-            <tbody id="rows"><tr><td colspan="8" class="empty">Loading…</td></tr></tbody>
+            <thead><tr><th style="width:56px"></th><th data-i18n="clients.col_name">Name</th><th data-i18n="clients.col_ips">IPs</th><th data-i18n="clients.col_groups">DNS groups</th><th data-i18n="clients.col_usage">Usage</th><th data-i18n="clients.col_after_limit">After limit</th><th data-i18n="clients.col_expires">Expires</th><th style="width:110px"></th></tr></thead>
+            <tbody id="rows"><tr><td colspan="8" class="empty" data-i18n="common.loading">Loading…</td></tr></tbody>
           </table>
         </section>
       </div>
       <div class="gate" id="gate" hidden>
         <svg class="icon"><use href="#i-shield"></use></svg>
-        <b>Public mode is on</b>
-        <span>Anyone can use the resolver, so clients do not apply. In whitelist mode only your clients can, each with its own limits.</span>
-        <button class="btn btn--primary" type="button" data-mode-toggle>Switch to whitelist mode</button>
+        <b data-i18n="clients.public_title">Public mode is on</b>
+        <span data-i18n="clients.public_desc">Anyone can use the resolver, so clients do not apply. In whitelist mode only your clients can, each with its own limits.</span>
+        <button class="btn btn--primary" type="button" data-mode-toggle data-i18n="clients.switch_whitelist">Switch to whitelist mode</button>
       </div>
           </main>
   </div>
@@ -57,24 +57,25 @@
 
 <div class="modal" id="m-client" hidden>
   <div class="dialog" role="dialog" aria-modal="true" aria-labelledby="c-title">
-    <div class="dialog-head"><h2 id="c-title">Add client</h2><button class="icon-btn" data-close aria-label="Close"><svg class="icon icon-16"><use href="#i-x"></use></svg></button></div>
+    <div class="dialog-head"><h2 id="c-title" data-i18n="clients.add_client">Add client</h2><button class="icon-btn" data-close aria-label="Close" data-i18n-aria="common.close"><svg class="icon icon-16"><use href="#i-x"></use></svg></button></div>
     <div class="dialog-body">
-      <div class="frow"><label class="mid">Enabled</label><div><label class="switch"><input type="checkbox" id="c-on" checked><i></i></label></div></div>
-      <div class="frow"><label for="c-name">Name</label><div><input class="input" id="c-name"></div></div>
-      <div class="frow"><label for="c-ips">IPs</label><div><textarea class="textarea mono" id="c-ips" rows="3" placeholder="5.112.44.10&#10;5.112.44.0/24"></textarea><div class="hint">IP or range, one per line.</div></div></div>
-      <div class="frow"><label class="mid">DNS groups</label><div>
-        <div class="radios" id="c-scope"><button type="button" data-v="all" class="on">All</button><button type="button" data-v="sel">Selected</button></div>
+      <div class="frow"><label class="mid" data-i18n="common.enabled">Enabled</label><div><label class="switch"><input type="checkbox" id="c-on" checked><i></i></label></div></div>
+      <div class="frow"><label for="c-name" data-i18n="clients.col_name">Name</label><div><input class="input" id="c-name"></div></div>
+      <div class="frow"><label for="c-ips" data-i18n="clients.col_ips">IPs</label><div><textarea class="textarea mono" id="c-ips" rows="3" placeholder="5.112.44.10&#10;5.112.44.0/24"></textarea><div class="hint" data-i18n="clients.ips_hint">IP or range, one per line.</div></div></div>
+      <div class="frow"><label for="c-max-dev" data-i18n="clients.max_devices">Max devices</label><div><input class="input mono" id="c-max-dev" type="number" min="1" max="100" value="3" style="max-width:120px"><div class="hint" data-i18n="clients.max_devices_hint">Maximum active IPs allowed at once via portal &amp; auto-learn (oldest evicted first).</div></div></div>
+      <div class="frow"><label class="mid" data-i18n="clients.col_groups">DNS groups</label><div>
+        <div class="radios" id="c-scope"><button type="button" data-v="all" class="on" data-i18n="common.all">All</button><button type="button" data-v="sel" data-i18n="clients.selected">Selected</button></div>
         <div class="picker" id="picker" style="margin-top:8px" hidden>
-          <div class="picker-box"><span id="c-grp"></span><input id="c-grp-q" placeholder="Search groups" autocomplete="off"></div>
+          <div class="picker-box"><span id="c-grp"></span><input id="c-grp-q" placeholder="Search groups" data-i18n-placeholder="clients.search_groups" autocomplete="off"></div>
           <div class="picker-list" id="c-grp-list" hidden></div>
         </div>
       </div></div>
-      <div class="frow"><label for="c-limit">Traffic limit</label><div><div class="input-group"><input class="input mono" id="c-limit" value="50"><span class="addon">GB</span></div><div class="hint">0 means no limit.</div></div></div>
-      <div class="frow"><label for="c-speed">Speed after limit</label><div><div class="input-group"><input class="input mono" id="c-speed" value="2"><span class="addon">Mbps</span></div><div class="hint">0 stops the client at the limit.</div></div></div>
-      <div class="frow"><label>Reset usage</label><div><select class="select" id="c-reset"><option value="never">Never</option><option value="month" selected>Every month</option><option value="week">Every week</option><option value="day">Every day</option></select></div></div>
-      <div class="frow"><label for="c-exp">Expires</label><div><input class="input mono" id="c-exp" type="date"></div></div>
+      <div class="frow"><label for="c-limit" data-i18n="clients.traffic_limit">Traffic limit</label><div><div class="input-group"><input class="input mono" id="c-limit" value="50"><span class="addon">GB</span></div><div class="hint" data-i18n="clients.traffic_limit_hint">0 means no limit.</div></div></div>
+      <div class="frow"><label for="c-speed" data-i18n="clients.speed_after_limit">Speed after limit</label><div><div class="input-group"><input class="input mono" id="c-speed" value="2"><span class="addon">Mbps</span></div><div class="hint" data-i18n="clients.speed_after_limit_hint">0 stops the client at the limit.</div></div></div>
+      <div class="frow"><label data-i18n="clients.reset_usage">Reset usage</label><div><select class="select" id="c-reset"><option value="never" data-i18n="common.never">Never</option><option value="month" selected data-i18n="clients.reset_month">Every month</option><option value="week" data-i18n="clients.reset_week">Every week</option><option value="day" data-i18n="clients.reset_day">Every day</option></select></div></div>
+      <div class="frow"><label for="c-exp" data-i18n="clients.col_expires">Expires</label><div><input class="input mono" id="c-exp" type="date"></div></div>
     </div>
-    <div class="dialog-foot" style="flex-wrap:wrap"><button class="btn btn--ghost" id="c-reset-use" hidden><svg class="icon icon-14"><use href="#i-refresh"></use></svg>Reset usage</button><button class="btn btn--ghost" id="c-rotate-key" hidden><svg class="icon icon-14"><use href="#i-key"></use></svg>Rotate portal key</button><span style="flex:1"></span><button class="btn" data-close>Cancel</button><button class="btn btn--primary" id="c-save">Save</button></div>
+    <div class="dialog-foot" style="flex-wrap:wrap"><button class="btn btn--ghost" id="c-reset-use" hidden><svg class="icon icon-14"><use href="#i-refresh"></use></svg><span data-i18n="clients.reset_usage">Reset usage</span></button><button class="btn btn--ghost" id="c-rotate-key" hidden><svg class="icon icon-14"><use href="#i-key"></use></svg><span data-i18n="clients.rotate_key">Rotate portal key</span></button><span style="flex:1"></span><button class="btn" data-close data-i18n="common.cancel">Cancel</button><button class="btn btn--primary" id="c-save" data-i18n="common.save">Save</button></div>
   </div>
 </div>
 

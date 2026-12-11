@@ -42,45 +42,45 @@ textarea.x-ta{ width:100%; min-height:150px; font-family:var(--font-mono); font-
     <header data-topbar></header>
     <main class="content">
       <div class="head">
-        <h1>Xray Tunnel (TUN)</h1>
+        <h1 data-i18n="xray.title">Xray Tunnel (TUN)</h1>
         <div class="btn-row">
-          <button class="btn" id="x-start"><svg class="icon icon-14"><use href="#i-zap"></use></svg>Start</button>
-          <button class="btn" id="x-restart"><svg class="icon icon-14"><use href="#i-refresh"></use></svg>Restart</button>
-          <button class="btn btn--danger" id="x-stop"><svg class="icon icon-14"><use href="#i-stop"></use></svg>Stop</button>
+          <button class="btn" id="x-start"><svg class="icon icon-14"><use href="#i-zap"></use></svg><span data-i18n="common.start">Start</span></button>
+          <button class="btn" id="x-restart"><svg class="icon icon-14"><use href="#i-refresh"></use></svg><span data-i18n="common.restart">Restart</span></button>
+          <button class="btn btn--danger" id="x-stop"><svg class="icon icon-14"><use href="#i-stop"></use></svg><span data-i18n="common.stop">Stop</span></button>
         </div>
       </div>
 
       <div class="x-grid" id="x-stats">
-        <div class="x-stat"><small>Status</small><b id="st-run">Loading…</b></div>
-        <div class="x-stat"><small>Xray-core Version</small><b id="st-ver">-</b></div>
-        <div class="x-stat"><small>Active Outbound</small><b id="st-act">-</b></div>
-        <div class="x-stat"><small>TUN Interface</small><b id="st-tun">-</b></div>
+        <div class="x-stat"><small data-i18n="common.status">Status</small><b id="st-run" data-i18n="common.loading">Loading…</b></div>
+        <div class="x-stat"><small data-i18n="xray.version">Xray-core Version</small><b id="st-ver">-</b></div>
+        <div class="x-stat"><small data-i18n="xray.active_outbound">Active Outbound</small><b id="st-act">-</b></div>
+        <div class="x-stat"><small data-i18n="xray.tun_interface">TUN Interface</small><b id="st-tun">-</b></div>
       </div>
       <div id="st-err" class="x-err" hidden></div>
 
       <!-- Xray Nodes Fleet -->
       <section class="c-card flush x-sec" id="x-nodes-sec">
         <div class="x-head">
-          <h2><svg class="icon icon-16"><use href="#i-server"></use></svg>Xray Nodes</h2>
+          <h2><svg class="icon icon-16"><use href="#i-server"></use></svg><span data-i18n="xray.nodes">Xray Nodes</span></h2>
         </div>
         <table class="lt">
-          <thead><tr><th>Node</th><th>Status</th><th>Version</th><th>Active Tag</th><th>Error</th><th style="width:88px"></th></tr></thead>
-          <tbody id="x-nodes-rows"><tr><td colspan="6" class="empty">Loading…</td></tr></tbody>
+          <thead><tr><th>Node</th><th data-i18n="common.status">Status</th><th>Version</th><th>Active Tag</th><th>Error</th><th style="width:88px"></th></tr></thead>
+          <tbody id="x-nodes-rows"><tr><td colspan="6" class="empty" data-i18n="common.loading">Loading…</td></tr></tbody>
         </table>
       </section>
 
       <!-- Version Manager (PasarGuard-style) -->
       <section class="c-card flush x-sec">
         <div class="x-head">
-          <h2><svg class="icon icon-16"><use href="#i-download"></use></svg>Xray-core Version Manager</h2>
-          <button class="btn btn--ghost" id="v-refresh"><svg class="icon icon-14"><use href="#i-refresh"></use></svg>Fetch Releases</button>
+          <h2><svg class="icon icon-16"><use href="#i-download"></use></svg><span data-i18n="xray.version_manager">Xray-core Version Manager</span></h2>
+          <button class="btn btn--ghost" id="v-refresh"><svg class="icon icon-14"><use href="#i-refresh"></use></svg><span data-i18n="xray.fetch_releases">Fetch Releases</span></button>
         </div>
         <div class="x-body">
           <div class="x-row">
             <select class="select mono" id="v-select" style="min-width:220px"><option value="latest">latest (click Fetch Releases to choose)</option></select>
             <input class="input mono" id="v-mirror" placeholder="Mirror or proxy URL (optional, e.g. https://ghfast.top/)" style="flex:1;min-width:240px">
-            <button class="btn btn--primary" id="v-install"><svg class="icon icon-14"><use href="#i-download"></use></svg>Install Version</button>
-            <label class="btn" style="cursor:pointer;margin:0"><svg class="icon icon-14"><use href="#i-upload"></use></svg>Upload .zip / binary<input type="file" id="v-upload" hidden></label>
+            <button class="btn btn--primary" id="v-install"><svg class="icon icon-14"><use href="#i-download"></use></svg><span data-i18n="xray.install_version">Install Version</span></button>
+            <label class="btn" style="cursor:pointer;margin:0"><svg class="icon icon-14"><use href="#i-upload"></use></svg><span data-i18n="xray.upload_binary">Upload .zip / binary</span><input type="file" id="v-upload" hidden></label>
           </div>
           <div class="hint" style="margin-top:8px">Downloads the matching Xray-core binary for this server's CPU architecture, verifies it with <span class="mono">xray version</span>, and swaps it safely. Use a mirror or manual upload on servers without direct GitHub access.</div>
         </div>
@@ -89,27 +89,27 @@ textarea.x-ta{ width:100%; min-height:150px; font-family:var(--font-mono); font-
       <!-- Outbounds -->
       <section class="c-card flush x-sec">
         <div class="x-head">
-          <h2><svg class="icon icon-16"><use href="#i-route"></use></svg>Outbounds</h2>
+          <h2><svg class="icon icon-16"><use href="#i-route"></use></svg><span data-i18n="xray.outbounds">Outbounds</span></h2>
           <div class="btn-row">
             <select class="select" id="x-test-node" aria-label="Delay test target" style="width:auto;min-width:160px"><option value="all">All Xray nodes</option></select>
-            <button class="btn" id="ob-test-all"><svg class="icon icon-14"><use href="#i-activity"></use></svg>Test all delays</button>
-            <button class="btn btn--primary" id="ob-add"><svg class="icon icon-14"><use href="#i-plus"></use></svg>Add outbound</button>
+            <button class="btn" id="ob-test-all"><svg class="icon icon-14"><use href="#i-activity"></use></svg><span data-i18n="xray.test_delays">Test all delays</span></button>
+            <button class="btn btn--primary" id="ob-add"><svg class="icon icon-14"><use href="#i-plus"></use></svg><span data-i18n="xray.add_outbound">Add outbound</span></button>
           </div>
         </div>
         <table class="lt">
           <thead><tr><th style="width:52px"></th><th>Name / Tag</th><th>Protocol</th><th>Server</th><th>Delay</th><th>Priority</th><th style="width:150px"></th></tr></thead>
-          <tbody id="ob-rows"><tr><td colspan="7" class="empty">Loading…</td></tr></tbody>
+          <tbody id="ob-rows"><tr><td colspan="7" class="empty" data-i18n="common.loading">Loading…</td></tr></tbody>
         </table>
       </section>
 
       <!-- Subscriptions -->
       <section class="c-card flush x-sec">
         <div class="x-head">
-          <h2><svg class="icon icon-16"><use href="#i-link"></use></svg>Subscriptions</h2>
-          <button class="btn btn--primary" id="sub-add"><svg class="icon icon-14"><use href="#i-plus"></use></svg>Add subscription</button>
+          <h2><svg class="icon icon-16"><use href="#i-link"></use></svg><span data-i18n="xray.subscriptions">Subscriptions</span></h2>
+          <button class="btn btn--primary" id="sub-add"><svg class="icon icon-14"><use href="#i-plus"></use></svg><span data-i18n="xray.add_subscription">Add subscription</span></button>
         </div>
         <table class="lt">
-          <thead><tr><th>Name</th><th>URL</th><th>Interval</th><th>Imported</th><th>Last Sync</th><th style="width:100px"></th></tr></thead>
+          <thead><tr><th data-i18n="common.name">Name</th><th>URL</th><th>Interval</th><th>Imported</th><th>Last Sync</th><th style="width:100px"></th></tr></thead>
           <tbody id="sub-rows"><tr><td colspan="6" class="empty">No subscriptions configured.</td></tr></tbody>
         </table>
       </section>
@@ -117,8 +117,8 @@ textarea.x-ta{ width:100%; min-height:150px; font-family:var(--font-mono); font-
       <!-- TUN & Failover Settings -->
       <section class="c-card flush x-sec">
         <div class="x-head">
-          <h2><svg class="icon icon-16"><use href="#i-sliders"></use></svg>TUN &amp; Failover Settings</h2>
-          <button class="btn btn--primary" id="s-save">Save settings</button>
+          <h2><svg class="icon icon-16"><use href="#i-sliders"></use></svg><span data-i18n="xray.tun_settings">TUN &amp; Failover Settings</span></h2>
+          <button class="btn btn--primary" id="s-save" data-i18n="xray.save_settings">Save settings</button>
         </div>
         <div class="x-body">
           <div class="x-form-grid">
@@ -141,11 +141,11 @@ textarea.x-ta{ width:100%; min-height:150px; font-family:var(--font-mono); font-
       <!-- Live Logs -->
       <section class="c-card flush x-sec" id="x-logs-sec">
         <div class="x-head">
-          <h2><svg class="icon icon-16"><use href="#i-terminal"></use></svg>Live Xray Logs</h2>
+          <h2><svg class="icon icon-16"><use href="#i-terminal"></use></svg><span data-i18n="xray.live_logs">Live Xray Logs</span></h2>
           <div class="btn-row">
             <select class="select" id="l-node" aria-label="Log node" style="width:auto;min-width:150px"><option value="local">This server</option></select>
-            <label style="display:inline-flex;align-items:center;gap:6px;font-size:calc(12.5px*var(--fs));cursor:pointer"><input type="checkbox" id="l-auto"> Auto-refresh</label>
-            <button class="btn" id="l-refresh"><svg class="icon icon-14"><use href="#i-refresh"></use></svg>Refresh</button>
+            <label style="display:inline-flex;align-items:center;gap:6px;font-size:calc(12.5px*var(--fs));cursor:pointer"><input type="checkbox" id="l-auto"> <span data-i18n="nodes.auto_refresh">Auto-refresh</span></label>
+            <button class="btn" id="l-refresh"><svg class="icon icon-14"><use href="#i-refresh"></use></svg><span data-i18n="common.refresh">Refresh</span></button>
           </div>
         </div>
         <div class="x-body">

@@ -62,6 +62,11 @@ func (w *webServer) snapshotXrayDelays() map[int64]map[string]xray.TestResult {
 	return out
 }
 
+func (w *webServer) localXrayEnabled() bool {
+	local, err := w.p.DB.LocalNode()
+	return err == nil && local != nil && local.Xray
+}
+
 func (w *webServer) xrayState(rw http.ResponseWriter, r *http.Request) {
 	cfg := config.LoadXray(w.p.DB)
 	allNodes, _ := w.p.DB.Nodes()
@@ -165,8 +170,12 @@ func (w *webServer) xrayPutSettings(rw http.ResponseWriter, r *http.Request) {
 		writeErr(rw, 500, err.Error())
 		return
 	}
-	if err := w.p.Xray.Apply(cur); err != nil && cur.Enabled {
-		w.p.Log.Warn("xray apply", "comp", "xray", "err", err)
+	if w.localXrayEnabled() {
+		if err := w.p.Xray.Apply(cur); err != nil && cur.Enabled {
+			w.p.Log.Warn("xray apply", "comp", "xray", "err", err)
+		}
+	} else if !cur.Enabled {
+		w.p.Xray.Stop()
 	}
 	w.p.Rebuild()
 	w.audit(r, "change", "Xray settings changed", "", "saved")
@@ -181,13 +190,17 @@ func (w *webServer) xrayAction(rw http.ResponseWriter, r *http.Request) {
 	case "start":
 		cfg.Enabled = true
 		w.p.DB.PutJSON(config.KeyXray, cfg)
-		err = w.p.Xray.Apply(cfg)
+		if w.localXrayEnabled() {
+			err = w.p.Xray.Apply(cfg)
+		}
 	case "stop":
 		cfg.Enabled = false
 		w.p.DB.PutJSON(config.KeyXray, cfg)
 		w.p.Xray.Stop()
 	case "restart":
-		err = w.p.Xray.Apply(cfg)
+		if w.localXrayEnabled() {
+			err = w.p.Xray.Apply(cfg)
+		}
 	default:
 		writeErr(rw, 404, "unknown action")
 		return
@@ -336,7 +349,7 @@ func (w *webServer) xrayAddOutbound(rw http.ResponseWriter, r *http.Request) {
 				writeErr(rw, 500, err.Error())
 				return
 			}
-			if next.Enabled {
+			if next.Enabled && w.localXrayEnabled() {
 				_ = w.p.Xray.Apply(next)
 			}
 			w.p.Rebuild()
@@ -400,7 +413,7 @@ func (w *webServer) xrayAddOutbound(rw http.ResponseWriter, r *http.Request) {
 		writeErr(rw, 500, err.Error())
 		return
 	}
-	if next.Enabled {
+	if next.Enabled && w.localXrayEnabled() {
 		_ = w.p.Xray.Apply(next)
 	}
 	w.p.Rebuild()
@@ -490,7 +503,7 @@ func (w *webServer) xrayUpdateOutbound(rw http.ResponseWriter, r *http.Request) 
 		writeErr(rw, 500, err.Error())
 		return
 	}
-	if next.Enabled {
+	if next.Enabled && w.localXrayEnabled() {
 		_ = w.p.Xray.Apply(next)
 	}
 	w.p.Rebuild()
@@ -523,7 +536,7 @@ func (w *webServer) xrayDeleteOutbound(rw http.ResponseWriter, r *http.Request) 
 		writeErr(rw, 500, err.Error())
 		return
 	}
-	if cfg.Enabled {
+	if cfg.Enabled && w.localXrayEnabled() {
 		_ = w.p.Xray.Apply(cfg)
 	}
 	w.p.Rebuild()
@@ -550,7 +563,7 @@ func (w *webServer) xrayActivateOutbound(rw http.ResponseWriter, r *http.Request
 		writeErr(rw, 500, err.Error())
 		return
 	}
-	if cfg.Enabled {
+	if cfg.Enabled && w.localXrayEnabled() {
 		if err := w.p.Xray.Apply(cfg); err != nil {
 			writeErr(rw, 500, err.Error())
 			return
@@ -768,6 +781,10 @@ func (w *webServer) xrayNodeRestart(rw http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if n.Local {
+		if !n.Xray {
+			writeErr(rw, 400, "Xray is disabled on this server")
+			return
+		}
 		cfg := config.LoadXray(w.p.DB)
 		if err := w.p.Xray.Apply(cfg); err != nil {
 			writeErr(rw, 400, err.Error())
@@ -798,6 +815,10 @@ func (w *webServer) xrayNodeLogs(rw http.ResponseWriter, r *http.Request) {
 		if v, err := strconv.Atoi(q); err == nil && v > 0 && v <= 500 {
 			lines = v
 		}
+	} else if q := r.URL.Query().Get("lines"); q != "" {
+		if v, err := strconv.Atoi(q); err == nil && v > 0 && v <= 500 {
+			lines = v
+		}
 	}
 	if n.Local {
 		writeJSON(rw, map[string]any{"lines": w.p.Xray.Logs(lines)})
@@ -814,6 +835,47 @@ func (w *webServer) xrayNodeLogs(rw http.ResponseWriter, r *http.Request) {
 		logLines = []xray.LogLine{}
 	}
 	writeJSON(rw, map[string]any{"lines": logLines})
+}
+
+func (w *webServer) xrayNodeUpdate(rw http.ResponseWriter, r *http.Request) {
+	var in struct {
+		Version string `json:"version"`
+		Mirror  string `json:"mirror"`
+	}
+	if err := readJSON(r, &in); err != nil {
+		writeErr(rw, 400, err.Error())
+		return
+	}
+	n, err := w.p.DB.Node(pathID(r))
+	if err != nil {
+		writeErr(rw, 404, "no such node")
+		return
+	}
+	cfg := config.LoadXray(w.p.DB)
+	mirror := strings.TrimSpace(in.Mirror)
+	if mirror == "" {
+		mirror = cfg.MirrorURL
+	}
+	ver := strings.TrimSpace(in.Version)
+	if n.Local {
+		installed, err := w.p.Xray.InstallVersion(r.Context(), ver, mirror)
+		if err != nil {
+			writeErr(rw, 502, err.Error())
+			return
+		}
+		w.p.Rebuild()
+		w.audit(r, "system", "Xray-core updated", n.Name+": "+installed, "ok")
+		writeJSON(rw, map[string]any{"ok": true, "version": installed})
+		return
+	}
+	ctx, cancel := context.WithTimeout(r.Context(), 5*time.Minute)
+	defer cancel()
+	if err := w.p.nodes.xrayUpdate(ctx, n.ID, ver, mirror); err != nil {
+		writeErr(rw, 502, err.Error())
+		return
+	}
+	w.audit(r, "system", "Xray-core updated", n.Name+": "+ver, "ok")
+	writeJSON(rw, map[string]bool{"ok": true})
 }
 
 func (w *webServer) xrayAddSub(rw http.ResponseWriter, r *http.Request) {
@@ -932,7 +994,7 @@ func (w *webServer) xrayDeleteSub(rw http.ResponseWriter, r *http.Request) {
 		writeErr(rw, 500, err.Error())
 		return
 	}
-	if cfg.Enabled {
+	if cfg.Enabled && w.localXrayEnabled() {
 		_ = w.p.Xray.Apply(cfg)
 	}
 	w.p.Rebuild()
@@ -987,7 +1049,9 @@ func (p *Panel) syncXraySub(ctx context.Context, id string) (xray.Subscription, 
 		return sub, err
 	}
 	if cfg.Enabled {
-		_ = p.Xray.Apply(cfg)
+		if local, err := p.DB.LocalNode(); err == nil && local != nil && local.Xray {
+			_ = p.Xray.Apply(cfg)
+		}
 	}
 	p.Rebuild()
 	return sub, nil

@@ -1,6 +1,7 @@
 // Shared code for every DNS-UI page: API calls, the rail and top bar, theme and theme editor,
 // modals, toasts, paging and small formatters.
 import { SPRITE } from './sprite';
+import { applyI18n, getLang, t, toggleLang } from './i18n';
 
 // ---------- API ----------
 
@@ -144,12 +145,12 @@ export function renderRail() {
   let h = '<div class="brand"><svg class="logo" viewBox="0 0 48 48" aria-hidden="true"><use href="#logo"></use></svg><span>DNS-UI</span></div><nav class="rail-nav" aria-label="Primary">';
   for (const n of NAV) {
     const off = n[0] === 'clients' && !wl;
-    h += '<a href="' + n[3] + '" class="rail-item' + (off ? ' is-off' : '') + (n[0] === active ? ' is-active" aria-current="page' : '') + '"' + (off ? ' title="Switch to whitelist mode in the top bar to use Clients"' : '') + '>' + icon(n[2], 'icon-20') + '<span>' + n[1] + '</span></a>';
+    h += '<a href="' + n[3] + '" class="rail-item' + (off ? ' is-off' : '') + (n[0] === active ? ' is-active" aria-current="page' : '') + '"' + (off ? ' title="' + esc(t('nav.clients_off')) + '"' : '') + '>' + icon(n[2], 'icon-20') + '<span>' + esc(t('nav.' + n[0])) + '</span></a>';
   }
   h += '</nav><div class="rail-spacer"></div>'
-    + '<button type="button" class="rail-theme" data-theme-toggle aria-label="Switch between light and dark"><span class="tsw"><i>' + icon('i-sun', 'icon-14 i-sun') + icon('i-moon', 'icon-14 i-moon') + '</i></span><span>Theme</span></button>'
-    + '<button type="button" class="rail-item rail-style" data-style-open aria-label="Theme editor">' + icon('i-palette', 'icon-20') + '<span>Customize</span></button>'
-    + '<a href="#" class="rail-item" data-logout title="Sign out">' + icon('i-lock', 'icon-20') + '<span>Lock</span></a>';
+    + '<button type="button" class="rail-theme" data-theme-toggle aria-label="' + esc(t('nav.theme_aria')) + '"><span class="tsw"><i>' + icon('i-sun', 'icon-14 i-sun') + icon('i-moon', 'icon-14 i-moon') + '</i></span><span>' + esc(t('nav.theme')) + '</span></button>'
+    + '<button type="button" class="rail-item rail-style" data-style-open aria-label="' + esc(t('nav.style_aria')) + '">' + icon('i-palette', 'icon-20') + '<span>' + esc(t('nav.style')) + '</span></button>'
+    + '<a href="#" class="rail-item" data-logout title="' + esc(t('nav.logout_title')) + '">' + icon('i-lock', 'icon-20') + '<span>' + esc(t('nav.logout')) + '</span></a>';
   el.classList.add('rail');
   el.innerHTML = h;
 }
@@ -163,20 +164,22 @@ export function renderTopbar() {
   if (s && s.nodes.total > 0) {
     const bad = s.nodes.total - s.nodes.ok;
     nodes = bad === 0
-      ? '<span class="pill pill--ok"><span class="dot dot--ok dot--live"></span>' + (s.nodes.total === 1 ? 'Server healthy' : 'All ' + s.nodes.total + ' servers healthy') + '</span>'
-      : '<a class="pill ' + (s.nodes.down ? 'pill--error' : 'pill--warn') + '" href="nodes" style="text-decoration:none"><span class="dot ' + (s.nodes.down ? 'dot--error' : 'dot--warn') + ' dot--live"></span>' + s.nodes.ok + ' of ' + s.nodes.total + ' servers healthy</a>';
+      ? '<span class="pill pill--ok"><span class="dot dot--ok dot--live"></span>' + esc(s.nodes.total === 1 ? t('top.healthy_one') : t('top.healthy_all', { total: s.nodes.total })) + '</span>'
+      : '<a class="pill ' + (s.nodes.down ? 'pill--error' : 'pill--warn') + '" href="nodes" style="text-decoration:none"><span class="dot ' + (s.nodes.down ? 'dot--error' : 'dot--warn') + ' dot--live"></span>' + esc(t('top.healthy_partial', { ok: s.nodes.ok, total: s.nodes.total })) + '</a>';
   }
+  const langLabel = getLang() === 'fa' ? 'EN' : 'فارسی';
   el.innerHTML = '<div class="topbar-inner">'
     + '<span class="chip">' + icon('i-server', 'icon-16') + esc(s ? s.host : '') + '</span>'
     + nodes
-    + (s ? '<button type="button" class="pill pill-btn ' + (s.whitelist ? 'pill--accent' : 'pill--warn') + '" data-mode-toggle title="Switch to ' + (s.whitelist ? 'public' : 'whitelist') + ' mode">'
-      + (s.whitelist ? icon('i-shield', 'icon-14') + 'Whitelist mode' : icon('i-globe', 'icon-14') + 'Public mode') + '</button>' : '')
+    + (s ? '<button type="button" class="pill pill-btn ' + (s.whitelist ? 'pill--accent' : 'pill--warn') + '" data-mode-toggle title="' + esc(t(s.whitelist ? 'top.switch_to_public' : 'top.switch_to_whitelist')) + '">'
+      + (s.whitelist ? icon('i-shield', 'icon-14') + esc(t('top.whitelist')) : icon('i-globe', 'icon-14') + esc(t('top.public'))) + '</button>' : '')
     + (s ? (s.update
-      ? '<a class="pill pill--update" href="settings#update" title="' + esc(s.latest) + ' is available"><span class="dot dot--live"></span>Update to ' + esc(s.latest) + '</a>'
-      : '<a class="pill pill--off" href="settings#update" style="text-decoration:none" title="Up to date">' + esc(s.version) + '</a>') : '')
+      ? '<a class="pill pill--update" href="settings#update" title="' + esc(t('top.update_to', { version: s.latest })) + '"><span class="dot dot--live"></span>' + esc(t('top.update_to', { version: s.latest })) + '</a>'
+      : '<a class="pill pill--off" href="settings#update" style="text-decoration:none" title="' + esc(t('top.up_to_date')) + '">' + esc(s.version) + '</a>') : '')
     + '<span class="topbar-spacer"></span>'
-    + '<button type="button" class="round-btn m-only" data-style-open aria-label="Theme editor">' + icon('i-palette', 'icon-16') + '</button>'
-    + '<button type="button" class="round-btn m-only" data-theme-toggle aria-label="Switch between light and dark">' + icon('i-sun', 'icon-16 i-sun') + icon('i-moon', 'icon-16 i-moon') + '</button>'
+    + '<button type="button" class="pill pill-btn pill--off" data-lang-toggle title="' + esc(t('top.lang_title')) + '">' + langLabel + '</button>'
+    + '<button type="button" class="round-btn m-only" data-style-open aria-label="' + esc(t('nav.style_aria')) + '">' + icon('i-palette', 'icon-16') + '</button>'
+    + '<button type="button" class="round-btn m-only" data-theme-toggle aria-label="' + esc(t('nav.theme_aria')) + '">' + icon('i-sun', 'icon-16 i-sun') + icon('i-moon', 'icon-16 i-moon') + '</button>'
     + '</div>';
 }
 
@@ -367,6 +370,13 @@ function bindModals() {
   });
   document.addEventListener('keydown', e => { if (e.key === 'Escape') closeModals(); });
   document.addEventListener('click', e => { if ((e.target as HTMLElement).closest('[data-mode-toggle]')) toggleMode(); });
+  document.addEventListener('click', e => {
+    if (!(e.target as HTMLElement).closest('[data-lang-toggle]')) return;
+    toggleLang();
+    renderRail();
+    renderTopbar();
+    applyI18n();
+  });
   document.addEventListener('click', e => {
     if (!(e.target as HTMLElement).closest('[data-logout]')) return;
     e.preventDefault();
@@ -574,6 +584,7 @@ export function start(page: (s: Status | null) => void | Promise<void>, opts: { 
       if (!status) await fresh;
       setInterval(refreshStatus, 15000);
     }
+    applyI18n();
     let lt = 0;
     new MutationObserver(() => { clearTimeout(lt); lt = window.setTimeout(labelTables, 30); }).observe(document.body, { childList: true, subtree: true });
     try { await page(status); } catch (e) { fail(e); }

@@ -1,17 +1,31 @@
-import { $, busy, bytes, closeModals, confirmBox, copyText, del, duration, esc, fail, flag, get, icon, openModal, patch, post, put, spark, start, status, toast } from '../common';
+import { $, busy, bytes, closeModals, confirmBox, copyText, dateOnly, dateTime, del, duration, esc, fail, flag, fmt, get, icon, openModal, patch, post, put, spark, start, status, toast } from '../common';
+import { t } from '../i18n';
 
 interface Port { proto: string; from: number; to?: number }
 interface SysStats { cpu_pct: number; mem_used: number; mem_total: number; disk_used: number; disk_total: number; load1: number }
-interface XrayLive { installed: boolean; version: string; running: boolean; active_tag: string; error?: string }
-interface Live { status: string; last_seen: number; latency_ms: number; error?: string; version?: string; started?: number; addrs?: string[]; open: number; l4_maps: number; spark: number[]; synced: boolean; updating?: boolean; update_error?: string; docker?: boolean; sys?: SysStats; xray?: XrayLive }
+interface XrayLive { installed: boolean; version: string; running: boolean; active_tag: string; error?: string; tun_up?: boolean }
+interface Live {
+  status: string; last_seen: number; latency_ms: number; error?: string; version?: string; started?: number;
+  addrs?: string[]; open: number; l4_maps: number; spark: number[]; synced: boolean;
+  updating?: boolean; update_error?: string; docker?: boolean; sys?: SysStats; xray?: XrayLive;
+  geo_version?: string; dns_running?: boolean; dns_total?: number;
+}
 interface Node {
-  id: number; name: string; local: boolean; enabled: boolean; drain?: boolean; addr: string; addr6: string; api_port: number; l7: boolean; l4: boolean; dns: boolean; xray: boolean; pool: string[];
+  id: number; name: string; local: boolean; enabled: boolean; drain?: boolean; addr: string; addr6: string; api_port: number;
+  l7: boolean; l4: boolean; dns: boolean; xray: boolean; pool: string[];
   cert_expires: number; join_expires: number; joined: boolean; cc: string; live: Live; traffic_24h: number;
   pool_use: Record<string, { group: string; ports: Port[] }[]>; detected: string[]; install?: string; install_docker?: string;
 }
+interface NodeLogLine { ts: number; level: string; comp: string; msg: string }
+interface Release { tag: string; name: string; published_at: string; prerelease: boolean }
 
 const PNAME: Record<string, string> = { tcp: 'TCP', udp: 'UDP', both: 'TCP+UDP' };
 const portText = (p: Port) => PNAME[p.proto] + ' ' + p.from + (p.to && p.to !== p.from ? '-' + p.to : '');
+
+function tr(key: string, fallback: string, vars?: Record<string, string | number>): string {
+  const v = t(key, vars);
+  return v && v !== key ? v : fallback;
+}
 
 function fmtMem(used: number, total: number): string {
   if (total >= 1073741824) return (used / 1073741824).toFixed(1) + '/' + (total / 1073741824).toFixed(1) + ' GB';
@@ -29,64 +43,274 @@ function sysHtml(s?: SysStats): string {
   return '<div class="n-sys"' + tip + '>' + parts.join(' · ') + '</div>';
 }
 
+function meterClass(pct: number): string {
+  if (pct >= 90) return 'err';
+  if (pct >= 75) return 'warn';
+  return '';
+}
+
 start(async () => {
   let nodes: Node[] = [];
+  let roleFilter: 'all' | 'dns' | 'edge' = 'all';
+  let statusFilter: '' | 'online' | 'down' | 'drain' | 'outdated' = '';
+  let drawnOnce = false;
+  const restartingIds = new Set<number>();
+
+  const inp = (id: string) => $<HTMLInputElement>(id);
+  const sel = (id: string) => $<HTMLSelectElement>(id);
+  const nodeById = (id: number) => nodes.find(n => n.id === id);
+
+  function isOutdated(n: Node): boolean {
+    const panelVer = status ? status.version : '';
+    return !n.local && !!n.live.version && !!panelVer && n.live.version !== panelVer;
+  }
+
+  function isUpdatable(n: Node): boolean {
+    return isOutdated(n) && n.enabled && n.joined && n.live.status === 'ok' && !n.live.docker && !n.live.updating;
+  }
+
+  function isOnline(n: Node): boolean {
+    return n.enabled && (n.local || n.joined) && n.live.status === 'ok';
+  }
+
+  function isDown(n: Node): boolean {
+    return n.enabled && (n.live.status === 'down' || n.live.status === 'warn' || (!n.local && !n.joined));
+  }
+
+  function isControlPlane(n: Node): boolean {
+    return !n.dns && !n.l7 && !n.l4 && !n.xray;
+  }
+
+  function isEdgeOnly(n: Node): boolean {
+    return !n.dns && (n.l7 || n.l4 || n.xray);
+  }
 
   function stateHtml(n: Node): string {
     const l = n.live;
-    if (!n.enabled) return '<span class="st" style="color:var(--text-3)"><span class="dot"></span>Off</span>';
-    if (!n.joined) return '<span class="st" style="color:var(--warn)"><span class="dot dot--warn dot--live"></span>Waiting to join</span>';
-    if (l.status === 'ok') return '<span class="st" style="color:var(--text-2)"><span class="dot dot--ok dot--live"></span>Online</span>';
+    if (!n.enabled) return '<span class="st" style="color:var(--text-3)"><span class="dot"></span>' + esc(tr('common.disabled', 'Off')) + '</span>';
+    if (!n.local && !n.joined) return '<span class="st" style="color:var(--warn)"><span class="dot dot--warn dot--live"></span>' + esc(tr('nodes.waiting_join', 'Waiting to join')) + '</span>';
+    if (l.status === 'ok') return '<span class="st" style="color:var(--text-2)"><span class="dot dot--ok dot--live"></span>' + esc(tr('common.online', 'Online')) + '</span>';
     const late = l.last_seen ? Math.round(Date.now() / 1000 - l.last_seen) : 0;
     if (l.status === 'warn') return '<span class="st" style="color:var(--warn)"><span class="dot dot--warn dot--live"></span>No contact ' + late + ' s</span>';
     return '<span class="st" style="color:var(--error)"><span class="dot dot--error dot--live"></span>' + (l.last_seen ? 'Down ' + duration(late) : 'Not reachable') + '</span>';
   }
-  function card(n: Node, i: number): string {
-    const l = n.live, ok = n.enabled && n.joined && l.status === 'ok';
-    const ver = l.version || '-', vwarn = l.version && status && l.version !== status.version;
+
+  function roleBadges(n: Node): string {
+    const parts: string[] = [];
+    if (isControlPlane(n)) {
+      parts.push('<span class="badge role-cp">' + esc(tr('nodes.control_plane', 'Control Plane')) + '</span>');
+    } else {
+      if (n.dns) parts.push('<span class="badge role-dns">DNS</span>');
+      if (n.xray) parts.push('<span class="badge role-ir">' + esc(tr('nodes.iran_tunnel', 'Iran Tunnel')) + '</span>');
+      else if ((n.l7 || n.l4) && n.cc !== 'IR') parts.push('<span class="badge role-fd">' + esc(tr('nodes.foreign_direct', 'Foreign Direct')) + '</span>');
+    }
+    return parts.join('');
+  }
+
+  function card(n: Node): string {
+    const l = n.live;
+    const ok = isOnline(n);
+    const ver = l.version || '-';
+    const outdated = isOutdated(n);
     const up = l.started ? duration(Date.now() / 1000 - l.started) : '-';
-    const cls = !n.enabled ? '' : (!n.joined || l.status === 'warn') ? ' warn' : l.status === 'down' ? ' warn' : '';
+    const cls = !n.enabled ? ' off' : ((!n.local && !n.joined) || l.status === 'warn' || l.status === 'down') ? ' warn' : '';
     const certDays = n.cert_expires ? Math.floor((n.cert_expires - Date.now() / 1000) / 86400) : 0;
-    let foot = n.local ? 'Runs on the panel server' : !n.joined ? 'Run the install command on the server' : 'mTLS · cert valid ' + certDays + ' d' + (l.error ? ' · ' + esc(l.error) : '');
+    let foot = n.local
+      ? tr('nodes.runs_local', 'Runs on the panel server')
+      : !n.joined
+        ? tr('nodes.run_install', 'Run the install command on the server')
+        : 'mTLS · cert valid ' + certDays + ' d' + (l.error ? ' · ' + esc(l.error) : '');
     if (l.updating) foot = '<span style="color:var(--info)">Updating to ' + esc(status ? status.version : '') + '…</span>';
     else if (l.update_error) foot += ' · <span style="color:var(--warn)" title="' + esc(l.update_error) + '">update failed</span>';
-    else if (vwarn && l.docker && !n.local) foot += ' · <span style="color:var(--warn)" title="docker compose pull &amp;&amp; docker compose up -d">pull the new image</span>';
-    // another version than the panel's: it can be moved to the panel's now (it also happens on
-    // its own). A node in Docker is updated by pulling its image instead.
-    const canUpdate = !n.local && ok && !!vwarn && !l.updating && !l.docker;
-    return '<div class="node' + cls + '">'
-      + '<div class="n-head">' + flag(n.cc) + '<b>' + esc(n.name) + '</b>' + (n.local ? '<span class="badge">panel</span>' : '') + (n.drain ? '<span class="badge warn" title="Drain mode: no new DNS answers">Drain</span>' : '') + stateHtml(n) + '</div>'
-      + '<div class="n-addr">' + esc(n.addr) + (n.l7 ? '<span class="tag tag--l7">L7</span>' : '') + (n.l4 ? '<span class="tag tag--l4">L4</span>' : '') + (n.dns ? '<span class="tag tag--dns">DNS</span>' : '') + (n.xray ? '<span class="tag tag--xray">Xray</span>' : '') + (l.docker ? '<span class="tag">Docker</span>' : '') + '</div>'
-      + '<div class="n-stats"><div><small>Latency</small><span>' + (n.local ? '0 ms' : ok ? l.latency_ms.toFixed(l.latency_ms < 10 ? 1 : 0) + ' ms' : 'n/a') + '</span></div>'
-      + '<div><small>Traffic 24h</small><span>' + bytes(n.traffic_24h) + '</span></div>'
-      + '<div><small>Uptime</small><span>' + (ok ? up : 'n/a') + '</span></div>'
-      + '<div><small>Version</small><span' + (vwarn ? ' style="color:var(--warn)" title="The panel runs ' + esc(status!.version) + '"' : '') + '>' + esc(ver) + '</span></div></div>'
+    else if (outdated && l.docker && !n.local) foot += ' · <span style="color:var(--warn)" title="docker compose pull &amp;&amp; docker compose up -d">pull the new image</span>';
+
+    const canUpdate = isUpdatable(n);
+    const canOperate = n.local || n.joined;
+    const isSpinning = restartingIds.has(n.id);
+
+    return '<div class="node' + cls + '" data-node-card="' + n.id + '">'
+      + '<div class="n-head">'
+      + flag(n.cc)
+      + '<b>' + esc(n.name) + '</b>'
+      + (n.local ? '<span class="badge">panel</span>' : '')
+      + roleBadges(n)
+      + (n.drain ? '<span class="badge warn" title="Drain mode: no new DNS answers">' + esc(tr('nodes.drain', 'Drain')) + '</span>' : '')
+      + stateHtml(n)
+      + '</div>'
+      + '<div class="n-addr">'
+      + '<span>' + esc(n.addr) + '</span>'
+      + (n.l7 ? '<span class="tag tag--l7">L7</span>' : '')
+      + (n.l4 ? '<span class="tag tag--l4">L4</span>' : '')
+      + (n.dns ? '<span class="tag tag--dns">DNS</span>' : '')
+      + (n.xray ? '<span class="tag tag--xray">Xray</span>' : '')
+      + (l.docker ? '<span class="tag">Docker</span>' : '')
+      + '</div>'
+      + '<div class="n-stats">'
+      + '<div><small>' + esc(tr('nodes.latency', 'Latency')) + '</small><span>' + (n.local ? '0 ms' : ok ? l.latency_ms.toFixed(l.latency_ms < 10 ? 1 : 0) + ' ms' : 'n/a') + '</span></div>'
+      + '<div><small>' + esc(tr('nodes.traffic_24h', 'Traffic 24h')) + '</small><span>' + bytes(n.traffic_24h) + '</span></div>'
+      + '<div><small>' + esc(tr('nodes.uptime', 'Uptime')) + '</small><span>' + (ok ? up : 'n/a') + '</span></div>'
+      + '<div><small>' + esc(tr('nodes.version', 'Version')) + '</small><span class="n-ver"' + (outdated ? ' style="color:var(--warn)" title="The panel runs ' + esc(status!.version) + '"' : '') + '>' + esc(ver) + (outdated ? ' <span class="badge warn">' + esc(tr('nodes.outdated', 'Outdated')) + '</span>' : '') + '</span></div>'
+      + '</div>'
       + sysHtml(l.sys)
-      + '<svg data-sp="' + i + '"></svg>'
+      + '<svg data-sp="' + n.id + '"></svg>'
       + '<div class="n-pool">Pool IPs: ' + (n.pool.length ? '<span>' + n.pool.map(esc).join(', ') + '</span>' : 'none') + (l.l4_maps ? ' · ' + l.l4_maps + ' client mappings' : '') + '</div>'
-      + '<div class="n-foot"><span class="grow">' + foot + '</span>'
-      + '<button class="icon-btn" data-edit="' + i + '" aria-label="Edit">' + icon('i-edit', 'icon-16') + '</button>'
-      + (canUpdate ? '<button class="icon-btn" data-update="' + i + '" aria-label="Update" title="Update to ' + esc(status!.version) + '">' + icon('i-download', 'icon-16') + '</button>' : '')
-      + (n.joined || n.local ? '<button class="icon-btn" data-restart="' + i + '" aria-label="Restart" title="Restart">' + icon('i-refresh', 'icon-16') + '</button>' : '')
-      + (n.local ? '' : '<button class="icon-btn danger" data-del="' + i + '" aria-label="Delete">' + icon('i-trash', 'icon-16') + '</button>')
-      + '</div></div>';
+      + '<div class="n-actions">'
+      + '<button type="button" class="icon-btn" data-stats="' + n.id + '" data-id="' + n.id + '" aria-label="Stats" title="' + esc(tr('nodes.stats', 'Stats')) + '">' + icon('i-gauge', 'icon-16') + '</button>'
+      + (canOperate ? '<button type="button" class="icon-btn" data-logs="' + n.id + '" data-id="' + n.id + '" aria-label="Logs" title="' + esc(tr('nodes.live_logs', 'Live logs')) + '">' + icon('i-terminal', 'icon-16') + '</button>' : '')
+      + (canOperate ? '<button type="button" class="icon-btn" data-sync="' + n.id + '" data-id="' + n.id + '" aria-label="Force sync" title="' + esc(tr('nodes.sync', 'Force sync')) + '">' + icon('i-route', 'icon-16') + '</button>' : '')
+      + (canOperate ? '<button type="button" class="icon-btn" data-geo="' + n.id + '" data-id="' + n.id + '" aria-label="Update geofiles" title="' + esc(tr('nodes.geo_update', 'Update geofiles')) + '">' + icon('i-map', 'icon-16') + '</button>' : '')
+      + (n.xray && canOperate ? '<button type="button" class="icon-btn" data-xray="' + n.id + '" data-id="' + n.id + '" aria-label="Xray core" title="' + esc(tr('nodes.xray_update_title', 'Update Xray-core')) + '">' + icon('i-zap', 'icon-16') + '</button>' : '')
+      + '<button type="button" class="icon-btn' + (n.drain ? ' is-on' : '') + '" data-drain="' + n.id + '" data-id="' + n.id + '" aria-label="Toggle drain" title="' + esc(tr('nodes.drain', 'Drain')) + '">' + icon('i-shield', 'icon-16') + '</button>'
+      + (n.local ? '' : '<button type="button" class="icon-btn' + (n.enabled ? '' : ' is-off') + '" data-enable="' + n.id + '" data-id="' + n.id + '" aria-label="' + (n.enabled ? 'Disable' : 'Enable') + '" title="' + esc(n.enabled ? tr('common.disabled', 'Disable') : tr('common.enabled', 'Enable')) + '">' + icon(n.enabled ? 'i-check' : 'i-stop', 'icon-16') + '</button>')
+      + (canUpdate ? '<button type="button" class="icon-btn" data-update="' + n.id + '" data-id="' + n.id + '" aria-label="Update" title="' + esc(tr('nodes.update', 'Update')) + ' (' + esc(status!.version) + ')">' + icon('i-download', 'icon-16') + '</button>' : '')
+      + (canOperate ? '<button type="button" class="icon-btn' + (isSpinning ? ' spin' : '') + '" data-restart="' + n.id + '" data-id="' + n.id + '" aria-label="Restart" title="' + esc(tr('nodes.restart', 'Restart')) + '">' + icon('i-refresh', 'icon-16') + '</button>' : '')
+      + '<span class="act-sp"></span>'
+      + '<button type="button" class="icon-btn" data-edit="' + n.id + '" data-id="' + n.id + '" aria-label="Edit" title="' + esc(tr('common.edit', 'Edit')) + '">' + icon('i-edit', 'icon-16') + '</button>'
+      + (n.local ? '' : '<button type="button" class="icon-btn danger" data-del="' + n.id + '" data-id="' + n.id + '" aria-label="Delete" title="' + esc(tr('common.delete', 'Delete')) + '">' + icon('i-trash', 'icon-16') + '</button>')
+      + '</div>'
+      + '<div class="n-foot"><span class="grow">' + foot + '</span></div>'
+      + '</div>';
   }
+
+  function updateToolbarAndHeader() {
+    const updatable = nodes.filter(isUpdatable);
+    const btn = $('btn-update-all');
+    btn.hidden = updatable.length === 0;
+    if (updatable.length > 0) {
+      $('btn-update-all-t').textContent = tr('nodes.update_all', 'Update all outdated') + ' (' + updatable.length + ')';
+    }
+    const counts = {
+      all: nodes.length,
+      dns: nodes.filter(n => n.dns).length,
+      edge: nodes.filter(isEdgeOnly).length,
+      online: nodes.filter(isOnline).length,
+      down: nodes.filter(isDown).length,
+      drain: nodes.filter(n => !!n.drain).length,
+      outdated: nodes.filter(isOutdated).length,
+    };
+    $('n-role-chips').querySelectorAll<HTMLButtonElement>('[data-role]').forEach(b => {
+      const r = b.getAttribute('data-role') as keyof typeof counts;
+      b.classList.toggle('on', roleFilter === r);
+      const label = r === 'all' ? tr('nodes.filter_all', 'All') : r === 'dns' ? tr('nodes.filter_dns', 'DNS') : tr('nodes.filter_edge', 'Edge');
+      b.innerHTML = esc(label) + ' <b>' + counts[r] + '</b>';
+    });
+    $('n-status-chips').querySelectorAll<HTMLButtonElement>('[data-status]').forEach(b => {
+      const s = b.getAttribute('data-status') as keyof typeof counts;
+      b.classList.toggle('on', statusFilter === s);
+      const label = s === 'online' ? tr('nodes.filter_online', 'Online') : s === 'down' ? tr('nodes.filter_down', 'Down') : s === 'drain' ? tr('nodes.filter_drain', 'Drain') : tr('nodes.filter_outdated', 'Outdated');
+      b.innerHTML = esc(label) + ' <b>' + counts[s] + '</b>';
+    });
+  }
+
+  function filteredNodes(): Node[] {
+    const q = inp('n-q').value.trim().toLowerCase();
+    return nodes.filter(n => {
+      if (q && !n.name.toLowerCase().includes(q) && !n.addr.toLowerCase().includes(q) && !(n.addr6 || '').toLowerCase().includes(q)) return false;
+      if (roleFilter === 'dns' && !n.dns) return false;
+      if (roleFilter === 'edge' && !isEdgeOnly(n)) return false;
+      if (statusFilter === 'online' && !isOnline(n)) return false;
+      if (statusFilter === 'down' && !isDown(n)) return false;
+      if (statusFilter === 'drain' && !n.drain) return false;
+      if (statusFilter === 'outdated' && !isOutdated(n)) return false;
+      return true;
+    });
+  }
+
+  function sectionHtml(title: string, ic: string, list: Node[], includeAddCard = false): string {
+    if (!list.length && !includeAddCard) return '';
+    const onCount = list.filter(isOnline).length;
+    const meta = list.length ? onCount + ' / ' + list.length + ' ' + tr('common.online', 'online').toLowerCase() : '';
+    return '<section class="section">'
+      + '<div class="section-head"><h2 class="section-title">' + icon(ic, 'icon-16') + esc(title) + '</h2><span class="section-meta">' + esc(meta) + '</span></div>'
+      + '<div class="cards' + (drawnOnce ? ' drawn' : '') + '">'
+      + list.map(card).join('')
+      + (includeAddCard ? '<button type="button" class="add-card" data-new>' + icon('i-plus', 'icon-20') + esc(tr('nodes.add_node', 'Add node')) + '</button>' : '')
+      + '</div></section>';
+  }
+
   function draw() {
-    const cards = $('cards');
-    if (cards.childElementCount) cards.classList.add('drawn'); // the entrance plays on the first draw only
-    cards.innerHTML = nodes.map(card).join('') + '<button class="add-card" data-new>' + icon('i-plus', 'icon-20') + 'Add node</button>';
-    document.querySelectorAll<SVGElement>('[data-sp]').forEach(el => {
-      const n = nodes[+el.getAttribute('data-sp')!];
+    updateToolbarAndHeader();
+    const wrap = $('nodes-wrap');
+    const list = filteredNodes();
+    const hasFilters = !!inp('n-q').value.trim() || roleFilter !== 'all' || statusFilter !== '';
+    if (!list.length) {
+      wrap.innerHTML = hasFilters
+        ? '<div class="empty">' + esc(tr('nodes.no_match', 'No nodes match the current filters.')) + '</div>'
+        : '<div class="cards' + (drawnOnce ? ' drawn' : '') + '"><button type="button" class="add-card" data-new>' + icon('i-plus', 'icon-20') + esc(tr('nodes.add_node', 'Add node')) + '</button></div>';
+      drawnOnce = true;
+      return;
+    }
+    const dnsList = list.filter(n => n.dns);
+    const edgeList = list.filter(isEdgeOnly);
+    const cpList = list.filter(isControlPlane);
+
+    const addInEdge = !hasFilters && edgeList.length > 0;
+    const addInDns = !hasFilters && !addInEdge && dnsList.length > 0;
+    const addInCp = !hasFilters && !addInEdge && !addInDns && cpList.length > 0;
+
+    wrap.innerHTML = sectionHtml(tr('nodes.dns_nodes', 'DNS Nodes'), 'i-globe', dnsList, addInDns)
+      + sectionHtml(tr('nodes.edge_nodes', 'Edge Nodes'), 'i-server', edgeList, addInEdge)
+      + sectionHtml(tr('nodes.control_plane', 'Control Plane'), 'i-cpu', cpList, addInCp);
+    drawnOnce = true;
+
+    wrap.querySelectorAll<SVGElement>('[data-sp]').forEach(el => {
+      const n = nodeById(+el.getAttribute('data-sp')!);
+      if (!n) return;
       spark(el, n.live.spark.length ? n.live.spark : [0, 0], n.enabled && n.live.status === 'ok' ? 's1' : 'warn');
     });
   }
-  async function load() { nodes = await get<Node[]>('nodes'); draw(); }
-  await load();
-  setInterval(() => { if (document.querySelector('.modal:not([hidden])')) return; load().catch(() => { /* retry next time */ }); }, 5000);
 
-  // ---- editor ----
+  async function load() {
+    nodes = await get<Node[]>('nodes');
+    for (const id of Array.from(restartingIds)) {
+      const n = nodeById(id);
+      if (!n || isOnline(n)) restartingIds.delete(id);
+    }
+    draw();
+  }
+  await load();
+  setInterval(() => {
+    if (document.querySelector('.modal:not([hidden])')) return;
+    load().catch(() => { /* retry next time */ });
+  }, 5000);
+
+  window.addEventListener('dns-ui:lang', () => draw());
+
+  inp('n-q').addEventListener('input', draw);
+  $('n-role-chips').addEventListener('click', e => {
+    const b = (e.target as HTMLElement).closest<HTMLButtonElement>('[data-role]');
+    if (!b) return;
+    roleFilter = b.getAttribute('data-role') as 'all' | 'dns' | 'edge';
+    draw();
+  });
+  $('n-status-chips').addEventListener('click', e => {
+    const b = (e.target as HTMLElement).closest<HTMLButtonElement>('[data-status]');
+    if (!b) return;
+    const next = b.getAttribute('data-status') as 'online' | 'down' | 'drain' | 'outdated';
+    statusFilter = statusFilter === next ? '' : next;
+    draw();
+  });
+
+  $('btn-update-all').addEventListener('click', async e => {
+    const updatable = nodes.filter(isUpdatable);
+    if (!updatable.length) return;
+    const names = updatable.map(n => n.name).join(', ');
+    const ok = await confirmBox(
+      tr('nodes.update_all_title', 'Update all outdated nodes?'),
+      tr('nodes.update_all_body', 'This will queue a rolling binary update to ' + esc(status ? status.version : 'the panel version') + ' for ' + updatable.length + ' node(s): <b>' + esc(names) + '</b>.'),
+      tr('nodes.update_all_btn', 'Update all'),
+    );
+    if (!ok) return;
+    busy(e.currentTarget as HTMLElement, async () => {
+      const r = await post<{ ok: boolean; queued?: string[] }>('nodes/updateall');
+      const count = r && r.queued ? r.queued.length : updatable.length;
+      toast('Rolling update started for ' + count + ' node(s)');
+      await load();
+    }).catch(fail);
+  });
+
+  // ---- editor (#m-node) ----
   let self: Node | null = null, pool: string[] = [], joinDone = false;
-  const inp = (id: string) => $<HTMLInputElement>(id);
   function poolVis() { $('n-pool-row').hidden = !inp('n-l4').checked; }
   function drawPool() {
     $('n-pool').innerHTML = pool.filter(p => !self || self.detected.indexOf(p) < 0).map(p => '<span class="dtag" style="background:color-mix(in srgb,var(--s3) 14%,transparent);color:var(--s3)">' + esc(p) + '<button type="button" data-rmp="' + esc(p) + '" aria-label="Remove">' + icon('i-x', 'icon-14') + '</button></span>').join('');
@@ -103,7 +327,7 @@ start(async () => {
           + '</div>';
       }).join('') + '</div>';
   }
-  function commitPool(t: string) { t.split(/[\s,]+/).filter(Boolean).forEach(ip => { if (pool.indexOf(ip) < 0) pool.push(ip); }); drawPool(); }
+  function commitPool(txt: string) { txt.split(/[\s,]+/).filter(Boolean).forEach(ip => { if (pool.indexOf(ip) < 0) pool.push(ip); }); drawPool(); }
   inp('n-pool-q').addEventListener('keydown', e => {
     const el = e.target as HTMLInputElement;
     if (e.key === ' ' || e.key === 'Enter' || e.key === ',') { e.preventDefault(); commitPool(el.value); el.value = ''; }
@@ -119,10 +343,10 @@ start(async () => {
   inp('n-pool-q').addEventListener('blur', e => { const el = e.target as HTMLInputElement; if (el.value.trim()) { commitPool(el.value); el.value = ''; } });
   $('poolbox').addEventListener('click', e => { if (!(e.target as HTMLElement).closest('button')) inp('n-pool-q').focus(); });
   $('n-detected').addEventListener('change', e => {
-    const t = e.target as HTMLInputElement, ip = t.getAttribute('data-pip'); if (!ip) return;
+    const el = e.target as HTMLInputElement, ip = el.getAttribute('data-pip'); if (!ip) return;
     const i = pool.indexOf(ip);
-    if (t.checked && i < 0) pool.push(ip);
-    if (!t.checked && i > -1) pool.splice(i, 1);
+    if (el.checked && i < 0) pool.push(ip);
+    if (!el.checked && i > -1) pool.splice(i, 1);
     drawDetected();
   });
   function showCmd(cmd: string, hint?: string, docker?: string) {
@@ -133,19 +357,24 @@ start(async () => {
   function fill(n: Node | null) {
     self = n;
     joinDone = false;
-    $('n-title').textContent = n ? 'Edit ' + n.name : 'Add node';
+    $('n-title').textContent = n ? 'Edit ' + n.name : tr('nodes.add_node', 'Add node');
     inp('n-on').checked = n ? n.enabled : true;
     inp('n-drain').checked = n ? !!n.drain : false;
     inp('n-name').value = n ? n.name : ''; inp('n-addr').value = n ? n.addr : '';
     inp('n-port').value = String(n && n.api_port ? n.api_port : 2097);
-    inp('n-l7').checked = n ? n.l7 : true; inp('n-l4').checked = n ? n.l4 : false; inp('n-dns').checked = n ? !!n.dns : false; inp('n-xray').checked = n ? !!n.xray : false;
-    $('n-dns-row').hidden = !!(n && n.local);
+    inp('n-l7').checked = n ? n.l7 : true; inp('n-l4').checked = n ? n.l4 : false;
+    inp('n-dns').checked = n ? !!n.dns : false; inp('n-xray').checked = n ? !!n.xray : false;
+    // Always show #n-dns-row (including for n.local) so admins can toggle Pure Control Plane mode.
+    $('n-dns-row').hidden = false;
+    $('n-dns-hint').textContent = n && n.local
+      ? 'Runs the Panel DNS server on this server. Uncheck DNS, Layer 7, Layer 4, and Xray to run Pure Control Plane mode.'
+      : 'Runs an independent Secondary DNS server on port 53 (UDP/TCP) synced from this panel. Survives panel restarts and sends query logs back.';
     pool = n ? n.pool.slice() : [];
     inp('n-name').disabled = !!(n && n.local); inp('n-addr').disabled = !!(n && n.local);
     $('n-port-row').hidden = !!(n && (n.local || n.joined));
     inp('n-on').closest('.frow')!.toggleAttribute('hidden', !!(n && n.local));
     $('n-token').hidden = !(n && !n.local);
-    $('n-save').textContent = n ? 'Save' : 'Save and show install command';
+    $('n-save').textContent = n ? tr('common.save', 'Save') : 'Save and show install command';
     showCmd('');
     drawPool(); drawDetected(); poolVis();
   }
@@ -167,7 +396,7 @@ start(async () => {
       } else {
         const n = await post<Node>('nodes', body);
         await load();
-        self = nodes.find(x => x.id === n.id) || n;
+        self = nodeById(n.id) || n;
         $('n-title').textContent = 'Install ' + n.name;
         showCmd(n.install || '', undefined, n.install_docker);
         $('n-save').textContent = 'Done';
@@ -184,37 +413,367 @@ start(async () => {
       showCmd(r.install, cur.joined ? 'Running this on another server replaces ' + cur.name + '. The token is valid for 30 minutes.' : undefined, r.install_docker);
     }).catch(fail);
   });
+
+  // ---- Node Stats Modal (#m-node-stats) ----
+  let statsNodeId = 0;
+
+  function renderStats(n: Node) {
+    $('ns-title').textContent = n.name + ' · ' + tr('nodes.stats', 'Stats');
+    const l = n.live;
+    const s = l.sys;
+    let metersHtml = '';
+    if (s) {
+      const cpu = Math.max(0, Math.min(100, Math.round(s.cpu_pct)));
+      const ram = s.mem_total > 0 ? Math.max(0, Math.min(100, Math.round((s.mem_used / s.mem_total) * 100))) : 0;
+      const disk = s.disk_total > 0 ? Math.max(0, Math.min(100, Math.round((s.disk_used / s.disk_total) * 100))) : 0;
+      metersHtml = '<div class="ns-meters">'
+        + '<div class="m-row"><b>CPU</b><div class="meter"><i class="' + meterClass(cpu) + '" style="width:' + cpu + '%"></i></div><span>' + cpu + '%</span></div>'
+        + '<div class="m-row"><b>RAM</b><div class="meter"><i class="' + meterClass(ram) + '" style="width:' + ram + '%"></i></div><span>' + (s.mem_total > 0 ? esc(fmtMem(s.mem_used, s.mem_total)) : '-') + '</span></div>'
+        + '<div class="m-row"><b>Disk</b><div class="meter"><i class="' + meterClass(disk) + '" style="width:' + disk + '%"></i></div><span>' + (s.disk_total > 0 ? disk + '% · ' + esc(fmtMem(s.disk_used, s.disk_total)) : '-') + '</span></div>'
+        + '</div>';
+    }
+    const certDays = n.cert_expires ? Math.floor((n.cert_expires - Date.now() / 1000) / 86400) : 0;
+    const certVal = n.local ? 'Local' : n.cert_expires ? dateOnly(n.cert_expires) + ' (' + certDays + ' d)' : '-';
+    const latVal = n.local ? '0 ms' : isOnline(n) ? l.latency_ms.toFixed(l.latency_ms < 10 ? 1 : 0) + ' ms' : 'n/a';
+    const kvHtml = '<div class="kvg three">'
+      + '<div><small>Load (1m)</small><b>' + (s ? s.load1.toFixed(2) : '-') + '</b></div>'
+      + '<div><small>Traffic 24h</small><b>' + esc(bytes(n.traffic_24h)) + '</b></div>'
+      + '<div><small>Open Conns</small><b>' + fmt(l.open || 0) + '</b></div>'
+      + '<div><small>L4 Maps</small><b>' + fmt(l.l4_maps || 0) + '</b></div>'
+      + '<div><small>mTLS Latency</small><b>' + esc(latVal) + '</b></div>'
+      + '<div><small>Cert Expiry</small><b>' + esc(certVal) + '</b></div>'
+      + '<div><small>Geo Version</small><b>' + esc(l.geo_version || '-') + '</b></div>'
+      + '<div><small>DNS Queries</small><b>' + fmt(l.dns_total || 0) + '</b></div>'
+      + '<div><small>Version</small><b>' + esc(l.version || '-') + '</b></div>'
+      + '</div>';
+    let xrayHtml = '';
+    if (n.xray || l.xray) {
+      const xr = l.xray;
+      const stBadge = xr && xr.running
+        ? '<span class="badge ok">Running</span>'
+        : xr && xr.installed
+          ? '<span class="badge warn">Stopped</span>'
+          : '<span class="badge">Not installed</span>';
+      xrayHtml = '<div class="ns-xray">'
+        + '<div class="ns-xray-head">' + icon('i-zap', 'icon-15') + '<span>Xray-core</span>' + stBadge + (xr && xr.tun_up ? '<span class="badge ok">TUN</span>' : '') + '</div>'
+        + '<div class="mono" style="font-size:12px;color:var(--text-2)">Version: <b>' + esc(xr && xr.version ? xr.version : '-') + '</b> · Active outbound: <b>' + esc(xr && xr.active_tag ? xr.active_tag : '-') + '</b></div>'
+        + (xr && xr.error ? '<div class="ns-err">' + esc(xr.error) + '</div>' : '')
+        + '</div>';
+    }
+    $('ns-body').innerHTML = metersHtml + kvHtml + xrayHtml;
+  }
+
+  async function openStatsModal(n: Node) {
+    statsNodeId = n.id;
+    renderStats(n);
+    openModal('m-node-stats');
+    try {
+      const fresh = await get<Node>('nodes/' + n.id);
+      if (statsNodeId === n.id && !$('m-node-stats').hidden) renderStats(fresh);
+    } catch { /* keep cached view */ }
+  }
+
+  $('ns-refresh').addEventListener('click', e => {
+    if (!statsNodeId) return;
+    const id = statsNodeId;
+    busy(e.currentTarget as HTMLElement, async () => {
+      const fresh = await get<Node>('nodes/' + id);
+      renderStats(fresh);
+    }).catch(fail);
+  });
+
+  // ---- Live Node & Xray Logs Modal (#m-node-logs) ----
+  let logsNodeId = 0;
+  let logType: 'node' | 'xray' = 'node';
+  let logsTimer: number | null = null;
+
+  function stopLogsAuto() {
+    if (logsTimer !== null) {
+      clearInterval(logsTimer);
+      logsTimer = null;
+    }
+    inp('nl-auto').checked = false;
+  }
+
+  function syncLogTabs() {
+    const n = nodeById(logsNodeId);
+    const xrayTab = $<HTMLButtonElement>('nl-tab-xray');
+    xrayTab.disabled = !(n && n.xray);
+    $('nl-tabs').querySelectorAll<HTMLButtonElement>('[data-logtype]').forEach(b => {
+      b.classList.toggle('on', b.getAttribute('data-logtype') === logType);
+    });
+    const isNode = logType === 'node';
+    sel('nl-level').hidden = !isNode;
+    sel('nl-since').hidden = !isNode;
+  }
+
+  function formatLogLine(entry: NodeLogLine | string): string {
+    if (typeof entry === 'string') return entry;
+    const ts = entry.ts ? dateTime(entry.ts) : '';
+    const lvl = (entry.level || 'INFO').toUpperCase().padEnd(5, ' ');
+    const comp = entry.comp ? '[' + entry.comp + '] ' : '';
+    return (ts ? ts + ' ' : '') + lvl + ' ' + comp + (entry.msg || '');
+  }
+
+  async function fetchNodeLogs() {
+    if (!logsNodeId || $('m-node-logs').hidden) {
+      stopLogsAuto();
+      return;
+    }
+    const id = logsNodeId;
+    const lines = sel('nl-lines').value || '200';
+    const qs = new URLSearchParams();
+    qs.set('type', logType);
+    qs.set('lines', lines);
+    if (logType === 'node') {
+      const level = sel('nl-level').value;
+      if (level && level !== 'all') qs.set('level', level);
+      const sinceSec = +sel('nl-since').value || 0;
+      if (sinceSec > 0) qs.set('since', String(Date.now() - sinceSec * 1000));
+    }
+    try {
+      const r = await get<{ lines?: (NodeLogLine | string)[] }>('nodes/' + id + '/logs' + '?' + qs.toString());
+      if (logsNodeId !== id) return;
+      const out = $('nl-out');
+      const arr = (r && r.lines) || [];
+      out.textContent = arr.length ? arr.map(formatLogLine).join('\n') : '(no log entries)';
+      out.scrollTop = out.scrollHeight;
+    } catch (er) {
+      $('nl-out').textContent = 'Error: ' + (er instanceof Error ? er.message : String(er));
+    }
+  }
+
+  function openLogsModal(n: Node) {
+    stopLogsAuto();
+    logsNodeId = n.id;
+    logType = 'node';
+    $('nl-title').textContent = n.name + ' · ' + tr('nodes.live_logs', 'Live Logs');
+    $('nl-out').textContent = 'Loading…';
+    syncLogTabs();
+    openModal('m-node-logs');
+    fetchNodeLogs();
+  }
+
+  $('nl-tabs').addEventListener('click', e => {
+    const b = (e.target as HTMLElement).closest<HTMLButtonElement>('[data-logtype]');
+    if (!b || b.disabled) return;
+    logType = b.getAttribute('data-logtype') as 'node' | 'xray';
+    syncLogTabs();
+    $('nl-out').textContent = 'Loading…';
+    fetchNodeLogs();
+  });
+  for (const id of ['nl-level', 'nl-since', 'nl-lines']) {
+    $(id).addEventListener('change', () => { fetchNodeLogs(); });
+  }
+  $('nl-refresh').addEventListener('click', e => {
+    busy(e.currentTarget as HTMLElement, fetchNodeLogs).catch(fail);
+  });
+  inp('nl-auto').addEventListener('change', () => {
+    if (inp('nl-auto').checked) {
+      if (logsTimer !== null) clearInterval(logsTimer);
+      logsTimer = window.setInterval(() => {
+        if ($('m-node-logs').hidden) { stopLogsAuto(); return; }
+        fetchNodeLogs();
+      }, 3000);
+    } else {
+      stopLogsAuto();
+    }
+  });
+  // Stop polling whenever the logs modal closes (close button, backdrop click, Escape)
+  $('m-node-logs').addEventListener('click', e => {
+    if (e.target === $('m-node-logs') || (e.target as HTMLElement).closest('[data-close]')) stopLogsAuto();
+  });
+  document.addEventListener('keydown', e => {
+    if (e.key === 'Escape' && !$('m-node-logs').hidden) stopLogsAuto();
+  });
+
+  // ---- Xray Core Update & Restart Modal (#m-node-xray) ----
+  let xrayNodeId = 0;
+  let xrayReleasesLoaded = false;
+
+  async function loadXrayVersions() {
+    const select = sel('nx-ver');
+    if (xrayReleasesLoaded && select.options.length > 1) return;
+    try {
+      const r = await get<{ installed: boolean; current: string; releases: Release[] }>('xray/versions');
+      const rels = (r && r.releases) || [];
+      select.innerHTML = '<option value="latest">latest</option>'
+        + rels.map(rel => '<option value="' + esc(rel.tag) + '">' + esc(rel.tag) + (rel.prerelease ? ' (pre)' : '') + '</option>').join('');
+      xrayReleasesLoaded = true;
+    } catch {
+      select.innerHTML = '<option value="latest">latest</option>';
+    }
+  }
+
+  function openXrayModal(n: Node) {
+    xrayNodeId = n.id;
+    $('nx-title').textContent = n.name + ' · Xray-core';
+    const xr = n.live.xray;
+    const st = xr && xr.running
+      ? '<span class="badge ok">Running</span>'
+      : xr && xr.installed
+        ? '<span class="badge warn">Stopped</span>'
+        : '<span class="badge">Not installed</span>';
+    $('nx-cur').innerHTML = st
+      + '<span>Installed: <b class="mono">' + esc(xr && xr.version ? xr.version : 'none') + '</b></span>'
+      + (xr && xr.active_tag ? '<span>Active: <b class="mono">' + esc(xr.active_tag) + '</b></span>' : '');
+    openModal('m-node-xray');
+    loadXrayVersions();
+  }
+
+  $('nx-update').addEventListener('click', e => {
+    if (!xrayNodeId) return;
+    const id = xrayNodeId;
+    const n = nodeById(id);
+    const version = sel('nx-ver').value || 'latest';
+    const mirror = inp('nx-mirror').value.trim();
+    busy(e.currentTarget as HTMLElement, async () => {
+      await post('xray/nodes/' + id + '/update', { version, mirror });
+      toast((n ? n.name : 'Node') + ': Xray-core updated to ' + version);
+      closeModals();
+      await load();
+    }).catch(fail);
+  });
+
+  $('nx-restart').addEventListener('click', e => {
+    if (!xrayNodeId) return;
+    const id = xrayNodeId;
+    const n = nodeById(id);
+    busy(e.currentTarget as HTMLElement, async () => {
+      await post('xray/nodes/' + id + '/restart');
+      toast((n ? n.name : 'Node') + ': Xray-core restarted');
+      await load();
+    }).catch(fail);
+  });
+
+  // ---- Global Click Actions (all indexed by data-id) ----
   document.addEventListener('click', async e => {
-    const t = e.target as HTMLElement;
-    const ed = t.closest('[data-edit]'); if (ed) { fill(nodes[+ed.getAttribute('data-edit')!]); openModal('m-node'); return; }
-    if (t.closest('[data-new]')) { fill(null); openModal('m-node'); return; }
-    const rp = t.closest('[data-rmp]'); if (rp) { pool.splice(pool.indexOf(rp.getAttribute('data-rmp')!), 1); drawPool(); return; }
-    const up = t.closest<HTMLButtonElement>('[data-update]');
+    const el = e.target as HTMLElement;
+    if (el.closest('[data-new]')) { fill(null); openModal('m-node'); return; }
+    const rp = el.closest('[data-rmp]'); if (rp) { pool.splice(pool.indexOf(rp.getAttribute('data-rmp')!), 1); drawPool(); return; }
+
+    const statsBtn = el.closest<HTMLElement>('[data-stats]');
+    if (statsBtn) {
+      const n = nodeById(+(statsBtn.getAttribute('data-id') || statsBtn.getAttribute('data-stats')!));
+      if (n) openStatsModal(n);
+      return;
+    }
+    const logsBtn = el.closest<HTMLElement>('[data-logs]');
+    if (logsBtn) {
+      const n = nodeById(+(logsBtn.getAttribute('data-id') || logsBtn.getAttribute('data-logs')!));
+      if (n) openLogsModal(n);
+      return;
+    }
+    const syncBtn = el.closest<HTMLElement>('[data-sync]');
+    if (syncBtn) {
+      const n = nodeById(+(syncBtn.getAttribute('data-id') || syncBtn.getAttribute('data-sync')!));
+      if (!n) return;
+      syncBtn.classList.add('spin');
+      try {
+        await post('nodes/' + n.id + '/sync');
+        toast(n.name + ': config synced');
+        await load();
+      } catch (er) { fail(er); }
+      finally { syncBtn.classList.remove('spin'); }
+      return;
+    }
+    const geoBtn = el.closest<HTMLElement>('[data-geo]');
+    if (geoBtn) {
+      const n = nodeById(+(geoBtn.getAttribute('data-id') || geoBtn.getAttribute('data-geo')!));
+      if (!n) return;
+      geoBtn.classList.add('spin');
+      try {
+        const r = await post<{ ok: boolean; version?: string; changed?: boolean }>('nodes/' + n.id + '/geo');
+        toast(n.name + ': geofiles ' + (r && r.changed ? 'updated' : 'up to date') + (r && r.version ? ' (' + r.version + ')' : ''));
+        await load();
+      } catch (er) { fail(er); }
+      finally { geoBtn.classList.remove('spin'); }
+      return;
+    }
+    const xrayBtn = el.closest<HTMLElement>('[data-xray]');
+    if (xrayBtn) {
+      const n = nodeById(+(xrayBtn.getAttribute('data-id') || xrayBtn.getAttribute('data-xray')!));
+      if (n) openXrayModal(n);
+      return;
+    }
+    const drainBtn = el.closest<HTMLElement>('[data-drain]');
+    if (drainBtn) {
+      const n = nodeById(+(drainBtn.getAttribute('data-id') || drainBtn.getAttribute('data-drain')!));
+      if (!n) return;
+      try {
+        await patch('nodes/' + n.id, { drain: !n.drain });
+        toast(n.name + (n.drain ? ': drain mode disabled' : ': drain mode enabled'));
+        await load();
+      } catch (er) { fail(er); }
+      return;
+    }
+    const enableBtn = el.closest<HTMLElement>('[data-enable]');
+    if (enableBtn) {
+      const n = nodeById(+(enableBtn.getAttribute('data-id') || enableBtn.getAttribute('data-enable')!));
+      if (!n || n.local) return;
+      try {
+        await patch('nodes/' + n.id, { enabled: !n.enabled });
+        toast(n.name + (n.enabled ? ' disabled' : ' enabled'));
+        await load();
+      } catch (er) { fail(er); }
+      return;
+    }
+    const ed = el.closest<HTMLElement>('[data-edit]');
+    if (ed) {
+      const n = nodeById(+(ed.getAttribute('data-id') || ed.getAttribute('data-edit')!));
+      if (n) { fill(n); openModal('m-node'); }
+      return;
+    }
+    const up = el.closest<HTMLButtonElement>('[data-update]');
     if (up) {
-      const n = nodes[+up.getAttribute('data-update')!];
+      const n = nodeById(+(up.getAttribute('data-id') || up.getAttribute('data-update')!));
+      if (!n) return;
       up.disabled = true;
-      try { await post('nodes/' + n.id + '/update'); toast(n.name + ' is updating to ' + (status ? status.version : 'the panel\'s version')); await load(); } catch (er) { fail(er); up.disabled = false; }
+      try {
+        await post('nodes/' + n.id + '/update');
+        toast(n.name + ' is updating to ' + (status ? status.version : 'the panel\'s version'));
+        await load();
+      } catch (er) { fail(er); up.disabled = false; }
       return;
     }
-    const rs = t.closest<HTMLElement>('[data-restart]');
+    const rs = el.closest<HTMLElement>('[data-restart]');
     if (rs) {
-      const n = nodes[+rs.getAttribute('data-restart')!];
+      const n = nodeById(+(rs.getAttribute('data-id') || rs.getAttribute('data-restart')!));
+      if (!n) return;
+      restartingIds.add(n.id);
       rs.classList.add('spin');
-      try { await post('nodes/' + n.id + '/restart'); toast(n.local ? 'Forwarding restarted on this server' : n.name + ' is restarting'); } catch (er) { fail(er); }
-      setTimeout(() => { rs.classList.remove('spin'); load(); }, 2500);
+      try {
+        await post('nodes/' + n.id + '/restart');
+        toast(n.local ? 'Forwarding restarted on this server' : n.name + ' is restarting');
+      } catch (er) {
+        restartingIds.delete(n.id);
+        rs.classList.remove('spin');
+        fail(er);
+        return;
+      }
+      // Poll briefly until reconnected (max 5 attempts)
+      let tries = 0;
+      const poll = () => {
+        tries++;
+        load().then(() => {
+          if (restartingIds.has(n.id) && tries < 5) setTimeout(poll, 2000);
+          else { restartingIds.delete(n.id); draw(); }
+        }).catch(() => {
+          if (tries < 5) setTimeout(poll, 2000);
+          else { restartingIds.delete(n.id); draw(); }
+        });
+      };
+      setTimeout(poll, 2500);
       return;
     }
-    const dl = t.closest('[data-del]');
+    const dl = el.closest<HTMLElement>('[data-del]');
     if (dl) {
-      const n = nodes[+dl.getAttribute('data-del')!];
+      const n = nodeById(+(dl.getAttribute('data-id') || dl.getAttribute('data-del')!));
+      if (!n) return;
       const how = n.live.docker ? 'Remove its container on the server: <span class="kbd">docker rm -f dns-ui</span>.' : 'Uninstall it on the server with <span class="kbd">dns-ui</span>, option 9.';
       if (await confirmBox('Delete ' + n.name + '?', 'The panel stops using it. ' + how)) {
         try { await del('nodes/' + n.id); toast(n.name + ' deleted'); await load(); } catch (er) { fail(er); }
       }
     }
-  });
-  document.addEventListener('change', async e => {
-    const t = e.target as HTMLInputElement, id = t.getAttribute('data-ntoggle'); if (!id) return;
-    try { await patch('nodes/' + id, { enabled: t.checked }); await load(); } catch (er) { fail(er); }
   });
 });

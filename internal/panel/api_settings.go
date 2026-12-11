@@ -20,6 +20,7 @@ import (
 	"github.com/Sir-MmD/dns-ui/internal/config"
 	"github.com/Sir-MmD/dns-ui/internal/geo"
 	"github.com/Sir-MmD/dns-ui/internal/logs"
+	"github.com/Sir-MmD/dns-ui/internal/match"
 	"github.com/Sir-MmD/dns-ui/internal/node"
 	"github.com/Sir-MmD/dns-ui/internal/resolver"
 	"github.com/Sir-MmD/dns-ui/internal/store"
@@ -267,6 +268,30 @@ func (w *webServer) putSettings(rw http.ResponseWriter, r *http.Request) {
 		v.Upstreams = ups
 		if v.TTL < 1 || v.TTL > 86400 {
 			v.TTL = 60
+		}
+		bypassSeen := map[string]bool{}
+		var bypass []string
+		for _, d := range v.GlobalBypassDomains {
+			d = strings.TrimSpace(d)
+			if !strings.HasPrefix(d, "regexp:") {
+				d = strings.ToLower(d)
+			}
+			if d == "" || bypassSeen[d] {
+				continue
+			}
+			if ok, why := match.Valid(d); !ok {
+				fail(fmt.Sprintf("bypass %s: %s", d, why))
+				return
+			}
+			bypassSeen[d] = true
+			bypass = append(bypass, d)
+		}
+		if bypass == nil {
+			bypass = []string{}
+		}
+		v.GlobalBypassDomains = bypass
+		if v.AutoLearnTTLH < 1 || v.AutoLearnTTLH > 168 {
+			v.AutoLearnTTLH = 6
 		}
 		v.Stopped = old.Stopped
 		w.p.DB.PutJSON(config.KeyDNS, v)

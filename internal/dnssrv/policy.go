@@ -3,6 +3,7 @@ package dnssrv
 import (
 	"net/netip"
 	"sort"
+	"strings"
 	"sync/atomic"
 
 	"github.com/miekg/dns"
@@ -103,11 +104,13 @@ func (g *GroupRule) PickTargetFor(targets map[int64]*Target, qtype uint16) *Targ
 
 // ClientRule is a compiled whitelist client.
 type ClientRule struct {
-	ID      int64
-	Name    string
-	All     bool
-	Groups  map[int64]bool
-	Blocked bool // disabled or expired
+	ID         int64
+	Name       string
+	AuthKey    string
+	MaxDevices int
+	All        bool
+	Groups     map[int64]bool
+	Blocked    bool // disabled or expired
 }
 
 type prefixRule struct {
@@ -122,17 +125,37 @@ type Policy struct {
 	Targets   map[int64]*Target
 	Whitelist bool
 	TTL       uint32
+	Domain    string
 	exact     map[netip.Addr]*ClientRule
 	prefixes  []prefixRule
+	byToken   map[string]*ClientRule
+	byID      map[int64]*ClientRule
 }
 
 // NewPolicy returns an empty policy (public mode, no groups).
 func NewPolicy() *Policy {
-	return &Policy{Groups: map[int64]*GroupRule{}, Targets: map[int64]*Target{}, exact: map[netip.Addr]*ClientRule{}, TTL: 60}
+	return &Policy{
+		Groups:  map[int64]*GroupRule{},
+		Targets: map[int64]*Target{},
+		exact:   map[netip.Addr]*ClientRule{},
+		byToken: map[string]*ClientRule{},
+		byID:    map[int64]*ClientRule{},
+		TTL:     60,
+	}
 }
 
 // AddClient registers a client for its IPs and ranges.
 func (p *Policy) AddClient(c *ClientRule, ips []string) {
+	if p.byID == nil {
+		p.byID = map[int64]*ClientRule{}
+	}
+	p.byID[c.ID] = c
+	if c.AuthKey != "" {
+		if p.byToken == nil {
+			p.byToken = map[string]*ClientRule{}
+		}
+		p.byToken[strings.ToLower(c.AuthKey)] = c
+	}
 	for _, s := range ips {
 		if pf, err := netip.ParsePrefix(s); err == nil {
 			if pf.IsSingleIP() {
@@ -148,6 +171,21 @@ func (p *Policy) AddClient(c *ClientRule, ips []string) {
 	}
 	// longest prefix first
 	sort.Slice(p.prefixes, func(i, j int) bool { return p.prefixes[i].p.Bits() > p.prefixes[j].p.Bits() })
+}
+
+// ClientByToken looks up a client by its auth key (case-insensitive, O(1)).
+func (p *Policy) ClientByToken(token string) (*ClientRule, bool) {
+	if token == "" {
+		return nil, false
+	}
+	c := p.byToken[strings.ToLower(token)]
+	return c, c != nil && !c.Blocked
+}
+
+// ClientByID looks up a client by its ID.
+func (p *Policy) ClientByID(id int64) (*ClientRule, bool) {
+	c := p.byID[id]
+	return c, c != nil && !c.Blocked
 }
 
 // Client finds the client of an address. In public mode everyone is an anonymous client.

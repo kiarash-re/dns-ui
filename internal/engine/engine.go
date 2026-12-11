@@ -14,6 +14,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/Sir-MmD/dns-ui/internal/config"
 	"github.com/Sir-MmD/dns-ui/internal/geo"
 	"github.com/Sir-MmD/dns-ui/internal/logs"
 	"github.com/Sir-MmD/dns-ui/internal/match"
@@ -24,23 +25,26 @@ import (
 
 // GroupConf is a DNS group forwarded through this engine.
 type GroupConf struct {
-	ID      int64        `json:"id"`
-	Name    string       `json:"name"`
-	Layer   string       `json:"layer"`
-	Domains []string     `json:"domains"`
-	Geosite []string     `json:"geosite"`
-	Pool         string       `json:"pool,omitempty"`
-	Ports        []store.Port `json:"ports,omitempty"`
-	XrayOutbound string       `json:"xray_outbound,omitempty"`
+	ID             int64        `json:"id"`
+	Name           string       `json:"name"`
+	Layer          string       `json:"layer"`
+	Domains        []string     `json:"domains"`
+	Geosite        []string     `json:"geosite"`
+	ExcludeDomains []string     `json:"exclude_domains,omitempty"`
+	Pool           string       `json:"pool,omitempty"`
+	Ports          []store.Port `json:"ports,omitempty"`
+	XrayOutbound   string       `json:"xray_outbound,omitempty"`
 }
 
 // ClientConf is a whitelist client as the engine sees it.
 type ClientConf struct {
-	ID      int64    `json:"id"`
-	IPs     []string `json:"ips"`
-	All     bool     `json:"all"`
-	Groups  []int64  `json:"groups"`
-	Blocked bool     `json:"blocked"`
+	ID         int64    `json:"id"`
+	IPs        []string `json:"ips"`
+	AuthKey    string   `json:"auth_key,omitempty"`
+	MaxDevices int      `json:"max_devices,omitempty"`
+	All        bool     `json:"all"`
+	Groups     []int64  `json:"groups"`
+	Blocked    bool     `json:"blocked"`
 }
 
 // Throttle limits the speed of an address or range (bytes per second, both directions).
@@ -60,47 +64,57 @@ type DNSTarget struct {
 
 // DNSGroup is one active DNS group pushed to a DNS Edge node.
 type DNSGroup struct {
-	ID      int64    `json:"id"`
-	Name    string   `json:"name"`
-	Layer   string   `json:"layer"` // L7 or L4
-	NodeID  int64    `json:"node_id"`
-	NodeIDs []int64  `json:"node_ids,omitempty"`
-	PoolIP  string   `json:"pool_ip,omitempty"`
-	Domains []string `json:"domains"`
-	Geosite []string `json:"geosite"`
+	ID             int64    `json:"id"`
+	Name           string   `json:"name"`
+	Layer          string   `json:"layer"` // L7 or L4
+	NodeID         int64    `json:"node_id"`
+	NodeIDs        []int64  `json:"node_ids,omitempty"`
+	PoolIP         string   `json:"pool_ip,omitempty"`
+	Domains        []string `json:"domains"`
+	Geosite        []string `json:"geosite"`
+	ExcludeDomains []string `json:"exclude_domains,omitempty"`
 }
 
 // DNSConfig is pushed to remote nodes that run as Secondary / Edge DNS servers (port 53).
 type DNSConfig struct {
-	Enabled   bool        `json:"enabled"`
-	TTL       int         `json:"ttl"`
-	Cache     bool        `json:"cache"`
-	Upstreams []string    `json:"upstreams"`
-	Targets   []DNSTarget `json:"targets"`
-	Groups    []DNSGroup  `json:"groups"`
+	Enabled             bool              `json:"enabled"`
+	TTL                 int               `json:"ttl"`
+	Cache               bool              `json:"cache"`
+	Upstreams           []string          `json:"upstreams"`
+	Targets             []DNSTarget       `json:"targets"`
+	Groups              []DNSGroup        `json:"groups"`
+	GlobalBypassDomains []string          `json:"global_bypass_domains,omitempty"`
+	Listeners           []config.Listener `json:"listeners,omitempty"`
+	Domain              string            `json:"domain,omitempty"`
+	TLSCertPEM          string            `json:"tls_cert_pem,omitempty"`
+	TLSKeyPEM           string            `json:"tls_key_pem,omitempty"`
+	AutoLearnTTLH       int               `json:"auto_learn_ttl_h,omitempty"`
+	RelayToken          string            `json:"relay_token,omitempty"`
+	PanelURL            string            `json:"panel_url,omitempty"`
 }
 
 // Config is what the panel sends to a node (and to its own engine).
 type Config struct {
-	Version        int64        `json:"version"`
-	NodeID         int64        `json:"node_id"`
-	L7             bool         `json:"l7"`
-	L4             bool         `json:"l4"`
-	Pool           []string     `json:"pool"`
-	Groups         []GroupConf  `json:"groups"`
-	Whitelist      bool         `json:"whitelist"`
-	Clients        []ClientConf `json:"clients"`
-	Throttle       []Throttle   `json:"throttle"`
-	Upstreams      []string     `json:"upstreams"`
-	Reserved       []store.Port `json:"reserved,omitempty"`
-	Trusted        []string     `json:"trusted,omitempty"` // the panel: may reach any name (Telegram through a node)
-	Geo            string       `json:"geo,omitempty"`     // the panel's geo files version: an older node updates its own
-	XrayEnabled    bool           `json:"xray_enabled,omitempty"`
-	XrayKillSwitch bool           `json:"xray_kill_switch,omitempty"`
-	XrayTUN        string         `json:"xray_tun,omitempty"`
-	XrayVersion    string         `json:"xray_version,omitempty"`
-	XrayConfig     *xray.Settings `json:"xray_config,omitempty"`
-	DNS            *DNSConfig     `json:"dns,omitempty"`
+	Version             int64          `json:"version"`
+	NodeID              int64          `json:"node_id"`
+	L7                  bool           `json:"l7"`
+	L4                  bool           `json:"l4"`
+	Pool                []string       `json:"pool"`
+	Groups              []GroupConf    `json:"groups"`
+	GlobalBypassDomains []string       `json:"global_bypass_domains,omitempty"`
+	Whitelist           bool           `json:"whitelist"`
+	Clients             []ClientConf   `json:"clients"`
+	Throttle            []Throttle     `json:"throttle"`
+	Upstreams           []string       `json:"upstreams"`
+	Reserved            []store.Port   `json:"reserved,omitempty"`
+	Trusted             []string       `json:"trusted,omitempty"` // the panel: may reach any name (Telegram through a node)
+	Geo                 string         `json:"geo,omitempty"`     // the panel's geo files version: an older node updates its own
+	XrayEnabled         bool           `json:"xray_enabled,omitempty"`
+	XrayKillSwitch      bool           `json:"xray_kill_switch,omitempty"`
+	XrayTUN             string         `json:"xray_tun,omitempty"`
+	XrayVersion         string         `json:"xray_version,omitempty"`
+	XrayConfig          *xray.Settings `json:"xray_config,omitempty"`
+	DNS                 *DNSConfig     `json:"dns,omitempty"`
 }
 
 // Stats is a snapshot of counters since the last call (deltas) plus gauges.
@@ -218,14 +232,14 @@ func (e *Engine) apply(cfg Config) error {
 		g := &cfg.Groups[i]
 		c.groups[g.ID] = g
 		if g.Layer == "L7" {
-			mg = append(mg, match.Group{ID: g.ID, Domains: g.Domains, Geosite: g.Geosite})
+			mg = append(mg, match.Group{ID: g.ID, Domains: g.Domains, Geosite: g.Geosite, ExcludeDomains: g.ExcludeDomains})
 		}
 	}
 	var site *geo.Site
 	if e.geo != nil {
 		site = e.geo.Get().Site
 	}
-	c.matcher = match.Build(mg, site)
+	c.matcher = match.BuildWithGlobalBypass(mg, cfg.GlobalBypassDomains, site)
 	for i := range cfg.Clients {
 		cl := &cfg.Clients[i]
 		for _, s := range cl.IPs {
@@ -277,6 +291,45 @@ func (e *Engine) apply(cfg Config) error {
 	}
 	e.refreshSelf(cfg.Pool) // after Layer 4 added the pool IPs to the interface
 	return errors.Join(errs...)
+}
+
+// UpdateClients swaps only the compiled client whitelist without touching listeners,
+// matchers, resolver, or Layer 4 rules.
+func (e *Engine) UpdateClients(clients []ClientConf) {
+	e.applyMu.Lock()
+	defer e.applyMu.Unlock()
+	cur := e.cfg.Load()
+	if cur == nil {
+		return
+	}
+	cfgCopy := cur.cfg
+	cfgCopy.Clients = append([]ClientConf(nil), clients...)
+	next := &compiled{
+		cfg:      cfgCopy,
+		matcher:  cur.matcher,
+		groups:   cur.groups,
+		clients:  map[netip.Addr]*ClientConf{},
+		throttle: cur.throttle,
+		trusted:  cur.trusted,
+	}
+	for i := range next.cfg.Clients {
+		cl := &next.cfg.Clients[i]
+		for _, s := range cl.IPs {
+			if p, err := netip.ParsePrefix(s); err == nil {
+				if p.IsSingleIP() {
+					next.clients[p.Addr().Unmap()] = cl
+				} else {
+					next.prefixes = append(next.prefixes, struct {
+						p netip.Prefix
+						c *ClientConf
+					}{p.Masked(), cl})
+				}
+			} else if a, err := netip.ParseAddr(s); err == nil {
+				next.clients[a.Unmap()] = cl
+			}
+		}
+	}
+	e.cfg.Store(next)
 }
 
 // MapL4 points a client's traffic to a group's pool IP at the real address of name.

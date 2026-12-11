@@ -286,6 +286,26 @@ func (p *Panel) validateGroup(g *store.Group) error {
 	if g.Domains == nil {
 		g.Domains = []string{}
 	}
+	exSeen := map[string]bool{}
+	var excl []string
+	for _, d := range g.ExcludeDomains {
+		d = strings.TrimSpace(d)
+		if !strings.HasPrefix(d, "regexp:") {
+			d = strings.ToLower(d)
+		}
+		if d == "" || exSeen[d] {
+			continue
+		}
+		if ok, why := match.Valid(d); !ok {
+			return fmt.Errorf("exclude %s: %s", d, why)
+		}
+		exSeen[d] = true
+		excl = append(excl, d)
+	}
+	g.ExcludeDomains = excl
+	if g.ExcludeDomains == nil {
+		g.ExcludeDomains = []string{}
+	}
 	var hasGeo func(string) bool
 	if p.Geo != nil {
 		if f := p.Geo.Get(); f != nil && f.Site != nil {
@@ -484,6 +504,7 @@ func groupDiff(a, b *store.Group) string {
 		}
 	}
 	setDiff("", a.Domains, b.Domains)
+	setDiff("exclude:", a.ExcludeDomains, b.ExcludeDomains)
 	setDiff("geosite:", a.Geosite, b.Geosite)
 	if a.Name != b.Name {
 		parts = append(parts, "renamed from "+a.Name)

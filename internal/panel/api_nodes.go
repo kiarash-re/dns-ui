@@ -7,9 +7,11 @@ import (
 	"fmt"
 	"net/http"
 	"net/netip"
+	"strconv"
 	"strings"
 	"time"
 
+	"github.com/Sir-MmD/dns-ui/internal/config"
 	"github.com/Sir-MmD/dns-ui/internal/node"
 	"github.com/Sir-MmD/dns-ui/internal/store"
 )
@@ -31,6 +33,11 @@ type nodeOut struct {
 }
 
 func (w *webServer) nodeView(n *store.Node, groups []*store.Group, traffic map[int64]int64) nodeOut {
+	if n.Local {
+		cp := *n
+		cp.DNS = config.LoadDNS(w.p.DB).PanelDNS
+		n = &cp
+	}
 	o := nodeOut{Node: n, Live: w.p.nodes.live(n), Traffic: traffic[n.ID], PoolUse: map[string][]poolUse{}}
 	if a, err := netip.ParseAddr(n.Addr); err == nil {
 		o.CC = w.p.Country(a)
@@ -168,10 +175,10 @@ func (w *webServer) saveNode(rw http.ResponseWriter, r *http.Request) {
 	n.Drain = in.Drain
 	if !n.Local {
 		n.DNS = in.DNS
-	}
-	if !n.L7 && !n.L4 && !n.DNS {
-		writeErr(rw, 400, "choose at least one role: Layer 7, Layer 4 or DNS Server")
-		return
+		if !n.L7 && !n.L4 && !n.DNS && !n.Xray {
+			writeErr(rw, 400, "choose at least one role: Layer 7, Layer 4, DNS Server or Xray")
+			return
+		}
 	}
 	// pool IPs: IPv4 only; keep the ones groups use
 	groups, _ := w.p.DB.Groups()
@@ -219,6 +226,24 @@ func (w *webServer) saveNode(rw http.ResponseWriter, r *http.Request) {
 		writeErr(rw, 400, err.Error())
 		return
 	}
+	if n.Local {
+		dcfg := config.LoadDNS(w.p.DB)
+		if in.DNS != dcfg.PanelDNS {
+			oldDoH := dohListener(dcfg)
+			dcfg.PanelDNS = in.DNS
+			w.p.DB.PutJSON(config.KeyDNS, dcfg)
+			if w.p.DNS != nil {
+				if !dcfg.PanelDNS || dcfg.Stopped {
+					w.p.DNS.Stop()
+				} else if err := w.p.DNS.Start(dcfg); err != nil {
+					w.p.Log.Warn("dns start", "comp", "dns", "err", err)
+				}
+			}
+			if oldDoH.Enabled {
+				w.restart()
+			}
+		}
+	}
 	out := w.nodeView(n, groups, w.traffic24h())
 	if isNew {
 		cmd, dcmd, err := w.joinToken(r, n)
@@ -249,18 +274,28 @@ func layers(n *store.Node) string {
 
 func (w *webServer) toggleNode(rw http.ResponseWriter, r *http.Request) {
 	var in struct {
-		Enabled bool `json:"enabled"`
+		Enabled *bool `json:"enabled"`
+		Drain   *bool `json:"drain"`
 	}
 	if err := readJSON(r, &in); err != nil {
 		writeErr(rw, 400, err.Error())
 		return
 	}
 	n, err := w.p.DB.Node(pathID(r))
-	if err != nil || n.Local {
+	if err != nil {
 		writeErr(rw, 404, "no such node")
 		return
 	}
-	n.Enabled = in.Enabled
+	if in.Enabled != nil {
+		if n.Local {
+			writeErr(rw, 404, "no such node")
+			return
+		}
+		n.Enabled = *in.Enabled
+	}
+	if in.Drain != nil {
+		n.Drain = *in.Drain
+	}
 	w.p.DB.SaveNode(n)
 	w.p.Rebuild()
 	writeJSON(rw, map[string]bool{"ok": true})
@@ -407,4 +442,191 @@ func (w *webServer) nodeJoin(rw http.ResponseWriter, r *http.Request) {
 	resp := node.JoinResponse{Cert: string(cert), CA: string(w.p.CA.PEM), Name: n.Name}
 	resp.Proof = resp.ResponseProof(joinKey)
 	writeJSON(rw, resp)
+}
+
+func (w *webServer) updateAllNodes(rw http.ResponseWriter, r *http.Request) {
+	queued, err := w.p.nodes.updateAllOutdated()
+	if err != nil {
+		writeErr(rw, 409, err.Error())
+		return
+	}
+	if len(queued) > 0 {
+		w.audit(r, "node", "Rolling node update started", strings.Join(queued, ", "), "ok")
+	}
+	writeJSON(rw, map[string]any{"ok": true, "queued": queued})
+}
+
+func (w *webServer) syncNode(rw http.ResponseWriter, r *http.Request) {
+	n, err := w.p.DB.Node(pathID(r))
+	if err != nil {
+		writeErr(rw, 404, "no such node")
+		return
+	}
+	if n.Local {
+		w.p.Rebuild()
+		writeJSON(rw, map[string]bool{"ok": true})
+		return
+	}
+	ctx, cancel := context.WithTimeout(r.Context(), 15*time.Second)
+	defer cancel()
+	if err := w.p.nodes.forceSync(ctx, n.ID); err != nil {
+		writeErr(rw, 502, err.Error())
+		return
+	}
+	writeJSON(rw, map[string]bool{"ok": true})
+}
+
+func (w *webServer) nodeLogs(rw http.ResponseWriter, r *http.Request) {
+	q := r.URL.Query()
+	if strings.ToLower(strings.TrimSpace(q.Get("type"))) == "xray" {
+		w.xrayNodeLogs(rw, r)
+		return
+	}
+	n, err := w.p.DB.Node(pathID(r))
+	if err != nil {
+		writeErr(rw, 404, "no such node")
+		return
+	}
+	lines := 200
+	if raw := q.Get("lines"); raw != "" {
+		if v, err := strconv.Atoi(raw); err == nil && v > 0 && v <= 500 {
+			lines = v
+		}
+	} else if raw := q.Get("n"); raw != "" {
+		if v, err := strconv.Atoi(raw); err == nil && v > 0 && v <= 500 {
+			lines = v
+		}
+	}
+	level := strings.ToLower(strings.TrimSpace(q.Get("level")))
+	since, _ := strconv.ParseInt(q.Get("since"), 10, 64)
+	if n.Local {
+		entries, _, _, _, err := w.p.DB.ListSyslog(r.Context(), 0, level, "", "", lines)
+		if err != nil {
+			writeErr(rw, 500, err.Error())
+			return
+		}
+		out := make([]node.NodeLogLine, 0, len(entries))
+		for i := len(entries) - 1; i >= 0; i-- {
+			e := entries[i]
+			if since > 0 && e.TS < since {
+				continue
+			}
+			out = append(out, node.NodeLogLine{
+				TS:    e.TS,
+				Level: e.Level,
+				Comp:  e.Comp,
+				Msg:   e.Msg,
+			})
+		}
+		writeJSON(rw, map[string]any{"lines": out})
+		return
+	}
+	ctx, cancel := context.WithTimeout(r.Context(), 10*time.Second)
+	defer cancel()
+	out, err := w.p.nodes.nodeLogs(ctx, n.ID, lines, level, since)
+	if err != nil {
+		writeErr(rw, 502, err.Error())
+		return
+	}
+	if out == nil {
+		out = []node.NodeLogLine{}
+	}
+	writeJSON(rw, map[string]any{"lines": out})
+}
+
+func (w *webServer) nodeGeoUpdate(rw http.ResponseWriter, r *http.Request) {
+	n, err := w.p.DB.Node(pathID(r))
+	if err != nil {
+		writeErr(rw, 404, "no such node")
+		return
+	}
+	ctx, cancel := context.WithTimeout(r.Context(), 5*time.Minute)
+	defer cancel()
+	if n.Local {
+		ver, changed, err := w.p.updateGeo(ctx, true)
+		if err != nil {
+			writeErr(rw, 502, err.Error())
+			return
+		}
+		writeJSON(rw, map[string]any{"ok": true, "version": ver, "changed": changed})
+		return
+	}
+	resp, err := w.p.nodes.geoUpdate(ctx, n.ID)
+	if err != nil {
+		writeErr(rw, 502, err.Error())
+		return
+	}
+	writeJSON(rw, map[string]any{"ok": true, "version": resp.Version, "changed": resp.Changed})
+}
+
+func (w *webServer) nodeMapL4Relay(rw http.ResponseWriter, r *http.Request) {
+	var req node.RelayMapL4Request
+	if err := readJSON(r, &req); err != nil {
+		writeErr(rw, 400, err.Error())
+		return
+	}
+	want := w.p.relayToken(req.NodeID)
+	got := r.Header.Get("X-Node-Relay")
+	if want == "" || !hmac.Equal([]byte(got), []byte(want)) {
+		writeErr(rw, 403, "unauthorized relay")
+		return
+	}
+	n, err := w.p.DB.Node(req.NodeID)
+	if err != nil || !n.Enabled || !n.Joined || !n.DNS {
+		writeErr(rw, 403, "node is not authorized for DNS relay")
+		return
+	}
+	g, err := w.p.DB.Group(req.GroupID)
+	if err != nil || !g.Enabled || g.Layer != "L4" || g.NodeID != req.TargetNodeID {
+		writeErr(rw, 400, "invalid L4 group or target node")
+		return
+	}
+	var poolAddr netip.Addr
+	if strings.TrimSpace(req.Pool) != "" {
+		poolAddr, err = netip.ParseAddr(strings.TrimSpace(req.Pool))
+		if err != nil {
+			writeErr(rw, 400, "invalid pool address")
+			return
+		}
+	}
+	clientAddr, err := netip.ParseAddr(strings.TrimSpace(req.Client))
+	if err != nil {
+		writeErr(rw, 400, "invalid client address")
+		return
+	}
+	ctx, cancel := context.WithTimeout(r.Context(), 5*time.Second)
+	defer cancel()
+	if err := (mapper{w.p}).MapL4(ctx, req.TargetNodeID, req.GroupID, poolAddr.Unmap(), clientAddr.Unmap(), req.Name); err != nil {
+		writeErr(rw, 502, err.Error())
+		return
+	}
+	writeJSON(rw, map[string]bool{"ok": true})
+}
+
+func (w *webServer) nodeLearnRelay(rw http.ResponseWriter, r *http.Request) {
+	var req node.RelayLearnRequest
+	if err := readJSON(r, &req); err != nil {
+		writeErr(rw, 400, err.Error())
+		return
+	}
+	want := w.p.relayToken(req.NodeID)
+	got := r.Header.Get("X-Node-Relay")
+	if want == "" || !hmac.Equal([]byte(got), []byte(want)) {
+		writeErr(rw, 403, "unauthorized relay")
+		return
+	}
+	n, err := w.p.DB.Node(req.NodeID)
+	if err != nil || !n.Enabled || !n.Joined || !n.DNS {
+		writeErr(rw, 403, "node is not authorized for DNS relay")
+		return
+	}
+	ip, err := netip.ParseAddr(strings.TrimSpace(req.IP))
+	if err != nil {
+		writeErr(rw, 400, "invalid IP address")
+		return
+	}
+	if w.p.DNS != nil {
+		w.p.DNS.RecordLearned(req.ClientID, req.MaxDevices, ip.Unmap())
+	}
+	writeJSON(rw, map[string]bool{"ok": true})
 }

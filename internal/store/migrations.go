@@ -184,6 +184,13 @@ var schemaMigrations = []migration{
 			)`,
 		},
 	},
+	{
+		version: 2,
+		stmts: []string{
+			`ALTER TABLE groups ADD COLUMN IF NOT EXISTS exclude_domains JSONB NOT NULL DEFAULT '[]'::jsonb`,
+			`ALTER TABLE clients ADD COLUMN IF NOT EXISTS max_devices INTEGER NOT NULL DEFAULT 3`,
+		},
+	},
 }
 
 // Non-blocking indexes on standard relational tables (executed outside any transaction).

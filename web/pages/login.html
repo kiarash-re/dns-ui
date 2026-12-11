@@ -44,15 +44,15 @@ body::after{ content:''; position:fixed; left:50%; top:42%; width:640px; height:
   <div class="lg-brand">
     <svg class="logo" viewBox="0 0 48 48" aria-hidden="true" style="width:56px;height:56px"><use href="#logo"></use></svg>
     <div><h1 style="font-weight:800;letter-spacing:-.01em;font-size:calc(24px*var(--fs))">DNS-UI</h1></div>
-    <p>Sign in to the panel</p>
+    <p data-i18n="login.subtitle">Sign in to the panel</p>
   </div>
   <form class="lg-form" id="form" novalidate>
-    <div class="field"><label for="u">Username</label><input class="input" id="u" autocomplete="username" autocapitalize="off" spellcheck="false" required></div>
-    <div class="field"><label for="p">Password</label>
+    <div class="field"><label for="u" data-i18n="login.username">Username</label><input class="input" id="u" autocomplete="username" autocapitalize="off" spellcheck="false" required></div>
+    <div class="field"><label for="p" data-i18n="login.password">Password</label>
       <div class="pw"><input class="input" id="p" type="password" autocomplete="current-password" required><button type="button" class="icon-btn" id="pw-eye" aria-label="Show password"><svg class="icon icon-16"><use href="#i-eye"></use></svg></button></div>
     </div>
     <div class="field" id="otp-row" hidden>
-      <div class="otp-lbl"><label class="lbl" for="o1">Authenticator code</label><span class="badge ok">2FA on</span></div>
+      <div class="otp-lbl"><label class="lbl" for="o1" data-i18n="login.totp_code">Authenticator code</label><span class="badge ok">2FA on</span></div>
       <div class="otp" id="otp">
         <input class="input" id="o1" inputmode="numeric" maxlength="1" autocomplete="one-time-code" aria-label="Digit 1">
         <input class="input" inputmode="numeric" maxlength="1" aria-label="Digit 2">
@@ -63,13 +63,13 @@ body::after{ content:''; position:fixed; left:50%; top:42%; width:640px; height:
       </div>
     </div>
     <div class="callout warn" id="err" hidden style="font-size:calc(12.5px*var(--fs))"><svg class="icon icon-16"><use href="#i-alert"></use></svg><div id="err-t"></div></div>
-    <button class="btn btn--primary lg-btn" type="submit" id="go"><svg class="icon icon-16"><use href="#i-lock"></use></svg>Sign in</button>
+    <button class="btn btn--primary lg-btn" type="submit" id="go"><svg class="icon icon-16"><use href="#i-lock"></use></svg><span data-i18n="login.sign_in">Sign in</span></button>
   </form>
 </main>
 
 <div class="lg-foot">
   <div>Locked out? Run <span class="kbd">dns-ui</span> on the server and pick <b>Change username and password</b>.</div>
-  <div class="lg-meta"><span>Stays signed in for 7 days</span></div>
+  <div class="lg-meta"><span data-i18n="login.stays_signed_in">Stays signed in for 7 days</span></div>
 </div>
 <script src="assets/js/login.js"></script>
 </body>

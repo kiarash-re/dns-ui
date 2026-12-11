@@ -22,9 +22,10 @@ import (
 
 // Group is the input for one DNS group.
 type Group struct {
-	ID      int64
-	Domains []string
-	Geosite []string
+	ID             int64
+	Domains        []string
+	ExcludeDomains []string
+	Geosite        []string
 }
 
 type re struct {
@@ -39,19 +40,36 @@ type kw struct {
 
 // Matcher is immutable after Build and safe for concurrent use.
 type Matcher struct {
-	ids      []int64        // prio -> group id
-	full     map[string]int // exact name -> prio
-	domain   map[string]int // name and subdomains -> prio
-	sub      map[string]int // subdomains only -> prio
-	keywords []kw
-	regexes  []re
-	Rules    int // number of rules after geosite expansion
-	Missing  []string
+	ids           []int64          // prio -> group id
+	full          map[string]int   // exact name -> lowest prio
+	domain        map[string]int   // name and subdomains -> lowest prio
+	sub           map[string]int   // subdomains only -> lowest prio
+	multiFull     map[string][]int // overflow prios (sorted asc, deduped) when a key appears in 2+ groups
+	multiDomain   map[string][]int
+	multiSub      map[string][]int
+	keywords      []kw
+	regexes       []re
+	globalExclude *Matcher
+	groupExclude  map[int64]*Matcher
+	Rules         int // number of rules after geosite expansion
+	Missing       []string
 }
 
 // Build compiles groups in priority order. site may be nil.
 func Build(groups []Group, site *geo.Site) *Matcher {
+	return BuildWithGlobalBypass(groups, nil, site)
+}
+
+// BuildWithGlobalBypass compiles groups in priority order along with global bypass rules. site may be nil.
+func BuildWithGlobalBypass(groups []Group, globalBypass []string, site *geo.Site) *Matcher {
 	m := &Matcher{full: map[string]int{}, domain: map[string]int{}, sub: map[string]int{}}
+	if len(globalBypass) > 0 {
+		ge := Build([]Group{{ID: 1, Domains: globalBypass}}, site)
+		if ge.Rules > 0 {
+			m.globalExclude = ge
+		}
+		m.Missing = append(m.Missing, ge.Missing...)
+	}
 	for prio, g := range groups {
 		m.ids = append(m.ids, g.ID)
 		for _, d := range g.Domains {
@@ -60,14 +78,52 @@ func Build(groups []Group, site *geo.Site) *Matcher {
 		for _, c := range g.Geosite {
 			m.add("geosite:"+strings.TrimSpace(c), prio, site)
 		}
+		if len(g.ExcludeDomains) > 0 {
+			ex := Build([]Group{{ID: 1, Domains: g.ExcludeDomains}}, site)
+			if ex.Rules > 0 {
+				if m.groupExclude == nil {
+					m.groupExclude = map[int64]*Matcher{}
+				}
+				m.groupExclude[g.ID] = ex
+			}
+			m.Missing = append(m.Missing, ex.Missing...)
+		}
 	}
 	return m
 }
 
-func setMin(mp map[string]int, k string, prio int) {
-	if p, ok := mp[k]; !ok || prio < p {
-		mp[k] = prio
+func insertSortedUnique(s []int, v int) []int {
+	i := 0
+	for i < len(s) && s[i] < v {
+		i++
 	}
+	if i < len(s) && s[i] == v {
+		return s
+	}
+	s = append(s, 0)
+	copy(s[i+1:], s[i:])
+	s[i] = v
+	return s
+}
+
+func addPrio(primary map[string]int, multi *map[string][]int, k string, prio int) {
+	p, ok := primary[k]
+	if !ok {
+		primary[k] = prio
+		return
+	}
+	if prio == p {
+		return
+	}
+	if *multi == nil {
+		*multi = map[string][]int{}
+	}
+	if prio < p {
+		primary[k] = prio
+		(*multi)[k] = insertSortedUnique((*multi)[k], p)
+		return
+	}
+	(*multi)[k] = insertSortedUnique((*multi)[k], prio)
 }
 
 func (m *Matcher) add(d string, prio int, site *geo.Site) {
@@ -96,9 +152,9 @@ func (m *Matcher) add(d string, prio int, site *geo.Site) {
 					m.regexes = append(m.regexes, re{x, prio})
 				}
 			case geo.Domain:
-				setMin(m.domain, r.Value, prio)
+				addPrio(m.domain, &m.multiDomain, r.Value, prio)
 			case geo.Full:
-				setMin(m.full, r.Value, prio)
+				addPrio(m.full, &m.multiFull, r.Value, prio)
 			}
 			m.Rules++
 		}
@@ -110,19 +166,19 @@ func (m *Matcher) add(d string, prio int, site *geo.Site) {
 		}
 		return
 	case strings.HasPrefix(lower, "domain:"):
-		setMin(m.domain, Normalize(lower[7:]), prio)
+		addPrio(m.domain, &m.multiDomain, Normalize(lower[7:]), prio)
 	case strings.HasPrefix(lower, "full:"):
-		setMin(m.full, Normalize(lower[5:]), prio)
+		addPrio(m.full, &m.multiFull, Normalize(lower[5:]), prio)
 	case strings.HasPrefix(lower, "keyword:"):
 		m.keywords = append(m.keywords, kw{lower[8:], prio})
 	case strings.HasPrefix(lower, "*.") && !strings.Contains(lower[2:], "*"):
-		setMin(m.sub, Normalize(lower[2:]), prio)
+		addPrio(m.sub, &m.multiSub, Normalize(lower[2:]), prio)
 	case strings.Contains(lower, "*"):
 		if x, err := regexp.Compile(GlobRegexp(lower)); err == nil {
 			m.regexes = append(m.regexes, re{x, prio})
 		}
 	default:
-		setMin(m.full, Normalize(lower), prio)
+		addPrio(m.full, &m.multiFull, Normalize(lower), prio)
 	}
 	m.Rules++
 }
@@ -162,25 +218,51 @@ func Valid(d string) (bool, string) {
 	return true, ""
 }
 
+func (m *Matcher) isExcluded(prio int, name string) bool {
+	if len(m.groupExclude) == 0 {
+		return false
+	}
+	ex := m.groupExclude[m.ids[prio]]
+	return ex != nil && ex.Match(name) != 0
+}
+
+func (m *Matcher) checkMap(primary map[string]int, multi map[string][]int, key, name string, best int) int {
+	p, ok := primary[key]
+	if !ok || p >= best {
+		return best
+	}
+	if !m.isExcluded(p, name) {
+		return p
+	}
+	if multi != nil {
+		for _, mp := range multi[key] {
+			if mp >= best {
+				break
+			}
+			if !m.isExcluded(mp, name) {
+				return mp
+			}
+		}
+	}
+	return best
+}
+
 // Match returns the group id for a name, or 0.
 func (m *Matcher) Match(name string) int64 {
 	if m == nil || len(m.ids) == 0 {
 		return 0
 	}
 	name = Normalize(name)
-	best := len(m.ids)
-	if p, ok := m.full[name]; ok && p < best {
-		best = p
+	if m.globalExclude != nil && m.globalExclude.Match(name) != 0 {
+		return 0
 	}
+	best := len(m.ids)
+	best = m.checkMap(m.full, m.multiFull, name, name, best)
 	// walk the name and its parents: a.b.c -> a.b.c, b.c, c
 	for s, first := name, true; ; first = false {
-		if p, ok := m.domain[s]; ok && p < best {
-			best = p
-		}
+		best = m.checkMap(m.domain, m.multiDomain, s, name, best)
 		if !first {
-			if p, ok := m.sub[s]; ok && p < best {
-				best = p
-			}
+			best = m.checkMap(m.sub, m.multiSub, s, name, best)
 		}
 		i := strings.IndexByte(s, '.')
 		if i < 0 {
@@ -189,12 +271,12 @@ func (m *Matcher) Match(name string) int64 {
 		s = s[i+1:]
 	}
 	for _, k := range m.keywords {
-		if k.prio < best && strings.Contains(name, k.s) {
+		if k.prio < best && strings.Contains(name, k.s) && !m.isExcluded(k.prio, name) {
 			best = k.prio
 		}
 	}
 	for _, r := range m.regexes {
-		if r.prio < best && r.r.MatchString(name) {
+		if r.prio < best && r.r.MatchString(name) && !m.isExcluded(r.prio, name) {
 			best = r.prio
 		}
 	}

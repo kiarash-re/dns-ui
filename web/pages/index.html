@@ -109,7 +109,7 @@
       <div class="split">
         <div class="left">
           <div class="c-card">
-            <div class="c-title"><span class="live"><span class="dot dot--ok dot--live"></span>Live DNS queries</span><span class="seg" id="lseg"><button class="on" data-v="">All</button><button data-v="px">Proxied</button><button data-v="L7">L7</button><button data-v="L4">L4</button><button data-v="DIRECT">Direct</button></span></div>
+            <div class="c-title"><span class="live"><span class="dot dot--ok dot--live"></span><span data-i18n="overview.live_dns">Live DNS queries</span></span><span class="seg" id="lseg"><button class="on" data-v="" data-i18n="common.all">All</button><button data-v="px" data-i18n="overview.proxied">Proxied</button><button data-v="L7">L7</button><button data-v="L4">L4</button><button data-v="DIRECT" data-i18n="overview.direct">Direct</button></span></div>
             <div class="hist" id="hist"></div>
             <div class="hist-legend"><span><i style="background:var(--s2)"></i>L7</span><span><i style="background:var(--s3)"></i>L4</span><span><i style="background:var(--off)"></i>direct</span><span style="margin-left:auto" class="num">one bar = 1 s</span></div>
             <div class="log log-head"><span></span><span>Time</span><span>Country</span><span>Client</span><span>Query</span><span>Type</span><span>Answer</span><span>ms</span></div>
@@ -120,24 +120,24 @@
 
         <div class="right">
           <div class="c-card" id="dns-card">
-            <div class="c-title">DNS server <a class="go" href="settings#dns">Settings<svg class="icon icon-14"><use href="#i-chev"></use></svg></a></div>
+            <div class="c-title"><span data-i18n="overview.dns_server">DNS server</span> <a class="go" href="settings#dns"><span data-i18n="nav.settings">Settings</span><svg class="icon icon-14"><use href="#i-chev"></use></svg></a></div>
             <div id="lsn"></div>
             <div class="svc-ctl" data-svc>
               <span class="svc-st"><span class="dot"></span><span data-svc-text>…</span></span>
-              <button type="button" class="btn" data-svc-restart><svg class="icon icon-14"><use href="#i-refresh"></use></svg>Restart</button>
-              <button type="button" class="btn btn--danger" data-svc-stop><svg class="icon icon-14"><use href="#i-stop"></use></svg><span>Stop</span></button>
+              <button type="button" class="btn" data-svc-restart><svg class="icon icon-14"><use href="#i-refresh"></use></svg><span data-i18n="common.restart">Restart</span></button>
+              <button type="button" class="btn btn--danger" data-svc-stop><svg class="icon icon-14"><use href="#i-stop"></use></svg><span data-i18n="common.stop">Stop</span></button>
             </div>
           </div>
           <div class="c-card">
-            <div class="c-title" id="host-t">Host <span></span></div>
+            <div class="c-title" id="host-t"><span data-i18n="overview.host">Host</span> <span></span></div>
             <div id="host"></div>
           </div>
           <div class="c-card">
-            <div class="c-title">Nodes <span id="nodes-t"></span></div>
+            <div class="c-title"><span data-i18n="overview.nodes">Nodes</span> <span id="nodes-t"></span></div>
             <div id="nodes"></div>
           </div>
           <div class="c-card">
-            <div class="c-title">Answer mix · last 5 min <span id="mix-t"></span></div>
+            <div class="c-title"><span data-i18n="overview.answer_mix">Answer mix · last 5 min</span> <span id="mix-t"></span></div>
             <div class="mix" id="mix"><i style="width:0;background:var(--s2)"></i><i style="width:0;background:var(--s3)"></i><i style="width:100%;background:var(--off)"></i></div>
             <div class="mix-leg"><span><i style="background:var(--s2)"></i>L7 proxy</span><span><i style="background:var(--s3)"></i>L4 pool</span><span><i style="background:var(--off)"></i>direct</span></div>
             <div class="divider"></div>
@@ -145,7 +145,7 @@
             <div class="kv"><span class="kv-label">NXDOMAIN</span><span class="kv-value mono" id="mix-nx">-</span></div>
           </div>
           <div class="c-card">
-            <div class="c-title">Top SNI · 1h</div>
+            <div class="c-title" data-i18n="overview.top_sni">Top SNI · 1h</div>
             <div id="sni"></div>
           </div>
         </div>
@@ -155,9 +155,9 @@
 </div>
 <div class="modal" id="m-stop" hidden>
   <div class="dialog" role="dialog" aria-modal="true" aria-labelledby="stop-t" style="max-width:420px">
-    <div class="dialog-head"><h2 id="stop-t">Stop the DNS server?</h2><button class="icon-btn" data-close aria-label="Close"><svg class="icon icon-16"><use href="#i-x"></use></svg></button></div>
+    <div class="dialog-head"><h2 id="stop-t" data-i18n="overview.stop_dns_title">Stop the DNS server?</h2><button class="icon-btn" data-close aria-label="Close" data-i18n-aria="common.close"><svg class="icon icon-16"><use href="#i-x"></use></svg></button></div>
     <div class="dialog-body"><p class="c-sub" style="font-size:calc(13px*var(--fs));color:var(--text-2);margin-bottom:12px">Every client loses DNS until you start it again, and proxied apps stop working. The panel and nodes keep running.</p></div>
-    <div class="dialog-foot"><button class="btn" data-close>Cancel</button><button class="btn btn--danger-solid" data-svc-confirm data-close>Stop DNS server</button></div>
+    <div class="dialog-foot"><button class="btn" data-close data-i18n="common.cancel">Cancel</button><button class="btn btn--danger-solid" data-svc-confirm data-close data-i18n="overview.stop_dns_btn">Stop DNS server</button></div>
   </div>
 </div>
 <script src="assets/js/overview.js"></script>

@@ -19,6 +19,7 @@ import (
 	"net"
 	"net/http"
 	"net/netip"
+	"net/url"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -126,15 +127,18 @@ type State struct {
 
 // Hello is a node's description of itself.
 type Hello struct {
-	Version string       `json:"version"`
-	Arch    string       `json:"arch"`
-	Addrs   []string     `json:"addrs"`
-	Started int64        `json:"started"`
-	Config  int64        `json:"config"` // version of the config in use
-	Errors  string       `json:"errors,omitempty"`
-	Docker  bool         `json:"docker,omitempty"` // runs in the Docker image: updated by pulling it
-	Xray    *xray.Status `json:"xray,omitempty"`
-	Sys     *SysStats    `json:"sys,omitempty"`
+	Version    string       `json:"version"`
+	Arch       string       `json:"arch"`
+	Addrs      []string     `json:"addrs"`
+	Started    int64        `json:"started"`
+	Config     int64        `json:"config"` // version of the config in use
+	Errors     string       `json:"errors,omitempty"`
+	Docker     bool         `json:"docker,omitempty"` // runs in the Docker image: updated by pulling it
+	Xray       *xray.Status `json:"xray,omitempty"`
+	Sys        *SysStats    `json:"sys,omitempty"`
+	GeoVersion string       `json:"geo_version,omitempty"`
+	DNSRunning bool         `json:"dns_running,omitempty"`
+	DNSTotal   int64        `json:"dns_total,omitempty"`
 }
 
 // Poll is the panel's periodic pull.
@@ -233,11 +237,13 @@ func Join(dir, token string, port int, insecure bool) (*State, error) {
 
 // Server is a running node.
 type Server struct {
-	dir     string
-	state   State
-	log     *slog.Logger
-	cert    atomic.Pointer[tls.Certificate] // served to the panel; swapped when renewed
-	caPool  *x509.CertPool
+	dir            string
+	state          State
+	log            *slog.Logger
+	logBuf         *LogBuffer
+	cert           atomic.Pointer[tls.Certificate] // served to the panel; swapped when renewed
+	dnsCert        atomic.Pointer[tls.Certificate] // served for DoT/DoH on DNS edge nodes
+	caPool         *x509.CertPool
 	eng            *engine.Engine
 	dns            *dnssrv.Server
 	xray           *xray.Manager
@@ -246,18 +252,24 @@ type Server struct {
 	geoBusy        atomic.Bool
 	started        time.Time
 
+	relayMu    sync.RWMutex
+	relayURL   string
+	relayToken string
+	relayHTTP  *http.Client
+
 	mu          sync.Mutex
 	events      []logs.Conn
 	queries     []logs.Query
 	dnsOn       bool
+	dnsSig      string
+	dohSrv      *http.Server
+	dohSig      string
 	seq         int64
 	cfgErr      string
 	xrayCfgJSON string
 	xrayPending *xray.Settings
 
-	sysMu        sync.Mutex
-	prevCPUTotal uint64
-	prevCPUIdle  uint64
+	sys sysSampler
 }
 
 // Run starts the node: engine with the last saved config, then the mTLS API.
@@ -267,10 +279,21 @@ func Run(ctx context.Context, dir string, log *slog.Logger) error {
 	if err != nil {
 		return err
 	}
-	s := &Server{dir: nd, log: log, started: time.Now()}
+	logBuf := NewLogBuffer(log.Handler(), defaultLogBufCap)
+	log = slog.New(logBuf)
+	relayHTTP := &http.Client{
+		Timeout: 2500 * time.Millisecond,
+		Transport: &http.Transport{
+			TLSClientConfig:     &tls.Config{InsecureSkipVerify: true},
+			MaxIdleConnsPerHost: 4,
+			IdleConnTimeout:     2 * time.Minute,
+		},
+	}
+	s := &Server{dir: nd, log: log, logBuf: logBuf, relayHTTP: relayHTTP, started: time.Now()}
 	if err := json.Unmarshal(sb, &s.state); err != nil {
 		return err
 	}
+	s.relayURL = strings.TrimRight(strings.TrimSpace(s.state.Panel), "/")
 	gs, err := geo.Open(filepath.Join(dir, "geo"), false)
 	if err != nil {
 		log.Warn("geo files unavailable", "err", err)
@@ -278,8 +301,9 @@ func Run(ctx context.Context, dir string, log *slog.Logger) error {
 	s.geo = gs
 	s.xray = xray.NewManager(dir, filepath.Join(dir, "geo"), log.With("comp", "xray"), nil)
 	s.eng = engine.New(engine.Options{Log: log, Geo: gs, Events: s.addEvent, XrayDial: s.xray.Dial})
-	s.dns = dnssrv.New(log, nil, s.country, nodeMapper{s}, nil)
+	s.dns = dnssrv.New(log, nil, s.country, nodeMapper{s}, s.dnsCert.Load)
 	s.dns.SetOnQuery(s.addQuery)
+	s.dns.SetOnLearn(s.onDNSLearn)
 	if b, err := os.ReadFile(filepath.Join(nd, "config.json")); err == nil {
 		var cfg engine.Config
 		if json.Unmarshal(b, &cfg) == nil {
@@ -290,6 +314,7 @@ func Run(ctx context.Context, dir string, log *slog.Logger) error {
 		}
 	}
 	defer s.xray.Stop()
+	defer s.stopDoH()
 	defer s.dns.Stop()
 	defer s.eng.Close()
 	go s.xray.RunFailoverLoop(ctx)
@@ -339,6 +364,9 @@ func Run(ctx context.Context, dir string, log *slog.Logger) error {
 	mux.HandleFunc("POST /v1/xray/install", s.xrayInstall)
 	mux.HandleFunc("POST /v1/dns/lookup", s.dnsLookup)
 	mux.HandleFunc("POST /v1/dns/flush", s.dnsFlush)
+	mux.HandleFunc("GET /v1/logs", s.nodeLogs)
+	mux.HandleFunc("POST /v1/geo/update", s.geoUpdate)
+	mux.HandleFunc("PATCH /v1/clients", s.patchClients)
 	srv := &http.Server{Addr: fmt.Sprintf(":%d", s.state.Port), Handler: mux, TLSConfig: tc, ReadHeaderTimeout: 10 * time.Second}
 	ln, err := net.Listen("tcp", srv.Addr)
 	if err != nil {
@@ -491,24 +519,60 @@ func (s *Server) hello() Hello {
 		st := s.xray.Status()
 		xr = &st
 	}
+	var geoVer string
+	if s.geo != nil {
+		if f := s.geo.Get(); f != nil {
+			geoVer = f.Version
+		}
+	}
+	var dnsRunning bool
+	var dnsTotal int64
+	if s.dns != nil {
+		dnsRunning, _, _ = s.dns.Running()
+		dnsTotal = s.dns.Total()
+	}
 	sys := s.collectSysStats()
 	s.mu.Lock()
 	cfgErr := s.cfgErr
+	if s.dohSrv != nil {
+		dnsRunning = true
+	}
 	s.mu.Unlock()
 	return Hello{
-		Version: version.Version,
-		Arch:    runtime.GOARCH,
-		Addrs:   addrStrings(),
-		Started: s.started.Unix(),
-		Config:  s.eng.Config().Version,
-		Errors:  cfgErr,
-		Docker:  version.Docker(),
-		Xray:    xr,
-		Sys:     sys,
+		Version:    version.Version,
+		Arch:       runtime.GOARCH,
+		Addrs:      addrStrings(),
+		Started:    s.started.Unix(),
+		Config:     s.eng.Config().Version,
+		Errors:     cfgErr,
+		Docker:     version.Docker(),
+		Xray:       xr,
+		Sys:        sys,
+		GeoVersion: geoVer,
+		DNSRunning: dnsRunning,
+		DNSTotal:   dnsTotal,
 	}
 }
 
+type sysSampler struct {
+	mu           sync.Mutex
+	prevCPUTotal uint64
+	prevCPUIdle  uint64
+}
+
+var defaultSysSampler sysSampler
+
+// ReadSysStats collects lightweight host telemetry on Linux (/proc + Statfs).
+// Returns nil on non-Linux hosts.
+func ReadSysStats() *SysStats {
+	return defaultSysSampler.read()
+}
+
 func (s *Server) collectSysStats() *SysStats {
+	return s.sys.read()
+}
+
+func (sm *sysSampler) read() *SysStats {
 	if runtime.GOOS != "linux" {
 		return nil
 	}
@@ -596,20 +660,20 @@ func (s *Server) collectSysStats() *SysStats {
 						idle += v
 					}
 				}
-				s.sysMu.Lock()
-				if s.prevCPUTotal > 0 && total > s.prevCPUTotal {
-					dTotal := total - s.prevCPUTotal
+				sm.mu.Lock()
+				if sm.prevCPUTotal > 0 && total > sm.prevCPUTotal {
+					dTotal := total - sm.prevCPUTotal
 					var dIdle uint64
-					if idle >= s.prevCPUIdle {
-						dIdle = idle - s.prevCPUIdle
+					if idle >= sm.prevCPUIdle {
+						dIdle = idle - sm.prevCPUIdle
 					}
 					if dTotal > dIdle {
 						stats.CPUPct = float64(dTotal-dIdle) * 100.0 / float64(dTotal)
 					}
 				}
-				s.prevCPUTotal = total
-				s.prevCPUIdle = idle
-				s.sysMu.Unlock()
+				sm.prevCPUTotal = total
+				sm.prevCPUIdle = idle
+				sm.mu.Unlock()
 				anyOK = true
 			}
 			break
@@ -651,6 +715,56 @@ func (s *Server) country(a netip.Addr) string {
 	return ""
 }
 
+func (s *Server) onDNSLearn(clientID int64, ip netip.Addr) {
+	s.relayMu.RLock()
+	u, tok := s.relayURL, s.relayToken
+	hc := s.relayHTTP
+	s.relayMu.RUnlock()
+	if u == "" || tok == "" {
+		return
+	}
+	if hc == nil {
+		hc = &http.Client{
+			Timeout:   2500 * time.Millisecond,
+			Transport: &http.Transport{TLSClientConfig: &tls.Config{InsecureSkipVerify: true}},
+		}
+	}
+	maxDevices := 0
+	if s.dns != nil {
+		if pol := s.dns.Policy(); pol != nil {
+			if cl, ok := pol.ClientByID(clientID); ok && cl != nil {
+				maxDevices = cl.MaxDevices
+			}
+		}
+	}
+	payload := RelayLearnRequest{
+		NodeID:     s.state.ID,
+		ClientID:   clientID,
+		MaxDevices: maxDevices,
+		IP:         ip.String(),
+	}
+	go func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		defer cancel()
+		b, _ := json.Marshal(payload)
+		req, err := http.NewRequestWithContext(ctx, http.MethodPost, strings.TrimRight(u, "/")+"/api/v1/node/learn", bytes.NewReader(b))
+		if err != nil {
+			return
+		}
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set("X-Node-Relay", tok)
+		resp, err := hc.Do(req)
+		if err != nil {
+			if s.log != nil {
+				s.log.Debug("relay learn failed", "err", err)
+			}
+			return
+		}
+		io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
+		resp.Body.Close()
+	}()
+}
+
 type nodeMapper struct{ s *Server }
 
 func (m nodeMapper) MapL4(ctx context.Context, nodeID, groupID int64, pool, client netip.Addr, name string) error {
@@ -658,7 +772,56 @@ func (m nodeMapper) MapL4(ctx context.Context, nodeID, groupID int64, pool, clie
 		_, err := m.s.eng.MapL4(ctx, groupID, client, name)
 		return err
 	}
-	return fmt.Errorf("Layer 4 group %d targets remote node %d (use the panel DNS or run L4 on this edge node)", groupID, nodeID)
+	m.s.relayMu.RLock()
+	u, tok := m.s.relayURL, m.s.relayToken
+	hc := m.s.relayHTTP
+	m.s.relayMu.RUnlock()
+	if u == "" || tok == "" {
+		return fmt.Errorf("Layer 4 group %d targets remote node %d: panel relay not configured", groupID, nodeID)
+	}
+	if hc == nil {
+		hc = &http.Client{
+			Timeout:   2500 * time.Millisecond,
+			Transport: &http.Transport{TLSClientConfig: &tls.Config{InsecureSkipVerify: true}},
+		}
+	}
+	rctx, cancel := context.WithTimeout(ctx, 2500*time.Millisecond)
+	defer cancel()
+	body, _ := json.Marshal(RelayMapL4Request{
+		NodeID:       m.s.state.ID,
+		TargetNodeID: nodeID,
+		GroupID:      groupID,
+		Pool:         pool.String(),
+		Client:       client.String(),
+		Name:         name,
+	})
+	req, err := http.NewRequestWithContext(rctx, http.MethodPost, strings.TrimRight(u, "/")+"/api/v1/node/mapl4", bytes.NewReader(body))
+	if err != nil {
+		return err
+	}
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("X-Node-Relay", tok)
+	resp, err := hc.Do(req)
+	if err != nil {
+		return fmt.Errorf("relay mapl4 to panel: %w", err)
+	}
+	defer resp.Body.Close()
+	rb, _ := io.ReadAll(io.LimitReader(resp.Body, 16<<10))
+	if resp.StatusCode != http.StatusOK {
+		var e struct {
+			Error string `json:"error"`
+		}
+		json.Unmarshal(rb, &e)
+		msg := strings.TrimSpace(e.Error)
+		if msg == "" {
+			msg = strings.TrimSpace(string(rb))
+		}
+		if msg == "" {
+			msg = resp.Status
+		}
+		return fmt.Errorf("relay mapl4 (%d): %s", resp.StatusCode, msg)
+	}
+	return nil
 }
 
 func (s *Server) applyAll(cfg engine.Config) error {
@@ -761,15 +924,18 @@ func (s *Server) applyDNS(cfg engine.Config) error {
 		s.mu.Lock()
 		on := s.dnsOn
 		s.dnsOn = false
+		s.dnsSig = ""
 		s.mu.Unlock()
 		if on {
 			s.dns.Stop()
 		}
+		s.stopDoH()
 		return nil
 	}
 	dc := cfg.DNS
 	pol := dnssrv.NewPolicy()
 	pol.Whitelist = cfg.Whitelist
+	pol.Domain = strings.ToLower(strings.TrimSpace(dc.Domain))
 	if dc.TTL > 0 {
 		pol.TTL = uint32(dc.TTL)
 	}
@@ -790,7 +956,7 @@ func (s *Server) applyDNS(cfg engine.Config) error {
 			}
 		}
 		pol.Groups[g.ID] = r
-		mg = append(mg, match.Group{ID: g.ID, Domains: g.Domains, Geosite: g.Geosite})
+		mg = append(mg, match.Group{ID: g.ID, Domains: g.Domains, ExcludeDomains: g.ExcludeDomains, Geosite: g.Geosite})
 	}
 	var site *geo.Site
 	if s.geo != nil {
@@ -798,15 +964,46 @@ func (s *Server) applyDNS(cfg engine.Config) error {
 			site = f.Site
 		}
 	}
-	pol.Matcher = match.Build(mg, site)
+	pol.Matcher = match.BuildWithGlobalBypass(mg, dc.GlobalBypassDomains, site)
 	for _, c := range cfg.Clients {
-		cr := &dnssrv.ClientRule{ID: c.ID, All: c.All, Groups: map[int64]bool{}, Blocked: c.Blocked}
+		cr := &dnssrv.ClientRule{
+			ID:         c.ID,
+			AuthKey:    c.AuthKey,
+			MaxDevices: c.MaxDevices,
+			All:        c.All,
+			Groups:     map[int64]bool{},
+			Blocked:    c.Blocked,
+		}
 		for _, gid := range c.Groups {
 			cr.Groups[gid] = true
 		}
 		pol.AddClient(cr, c.IPs)
 	}
 	s.dns.SetPolicy(pol)
+	s.dns.SetLearnTTL(time.Duration(dc.AutoLearnTTLH) * time.Hour)
+
+	relayURL := strings.TrimRight(strings.TrimSpace(dc.PanelURL), "/")
+	if relayURL == "" {
+		relayURL = strings.TrimRight(strings.TrimSpace(s.state.Panel), "/")
+	}
+	s.relayMu.Lock()
+	s.relayURL = relayURL
+	s.relayToken = dc.RelayToken
+	s.relayMu.Unlock()
+
+	var certHash string
+	if dc.TLSCertPEM != "" && dc.TLSKeyPEM != "" {
+		if pair, err := tls.X509KeyPair([]byte(dc.TLSCertPEM), []byte(dc.TLSKeyPEM)); err == nil {
+			s.dnsCert.Store(&pair)
+			sum := sha256.Sum256([]byte(dc.TLSCertPEM))
+			certHash = hex.EncodeToString(sum[:8])
+		} else {
+			s.log.Warn("invalid DNS TLS certificate from panel", "err", err)
+		}
+	} else if dc.TLSCertPEM == "" && dc.TLSKeyPEM == "" {
+		s.dnsCert.Store(nil)
+	}
+
 	cache := 0
 	if dc.Cache {
 		cache = 50000
@@ -814,28 +1011,161 @@ func (s *Server) applyDNS(cfg engine.Config) error {
 	if r, err := resolver.New(dc.Upstreams, cache); err == nil {
 		s.dns.SetResolver(r)
 	}
+
+	listeners := dc.Listeners
+	if len(listeners) == 0 {
+		listeners = []config.Listener{
+			{Proto: "udp", IP: "0.0.0.0", Port: 53, Enabled: true},
+			{Proto: "tcp", IP: "0.0.0.0", Port: 53, Enabled: true},
+		}
+	}
+	var dnsListeners []config.Listener
+	var dohListener *config.Listener
+	for i := range listeners {
+		l := listeners[i]
+		if l.Proto == "doh" {
+			if l.Enabled && dohListener == nil {
+				cp := l
+				dohListener = &cp
+			}
+			continue
+		}
+		dnsListeners = append(dnsListeners, l)
+	}
+
+	sigBytes, _ := json.Marshal(dnsListeners)
+	sig := string(sigBytes) + "|" + certHash
+
 	s.mu.Lock()
 	alreadyOn := s.dnsOn
+	prevSig := s.dnsSig
 	s.mu.Unlock()
-	if !alreadyOn {
+
+	var errs []error
+	if !alreadyOn || sig != prevSig {
 		edgeCfg := config.DNS{
-			Listeners: []config.Listener{
-				{Proto: "udp", IP: "0.0.0.0", Port: 53, Enabled: true},
-				{Proto: "tcp", IP: "0.0.0.0", Port: 53, Enabled: true},
-			},
+			Listeners: dnsListeners,
 			Upstreams: dc.Upstreams,
 			Cache:     dc.Cache,
 			TTL:       dc.TTL,
 		}
 		if err := s.dns.Start(edgeCfg); err != nil {
-			return err
+			errs = append(errs, err)
+		} else {
+			s.mu.Lock()
+			s.dnsOn = true
+			s.dnsSig = sig
+			s.mu.Unlock()
+			s.log.Info("edge DNS server started", "listeners", len(dnsListeners))
 		}
-		s.mu.Lock()
-		s.dnsOn = true
-		s.mu.Unlock()
-		s.log.Info("edge DNS server started", "port", 53)
 	}
+
+	if err := s.applyDoH(cfg.L7, dohListener); err != nil {
+		errs = append(errs, fmt.Errorf("doh: %w", err))
+	}
+	return errors.Join(errs...)
+}
+
+func (s *Server) applyDoH(l7Enabled bool, l *config.Listener) error {
+	if l == nil || !l.Enabled || s.dnsCert.Load() == nil {
+		s.stopDoH()
+		return nil
+	}
+	// Avoid port 443 collision with L7 SNI proxy on hybrid nodes.
+	if l7Enabled && (l.Port == 443 || l.Port == 0) {
+		s.stopDoH()
+		return nil
+	}
+	port := l.Port
+	if port == 0 {
+		port = 443
+	}
+	ip := strings.TrimSpace(l.IP)
+	if ip == "" {
+		ip = "0.0.0.0"
+	}
+	dohPath := strings.TrimSpace(l.Path)
+	if dohPath == "" {
+		dohPath = "/dns-query"
+	}
+	if !strings.HasPrefix(dohPath, "/") {
+		dohPath = "/" + dohPath
+	}
+	if len(dohPath) > 1 {
+		dohPath = strings.TrimRight(dohPath, "/")
+	}
+	addr := net.JoinHostPort(ip, strconv.Itoa(port))
+	dohSig := addr + "|" + dohPath
+
+	s.mu.Lock()
+	same := s.dohSrv != nil && s.dohSig == dohSig
+	s.mu.Unlock()
+	if same {
+		return nil
+	}
+
+	s.stopDoH()
+	mux := http.NewServeMux()
+	mux.HandleFunc(dohPath, func(w http.ResponseWriter, r *http.Request) {
+		s.dns.ServeDoHWithToken(w, r, remoteIPFromReq(r), "")
+	})
+	mux.HandleFunc(dohPath+"/{token}", func(w http.ResponseWriter, r *http.Request) {
+		s.dns.ServeDoHWithToken(w, r, remoteIPFromReq(r), r.PathValue("token"))
+	})
+	tc := &tls.Config{
+		GetCertificate: func(*tls.ClientHelloInfo) (*tls.Certificate, error) {
+			c := s.dnsCert.Load()
+			if c == nil {
+				return nil, errors.New("no TLS certificate")
+			}
+			return c, nil
+		},
+		MinVersion: tls.VersionTLS12,
+	}
+	ln, err := net.Listen("tcp", addr)
+	if err != nil {
+		return err
+	}
+	srv := &http.Server{
+		Addr:              addr,
+		Handler:           mux,
+		TLSConfig:         tc,
+		ReadHeaderTimeout: 10 * time.Second,
+	}
+	s.mu.Lock()
+	s.dohSrv = srv
+	s.dohSig = dohSig
+	s.mu.Unlock()
+	go func() {
+		if err := srv.ServeTLS(ln, "", ""); err != nil && !errors.Is(err, http.ErrServerClosed) {
+			s.log.Warn("node DoH server stopped", "addr", addr, "err", err)
+		}
+	}()
+	s.log.Info("edge DoH server started", "addr", addr, "path", dohPath)
 	return nil
+}
+
+func (s *Server) stopDoH() {
+	s.mu.Lock()
+	srv := s.dohSrv
+	s.dohSrv = nil
+	s.dohSig = ""
+	s.mu.Unlock()
+	if srv != nil {
+		srv.Close()
+	}
+}
+
+func remoteIPFromReq(r *http.Request) netip.Addr {
+	host, _, err := net.SplitHostPort(r.RemoteAddr)
+	if err != nil {
+		host = r.RemoteAddr
+	}
+	ip, err := netip.ParseAddr(host)
+	if err != nil {
+		return netip.Addr{}
+	}
+	return ip.Unmap()
 }
 
 func (s *Server) putConfig(w http.ResponseWriter, r *http.Request) {
@@ -1062,11 +1392,20 @@ func (s *Server) xrayInstall(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var req XrayInstallRequest
-	if err := json.NewDecoder(io.LimitReader(r.Body, 4096)).Decode(&req); err != nil || strings.TrimSpace(req.URL) == "" {
-		http.Error(w, "url needed", 400)
+	if err := json.NewDecoder(io.LimitReader(r.Body, 4096)).Decode(&req); err != nil {
+		http.Error(w, err.Error(), 400)
 		return
 	}
-	ver, err := s.xray.InstallFromURL(r.Context(), req.URL, req.SHA256)
+	var ver string
+	var err error
+	if strings.TrimSpace(req.URL) == "" && strings.TrimSpace(req.Version) != "" {
+		ver, err = s.xray.InstallVersion(r.Context(), strings.TrimSpace(req.Version), strings.TrimSpace(req.Mirror))
+	} else if strings.TrimSpace(req.URL) != "" {
+		ver, err = s.xray.InstallFromURL(r.Context(), req.URL, req.SHA256)
+	} else {
+		http.Error(w, "url or version needed", 400)
+		return
+	}
 	if err != nil {
 		w.WriteHeader(502)
 		writeJSON(w, map[string]string{"error": err.Error()})
@@ -1176,6 +1515,70 @@ func (s *Server) dnsFlush(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, map[string]bool{"ok": true})
 }
 
+func (s *Server) nodeLogs(w http.ResponseWriter, r *http.Request) {
+	if s.logBuf == nil {
+		writeJSON(w, NodeLogsResponse{Lines: []NodeLogLine{}})
+		return
+	}
+	q := r.URL.Query()
+	lines, _ := strconv.Atoi(q.Get("lines"))
+	level := q.Get("level")
+	since, _ := strconv.ParseInt(q.Get("since"), 10, 64)
+	writeJSON(w, NodeLogsResponse{Lines: s.logBuf.Query(lines, level, since)})
+}
+
+func (s *Server) geoUpdate(w http.ResponseWriter, r *http.Request) {
+	if s.geo == nil {
+		http.Error(w, "geo store not available", 503)
+		return
+	}
+	ver, changed, err := s.geo.Update(r.Context(), true)
+	if err != nil {
+		w.WriteHeader(502)
+		writeJSON(w, map[string]string{"error": err.Error()})
+		return
+	}
+	writeJSON(w, GeoUpdateResponse{Version: ver, Changed: changed})
+}
+
+func (s *Server) patchClients(w http.ResponseWriter, r *http.Request) {
+	var req ClientsPatchRequest
+	if err := json.NewDecoder(io.LimitReader(r.Body, 16<<20)).Decode(&req); err != nil {
+		http.Error(w, err.Error(), 400)
+		return
+	}
+	if s.eng != nil {
+		s.eng.UpdateClients(req.Clients)
+	}
+	if s.dns != nil {
+		if cur := s.dns.Policy(); cur != nil {
+			next := dnssrv.NewPolicy()
+			next.Matcher = cur.Matcher
+			next.Groups = cur.Groups
+			next.Targets = cur.Targets
+			next.Whitelist = cur.Whitelist
+			next.TTL = cur.TTL
+			next.Domain = cur.Domain
+			for _, c := range req.Clients {
+				cr := &dnssrv.ClientRule{
+					ID:         c.ID,
+					AuthKey:    c.AuthKey,
+					MaxDevices: c.MaxDevices,
+					All:        c.All,
+					Groups:     map[int64]bool{},
+					Blocked:    c.Blocked,
+				}
+				for _, gid := range c.Groups {
+					cr.Groups[gid] = true
+				}
+				next.AddClient(cr, c.IPs)
+			}
+			s.dns.SetPolicy(next)
+		}
+	}
+	writeJSON(w, map[string]bool{"ok": true})
+}
+
 func writeJSON(w http.ResponseWriter, v any) {
 	w.Header().Set("Content-Type", "application/json")
 	json.NewEncoder(w).Encode(v)
@@ -1257,6 +1660,9 @@ func (c *Client) doWith(hc *http.Client, ctx context.Context, method, path strin
 	}
 	defer resp.Body.Close()
 	rb, _ := io.ReadAll(io.LimitReader(resp.Body, 64<<20))
+	if resp.StatusCode == http.StatusNotFound {
+		return ErrUnsupported
+	}
 	if resp.StatusCode != 200 {
 		var e struct {
 			Error string `json:"error"`
@@ -1370,4 +1776,39 @@ func (c *Client) DNSLookup(ctx context.Context, req DNSLookupRequest) (DNSLookup
 // DNSFlush flushes the remote node's Edge DNS upstream resolver cache.
 func (c *Client) DNSFlush(ctx context.Context) error {
 	return c.do(ctx, "POST", "/v1/dns/flush", nil, nil)
+}
+
+// NodeLogs fetches captured structured logs from the remote node.
+func (c *Client) NodeLogs(ctx context.Context, lines int, level string, since int64) ([]NodeLogLine, error) {
+	q := url.Values{}
+	if lines > 0 {
+		q.Set("lines", strconv.Itoa(lines))
+	}
+	if level != "" {
+		q.Set("level", level)
+	}
+	if since > 0 {
+		q.Set("since", strconv.FormatInt(since, 10))
+	}
+	path := "/v1/logs"
+	if enc := q.Encode(); enc != "" {
+		path += "?" + enc
+	}
+	var out NodeLogsResponse
+	err := c.do(ctx, "GET", path, nil, &out)
+	return out.Lines, err
+}
+
+// GeoUpdate triggers an immediate geo database update on the remote node.
+func (c *Client) GeoUpdate(ctx context.Context) (GeoUpdateResponse, error) {
+	long := *c.hc
+	long.Timeout = 5 * time.Minute
+	var out GeoUpdateResponse
+	err := c.doWith(&long, ctx, "POST", "/v1/geo/update", nil, &out)
+	return out, err
+}
+
+// PatchClients updates only the client whitelist on the remote node without restarting services.
+func (c *Client) PatchClients(ctx context.Context, clients []engine.ClientConf) error {
+	return c.do(ctx, "PATCH", "/v1/clients", ClientsPatchRequest{Clients: clients}, nil)
 }

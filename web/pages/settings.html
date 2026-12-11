@@ -43,32 +43,32 @@
   <div class="main">
     <header data-topbar></header>
     <main class="content">
-      <div class="head"><h1>Settings</h1></div>
+      <div class="head"><h1 data-i18n="settings.title">Settings</h1></div>
       <div class="settings">
         <nav class="vtabs" aria-label="Settings sections" id="vtabs">
-          <button class="vtab" data-tab="general"><svg class="icon icon-16"><use href="#i-sliders"></use></svg>General</button>
-          <button class="vtab" data-tab="ssl"><svg class="icon icon-16"><use href="#i-lock"></use></svg>SSL</button>
-          <button class="vtab" data-tab="dns"><svg class="icon icon-16"><use href="#i-globe"></use></svg>DNS Server</button>
-          <button class="vtab" data-tab="geo"><svg class="icon icon-16"><use href="#i-map"></use></svg>Geo files</button>
-          <button class="vtab" data-tab="backup"><svg class="icon icon-16"><use href="#i-archive"></use></svg>Backup</button>
-          <button class="vtab" data-tab="telegram"><svg class="icon icon-16"><use href="#i-send"></use></svg>Telegram</button>
-          <button class="vtab" data-tab="api"><svg class="icon icon-16"><use href="#i-key"></use></svg>API</button>
-          <button class="vtab" data-tab="account"><svg class="icon icon-16"><use href="#i-user"></use></svg>Account</button>
-          <button class="vtab" data-tab="update"><svg class="icon icon-16"><use href="#i-download"></use></svg>Update<span class="badge" id="up-badge" style="background:var(--info-weak);color:var(--info);margin-left:auto" hidden>new</span></button>
+          <button class="vtab" data-tab="general"><svg class="icon icon-16"><use href="#i-sliders"></use></svg><span data-i18n="settings.tab_general">General</span></button>
+          <button class="vtab" data-tab="ssl"><svg class="icon icon-16"><use href="#i-lock"></use></svg><span data-i18n="settings.tab_ssl">SSL</span></button>
+          <button class="vtab" data-tab="dns"><svg class="icon icon-16"><use href="#i-globe"></use></svg><span data-i18n="settings.tab_dns">DNS Server</span></button>
+          <button class="vtab" data-tab="geo"><svg class="icon icon-16"><use href="#i-map"></use></svg><span data-i18n="settings.tab_geo">Geo files</span></button>
+          <button class="vtab" data-tab="backup"><svg class="icon icon-16"><use href="#i-archive"></use></svg><span data-i18n="settings.tab_backup">Backup</span></button>
+          <button class="vtab" data-tab="telegram"><svg class="icon icon-16"><use href="#i-send"></use></svg><span data-i18n="settings.tab_telegram">Telegram</span></button>
+          <button class="vtab" data-tab="api"><svg class="icon icon-16"><use href="#i-key"></use></svg><span data-i18n="settings.tab_api">API</span></button>
+          <button class="vtab" data-tab="account"><svg class="icon icon-16"><use href="#i-user"></use></svg><span data-i18n="settings.tab_account">Account</span></button>
+          <button class="vtab" data-tab="update"><svg class="icon icon-16"><use href="#i-download"></use></svg><span data-i18n="settings.tab_update">Update</span><span class="badge" id="up-badge" style="background:var(--info-weak);color:var(--info);margin-left:auto" hidden data-i18n="settings.new_badge">new</span></button>
         </nav>
 
         <div>
           <!-- GENERAL -->
           <section class="spane" data-pane="general">
             <div class="set-card">
-              <div class="set-title">Panel</div>
+              <div class="set-title" data-i18n="settings.panel">Panel</div>
               <div class="set-row"><div><b>Listen IP</b><small>Empty listens on every address.</small></div><div class="ctl"><input class="input mono" id="g-ip" placeholder="0.0.0.0"></div></div>
               <div class="set-row"><div><b>Port</b></div><div class="ctl"><input class="input mono" id="g-port"></div></div>
               <div class="set-row"><div><b>URI path</b><small>Must start and end with /.</small></div><div class="ctl"><input class="input mono" id="g-path"></div></div>
-              <div class="set-foot"><button type="button" class="btn btn--danger" id="p-restart" style="margin-right:auto"><svg class="icon icon-14"><use href="#i-refresh"></use></svg>Restart panel</button><button class="btn btn--primary" data-save="general">Save</button></div>
+              <div class="set-foot"><button type="button" class="btn btn--danger" id="p-restart" style="margin-right:auto"><svg class="icon icon-14"><use href="#i-refresh"></use></svg>Restart panel</button><button class="btn btn--primary" data-save="general" data-i18n="common.save">Save</button></div>
             </div>
             <div class="set-card">
-              <div class="set-title">Access</div>
+              <div class="set-title" data-i18n="settings.access">Access</div>
               <div class="set-row" data-wl hidden><div><b>Whitelist mode</b><small>Only the clients on the Clients page can use the resolver, and each one has its own data limit and speed. Switch modes with the button in the top bar.</small></div><div class="ctl"><a class="btn" href="clients" style="text-decoration:none">Open Clients</a></div></div>
               <div class="set-row" data-wl hidden><div><b>Client registration portal (PWA)</b><small>Lets whitelisted clients update their own dynamic IP from a mobile-friendly installable web page using a personal key.</small></div><div class="ctl"><label class="switch"><input type="checkbox" id="g-portal" aria-label="Client portal"><i></i></label></div></div>
               <div class="set-row" data-wl hidden><div><b>Portal path</b><small>Public path outside the secret admin path (e.g. <span class="mono">/connect</span>).</small></div><div class="ctl"><input class="input mono" id="g-portal-path" placeholder="/connect"></div></div>
@@ -78,7 +78,7 @@
               <div class="set-foot" data-public hidden><button class="btn btn--primary" data-save="general">Save</button></div>
             </div>
             <div class="set-card">
-              <div class="set-title">Database &amp; Logs</div>
+              <div class="set-title" data-i18n="settings.db_logs">Database &amp; Logs</div>
               <div class="set-row"><div><b>Database engine</b><small id="db-sub">PostgreSQL connection and pooling status.</small></div><div class="ctl"><span class="pill pill--off" id="db-engine">-</span><span class="pill pill--info" id="db-pgb" hidden>PgBouncer</span></div></div>
               <div class="set-row"><div><b>Database size</b><small>DNS queries, connections, rollups, audit and system logs.</small></div><div class="ctl"><span class="mono" style="font-size:calc(12.5px*var(--fs));color:var(--text-2)" id="ret-size">-</span></div></div>
               <div class="set-row" id="db-ts-row" hidden><div><b>Hypertables &amp; compression</b><small>TimescaleDB time-series partitioning and automatic compression.</small></div><div class="ctl"><span class="mono" style="font-size:calc(12.5px*var(--fs));color:var(--text-2)" id="db-ts-val">-</span></div></div>
@@ -108,28 +108,47 @@
           <!-- DNS -->
           <section class="spane" data-pane="dns">
             <div class="set-card">
-              <div class="set-title">Service</div>
+              <div class="set-title" data-i18n="settings.service">Service</div>
               <div class="svc-ctl" data-svc style="border-top:0;margin-top:0;padding:4px 0 14px">
                 <span class="svc-st"><span class="dot"></span><span data-svc-text>…</span></span>
-                <button type="button" class="btn" data-svc-restart><svg class="icon icon-14"><use href="#i-refresh"></use></svg>Restart</button>
-                <button type="button" class="btn btn--danger" data-svc-stop><svg class="icon icon-14"><use href="#i-stop"></use></svg><span>Stop</span></button>
+                <button type="button" class="btn" data-svc-restart><svg class="icon icon-14"><use href="#i-refresh"></use></svg><span data-i18n="common.restart">Restart</span></button>
+                <button type="button" class="btn btn--danger" data-svc-stop><svg class="icon icon-14"><use href="#i-stop"></use></svg><span data-i18n="common.stop">Stop</span></button>
               </div>
               <div class="set-row"><div><b>Run DNS on panel server</b><small>Turn off for Panel-Only Mode (stops port 53 on this server while remote Edge DNS nodes stay active).</small></div><div class="ctl"><label class="switch"><input type="checkbox" id="d-panel-dns" checked aria-label="Run DNS on panel server"><i></i></label></div></div>
             </div>
             <div class="set-card">
-              <div class="set-title">Listeners</div>
+              <div class="set-title" data-i18n="settings.listeners">Listeners</div>
               <table class="lt inset lsn">
-                <thead><tr><th>Protocol</th><th>Listen IP</th><th>Port</th><th></th><th class="r">Enabled</th></tr></thead>
+                <thead><tr><th>Protocol</th><th>Listen IP</th><th>Port</th><th></th><th class="r" data-i18n="common.enabled">Enabled</th></tr></thead>
                 <tbody id="lsn"></tbody>
               </table>
               <p class="help" style="padding:4px 0 12px">0.0.0.0 listens on every address. DoT and DoH use the panel certificate; DoH port 0 shares the panel port.</p>
             </div>
             <div class="set-card">
-              <div class="set-title">Resolving</div>
+              <div class="set-title" data-i18n="settings.resolving">Resolving</div>
               <div class="set-row" style="align-items:flex-start"><div><b>Upstream servers</b><small>Used for everything not in a DNS group. One per line: 9.9.9.9, tls://8.8.8.8, https://1.1.1.1/dns-query</small></div><div class="ctl"><textarea class="textarea mono" rows="3" id="d-ups"></textarea></div></div>
               <div class="set-row"><div><b>Cache</b></div><div class="ctl"><label class="switch"><input type="checkbox" id="d-cache" aria-label="Cache"><i></i></label></div></div>
               <div class="set-row"><div><b>Answer TTL</b><small>For names in DNS groups, in seconds.</small></div><div class="ctl"><input class="input mono" id="d-ttl"></div></div>
-              <div class="set-foot"><button class="btn btn--primary" data-save="dns">Save</button></div>
+              <div class="set-row" style="align-items:flex-start">
+                <div>
+                  <b data-i18n="dns.global_bypass">Global download CDN bypass</b>
+                  <small data-i18n="dns.global_bypass_hint">Domains resolved directly for all groups to avoid saturating proxy bandwidth with large downloads. One per line (supports *.domain.com).</small>
+                  <div style="display:flex;gap:6px;flex-wrap:wrap;margin-top:8px" id="d-bypass-presets">
+                    <button type="button" class="chip-f" data-bypass-preset="steam">Steam</button>
+                    <button type="button" class="chip-f" data-bypass-preset="xbox">Xbox</button>
+                    <button type="button" class="chip-f" data-bypass-preset="playstation">PlayStation</button>
+                    <button type="button" class="chip-f" data-bypass-preset="epic">Epic</button>
+                    <button type="button" class="chip-f" data-bypass-preset="battlenet">Battle.net</button>
+                    <button type="button" class="chip-f" data-bypass-preset="riot">Riot</button>
+                  </div>
+                </div>
+                <div class="ctl"><textarea class="textarea mono" rows="4" id="d-bypass" placeholder="*.steamcontent.com&#10;assets1.xboxlive.com"></textarea></div>
+              </div>
+              <div class="set-row">
+                <div><b data-i18n="dns.auto_learn_ttl">Auto-learn client IP TTL</b><small data-i18n="dns.auto_learn_ttl_hint">How long a client IP learned automatically from personal DoH/DoT stays authorized for plain UDP/TCP DNS.</small></div>
+                <div class="ctl"><div class="input-group" style="width:100%"><input class="input mono" id="d-learn-ttl" type="number" min="1" value="6"><span class="addon" data-i18n="settings.hours">hours</span></div></div>
+              </div>
+              <div class="set-foot"><button class="btn btn--primary" data-save="dns" data-i18n="common.save">Save</button></div>
             </div>
           </section>
 

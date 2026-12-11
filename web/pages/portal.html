@@ -20,6 +20,8 @@ body{ min-height:100vh; display:flex; align-items:center; justify-content:center
 .p-head img{ width:36px; height:36px; }
 .p-head h1{ font-size:18px; margin:0; font-weight:700; }
 .p-head small{ display:block; font-size:12px; color:var(--text-3); }
+#p-lang{ margin-inline-start:auto; }
+.p-mc-hint{ font-size:11.5px; color:var(--text-3); line-height:1.45; }
 .p-box{ background:var(--surface-2); border:1px solid var(--border); border-radius:12px; padding:12px 14px; display:flex; flex-direction:column; gap:8px; }
 .p-row{ display:flex; justify-content:space-between; align-items:center; gap:10px; font-size:13px; }
 .p-row span{ color:var(--text-3); }
@@ -62,74 +64,77 @@ body{ min-height:100vh; display:flex; align-items:center; justify-content:center
   <div class="p-card">
     <div class="p-head">
       <img src="icon.svg" alt="">
-      <div><h1>DNS-UI Connect</h1><small id="p-sub">Register your current IP address</small></div>
+      <div><h1 data-i18n="portal.title">DNS-UI Connect</h1><small id="p-sub" data-i18n="portal.subtitle">Register your current IP address</small></div>
+      <button type="button" class="pill pill-btn pill--off" id="p-lang" data-i18n-title="top.lang_title" title="Switch language">فارسی</button>
     </div>
 
     <div id="p-msg" class="p-msg" hidden></div>
 
     <!-- Key entry view -->
     <div id="v-key" hidden style="display:flex;flex-direction:column;gap:10px">
-      <label for="k-in" style="font-size:13px;color:var(--text-2)">Registration key</label>
-      <input class="input mono" id="k-in" placeholder="Paste your personal key" autocomplete="off" spellcheck="false">
-      <button class="btn btn--primary p-btn" id="k-go">Continue</button>
+      <label for="k-in" style="font-size:13px;color:var(--text-2)" data-i18n="portal.key_label">Registration key</label>
+      <input class="input mono" id="k-in" placeholder="Paste your personal key" data-i18n-placeholder="portal.key_placeholder" autocomplete="off" spellcheck="false">
+      <button class="btn btn--primary p-btn" id="k-go" data-i18n="portal.connect">Continue</button>
     </div>
 
     <!-- Authenticated client view -->
     <div id="v-main" hidden style="display:flex;flex-direction:column;gap:14px">
-      <div id="p-badge" class="p-badge warn">Checking…</div>
+      <div id="p-badge" class="p-badge warn" data-i18n="portal.checking">Checking…</div>
       <div class="p-box">
-        <div class="p-row"><span>Account</span><b id="p-name">-</b></div>
-        <div class="p-row"><span>Your IP now</span><b id="p-cur">-</b></div>
-        <div class="p-row"><span>Registered IP</span><b id="p-reg">-</b></div>
+        <div class="p-row"><span data-i18n="portal.account">Account</span><b id="p-name">-</b></div>
+        <div class="p-row"><span data-i18n="portal.current_ip">Your IP now</span><b id="p-cur">-</b></div>
+        <div class="p-row"><span data-i18n="portal.registered_ip">Registered IP</span><b id="p-reg">-</b></div>
+        <div class="p-row" id="p-dev-row" hidden><span data-i18n="portal.active_devices">Active devices</span><b id="p-dev">-</b></div>
       </div>
 
       <div class="p-sec">
-        <div class="p-sec-title">DNS Servers</div>
+        <div class="p-sec-title" data-i18n="portal.dns_servers">DNS Servers</div>
         <div class="p-box" id="p-dns-list"></div>
       </div>
 
-      <div class="p-sec">
-        <div class="p-sec-title">Account &amp; Quota</div>
+      <div class="p-sec" id="p-priv-sec" hidden>
+        <div class="p-sec-title" data-i18n="portal.private_dns">Private DNS (DoH / DoT)</div>
         <div class="p-box">
-          <div class="p-row"><span>Usage</span><b id="p-use">-</b></div>
+          <div class="p-row" id="p-doh-row" hidden>
+            <span data-i18n="portal.doh_url">Personal DoH URL</span>
+            <div class="p-dns-val"><b id="p-doh-val" class="mono ltr">-</b><button type="button" class="btn p-copy" id="p-doh-copy" data-i18n="common.copy">Copy</button></div>
+          </div>
+          <div class="p-row" id="p-dot-row" hidden>
+            <span data-i18n="portal.dot_host">Personal DoT Host</span>
+            <div class="p-dns-val"><b id="p-dot-val" class="mono ltr">-</b><button type="button" class="btn p-copy" id="p-dot-copy" data-i18n="common.copy">Copy</button></div>
+          </div>
+          <div id="p-mc-wrap" hidden style="display:flex;flex-direction:column;gap:6px;padding-top:6px;border-top:1px solid var(--border)">
+            <a class="btn btn--primary p-btn" id="p-mc-btn" href="#" style="text-decoration:none" data-i18n="portal.mobileconfig_btn">Install Apple Profile (.mobileconfig)</a>
+            <div class="p-mc-hint" data-i18n="portal.mobileconfig_hint">1-tap encrypted DNS setup for iOS, iPadOS &amp; macOS (no IP re-registration needed).</div>
+          </div>
+        </div>
+      </div>
+
+      <div class="p-sec">
+        <div class="p-sec-title" data-i18n="portal.account_quota">Account &amp; Quota</div>
+        <div class="p-box">
+          <div class="p-row"><span data-i18n="portal.usage">Usage</span><b id="p-use">-</b></div>
           <div id="p-bar-wrap" hidden style="display:flex;flex-direction:column;gap:5px">
             <div class="p-bar"><div class="p-bar-fill" id="p-bar-fill"></div></div>
             <div class="p-sub-row"><span id="p-rem">-</span><span id="p-pct">0%</span></div>
           </div>
-          <div class="p-row" id="p-reset-row" hidden><span>Reset cycle</span><b id="p-reset">-</b></div>
-          <div class="p-row" id="p-speed-row" hidden><span>Speed limit</span><b id="p-speed">-</b></div>
-          <div class="p-row"><span>Expires</span><b id="p-exp">Never</b></div>
+          <div class="p-row" id="p-reset-row" hidden><span data-i18n="portal.reset_cycle">Reset cycle</span><b id="p-reset">-</b></div>
+          <div class="p-row" id="p-speed-row" hidden><span data-i18n="portal.speed_limit">Speed limit</span><b id="p-speed">-</b></div>
+          <div class="p-row"><span data-i18n="portal.expires">Expires</span><b id="p-exp" data-i18n="common.never">Never</b></div>
         </div>
       </div>
 
-      <button class="btn btn--primary p-btn" id="p-reg-btn">Register / Update My IP</button>
-      <button class="btn p-btn" id="p-install" hidden>Install App (PWA)</button>
+      <button class="btn btn--primary p-btn" id="p-reg-btn" data-i18n="portal.btn_register">Register / Update My IP</button>
+      <button class="btn p-btn" id="p-install" hidden data-i18n="portal.btn_install_pwa">Install App (PWA)</button>
 
       <details class="p-guides">
-        <summary>Setup Guides</summary>
-        <div class="p-guides-body">
-          <div class="p-guide">
-            <b>iOS / macOS</b>
-            <p>Open <i>Settings → Wi-Fi</i> (or <i>System Settings → Network</i>), select your connection → <i>Configure DNS → Manual</i>, remove old entries, and add <code data-dns-list>the DNS IPs above</code>.</p>
-          </div>
-          <div class="p-guide">
-            <b>Android</b>
-            <p>Open <i>Settings → Network &amp; internet → Wi-Fi</i>, edit your network → <i>IP settings → Static</i>, and set DNS 1 / DNS 2 to <code data-dns-list>the DNS IPs above</code>. Disable Private DNS if active.</p>
-          </div>
-          <div class="p-guide">
-            <b>Windows</b>
-            <p>Open <i>Settings → Network &amp; internet → Wi-Fi / Ethernet → DNS server assignment → Edit → Manual (IPv4)</i> and enter <code data-dns-list>the DNS IPs above</code>.</p>
-          </div>
-          <div class="p-guide">
-            <b>PlayStation 5 / Xbox</b>
-            <p>Go to <i>Network Settings → Set Up Internet Connection → Advanced Settings → DNS Settings → Manual</i> and set Primary / Secondary DNS to <code data-dns-list>the DNS IPs above</code>.</p>
-          </div>
-        </div>
+        <summary data-i18n="portal.guides_title">Setup Guides</summary>
+        <div class="p-guides-body" id="p-guides-body"></div>
       </details>
 
       <div class="p-foot">
-        <button type="button" id="p-refresh">Refresh</button>
-        <button type="button" id="p-forget">Switch key</button>
+        <button type="button" id="p-refresh" data-i18n="portal.refresh">Refresh</button>
+        <button type="button" id="p-forget" data-i18n="portal.forget_key">Switch key</button>
       </div>
     </div>
   </div>

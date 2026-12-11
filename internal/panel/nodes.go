@@ -31,9 +31,12 @@ type Live struct {
 	Synced   bool           `json:"synced"`
 	Updating bool           `json:"updating,omitempty"`     // moving to the panel's version right now
 	UpdErr   string         `json:"update_error,omitempty"` // the last update attempt failed with this
-	Docker   bool           `json:"docker,omitempty"`       // runs in the Docker image: updated by pulling it
-	Xray     *xray.Status   `json:"xray,omitempty"`
-	Sys      *node.SysStats `json:"sys,omitempty"`
+	Docker     bool           `json:"docker,omitempty"`       // runs in the Docker image: updated by pulling it
+	Xray       *xray.Status   `json:"xray,omitempty"`
+	Sys        *node.SysStats `json:"sys,omitempty"`
+	GeoVersion string         `json:"geo_version,omitempty"`
+	DNSRunning bool           `json:"dns_running,omitempty"`
+	DNSTotal   int64          `json:"dns_total,omitempty"`
 }
 
 type remoteNode struct {
@@ -100,9 +103,10 @@ type nodeManager struct {
 	remote      map[int64]*remoteNode
 	edgeQueries atomic.Int64
 	// one node update at a time (nodeupdate.go)
-	updMu      sync.Mutex
-	updRunning bool
-	updLast    time.Time
+	updMu            sync.Mutex
+	updRunning       bool
+	updLast          time.Time
+	updateAllRunning atomic.Bool
 	local      struct {
 		sync.Mutex
 		spark sparkline
@@ -398,8 +402,21 @@ func (m *nodeManager) live(n *store.Node) Live {
 			st := m.p.Xray.Status()
 			xst = &st
 		}
+		var geoVer string
+		if m.p.Geo != nil {
+			if f := m.p.Geo.Get(); f != nil {
+				geoVer = f.Version
+			}
+		}
+		var dnsRunning bool
+		var dnsTotal int64
+		if m.p.DNS != nil {
+			dnsRunning, _, _ = m.p.DNS.Running()
+			dnsTotal = m.p.DNS.Total()
+		}
 		return Live{Status: "ok", LastSeen: time.Now().Unix(), Version: versionString(), Started: m.p.Started.Unix(), Addrs: addrs,
-			Open: m.local.open, L4Maps: m.local.maps, Spark: m.local.spark.get(), Synced: true, Docker: dockerImage(), Xray: xst}
+			Open: m.local.open, L4Maps: m.local.maps, Spark: m.local.spark.get(), Synced: true, Docker: dockerImage(),
+			Xray: xst, Sys: node.ReadSysStats(), GeoVersion: geoVer, DNSRunning: dnsRunning, DNSTotal: dnsTotal}
 	}
 	if !n.Enabled {
 		return Live{Status: "off", Spark: []int64{}}
@@ -416,7 +433,8 @@ func (m *nodeManager) live(n *store.Node) Live {
 	l := Live{Version: r.hello.Version, Started: r.hello.Started, Addrs: r.hello.Addrs, Error: r.err, Open: r.open, L4Maps: r.maps,
 		Spark: r.spark.get(), Synced: r.pushed == r.cfg.Version, Latency: float64(r.latency.Microseconds()) / 1000,
 		Updating: r.updating, UpdErr: r.updErr, Docker: r.hello.Docker || (r.hello.Version == "" && n.Info.Docker),
-		Xray: r.hello.Xray, Sys: r.hello.Sys}
+		Xray: r.hello.Xray, Sys: r.hello.Sys,
+		GeoVersion: r.hello.GeoVersion, DNSRunning: r.hello.DNSRunning, DNSTotal: r.hello.DNSTotal}
 	if l.Version == "" {
 		l.Version, l.Addrs = n.Info.Version, n.Info.Addrs
 	}
@@ -516,6 +534,108 @@ func (m *nodeManager) dnsFlushAll(ctx context.Context) {
 		}(c)
 	}
 	wg.Wait()
+}
+
+func (m *nodeManager) forceSync(ctx context.Context, id int64) error {
+	r := m.get(id)
+	if r == nil {
+		return errors.New("node is not connected")
+	}
+	r.mu.Lock()
+	c, cfg, seq := r.client, r.cfg, r.seq
+	r.mu.Unlock()
+	if c == nil {
+		return errors.New("node is not connected")
+	}
+	if cfg.Version != 0 {
+		if err := c.PutConfig(ctx, cfg); err != nil {
+			r.mu.Lock()
+			r.err = err.Error()
+			r.mu.Unlock()
+			return err
+		}
+		r.mu.Lock()
+		r.pushed = cfg.Version
+		r.mu.Unlock()
+	}
+	start := time.Now()
+	poll, err := c.Poll(ctx, seq)
+	if err != nil {
+		r.mu.Lock()
+		r.err = err.Error()
+		r.mu.Unlock()
+		return err
+	}
+	r.mu.Lock()
+	r.seq = poll.Seq
+	r.lastSeen = time.Now()
+	r.latency = time.Since(start)
+	r.hello = poll.Hello
+	r.err = poll.Hello.Errors
+	r.open = poll.Stats.Open
+	r.maps = poll.Stats.L4Maps
+	r.failCount = 0
+	r.unhealthy = false
+	r.wasDown = false
+	r.seenOnce = true
+	r.mu.Unlock()
+	return nil
+}
+
+func (m *nodeManager) nodeLogs(ctx context.Context, id int64, lines int, level string, since int64) ([]node.NodeLogLine, error) {
+	c, err := m.clientFor(id)
+	if err != nil {
+		return nil, err
+	}
+	return c.NodeLogs(ctx, lines, level, since)
+}
+
+func (m *nodeManager) geoUpdate(ctx context.Context, id int64) (node.GeoUpdateResponse, error) {
+	c, err := m.clientFor(id)
+	if err != nil {
+		return node.GeoUpdateResponse{}, err
+	}
+	return c.GeoUpdate(ctx)
+}
+
+func (m *nodeManager) xrayUpdate(ctx context.Context, id int64, version, mirror string) error {
+	c, err := m.clientFor(id)
+	if err != nil {
+		return err
+	}
+	return c.XrayInstall(ctx, node.XrayInstallRequest{Version: version, Mirror: mirror})
+}
+
+func (m *nodeManager) patchClients(clients []engine.ClientConf) {
+	m.mu.Lock()
+	list := make([]*remoteNode, 0, len(m.remote))
+	for _, r := range m.remote {
+		list = append(list, r)
+	}
+	m.mu.Unlock()
+	var needRebuild atomic.Bool
+	var wg sync.WaitGroup
+	for _, r := range list {
+		r.mu.Lock()
+		c := r.client
+		r.mu.Unlock()
+		if c == nil {
+			continue
+		}
+		wg.Add(1)
+		go func(cl *node.Client) {
+			defer wg.Done()
+			cctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+			defer cancel()
+			if err := cl.PatchClients(cctx, clients); err != nil && errors.Is(err, node.ErrUnsupported) {
+				needRebuild.Store(true)
+			}
+		}(c)
+	}
+	wg.Wait()
+	if needRebuild.Load() {
+		go m.p.Rebuild()
+	}
 }
 
 // ingestStats stores a node's counters: traffic rollups and client usage.

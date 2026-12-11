@@ -4,7 +4,12 @@ package panel
 
 import (
 	"context"
+	"crypto/hmac"
+	"crypto/sha256"
 	"crypto/tls"
+	"crypto/x509"
+	"encoding/hex"
+	"encoding/pem"
 	"errors"
 	"fmt"
 	"io/fs"
@@ -13,6 +18,7 @@ import (
 	"net/netip"
 	"os"
 	"path/filepath"
+	"strconv"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -45,17 +51,21 @@ type Panel struct {
 	cfgVer      atomic.Int64
 	localNodeID atomic.Int64
 	buildMu     sync.Mutex
-	lastDNSKey string
-	portalMu   sync.Mutex
-	certMu   sync.RWMutex
-	cert     *tls.Certificate
-	selfCert *tls.Certificate
-	ctx      context.Context
-	sys      *sysHandler
-	usage    *usageTracker
-	acme     *acmeState
-	restart  chan struct{}
-	m        *metrics
+	lastDNSKey  string
+	portalMu    sync.Mutex
+	certMu      sync.RWMutex
+	cert        *tls.Certificate
+	selfCert    *tls.Certificate
+	ctx         context.Context
+	sys         *sysHandler
+	usage       *usageTracker
+	acme        *acmeState
+	restart     chan struct{}
+	m           *metrics
+	relayOnce   sync.Once
+	relayKey    []byte
+	learnMu     sync.Mutex
+	learnTimer  *time.Timer
 }
 
 // Open prepares the panel from dir (database, geo files, CA). It does not start listeners.
@@ -165,6 +175,15 @@ func (p *Panel) Run(ctx context.Context) error {
 	})
 	defer p.Engine.Close()
 	p.DNS = dnssrv.New(p.Log.With("comp", "dns"), p.Logs, p.Country, mapper{p}, p.Cert)
+	p.DNS.SetOnLearn(p.onClientLearn)
+	defer func() {
+		p.learnMu.Lock()
+		if p.learnTimer != nil {
+			p.learnTimer.Stop()
+			p.learnTimer = nil
+		}
+		p.learnMu.Unlock()
+	}()
 	p.nodes = newNodeManager(p)
 	p.Geo.OnChange(func(f *geo.Files) {
 		p.Log.Info("geo files loaded", "comp", "geo", "version", f.Version)
@@ -322,5 +341,66 @@ func (p *Panel) FlushDNSCache(ctx context.Context) {
 	}
 	if p.nodes != nil {
 		p.nodes.dnsFlushAll(ctx)
+	}
+}
+
+func (p *Panel) relaySecret() []byte {
+	p.relayOnce.Do(func() {
+		if p.Dir != "" {
+			if b, err := os.ReadFile(filepath.Join(p.Dir, "pki", "ca.key")); err == nil && len(b) > 0 {
+				p.relayKey = b
+				return
+			}
+		}
+		if p.CA != nil && p.CA.Key != nil {
+			if kd, err := x509.MarshalECPrivateKey(p.CA.Key); err == nil {
+				p.relayKey = pem.EncodeToMemory(&pem.Block{Type: "EC PRIVATE KEY", Bytes: kd})
+			}
+		}
+	})
+	return p.relayKey
+}
+
+// relayToken returns a deterministic HMAC-SHA256 hex token for an edge node's relay requests.
+func (p *Panel) relayToken(nodeID int64) string {
+	key := p.relaySecret()
+	if len(key) == 0 || nodeID <= 0 {
+		return ""
+	}
+	mac := hmac.New(sha256.New, key)
+	mac.Write([]byte("dns-ui-relay:" + strconv.FormatInt(nodeID, 10)))
+	return hex.EncodeToString(mac.Sum(nil))
+}
+
+// onClientLearn coalesces auto-learned IP updates and pushes merged client configs to local and remote engines.
+func (p *Panel) onClientLearn(clientID int64, ip netip.Addr) {
+	p.learnMu.Lock()
+	defer p.learnMu.Unlock()
+	if p.learnTimer != nil {
+		p.learnTimer.Reset(150 * time.Millisecond)
+		return
+	}
+	p.learnTimer = time.AfterFunc(150*time.Millisecond, func() {
+		p.learnMu.Lock()
+		p.learnTimer = nil
+		p.learnMu.Unlock()
+		p.syncLearnedClients()
+	})
+}
+
+func (p *Panel) syncLearnedClients() {
+	if p.DB == nil || p.DNS == nil {
+		return
+	}
+	clients, err := p.DB.Clients()
+	if err != nil {
+		return
+	}
+	confs := p.buildClientConfs(clients)
+	if p.Engine != nil {
+		p.Engine.UpdateClients(confs)
+	}
+	if p.nodes != nil {
+		go p.nodes.patchClients(confs)
 	}
 }

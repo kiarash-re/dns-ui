@@ -12,14 +12,18 @@ import (
 
 type clientOut struct {
 	*store.Client
-	CCs       []string `json:"ccs"`
-	Blocked   bool     `json:"blocked"`
-	Throttled bool     `json:"throttled"`
+	CCs           []string `json:"ccs"`
+	Blocked       bool     `json:"blocked"`
+	Throttled     bool     `json:"throttled"`
+	ActiveDevices int      `json:"active_devices"`
 }
 
 func (w *webServer) clientView(c *store.Client) clientOut {
 	o := clientOut{Client: c, Blocked: clientBlocked(c)}
 	o.Throttled = !o.Blocked && c.LimitGB > 0 && float64(c.UsedBytes) >= c.LimitGB*1e9
+	if w.p.DNS != nil {
+		o.ActiveDevices = w.p.DNS.LearnedCount(c.ID)
+	}
 	for _, ip := range c.IPs {
 		s := ip
 		if p, err := netip.ParsePrefix(ip); err == nil {
@@ -96,7 +100,16 @@ func (w *webServer) saveClient(rw http.ResponseWriter, r *http.Request) {
 			c.IPs = append(c.IPs, v)
 		}
 	}
-	if len(c.IPs) == 0 && !config.LoadGeneral(w.p.DB).ClientPortal {
+	allowEmptyIPs := config.LoadGeneral(w.p.DB).ClientPortal
+	if !allowEmptyIPs {
+		for _, l := range config.LoadDNS(w.p.DB).Listeners {
+			if l.Enabled && (l.Proto == "doh" || l.Proto == "dot") {
+				allowEmptyIPs = true
+				break
+			}
+		}
+	}
+	if len(c.IPs) == 0 && !allowEmptyIPs {
 		writeErr(rw, 400, "enter at least one IP")
 		return
 	}
@@ -145,6 +158,15 @@ func (w *webServer) saveClient(rw http.ResponseWriter, r *http.Request) {
 	if in.LimitGB < 0 || in.SpeedMbps < 0 {
 		writeErr(rw, 400, "limits cannot be negative")
 		return
+	}
+	if in.MaxDevices < 0 || in.MaxDevices > 100 {
+		writeErr(rw, 400, "max devices must be between 1 and 100")
+		return
+	}
+	if in.MaxDevices == 0 {
+		c.MaxDevices = 3
+	} else {
+		c.MaxDevices = in.MaxDevices
 	}
 	c.LimitGB, c.SpeedMbps = in.LimitGB, in.SpeedMbps
 	switch in.Reset {

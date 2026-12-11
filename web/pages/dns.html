@@ -33,6 +33,9 @@
 .dtag.port{ background:color-mix(in srgb,var(--s3) 14%,transparent); color:var(--s3); }
 .dtag.bad{ background:var(--error-weak); color:var(--error); }
 .dtag.clash{ background:var(--error-weak); color:var(--error); box-shadow:inset 0 0 0 1px var(--error); }
+.dtag.bypass{ background:var(--ok-weak); color:var(--text-2); border-color:color-mix(in srgb,var(--ok, #16a34a) 30%,transparent); }
+.cdn-presets{ display:flex; gap:5px; flex-wrap:wrap; margin-top:7px; }
+.cdn-presets .chip-f{ padding:3px 9px; font-size:calc(11.5px*var(--fs)); }
 .check{ margin-top:8px; font-size:calc(12.5px*var(--fs)); line-height:1.5; border-radius:10px; padding:10px 12px; display:flex; gap:10px; }
 .check .icon{ margin-top:2px; flex-shrink:0; }
 .check.ok{ background:var(--ok-weak); color:var(--text); } .check.ok .icon{ color:var(--text-2); }
@@ -73,18 +76,18 @@
     <header data-topbar></header>
     <main class="content">
       <div class="head">
-        <h1>DNS</h1>
+        <h1 data-i18n="dns.title">DNS</h1>
         <div class="btn-row">
-          <label class="search"><svg class="icon icon-16"><use href="#i-search"></use></svg><input id="q" placeholder="Search" aria-label="Search groups"></label>
-          <button class="btn" id="b-lookup"><svg class="icon icon-14"><use href="#i-terminal"></use></svg>Test lookup</button>
-          <button class="btn" id="b-flush"><svg class="icon icon-14"><use href="#i-refresh"></use></svg>Flush cache</button>
-          <button class="btn btn--primary" data-modal="m-group" data-new><svg class="icon icon-14"><use href="#i-plus"></use></svg>New group</button>
+          <label class="search"><svg class="icon icon-16"><use href="#i-search"></use></svg><input id="q" placeholder="Search" aria-label="Search groups" data-i18n-placeholder="common.search"></label>
+          <button class="btn" id="b-lookup"><svg class="icon icon-14"><use href="#i-terminal"></use></svg><span data-i18n="dns.test_lookup">Test lookup</span></button>
+          <button class="btn" id="b-flush"><svg class="icon icon-14"><use href="#i-refresh"></use></svg><span data-i18n="dns.flush_cache">Flush cache</span></button>
+          <button class="btn btn--primary" data-modal="m-group" data-new><svg class="icon icon-14"><use href="#i-plus"></use></svg><span data-i18n="dns.new_group">New group</span></button>
         </div>
       </div>
 
       <section class="c-card flush">
         <table class="lt">
-          <thead><tr><th style="width:56px"></th><th>Name</th><th>Domains</th><th>Layer</th><th>Forward to</th><th class="r">Queries · 24h</th><th style="width:136px"></th></tr></thead>
+          <thead><tr><th style="width:56px"></th><th data-i18n="common.name">Name</th><th data-i18n="dns.domains">Domains</th><th data-i18n="dns.layer">Layer</th><th data-i18n="dns.forward_to">Forward to</th><th class="r" data-i18n="dns.queries_24h">Queries · 24h</th><th style="width:136px"></th></tr></thead>
           <tbody id="rows"><tr><td colspan="7" class="empty">Loading…</td></tr></tbody>
         </table>
       </section>
@@ -102,9 +105,21 @@
         <div class="picker-box" id="dombox"><span id="f-doms" style="display:contents"></span><input id="f-dom-q" placeholder="Type a domain, then space (geosite:name works too)" autocomplete="off" spellcheck="false"></div>
         <div class="tag-legend"><span><i style="background:var(--surface);border:1px solid var(--border-strong)"></i>exact</span><span><i style="background:var(--info)"></i>*. with subdomains</span><span><i style="background:var(--warn)"></i>regexp: regex</span></div>
       </div></div>
-      <div class="frow"><label for="f-geo-q">Geo files</label><div class="picker" id="picker">
+      <div class="frow"><label for="f-geo-q" data-i18n="dns.geo_files">Geo files</label><div class="picker" id="picker">
         <div class="picker-box"><span id="f-geo" style="display:contents"></span><input id="f-geo-q" placeholder="Search geosite.dat" autocomplete="off" spellcheck="false"></div>
         <div class="picker-list" id="f-geo-list" hidden></div>
+      </div></div>
+      <div class="frow"><label for="f-excl-q" data-i18n="dns.exclude_domains">Exclude / Bypass Download CDNs</label><div>
+        <div class="picker-box" id="exclbox"><span id="f-excl" style="display:contents"></span><input id="f-excl-q" placeholder="*.steamcontent.com, *.dl.playstation.net ..." autocomplete="off" spellcheck="false"></div>
+        <div class="cdn-presets" id="f-excl-presets">
+          <button type="button" class="chip-f" data-cdn="steam">Steam</button>
+          <button type="button" class="chip-f" data-cdn="xbox">Xbox</button>
+          <button type="button" class="chip-f" data-cdn="playstation">PlayStation</button>
+          <button type="button" class="chip-f" data-cdn="epic">Epic</button>
+          <button type="button" class="chip-f" data-cdn="battlenet">Battle.net</button>
+          <button type="button" class="chip-f" data-cdn="riot">Riot</button>
+        </div>
+        <div class="hint" data-i18n="dns.exclude_hint">These domains ALWAYS resolve DIRECT (bypassing this group), with higher priority than geosite: categories and wildcard rules. Ideal for heavy game download CDNs.</div>
       </div></div>
       <div class="frow"><label class="mid">Layer</label><div>
         <div class="radios" id="f-layer"><button type="button" data-v="L7">Layer 7</button><button type="button" data-v="L4">Layer 4</button></div>
@@ -133,7 +148,7 @@
         <div id="f-check"></div>
       </div></div>
     </div>
-    <div class="dialog-foot"><button class="btn" data-close>Cancel</button><button class="btn btn--primary" id="f-save">Save</button></div>
+    <div class="dialog-foot"><button class="btn" data-close data-i18n="common.cancel">Cancel</button><button class="btn btn--primary" id="f-save" data-i18n="common.save">Save</button></div>
   </div>
 </div>
 

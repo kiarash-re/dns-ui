@@ -92,8 +92,11 @@ func (w *webServer) start() error {
 	}
 	w.mountPortal(main, gen)
 	if doh != nil && (doh.Port == 0 || doh.Port == gen.Port) {
-		if err := handle(main, dohPath(doh), http.HandlerFunc(w.doh)); err != nil {
+		dp := strings.TrimRight(dohPath(doh), "/")
+		if err := handle(main, dp, http.HandlerFunc(w.doh)); err != nil {
 			w.p.Log.Error("DoH path cannot be served, DoH is off", "comp", "dns", "err", err)
+		} else if err := handle(main, dp+"/{token}", http.HandlerFunc(w.doh)); err != nil {
+			w.p.Log.Error("DoH tokenized path cannot be served", "comp", "dns", "err", err)
 		}
 	}
 	addr := net.JoinHostPort(gen.ListenIP, strconv.Itoa(gen.Port))
@@ -102,10 +105,16 @@ func (w *webServer) start() error {
 	}
 	if doh != nil && doh.Port != 0 && doh.Port != gen.Port {
 		mux := http.NewServeMux()
-		if err := handle(mux, dohPath(doh), http.HandlerFunc(w.doh)); err != nil {
+		dp := strings.TrimRight(dohPath(doh), "/")
+		if err := handle(mux, dp, http.HandlerFunc(w.doh)); err != nil {
 			w.p.Log.Error("DoH path cannot be served, DoH is off", "comp", "dns", "err", err)
-		} else if err := w.serve(net.JoinHostPort(doh.IP, strconv.Itoa(doh.Port)), mux, tc); err != nil {
-			w.p.Log.Error("DoH listener", "comp", "dns", "err", err)
+		} else {
+			if err := handle(mux, dp+"/{token}", http.HandlerFunc(w.doh)); err != nil {
+				w.p.Log.Error("DoH tokenized path cannot be served", "comp", "dns", "err", err)
+			}
+			if err := w.serve(net.JoinHostPort(doh.IP, strconv.Itoa(doh.Port)), mux, tc); err != nil {
+				w.p.Log.Error("DoH listener", "comp", "dns", "err", err)
+			}
 		}
 	}
 	return nil
@@ -234,7 +243,7 @@ func clientIP(r *http.Request) netip.Addr {
 }
 
 func (w *webServer) doh(rw http.ResponseWriter, r *http.Request) {
-	w.p.DNS.ServeDoH(rw, r, clientIP(r))
+	w.p.DNS.ServeDoHWithToken(rw, r, clientIP(r), r.PathValue("token"))
 }
 
 var pages = map[string]string{"/": "index.html", "/dns": "dns.html", "/nodes": "nodes.html", "/xray": "xray.html", "/clients": "clients.html", "/settings": "settings.html", "/logs": "logs.html", "/api-docs": "api.html"}

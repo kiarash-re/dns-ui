@@ -1,6 +1,9 @@
 package panel
 
 import (
+	"bytes"
+	"crypto/rand"
+	"encoding/xml"
 	"fmt"
 	"net"
 	"net/http"
@@ -121,6 +124,8 @@ func (w *webServer) portalHandler(base string) http.Handler {
 			w.portalStatus(rw, r)
 		case p == "/api/register" && r.Method == http.MethodPost:
 			w.portalRegister(rw, r)
+		case p == "/api/profile.mobileconfig" && (r.Method == http.MethodGet || r.Method == http.MethodPost):
+			w.portalMobileConfig(rw, r)
 		default:
 			http.NotFound(rw, r)
 		}
@@ -246,6 +251,79 @@ func portalRemainingBytes(c *store.Client) int64 {
 	return rem
 }
 
+func (w *webServer) portalEncryptedDNS() (dohEnabled bool, dohBase string, dotEnabled bool, dotDomain string) {
+	gen := config.LoadGeneral(w.p.DB)
+	dcfg := config.LoadDNS(w.p.DB)
+	domain := strings.ToLower(strings.TrimSpace(gen.Domain))
+	if dcfg.Stopped {
+		return false, "", false, ""
+	}
+	for i := range dcfg.Listeners {
+		l := dcfg.Listeners[i]
+		if !l.Enabled {
+			continue
+		}
+		switch l.Proto {
+		case "doh":
+			dohEnabled = true
+			if domain != "" {
+				port := l.Port
+				if port == 0 {
+					port = gen.Port
+				}
+				dp := strings.TrimRight(dohPath(&l), "/")
+				if port == 443 {
+					dohBase = fmt.Sprintf("https://%s%s", domain, dp)
+				} else {
+					dohBase = fmt.Sprintf("https://%s:%d%s", domain, port, dp)
+				}
+			}
+		case "dot":
+			dotEnabled = true
+			if domain != "" && !config.IsIP(domain) {
+				dotDomain = domain
+			}
+		}
+	}
+	return dohEnabled, dohBase, dotEnabled, dotDomain
+}
+
+func (w *webServer) portalStatusPayload(c *store.Client, curIP, regIP string, matched bool) map[string]any {
+	servers := w.portalDNSServers()
+	primaryDNS := ""
+	if len(servers) > 0 {
+		primaryDNS = servers[0].IP
+	}
+	dohEnabled, dohBase, dotEnabled, dotDomain := w.portalEncryptedDNS()
+	activeDevices := 0
+	if w.p.DNS != nil {
+		activeDevices = w.p.DNS.LearnedCount(c.ID)
+	}
+	return map[string]any{
+		"name":                   c.Name,
+		"enabled":                c.Enabled,
+		"blocked":                clientBlocked(c),
+		"current_ip":             curIP,
+		"registered_ip":          regIP,
+		"matched":                matched,
+		"dns_server":             primaryDNS,
+		"dns_servers":            servers,
+		"used_bytes":             c.UsedBytes,
+		"limit_gb":               c.LimitGB,
+		"remaining_bytes":        portalRemainingBytes(c),
+		"expires":                c.Expires,
+		"reset":                  c.Reset,
+		"speed_mbps":             c.SpeedMbps,
+		"doh_base":               dohBase,
+		"dot_domain":             dotDomain,
+		"doh_enabled":            dohEnabled,
+		"dot_enabled":            dotEnabled,
+		"mobileconfig_available": (dohEnabled && dohBase != "") || (dotEnabled && dotDomain != ""),
+		"max_devices":            c.EffectiveMaxDevices(),
+		"active_devices":         activeDevices,
+	}
+}
+
 func (w *webServer) portalStatus(rw http.ResponseWriter, r *http.Request) {
 	c, ip, ok := w.portalAuth(rw, r)
 	if !ok {
@@ -256,27 +334,7 @@ func (w *webServer) portalStatus(rw http.ResponseWriter, r *http.Request) {
 		curIP = ip.String()
 	}
 	matched := ip.IsValid() && ipOverlapsList(ip, c.IPs)
-	servers := w.portalDNSServers()
-	primaryDNS := ""
-	if len(servers) > 0 {
-		primaryDNS = servers[0].IP
-	}
-	writeJSON(rw, map[string]any{
-		"name":            c.Name,
-		"enabled":         c.Enabled,
-		"blocked":         clientBlocked(c),
-		"current_ip":      curIP,
-		"registered_ip":   c.AuthIP,
-		"matched":         matched,
-		"dns_server":      primaryDNS,
-		"dns_servers":     servers,
-		"used_bytes":      c.UsedBytes,
-		"limit_gb":        c.LimitGB,
-		"remaining_bytes": portalRemainingBytes(c),
-		"expires":         c.Expires,
-		"reset":           c.Reset,
-		"speed_mbps":      c.SpeedMbps,
-	})
+	writeJSON(rw, w.portalStatusPayload(c, curIP, c.AuthIP, matched))
 }
 
 func (w *webServer) portalRegister(rw http.ResponseWriter, r *http.Request) {
@@ -342,28 +400,137 @@ func (w *webServer) portalRegister(rw http.ResponseWriter, r *http.Request) {
 		w.p.Rebuild()
 	}
 	w.audit(r, "change", "Client IP self-registered", fmt.Sprintf("%s -> %s", c.Name, ipStr), "saved")
-	servers := w.portalDNSServers()
-	primaryDNS := ""
-	if len(servers) > 0 {
-		primaryDNS = servers[0].IP
+	payload := w.portalStatusPayload(c, ipStr, ipStr, true)
+	payload["ok"] = true
+	writeJSON(rw, payload)
+}
+
+func newUUIDv4() string {
+	var b [16]byte
+	_, _ = rand.Read(b[:])
+	b[6] = (b[6] & 0x0f) | 0x40
+	b[8] = (b[8] & 0x3f) | 0x80
+	return fmt.Sprintf("%08X-%04X-%04X-%04X-%012X", b[0:4], b[4:6], b[6:8], b[8:10], b[10:16])
+}
+
+func xmlEsc(s string) string {
+	var buf bytes.Buffer
+	_ = xml.EscapeText(&buf, []byte(s))
+	return buf.String()
+}
+
+func (w *webServer) portalMobileConfig(rw http.ResponseWriter, r *http.Request) {
+	var key string
+	if r.Method == http.MethodGet {
+		key = strings.TrimSpace(r.URL.Query().Get("key"))
+	} else {
+		var in struct {
+			Key string `json:"key"`
+		}
+		if err := readJSON(r, &in); err != nil {
+			writeErr(rw, http.StatusBadRequest, "invalid request")
+			return
+		}
+		key = strings.TrimSpace(in.Key)
 	}
-	writeJSON(rw, map[string]any{
-		"ok":              true,
-		"name":            c.Name,
-		"enabled":         c.Enabled,
-		"blocked":         clientBlocked(c),
-		"current_ip":      ipStr,
-		"registered_ip":   ipStr,
-		"matched":         true,
-		"dns_server":      primaryDNS,
-		"dns_servers":     servers,
-		"used_bytes":      c.UsedBytes,
-		"limit_gb":        c.LimitGB,
-		"remaining_bytes": portalRemainingBytes(c),
-		"expires":         c.Expires,
-		"reset":           c.Reset,
-		"speed_mbps":      c.SpeedMbps,
-	})
+	ip := clientIP(r)
+	tkey := "portal:" + tryKey(ip)
+	attempt, allowed := w.try(tkey)
+	if !allowed {
+		writeErr(rw, http.StatusTooManyRequests, "too many attempts, try again in 15 minutes")
+		return
+	}
+	c, err := w.p.DB.ClientByAuthKey(key)
+	if err != nil || key == "" {
+		blocked := w.tryFailed(tkey, attempt)
+		res := "failed"
+		if blocked {
+			res = "blocked"
+		}
+		w.audit(r, "login", "Portal mobileconfig auth failed", "invalid key", res)
+		writeErr(rw, http.StatusUnauthorized, "invalid registration key")
+		return
+	}
+	w.tryOK(tkey)
+	if !c.Enabled || clientBlocked(c) {
+		writeErr(rw, http.StatusForbidden, "this account is disabled or over its limit")
+		return
+	}
+	dohEnabled, dohBase, dotEnabled, dotDomain := w.portalEncryptedDNS()
+	var protoBlock string
+	switch {
+	case dohEnabled && dohBase != "":
+		serverURL := strings.TrimRight(dohBase, "/") + "/" + c.AuthKey
+		protoBlock = fmt.Sprintf("\t\t\t\t<key>DNSProtocol</key>\n\t\t\t\t<string>HTTPS</string>\n\t\t\t\t<key>ServerURL</key>\n\t\t\t\t<string>%s</string>\n", xmlEsc(serverURL))
+	case dotEnabled && dotDomain != "":
+		serverName := strings.ToLower(c.AuthKey) + "." + dotDomain
+		protoBlock = fmt.Sprintf("\t\t\t\t<key>DNSProtocol</key>\n\t\t\t\t<string>TLS</string>\n\t\t\t\t<key>ServerName</key>\n\t\t\t\t<string>%s</string>\n", xmlEsc(serverName))
+	default:
+		writeErr(rw, http.StatusBadRequest, "encrypted DNS (DoH or DoT) is not configured")
+		return
+	}
+	var addrsBuf strings.Builder
+	for _, s := range w.portalDNSServers() {
+		if s.IP != "" {
+			fmt.Fprintf(&addrsBuf, "\t\t\t\t\t<string>%s</string>\n", xmlEsc(s.IP))
+		}
+		if s.IP6 != "" {
+			fmt.Fprintf(&addrsBuf, "\t\t\t\t\t<string>%s</string>\n", xmlEsc(s.IP6))
+		}
+	}
+	var serverAddrsBlock string
+	if addrsBuf.Len() > 0 {
+		serverAddrsBlock = "\t\t\t\t<key>ServerAddresses</key>\n\t\t\t\t<array>\n" + addrsBuf.String() + "\t\t\t\t</array>\n"
+	}
+	profileUUID := newUUIDv4()
+	dnsUUID := newUUIDv4()
+	displayName := "DNS-UI (" + c.Name + ")"
+	plist := fmt.Sprintf(`<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<key>PayloadContent</key>
+	<array>
+		<dict>
+			<key>DNSSettings</key>
+			<dict>
+%s%s			</dict>
+			<key>PayloadDescription</key>
+			<string>Configures encrypted DNS for %s</string>
+			<key>PayloadDisplayName</key>
+			<string>%s</string>
+			<key>PayloadIdentifier</key>
+			<string>com.dns-ui.dns.%s</string>
+			<key>PayloadType</key>
+			<string>com.apple.dnsSettings.managed</string>
+			<key>PayloadUUID</key>
+			<string>%s</string>
+			<key>PayloadVersion</key>
+			<integer>1</integer>
+		</dict>
+	</array>
+	<key>PayloadDescription</key>
+	<string>Encrypted DNS profile for %s</string>
+	<key>PayloadDisplayName</key>
+	<string>%s</string>
+	<key>PayloadIdentifier</key>
+	<string>com.dns-ui.profile.%s</string>
+	<key>PayloadRemovalDisallowed</key>
+	<false/>
+	<key>PayloadType</key>
+	<string>Configuration</string>
+	<key>PayloadUUID</key>
+	<string>%s</string>
+	<key>PayloadVersion</key>
+	<integer>1</integer>
+</dict>
+</plist>
+`, protoBlock, serverAddrsBlock, xmlEsc(c.Name), xmlEsc(displayName), dnsUUID, dnsUUID, xmlEsc(c.Name), xmlEsc(displayName), profileUUID, profileUUID)
+
+	rw.Header().Set("Content-Type", "application/x-apple-aspen-config")
+	rw.Header().Set("Content-Disposition", `attachment; filename="dns-ui.mobileconfig"`)
+	rw.Header().Set("Cache-Control", "no-store")
+	_, _ = rw.Write([]byte(plist))
 }
 
 const portalSW = `const CACHE = 'dns-ui-connect-v2';

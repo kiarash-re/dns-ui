@@ -114,22 +114,23 @@ type snapNode struct {
 }
 
 type snapGroup struct {
-	ID           int64           `json:"id"`
-	Name         string          `json:"name"`
-	Enabled      bool            `json:"enabled"`
-	Position     int             `json:"position"`
-	Domains      json.RawMessage `json:"domains"`
-	Geosite      json.RawMessage `json:"geosite"`
-	Layer        string          `json:"layer"`
-	NodeID       int64           `json:"node_id"`
-	NodeIDs      json.RawMessage `json:"node_ids"`
-	AllNodes     bool            `json:"all_nodes"`
-	PoolIP       string          `json:"pool_ip"`
-	PoolAuto     bool            `json:"pool_auto"`
-	Ports        json.RawMessage `json:"ports"`
-	XrayOutbound string          `json:"xray_outbound"`
-	Created      time.Time       `json:"created"`
-	Updated      time.Time       `json:"updated"`
+	ID             int64           `json:"id"`
+	Name           string          `json:"name"`
+	Enabled        bool            `json:"enabled"`
+	Position       int             `json:"position"`
+	Domains        json.RawMessage `json:"domains"`
+	ExcludeDomains []string        `json:"exclude_domains,omitempty"`
+	Geosite        json.RawMessage `json:"geosite"`
+	Layer          string          `json:"layer"`
+	NodeID         int64           `json:"node_id"`
+	NodeIDs        json.RawMessage `json:"node_ids"`
+	AllNodes       bool            `json:"all_nodes"`
+	PoolIP         string          `json:"pool_ip"`
+	PoolAuto       bool            `json:"pool_auto"`
+	Ports          json.RawMessage `json:"ports"`
+	XrayOutbound   string          `json:"xray_outbound"`
+	Created        time.Time       `json:"created"`
+	Updated        time.Time       `json:"updated"`
 }
 
 type snapClient struct {
@@ -147,6 +148,7 @@ type snapClient struct {
 	PeriodStart *time.Time      `json:"period_start,omitempty"`
 	AuthKey     string          `json:"auth_key"`
 	AuthIP      string          `json:"auth_ip"`
+	MaxDevices  int             `json:"max_devices,omitempty"`
 	Created     time.Time       `json:"created"`
 }
 
@@ -312,18 +314,22 @@ func (p *Panel) exportSnapshot(ctx context.Context) (*backupSnapshot, error) {
 	rows.Close()
 
 	// groups
-	rows, err = tx.Query(ctx, `SELECT id, name, enabled, position, domains::text, geosite::text, layer, node_id, node_ids::text, all_nodes, pool_ip, pool_auto, ports::text, xray_outbound, created, updated FROM groups ORDER BY id`)
+	rows, err = tx.Query(ctx, `SELECT id, name, enabled, position, domains::text, exclude_domains::text, geosite::text, layer, node_id, node_ids::text, all_nodes, pool_ip, pool_auto, ports::text, xray_outbound, created, updated FROM groups ORDER BY id`)
 	if err != nil {
 		return nil, fmt.Errorf("groups: %w", err)
 	}
 	for rows.Next() {
 		var r snapGroup
-		var domains, geosite, nodeIDs, ports string
-		if err := rows.Scan(&r.ID, &r.Name, &r.Enabled, &r.Position, &domains, &geosite, &r.Layer, &r.NodeID, &nodeIDs, &r.AllNodes, &r.PoolIP, &r.PoolAuto, &ports, &r.XrayOutbound, &r.Created, &r.Updated); err != nil {
+		var domains, excludeDomains, geosite, nodeIDs, ports string
+		if err := rows.Scan(&r.ID, &r.Name, &r.Enabled, &r.Position, &domains, &excludeDomains, &geosite, &r.Layer, &r.NodeID, &nodeIDs, &r.AllNodes, &r.PoolIP, &r.PoolAuto, &ports, &r.XrayOutbound, &r.Created, &r.Updated); err != nil {
 			rows.Close()
 			return nil, err
 		}
 		r.Domains = json.RawMessage(domains)
+		_ = json.Unmarshal([]byte(excludeDomains), &r.ExcludeDomains)
+		if r.ExcludeDomains == nil {
+			r.ExcludeDomains = []string{}
+		}
 		r.Geosite = json.RawMessage(geosite)
 		r.NodeIDs = json.RawMessage(nodeIDs)
 		r.Ports = json.RawMessage(ports)
@@ -336,14 +342,14 @@ func (p *Panel) exportSnapshot(ctx context.Context) (*backupSnapshot, error) {
 	rows.Close()
 
 	// clients
-	rows, err = tx.Query(ctx, `SELECT id, name, enabled, ips::text, all_groups, group_ids::text, limit_gb, speed_mbps, reset, expires, used_bytes, period_start, auth_key, auth_ip, created FROM clients ORDER BY id`)
+	rows, err = tx.Query(ctx, `SELECT id, name, enabled, ips::text, all_groups, group_ids::text, limit_gb, speed_mbps, reset, expires, used_bytes, period_start, auth_key, auth_ip, max_devices, created FROM clients ORDER BY id`)
 	if err != nil {
 		return nil, fmt.Errorf("clients: %w", err)
 	}
 	for rows.Next() {
 		var r snapClient
 		var ips, groupIDs string
-		if err := rows.Scan(&r.ID, &r.Name, &r.Enabled, &ips, &r.AllGroups, &groupIDs, &r.LimitGB, &r.SpeedMbps, &r.Reset, &r.Expires, &r.UsedBytes, &r.PeriodStart, &r.AuthKey, &r.AuthIP, &r.Created); err != nil {
+		if err := rows.Scan(&r.ID, &r.Name, &r.Enabled, &ips, &r.AllGroups, &groupIDs, &r.LimitGB, &r.SpeedMbps, &r.Reset, &r.Expires, &r.UsedBytes, &r.PeriodStart, &r.AuthKey, &r.AuthIP, &r.MaxDevices, &r.Created); err != nil {
 			rows.Close()
 			return nil, err
 		}
@@ -477,14 +483,23 @@ func (p *Panel) importSnapshot(ctx context.Context, snap *backupSnapshot) error 
 		}
 	}
 	for _, r := range snap.Groups {
-		if _, err := tx.Exec(ctx, `INSERT INTO groups(id, name, enabled, position, domains, geosite, layer, node_id, node_ids, all_nodes, pool_ip, pool_auto, ports, xray_outbound, created, updated) VALUES($1,$2,$3,$4,$5::jsonb,$6::jsonb,$7,$8,$9::jsonb,$10,$11,$12,$13::jsonb,$14,$15,$16)`,
-			r.ID, r.Name, r.Enabled, r.Position, jsonOrDefault(r.Domains, "[]"), jsonOrDefault(r.Geosite, "[]"), r.Layer, r.NodeID, jsonOrDefault(r.NodeIDs, "[]"), r.AllNodes, r.PoolIP, r.PoolAuto, jsonOrDefault(r.Ports, "[]"), r.XrayOutbound, r.Created, r.Updated); err != nil {
+		excl := r.ExcludeDomains
+		if excl == nil {
+			excl = []string{}
+		}
+		exclJSON, _ := json.Marshal(excl)
+		if _, err := tx.Exec(ctx, `INSERT INTO groups(id, name, enabled, position, domains, exclude_domains, geosite, layer, node_id, node_ids, all_nodes, pool_ip, pool_auto, ports, xray_outbound, created, updated) VALUES($1,$2,$3,$4,$5::jsonb,$6::jsonb,$7::jsonb,$8,$9,$10::jsonb,$11,$12,$13,$14::jsonb,$15,$16,$17)`,
+			r.ID, r.Name, r.Enabled, r.Position, jsonOrDefault(r.Domains, "[]"), string(exclJSON), jsonOrDefault(r.Geosite, "[]"), r.Layer, r.NodeID, jsonOrDefault(r.NodeIDs, "[]"), r.AllNodes, r.PoolIP, r.PoolAuto, jsonOrDefault(r.Ports, "[]"), r.XrayOutbound, r.Created, r.Updated); err != nil {
 			return fmt.Errorf("groups %d: %w", r.ID, err)
 		}
 	}
 	for _, r := range snap.Clients {
-		if _, err := tx.Exec(ctx, `INSERT INTO clients(id, name, enabled, ips, all_groups, group_ids, limit_gb, speed_mbps, reset, expires, used_bytes, period_start, auth_key, auth_ip, created) VALUES($1,$2,$3,$4::jsonb,$5,$6::jsonb,$7,$8,$9,$10,$11,$12,$13,$14,$15)`,
-			r.ID, r.Name, r.Enabled, jsonOrDefault(r.IPs, "[]"), r.AllGroups, jsonOrDefault(r.GroupIDs, "[]"), r.LimitGB, r.SpeedMbps, r.Reset, r.Expires, r.UsedBytes, r.PeriodStart, r.AuthKey, r.AuthIP, r.Created); err != nil {
+		maxDev := r.MaxDevices
+		if maxDev <= 0 {
+			maxDev = 3
+		}
+		if _, err := tx.Exec(ctx, `INSERT INTO clients(id, name, enabled, ips, all_groups, group_ids, limit_gb, speed_mbps, reset, expires, used_bytes, period_start, auth_key, auth_ip, max_devices, created) VALUES($1,$2,$3,$4::jsonb,$5,$6::jsonb,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16)`,
+			r.ID, r.Name, r.Enabled, jsonOrDefault(r.IPs, "[]"), r.AllGroups, jsonOrDefault(r.GroupIDs, "[]"), r.LimitGB, r.SpeedMbps, r.Reset, r.Expires, r.UsedBytes, r.PeriodStart, r.AuthKey, r.AuthIP, maxDev, r.Created); err != nil {
 			return fmt.Errorf("clients %d: %w", r.ID, err)
 		}
 	}

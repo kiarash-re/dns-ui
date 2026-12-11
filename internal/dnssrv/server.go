@@ -46,6 +46,8 @@ type Server struct {
 	policy   atomic.Pointer[Policy]
 	resolver atomic.Pointer[resolver.Resolver]
 	certs    func() *tls.Certificate
+	learned  *LearnStore
+	stopped  atomic.Bool
 
 	mu      sync.Mutex
 	servers []*dns.Server
@@ -84,12 +86,51 @@ type ListenerStatus struct {
 // New creates a stopped server.
 func New(log *slog.Logger, lg *logs.Logs, country Country, mapper Mapper, certs func() *tls.Certificate) *Server {
 	s := &Server{log: log, logs: lg, country: country, mapper: mapper, certs: certs,
+		learned:  NewLearnStore(6 * time.Hour),
 		inflight: make(chan struct{}, 4096), mapSem: make(chan struct{}, 16),
 		mapRate: rateGate{rate: 200, burst: 1000}}
 	s.policy.Store(NewPolicy())
 	r, _ := resolver.New(nil, 20000)
 	s.resolver.Store(r)
 	return s
+}
+
+// SetOnLearn registers a callback invoked asynchronously when a client IP is learned.
+func (s *Server) SetOnLearn(fn func(clientID int64, ip netip.Addr)) { s.learned.SetOnChange(fn) }
+
+// SetLearnTTL updates the auto-learn TTL for newly learned client IPs.
+func (s *Server) SetLearnTTL(ttl time.Duration) { s.learned.SetTTL(ttl) }
+
+// RecordLearned manually records a learned IP for a client (e.g. relayed from an edge node).
+func (s *Server) RecordLearned(clientID int64, maxDevices int, ip netip.Addr) bool {
+	return s.learned.Record(clientID, maxDevices, ip)
+}
+
+// LearnedIPs returns unexpired auto-learned IPs for a client.
+func (s *Server) LearnedIPs(clientID int64) []netip.Addr { return s.learned.ActiveIPs(clientID) }
+
+// AllLearned returns a copy of all unexpired auto-learned IPs per client.
+func (s *Server) AllLearned() map[int64][]netip.Addr { return s.learned.AllActive() }
+
+// LearnedCount returns the number of unexpired auto-learned IPs for a client.
+func (s *Server) LearnedCount(clientID int64) int { return s.learned.Count(clientID) }
+
+// ClientForIP finds the client rule for an IP, checking static policy entries first
+// and then auto-learned IPs when whitelist mode is enabled.
+func (s *Server) ClientForIP(a netip.Addr) (*ClientRule, bool) {
+	p := s.policy.Load()
+	if p == nil {
+		return nil, false
+	}
+	if cl, ok := p.Client(a); ok {
+		return cl, true
+	}
+	if p.Whitelist {
+		if cid, has := s.learned.ClientID(a); has {
+			return p.ClientByID(cid)
+		}
+	}
+	return nil, false
 }
 
 // SetOnQuery registers an optional callback invoked for every answered DNS query (used by DNS Edge nodes).
@@ -125,6 +166,7 @@ func (s *Server) Start(cfg config.DNS) error {
 	s.Stop()
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	s.stopped.Store(false)
 	s.status = nil
 	var errs []string
 	for _, l := range cfg.Listeners {
@@ -270,6 +312,7 @@ func (s *Server) listen(proto, addr string) (*dns.Server, error) {
 func (s *Server) Stop() {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	s.stopped.Store(true)
 	for _, srv := range s.servers {
 		srv.Shutdown()
 	}
@@ -292,6 +335,25 @@ func remoteAddr(w dns.ResponseWriter) netip.Addr {
 	return netip.Addr{}
 }
 
+// ExtractDoTToken extracts a single-label client auth token from a DoT TLS SNI
+// of the form "<token>.<domain>".
+func ExtractDoTToken(sni, domain string) string {
+	domain = strings.ToLower(strings.TrimSpace(domain))
+	if domain == "" {
+		return ""
+	}
+	sni = strings.ToLower(strings.TrimSpace(sni))
+	suffix := "." + domain
+	if !strings.HasSuffix(sni, suffix) {
+		return ""
+	}
+	prefix := strings.TrimSuffix(sni, suffix)
+	if prefix == "" || strings.Contains(prefix, ".") {
+		return ""
+	}
+	return prefix
+}
+
 func (s *Server) serve(w dns.ResponseWriter, r *dns.Msg, proto string) {
 	select {
 	case s.inflight <- struct{}{}:
@@ -300,7 +362,15 @@ func (s *Server) serve(w dns.ResponseWriter, r *dns.Msg, proto string) {
 		return // overloaded: drop it, the client asks again
 	}
 	client := remoteAddr(w)
-	resp := s.Answer(context.Background(), r, client, proto)
+	var token string
+	if proto == "dot" {
+		if cs, ok := w.(dns.ConnectionStater); ok && cs.ConnectionState() != nil {
+			if p := s.policy.Load(); p != nil {
+				token = ExtractDoTToken(cs.ConnectionState().ServerName, p.Domain)
+			}
+		}
+	}
+	resp := s.AnswerWithToken(context.Background(), r, client, proto, token)
 	if resp == nil {
 		return
 	}
@@ -361,7 +431,12 @@ func (s *Server) remember(key mapKey, name string) {
 
 // Answer builds the reply to one query from a client. It is shared by every listener.
 func (s *Server) Answer(ctx context.Context, r *dns.Msg, client netip.Addr, proto string) *dns.Msg {
-	m, _, _ := s.answer(ctx, r, client, proto, true)
+	return s.AnswerWithToken(ctx, r, client, proto, "")
+}
+
+// AnswerWithToken builds the reply to one query, optionally authenticating the client by token.
+func (s *Server) AnswerWithToken(ctx context.Context, r *dns.Msg, client netip.Addr, proto, token string) *dns.Msg {
+	m, _, _ := s.answerWithToken(ctx, r, client, proto, token, true)
 	return m
 }
 
@@ -373,11 +448,11 @@ func (s *Server) Lookup(ctx context.Context, name string, qtype uint16, client n
 	}
 	q := new(dns.Msg)
 	q.SetQuestion(dns.Fqdn(strings.TrimSpace(name)), qtype)
-	m, g, nodeID := s.answer(ctx, q, client, "diag", false)
+	m, g, nodeID := s.answerWithToken(ctx, q, client, "diag", "", false)
 	return m, g, nodeID, time.Since(start).Milliseconds()
 }
 
-func (s *Server) answer(ctx context.Context, r *dns.Msg, client netip.Addr, proto string, record bool) (*dns.Msg, *GroupRule, int64) {
+func (s *Server) answerWithToken(ctx context.Context, r *dns.Msg, client netip.Addr, proto, token string, record bool) (*dns.Msg, *GroupRule, int64) {
 	if r == nil {
 		return nil, nil, 0
 	}
@@ -408,12 +483,25 @@ func (s *Server) answer(ctx context.Context, r *dns.Msg, client netip.Addr, prot
 		}()
 	}
 
-	cl, ok := p.Client(client)
-	if !ok {
-		m := new(dns.Msg)
-		m.SetRcode(r, dns.RcodeRefused)
-		entry.Rcode = dns.RcodeRefused
-		return m, nil, 0
+	var cl *ClientRule
+	var ok bool
+	if token != "" {
+		cl, ok = p.ClientByToken(token)
+		if !ok {
+			m := new(dns.Msg)
+			m.SetRcode(r, dns.RcodeRefused)
+			entry.Rcode = dns.RcodeRefused
+			return m, nil, 0
+		}
+		s.learned.Record(cl.ID, cl.MaxDevices, client)
+	} else {
+		cl, ok = s.ClientForIP(client)
+		if !ok {
+			m := new(dns.Msg)
+			m.SetRcode(r, dns.RcodeRefused)
+			entry.Rcode = dns.RcodeRefused
+			return m, nil, 0
+		}
 	}
 
 	if gid := p.Matcher.Match(q.Name); gid != 0 && cl.Allows(gid) {
@@ -519,6 +607,11 @@ func firstAnswer(m *dns.Msg) string {
 
 // ServeDoH handles DNS over HTTPS (RFC 8484, GET and POST) for the panel web server.
 func (s *Server) ServeDoH(w http.ResponseWriter, r *http.Request, client netip.Addr) {
+	s.ServeDoHWithToken(w, r, client, "")
+}
+
+// ServeDoHWithToken handles DNS over HTTPS with an optional per-client auth token.
+func (s *Server) ServeDoHWithToken(w http.ResponseWriter, r *http.Request, client netip.Addr, token string) {
 	var raw []byte
 	var err error
 	switch r.Method {
@@ -539,14 +632,11 @@ func (s *Server) ServeDoH(w http.ResponseWriter, r *http.Request, client netip.A
 		http.Error(w, "bad request", http.StatusBadRequest)
 		return
 	}
-	s.mu.Lock()
-	running := s.running
-	s.mu.Unlock()
-	if !running {
+	if s.Policy() == nil || s.stopped.Load() {
 		http.Error(w, "dns server stopped", http.StatusServiceUnavailable)
 		return
 	}
-	m := s.Answer(r.Context(), q, client, "doh")
+	m := s.AnswerWithToken(r.Context(), q, client, "doh", token)
 	b, err := m.Pack()
 	if err != nil {
 		http.Error(w, "server error", http.StatusInternalServerError)

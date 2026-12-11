@@ -1,8 +1,9 @@
 import { $, busy, closeModals, confirmBox, del, esc, fail, flag, get, icon, openModal, patch, post, put, short, start, toast } from '../common';
+import { t } from '../i18n';
 
 interface Port { proto: string; from: number | ''; to?: number | '' }
 interface Group {
-  id: number; name: string; enabled: boolean; position: number; domains: string[]; geosite: string[]; layer: string;
+  id: number; name: string; enabled: boolean; position: number; domains: string[]; geosite: string[]; exclude_domains?: string[]; layer: string;
   node_id: number; node_ids?: number[]; all_nodes?: boolean;
   pool_ip: string; pool_auto: boolean; ports: Port[]; xray_outbound?: string; queries_24h: number;
 }
@@ -15,6 +16,18 @@ interface LookupResult {
 }
 
 const PNAME: Record<string, string> = { tcp: 'TCP', udp: 'UDP', both: 'TCP+UDP' };
+const CDN_PRESETS: Record<string, string[]> = {
+  steam: ['*.steamcontent.com', '*.akamai.steamstatic.com', '*.cdn.steampipe.steamcontent.com'],
+  xbox: ['assets1.xboxlive.com', 'assets2.xboxlive.com', 'dlassets.xboxlive.com', 'xvcf1.xboxlive.com', 'xvcf2.xboxlive.com'],
+  playstation: ['gst.prod.dl.playstation.net', 'gs2.ww.prod.dl.playstation.net', '*.dl.playstation.net'],
+  epic: ['fastly-download.epicgames.com', 'cloudflare.epicgamescdn.com', 'download.epicgames.com', 'download2.epicgames.com', 'download3.epicgames.com', 'download4.epicgames.com'],
+  battlenet: ['level3.blizzard.com', 'blzddist1-a.akamaihd.net', 'blzddist2-a.akamaihd.net', '*.cdn.blizzard.com'],
+  riot: ['l3cdn.riotgames.com', 'riotgamespatcher-a.akamaihd.net', '*.dyn.riotcdn.net'],
+};
+function tr(key: string, fallback: string, vars?: Record<string, string | number>): string {
+  const v = t(key, vars);
+  return v && v !== key ? v : fallback;
+}
 const portText = (r: Port) => PNAME[r.proto] + ' ' + r.from + (r.to && r.to !== r.from ? '-' + r.to : '');
 const portOk = (r: Port) => { const a = +r.from, b = r.to ? +r.to : a; return a >= 1 && a <= 65535 && b >= a && b <= 65535; };
 const kind = (d: string) => d.indexOf('regexp:') === 0 ? 're' : d.indexOf('*') > -1 ? 'wild' : 'exact';
@@ -46,11 +59,15 @@ start(async () => {
   }
   function chipsHtml(g: Group): string {
     const all = g.geosite.map(x => '<span class="dtag sm geo">geosite:' + esc(x) + '</span>').concat(g.domains.map(d => '<span class="dtag sm ' + kind(d) + '">' + esc(d) + '</span>'));
-    return '<div class="chips">' + all.slice(0, 4).join('') + (all.length > 4 ? '<span class="more">+' + (all.length - 4) + '</span>' : '') + '</div>';
+    const ex = g.exclude_domains || [];
+    const bypassBadge = ex.length > 0
+      ? '<span class="dtag sm bypass" title="Direct bypass: ' + esc(ex.join(', ')) + '">' + ex.length + ' ' + esc(tr('dns.bypass_tag', 'bypass')) + '</span>'
+      : '';
+    return '<div class="chips">' + all.slice(0, 4).join('') + (all.length > 4 ? '<span class="more">+' + (all.length - 4) + '</span>' : '') + bypassBadge + '</div>';
   }
   function draw() {
     const q = $<HTMLInputElement>('q').value.trim().toLowerCase();
-    const list = groups.map((g, i) => [g, i] as [Group, number]).filter(([g]) => !q || g.name.toLowerCase().includes(q) || g.domains.some(d => d.includes(q)) || g.geosite.some(d => d.includes(q)));
+    const list = groups.map((g, i) => [g, i] as [Group, number]).filter(([g]) => !q || g.name.toLowerCase().includes(q) || g.domains.some(d => d.includes(q)) || g.geosite.some(d => d.includes(q)) || (g.exclude_domains || []).some(d => d.toLowerCase().includes(q)));
     $('rows').innerHTML = list.length ? list.map(([g, i]) => '<tr class="' + (g.enabled ? '' : 'off') + '"><td><label class="switch"><input type="checkbox" data-toggle="' + g.id + '" ' + (g.enabled ? 'checked' : '') + ' aria-label="Enable ' + esc(g.name) + '"><i></i></label></td>'
       + '<td style="white-space:nowrap"><b style="font-weight:600">' + esc(g.name) + '</b></td>'
       + '<td>' + chipsHtml(g) + '</td>'
@@ -76,9 +93,10 @@ start(async () => {
     if (!$('m-group').hidden) drawXraySelect(self ? (self.xray_outbound || '') : undefined);
   }).catch(() => { /* optional */ });
   $('q').addEventListener('input', draw);
+  window.addEventListener('dns-ui:lang', () => draw());
 
   // ---- editor ----
-  let self: Group | null = null, geo: string[] = [], doms: string[] = [], ports: Port[] = [], layer = 'L7', poolPick = 'auto';
+  let self: Group | null = null, geo: string[] = [], doms: string[] = [], excl: string[] = [], ports: Port[] = [], layer = 'L7', poolPick = 'auto';
   let allNodes = false, selectedNodes: number[] = [];
   const sel = (id: string) => $<HTMLSelectElement>(id);
 
@@ -101,6 +119,50 @@ start(async () => {
   function drawDoms() { $('f-doms').innerHTML = doms.map((d, i) => '<span class="dtag ' + kind(d) + '">' + esc(d) + '<button type="button" data-rmd="' + i + '" aria-label="Remove">' + icon('i-x', 'icon-14') + '</button></span>').join(''); }
   tagInput($<HTMLInputElement>('f-dom-q'), drawDoms);
   $('dombox').addEventListener('click', e => { if (!(e.target as HTMLElement).closest('button')) $('f-dom-q').focus(); });
+
+  function syncExclPresets() {
+    $('f-excl-presets').querySelectorAll<HTMLButtonElement>('[data-cdn]').forEach(btn => {
+      const key = btn.getAttribute('data-cdn')!;
+      const preset = CDN_PRESETS[key] || [];
+      const active = preset.length > 0 && preset.every(d => excl.indexOf(d) > -1);
+      btn.classList.toggle('on', active);
+    });
+  }
+  function drawExcl() {
+    $('f-excl').innerHTML = excl.map((d, i) => '<span class="dtag ' + kind(d) + '">' + esc(d) + '<button type="button" data-rme="' + i + '" aria-label="Remove">' + icon('i-x', 'icon-14') + '</button></span>').join('');
+    syncExclPresets();
+  }
+  (function initExclInput() {
+    const input = $<HTMLInputElement>('f-excl-q');
+    function commit(txt: string) {
+      txt.split(/[\s,]+/).map(s => s.trim()).filter(Boolean).forEach(v => {
+        if (!/^regexp:/.test(v)) v = v.toLowerCase();
+        if (excl.indexOf(v) < 0) excl.push(v);
+      });
+      drawExcl();
+    }
+    input.addEventListener('keydown', e => {
+      if (e.key === ' ' || e.key === 'Enter' || e.key === ',') { e.preventDefault(); commit(input.value); input.value = ''; }
+      else if (e.key === 'Backspace' && !input.value && excl.length) { excl.pop(); drawExcl(); }
+    });
+    input.addEventListener('paste', e => { e.preventDefault(); commit((e.clipboardData || (window as any).clipboardData).getData('text')); });
+    input.addEventListener('blur', () => { if (input.value.trim()) { commit(input.value); input.value = ''; } });
+  })();
+  $('exclbox').addEventListener('click', e => { if (!(e.target as HTMLElement).closest('button')) $('f-excl-q').focus(); });
+  $('f-excl-presets').addEventListener('click', e => {
+    const btn = (e.target as HTMLElement).closest<HTMLButtonElement>('[data-cdn]');
+    if (!btn) return;
+    const preset = CDN_PRESETS[btn.getAttribute('data-cdn')!] || [];
+    const allIn = preset.length > 0 && preset.every(d => excl.indexOf(d) > -1);
+    if (allIn) {
+      excl = excl.filter(d => preset.indexOf(d) < 0);
+    } else {
+      for (const d of preset) {
+        if (excl.indexOf(d) < 0) excl.push(d);
+      }
+    }
+    drawExcl();
+  });
 
   function drawGeo() { $('f-geo').innerHTML = geo.map(g => '<span class="dtag geo">geosite:' + esc(g) + '<button type="button" data-rm="' + esc(g) + '" aria-label="Remove">' + icon('i-x', 'icon-14') + '</button></span>').join(''); }
   function drawList() {
@@ -271,6 +333,7 @@ start(async () => {
     $<HTMLInputElement>('f-on').checked = g ? g.enabled : true;
     $<HTMLInputElement>('f-name').value = g ? g.name : '';
     doms = g ? g.domains.slice() : []; geo = g ? g.geosite.slice() : [];
+    excl = g && g.exclude_domains ? g.exclude_domains.slice() : [];
     ports = g && g.ports.length ? g.ports.map(r => ({ proto: r.proto, from: r.from, to: r.to || '' })) : [{ proto: 'udp', from: '', to: '' }];
     layer = g ? g.layer : 'L7';
     poolPick = g && g.layer === 'L4' && !g.pool_auto && g.pool_ip ? g.pool_ip : 'auto';
@@ -285,22 +348,23 @@ start(async () => {
       const firstL7 = curNode && curNode.enabled && curNode.l7 ? curNode : nodes.find(n => n.enabled && n.l7);
       selectedNodes = firstL7 ? [firstL7.id] : [];
     }
-    $<HTMLInputElement>('f-geo-q').value = ''; $<HTMLInputElement>('f-dom-q').value = '';
+    $<HTMLInputElement>('f-geo-q').value = ''; $<HTMLInputElement>('f-dom-q').value = ''; $<HTMLInputElement>('f-excl-q').value = '';
     sel('f-fwd').innerHTML = g && g.node_id ? '<option value="' + g.node_id + '"></option>' : '';
     if (g && g.node_id) sel('f-fwd').value = String(g.node_id);
-    drawDoms(); drawGeo(); drawPorts();
+    drawDoms(); drawGeo(); drawExcl(); drawPorts();
     drawLayer();
     drawXraySelect(g ? (g.xray_outbound || '') : '');
   }
   $('f-save').addEventListener('click', e => {
     const pend = $<HTMLInputElement>('f-dom-q'); if (pend.value.trim()) pend.dispatchEvent(new Event('blur'));
+    const pendExcl = $<HTMLInputElement>('f-excl-q'); if (pendExcl.value.trim()) pendExcl.dispatchEvent(new Event('blur'));
     if (layer === 'L7' && !allNodes && selectedNodes.length === 0) {
       fail('Choose at least one Layer 7 node or enable All L7 nodes');
       return;
     }
     const xrayAllowed = hasXrayTarget() && (xrayEnabled || xrayOutbounds.some(o => o.enabled));
     const body = {
-      name: $<HTMLInputElement>('f-name').value, enabled: $<HTMLInputElement>('f-on').checked, domains: doms, geosite: geo, layer,
+      name: $<HTMLInputElement>('f-name').value, enabled: $<HTMLInputElement>('f-on').checked, domains: doms, geosite: geo, exclude_domains: excl, layer,
       node_id: layer === 'L4' ? +sel('f-fwd').value : (allNodes ? 0 : (selectedNodes[0] || 0)),
       node_ids: layer === 'L7' && !allNodes ? selectedNodes : [],
       all_nodes: layer === 'L7' ? allNodes : false,
@@ -407,6 +471,7 @@ start(async () => {
     const add = t.closest('[data-add]'); if (add) { geo.push(add.getAttribute('data-add')!); $<HTMLInputElement>('f-geo-q').value = ''; drawGeo(); drawList(); $('f-geo-q').focus(); return; }
     const rm = t.closest('[data-rm]'); if (rm) { geo.splice(geo.indexOf(rm.getAttribute('data-rm')!), 1); drawGeo(); return; }
     const rmd = t.closest('[data-rmd]'); if (rmd) { doms.splice(+rmd.getAttribute('data-rmd')!, 1); drawDoms(); return; }
+    const rme = t.closest('[data-rme]'); if (rme) { excl.splice(+rme.getAttribute('data-rme')!, 1); drawExcl(); return; }
     const rmp = t.closest('[data-rmp]'); if (rmp) { ports.splice(+rmp.getAttribute('data-rmp')!, 1); checkL4(); return; }
     const alt = t.closest('[data-alt]'); if (alt) { sel('f-fwd').value = alt.getAttribute('data-alt')!; poolPick = 'auto'; checkL4(); return; }
     const lb = t.closest('#f-layer button'); if (lb) { layer = lb.getAttribute('data-v')!; drawLayer(); return; }

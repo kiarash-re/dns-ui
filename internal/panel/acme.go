@@ -171,6 +171,8 @@ func (a *acmeState) obtain(ctx context.Context) error {
 	if isIP {
 		// Let's Encrypt issues IP address certificates only with this profile
 		ids, opts = acme.IPIDs(ip.String()), []acme.OrderOption{acme.WithOrderIssuanceProfile("shortlived")}
+	} else if s.Method == "cf" && !config.IsIP(host) {
+		ids = acme.DomainIDs(host, "*."+host)
 	}
 	order, err := cl.AuthorizeOrder(ctx, ids, opts...)
 	if err != nil {
@@ -247,6 +249,8 @@ func (a *acmeState) obtain(ctx context.Context) error {
 	tpl := &x509.CertificateRequest{DNSNames: []string{host}}
 	if isIP {
 		tpl = &x509.CertificateRequest{IPAddresses: []net.IP{ip.AsSlice()}}
+	} else if s.Method == "cf" && !config.IsIP(host) {
+		tpl.DNSNames = []string{host, "*." + host}
 	}
 	csr, err := x509.CreateCertificateRequest(rand.Reader, tpl, ck)
 	if err != nil {

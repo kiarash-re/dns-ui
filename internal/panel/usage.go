@@ -53,20 +53,19 @@ func (u *usageTracker) flush() {
 	u.mu.Unlock()
 	gen := config.LoadGeneral(u.p.DB)
 	if len(pending) > 0 {
-		if gen.Whitelist {
-			pol := u.p.DNS.Policy()
+		if gen.Whitelist && u.p.DNS != nil {
 			byClient := map[int64]int64{}
 			for ip, b := range pending {
 				a, err := netip.ParseAddr(ip)
 				if err != nil {
 					continue
 				}
-				if c, _ := pol.Client(a); c != nil {
+				if c, _ := u.p.DNS.ClientForIP(a); c != nil {
 					byClient[c.ID] += b
 				}
 			}
 			u.p.DB.AddClientUsage(byClient)
-		} else {
+		} else if !gen.Whitelist {
 			per := period(time.Now())
 			flushCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 			_ = u.p.DB.AddPublicUsage(flushCtx, per, pending)

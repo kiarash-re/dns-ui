@@ -3,6 +3,7 @@ package panel
 import (
 	"fmt"
 	"net/netip"
+	"os"
 	"strings"
 	"time"
 
@@ -22,10 +23,11 @@ type snapshot struct {
 	clients []*store.Client
 	gen     config.General
 	dns     config.DNS
+	ssl     config.SSL
 }
 
 func (p *Panel) snapshot() (*snapshot, error) {
-	s := &snapshot{gen: config.LoadGeneral(p.DB), dns: config.LoadDNS(p.DB)}
+	s := &snapshot{gen: config.LoadGeneral(p.DB), dns: config.LoadDNS(p.DB), ssl: config.LoadSSL(p.DB)}
 	var err error
 	if s.groups, err = p.DB.Groups(); err != nil {
 		return nil, err
@@ -75,9 +77,11 @@ func (p *Panel) Rebuild() {
 	// DNS policy
 	pol := dnssrv.NewPolicy()
 	pol.Whitelist = s.gen.Whitelist
+	pol.Domain = strings.ToLower(strings.TrimSpace(s.gen.Domain))
 	if s.dns.TTL > 0 {
 		pol.TTL = uint32(s.dns.TTL)
 	}
+	p.DNS.SetLearnTTL(time.Duration(s.dns.AutoLearnTTLH) * time.Hour)
 	nodeByID := map[int64]*store.Node{}
 	var allL7 []int64
 	for _, n := range s.nodes {
@@ -130,21 +134,28 @@ func (p *Panel) Rebuild() {
 			r.Pool, _ = netip.ParseAddr(g.PoolIP)
 		}
 		pol.Groups[g.ID] = r
-		mg = append(mg, match.Group{ID: g.ID, Domains: g.Domains, Geosite: g.Geosite})
+		mg = append(mg, match.Group{ID: g.ID, Domains: g.Domains, ExcludeDomains: g.ExcludeDomains, Geosite: g.Geosite})
 	}
-	pol.Matcher = match.Build(mg, p.Geo.Get().Site)
+	pol.Matcher = match.BuildWithGlobalBypass(mg, s.dns.GlobalBypassDomains, p.Geo.Get().Site)
 	if len(pol.Matcher.Missing) > 0 {
 		p.Log.Warn("geosite categories not found", "comp", "dns", "names", pol.Matcher.Missing)
 	}
-	var ccs []engine.ClientConf
 	for _, c := range s.clients {
-		cr := &dnssrv.ClientRule{ID: c.ID, Name: c.Name, All: c.AllGroups, Groups: map[int64]bool{}, Blocked: clientBlocked(c)}
+		cr := &dnssrv.ClientRule{
+			ID:         c.ID,
+			Name:       c.Name,
+			AuthKey:    c.AuthKey,
+			MaxDevices: c.EffectiveMaxDevices(),
+			All:        c.AllGroups,
+			Groups:     map[int64]bool{},
+			Blocked:    clientBlocked(c),
+		}
 		for _, g := range c.Groups {
 			cr.Groups[g] = true
 		}
 		pol.AddClient(cr, c.IPs)
-		ccs = append(ccs, engine.ClientConf{ID: c.ID, IPs: c.IPs, All: c.AllGroups, Groups: c.Groups, Blocked: cr.Blocked})
 	}
+	ccs := p.buildClientConfs(s.clients)
 	p.DNS.SetPolicy(pol)
 	dnsKey := fmt.Sprintf("%t|%s", s.dns.Cache, strings.Join(s.dns.Upstreams, ","))
 	if dnsKey != p.lastDNSKey {
@@ -187,15 +198,35 @@ func (p *Panel) Rebuild() {
 		if len(targetIDs) == 0 {
 			continue
 		}
-		dnsGroups = append(dnsGroups, engine.DNSGroup{ID: g.ID, Name: g.Name, Layer: g.Layer, NodeID: targetIDs[0], NodeIDs: targetIDs, PoolIP: g.PoolIP, Domains: g.Domains, Geosite: g.Geosite})
+		dnsGroups = append(dnsGroups, engine.DNSGroup{ID: g.ID, Name: g.Name, Layer: g.Layer, NodeID: targetIDs[0], NodeIDs: targetIDs, PoolIP: g.PoolIP, Domains: g.Domains, ExcludeDomains: g.ExcludeDomains, Geosite: g.Geosite})
+	}
+	var tlsCertPEM, tlsKeyPEM string
+	if s.ssl.Method != "none" && s.ssl.Method != "" && s.ssl.CertPath != "" && s.ssl.KeyPath != "" {
+		if cb, err1 := os.ReadFile(s.ssl.CertPath); err1 == nil {
+			if kb, err2 := os.ReadFile(s.ssl.KeyPath); err2 == nil {
+				tlsCertPEM = string(cb)
+				tlsKeyPEM = string(kb)
+			}
+		}
+	}
+	var panelURL string
+	if p.web != nil {
+		panelURL = p.web.baseURL(nil)
 	}
 	edgeDNS := &engine.DNSConfig{
-		Enabled:   !s.dns.Stopped,
-		TTL:       s.dns.TTL,
-		Cache:     s.dns.Cache,
-		Upstreams: s.dns.Upstreams,
-		Targets:   dnsTargets,
-		Groups:    dnsGroups,
+		Enabled:             !s.dns.Stopped,
+		TTL:                 s.dns.TTL,
+		Cache:               s.dns.Cache,
+		Upstreams:           s.dns.Upstreams,
+		Targets:             dnsTargets,
+		Groups:              dnsGroups,
+		GlobalBypassDomains: s.dns.GlobalBypassDomains,
+		Listeners:           s.dns.Listeners,
+		Domain:              strings.ToLower(strings.TrimSpace(s.gen.Domain)),
+		TLSCertPEM:          tlsCertPEM,
+		TLSKeyPEM:           tlsKeyPEM,
+		AutoLearnTTLH:       s.dns.AutoLearnTTLH,
+		PanelURL:            panelURL,
 	}
 
 	xcfg := config.LoadXray(p.DB)
@@ -207,12 +238,15 @@ func (p *Panel) Rebuild() {
 	}
 	for _, n := range s.nodes {
 		cfg := engine.Config{Version: ver, NodeID: n.ID, L7: n.Enabled && n.L7, L4: n.Enabled && n.L4, Pool: n.Pool,
+			GlobalBypassDomains: s.dns.GlobalBypassDomains,
 			Whitelist: s.gen.Whitelist, Clients: ccs, Throttle: throttle, Upstreams: s.dns.Upstreams, Geo: p.Geo.Get().Version,
 			XrayEnabled: n.Enabled && n.Xray && xcfg.Enabled, XrayKillSwitch: xcfg.KillSwitch, XrayTUN: xcfg.TUNName}
 		if !n.Local {
 			cfg.Trusted = trusted
 			if n.Enabled && n.DNS {
-				cfg.DNS = edgeDNS
+				nodeDNS := *edgeDNS
+				nodeDNS.RelayToken = p.relayToken(n.ID)
+				cfg.DNS = &nodeDNS
 			}
 			if cfg.XrayEnabled {
 				xcfgCopy := xcfg
@@ -234,9 +268,12 @@ func (p *Panel) Rebuild() {
 			if !targeted {
 				continue
 			}
-			cfg.Groups = append(cfg.Groups, engine.GroupConf{ID: g.ID, Name: g.Name, Layer: g.Layer, Domains: g.Domains, Geosite: g.Geosite, Pool: g.PoolIP, Ports: g.Ports, XrayOutbound: g.XrayOutbound})
+			cfg.Groups = append(cfg.Groups, engine.GroupConf{ID: g.ID, Name: g.Name, Layer: g.Layer, Domains: g.Domains, ExcludeDomains: g.ExcludeDomains, Geosite: g.Geosite, Pool: g.PoolIP, Ports: g.Ports, XrayOutbound: g.XrayOutbound})
 		}
 		if n.Local {
+			if !cfg.XrayEnabled && p.Xray != nil {
+				p.Xray.Stop()
+			}
 			if err := p.Engine.Apply(cfg); err != nil {
 				p.Log.Error("local engine", "comp", "engine", "err", err)
 			}
@@ -245,4 +282,38 @@ func (p *Panel) Rebuild() {
 		p.nodes.setConfig(n, cfg)
 	}
 	p.nodes.sync(s.nodes)
+}
+
+// buildClientConfs builds engine.ClientConf slices merging static client IPs with auto-learned IPs.
+func (p *Panel) buildClientConfs(clients []*store.Client) []engine.ClientConf {
+	ccs := make([]engine.ClientConf, 0, len(clients))
+	for _, c := range clients {
+		ips := make([]string, 0, len(c.IPs))
+		seen := make(map[string]bool, len(c.IPs))
+		for _, s := range c.IPs {
+			if !seen[s] {
+				seen[s] = true
+				ips = append(ips, s)
+			}
+		}
+		if p.DNS != nil {
+			for _, a := range p.DNS.LearnedIPs(c.ID) {
+				s := a.Unmap().String()
+				if !seen[s] {
+					seen[s] = true
+					ips = append(ips, s)
+				}
+			}
+		}
+		ccs = append(ccs, engine.ClientConf{
+			ID:         c.ID,
+			IPs:        ips,
+			AuthKey:    c.AuthKey,
+			MaxDevices: c.EffectiveMaxDevices(),
+			All:        c.AllGroups,
+			Groups:     c.Groups,
+			Blocked:    clientBlocked(c),
+		})
+	}
+	return ccs
 }

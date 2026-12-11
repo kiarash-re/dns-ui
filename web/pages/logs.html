@@ -53,12 +53,12 @@
     <header data-topbar></header>
     <main class="content">
       <div class="head">
-        <h1>Logs</h1>
+        <h1 data-i18n="logs.title">Logs</h1>
         <div class="btn-row">
           <a class="retention" id="retention" href="settings#general" title="Change in Settings > General"><svg class="icon icon-14"><use href="#i-db"></use></svg><span id="ret-t">-</span></a>
-          <div class="menu-wrap"><button class="btn" id="exp-btn" aria-haspopup="menu" aria-expanded="false"><svg class="icon icon-14"><use href="#i-download"></use></svg>Export</button>
+          <div class="menu-wrap"><button class="btn" id="exp-btn" aria-haspopup="menu" aria-expanded="false"><svg class="icon icon-14"><use href="#i-download"></use></svg><span data-i18n="common.export">Export</span></button>
             <div class="menu" id="exp-menu" role="menu" hidden>
-              <div class="lbl" id="exp-lbl">DNS queries</div>
+              <div class="lbl" id="exp-lbl" data-i18n="logs.tab_dns">DNS queries</div>
               <button role="menuitem" data-exp="csv"><svg class="icon icon-16"><use href="#i-file"></use></svg>CSV<small id="exp-n1"></small></button>
               <button role="menuitem" data-exp="json"><svg class="icon icon-16"><use href="#i-file"></use></svg>JSON<small id="exp-n2"></small></button>
             </div></div>
@@ -66,10 +66,10 @@
       </div>
 
       <div class="tabs top-tabs" role="tablist" id="tabs">
-        <button class="tab on" data-t="dns"><svg class="icon icon-14"><use href="#i-globe"></use></svg>DNS queries <b id="n-dns"></b></button>
-        <button class="tab" data-t="conn"><svg class="icon icon-14"><use href="#i-route"></use></svg>Connections <b id="n-conn"></b></button>
-        <button class="tab" data-t="audit"><svg class="icon icon-14"><use href="#i-shield"></use></svg>Panel audit <b id="n-audit"></b></button>
-        <button class="tab" data-t="sys"><svg class="icon icon-14"><use href="#i-terminal"></use></svg>System <b id="n-sys"></b></button>
+        <button class="tab on" data-t="dns"><svg class="icon icon-14"><use href="#i-globe"></use></svg><span data-i18n="logs.tab_dns">DNS queries</span> <b id="n-dns"></b></button>
+        <button class="tab" data-t="conn"><svg class="icon icon-14"><use href="#i-route"></use></svg><span data-i18n="logs.tab_conn">Connections</span> <b id="n-conn"></b></button>
+        <button class="tab" data-t="audit"><svg class="icon icon-14"><use href="#i-shield"></use></svg><span data-i18n="logs.tab_audit">Panel audit</span> <b id="n-audit"></b></button>
+        <button class="tab" data-t="sys"><svg class="icon icon-14"><use href="#i-terminal"></use></svg><span data-i18n="logs.tab_sys">System</span> <b id="n-sys"></b></button>
       </div>
 
       <!-- DNS queries -->
@@ -77,7 +77,7 @@
         <div class="ins">
           <section class="c-card" id="stream">
             <div class="c-title">
-              <span class="live" id="live-t"><span class="dot dot--ok dot--live"></span>Live queries</span>
+              <span class="live" id="live-t"><span class="dot dot--ok dot--live"></span><span data-i18n="logs.live_queries">Live queries</span></span>
             </div>
             <div id="dns-f" class="filters"></div>
             <div class="log log-head"><span>Time</span><span>Country</span><span>Client</span><span>Query</span><span>Group</span><span>Answer</span><span>ms</span></div>
@@ -103,7 +103,7 @@
       <div class="pane" data-p="audit">
         <section class="c-card">
           <div class="toolbar">
-            <label class="search"><svg class="icon icon-16"><use href="#i-search"></use></svg><input id="au-q" placeholder="Search events" aria-label="Search audit"></label>
+            <label class="search"><svg class="icon icon-16"><use href="#i-search"></use></svg><input id="au-q" placeholder="Search events" data-i18n-placeholder="logs.search_events" aria-label="Search audit"></label>
             <span id="au-chips"></span>
           </div>
           <div class="tscroll"><table class="dt static">
@@ -118,10 +118,10 @@
       <div class="pane" data-p="sys">
         <section class="c-card">
           <div class="toolbar">
-            <label class="search"><svg class="icon icon-16"><use href="#i-search"></use></svg><input id="sy-q" placeholder="Search messages" aria-label="Search system log"></label>
+            <label class="search"><svg class="icon icon-16"><use href="#i-search"></use></svg><input id="sy-q" placeholder="Search messages" data-i18n-placeholder="logs.search_messages" aria-label="Search system log"></label>
             <span id="sy-chips"></span>
             <span class="spacer"></span>
-            <select class="select" style="width:auto" aria-label="Component" id="sy-comp"><option value="">All components</option></select>
+            <select class="select" style="width:auto" aria-label="Component" id="sy-comp"><option value="" data-i18n="logs.all_components">All components</option></select>
           </div>
           <div class="syslog" id="sys-rows"></div>
           <div id="sys-pg"></div>

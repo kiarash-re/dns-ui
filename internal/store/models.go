@@ -32,22 +32,23 @@ func (p Port) Overlaps(q Port) bool {
 
 // Group is a DNS group.
 type Group struct {
-	ID           int64    `json:"id"`
-	Name         string   `json:"name"`
-	Enabled      bool     `json:"enabled"`
-	Position     int      `json:"position"`
-	Domains      []string `json:"domains"`
-	Geosite      []string `json:"geosite"`
-	Layer        string   `json:"layer"` // L7 or L4
-	NodeID       int64    `json:"node_id"`
-	NodeIDs      []int64  `json:"node_ids"`
-	AllNodes     bool     `json:"all_nodes"`
-	PoolIP       string   `json:"pool_ip"`
-	PoolAuto     bool     `json:"pool_auto"`
-	Ports        []Port   `json:"ports"`
-	XrayOutbound string   `json:"xray_outbound,omitempty"`
-	Created      int64    `json:"created"`
-	Updated      int64    `json:"updated"`
+	ID             int64    `json:"id"`
+	Name           string   `json:"name"`
+	Enabled        bool     `json:"enabled"`
+	Position       int      `json:"position"`
+	Domains        []string `json:"domains"`
+	ExcludeDomains []string `json:"exclude_domains"`
+	Geosite        []string `json:"geosite"`
+	Layer          string   `json:"layer"` // L7 or L4
+	NodeID         int64    `json:"node_id"`
+	NodeIDs        []int64  `json:"node_ids"`
+	AllNodes       bool     `json:"all_nodes"`
+	PoolIP         string   `json:"pool_ip"`
+	PoolAuto       bool     `json:"pool_auto"`
+	Ports          []Port   `json:"ports"`
+	XrayOutbound   string   `json:"xray_outbound,omitempty"`
+	Created        int64    `json:"created"`
+	Updated        int64    `json:"updated"`
 }
 
 // TargetNodeIDs resolves the exit node IDs for this group.
@@ -134,7 +135,23 @@ type Client struct {
 	PeriodStart int64    `json:"period_start"`
 	AuthKey     string   `json:"auth_key,omitempty"`
 	AuthIP      string   `json:"auth_ip,omitempty"`
+	MaxDevices  int      `json:"max_devices"`
 	Created     int64    `json:"created"`
+}
+
+// EffectiveMaxDevices returns the client's max device count, defaulting to 3 when unset.
+func (c *Client) EffectiveMaxDevices() int {
+	if c.MaxDevices <= 0 {
+		return 3
+	}
+	return c.MaxDevices
+}
+
+func nonNilStrings(s []string) []string {
+	if s == nil {
+		return []string{}
+	}
+	return s
 }
 
 // ---- nodes ----
@@ -282,15 +299,15 @@ func (d *DB) DeleteNode(id int64) error {
 
 // ---- groups ----
 
-const groupCols = `id,name,enabled,position,domains,geosite,layer,node_id,node_ids,all_nodes,pool_ip,pool_auto,ports,xray_outbound,created,updated`
+const groupCols = `id,name,enabled,position,domains,exclude_domains,geosite,layer,node_id,node_ids,all_nodes,pool_ip,pool_auto,ports,xray_outbound,created,updated`
 
 func scanGroup(sc interface{ Scan(...any) error }) (*Group, error) {
 	var g Group
-	var doms, geo, ports, nodeIDs []byte
+	var doms, excl, geo, ports, nodeIDs []byte
 	var created, updated time.Time
 	if err := sc.Scan(
 		&g.ID, &g.Name, &g.Enabled, &g.Position,
-		&doms, &geo, &g.Layer, &g.NodeID, &nodeIDs, &g.AllNodes,
+		&doms, &excl, &geo, &g.Layer, &g.NodeID, &nodeIDs, &g.AllNodes,
 		&g.PoolIP, &g.PoolAuto, &ports, &g.XrayOutbound, &created, &updated,
 	); err != nil {
 		return nil, err
@@ -298,11 +315,15 @@ func scanGroup(sc interface{ Scan(...any) error }) (*Group, error) {
 	g.Created = created.Unix()
 	g.Updated = updated.Unix()
 	unmarshalJSON(doms, &g.Domains)
+	unmarshalJSON(excl, &g.ExcludeDomains)
 	unmarshalJSON(geo, &g.Geosite)
 	unmarshalJSON(ports, &g.Ports)
 	unmarshalJSON(nodeIDs, &g.NodeIDs)
 	if g.Domains == nil {
 		g.Domains = []string{}
+	}
+	if g.ExcludeDomains == nil {
+		g.ExcludeDomains = []string{}
 	}
 	if g.Geosite == nil {
 		g.Geosite = []string{}
@@ -352,6 +373,7 @@ func (d *DB) SaveGroup(g *Group) error {
 	if g.Domains == nil {
 		g.Domains = []string{}
 	}
+	g.ExcludeDomains = nonNilStrings(g.ExcludeDomains)
 	if g.Geosite == nil {
 		g.Geosite = []string{}
 	}
@@ -371,12 +393,12 @@ func (d *DB) SaveGroup(g *Group) error {
 			_ = d.Pool.QueryRow(ctx, `SELECT COALESCE(MAX(position), 0) + 1 FROM groups`).Scan(&g.Position)
 		}
 		err := d.Pool.QueryRow(ctx, `INSERT INTO groups(
-			name,enabled,position,domains,geosite,layer,node_id,node_ids,all_nodes,
+			name,enabled,position,domains,exclude_domains,geosite,layer,node_id,node_ids,all_nodes,
 			pool_ip,pool_auto,ports,xray_outbound,created,updated
-		) VALUES($1,$2,$3,$4::jsonb,$5::jsonb,$6,$7,$8::jsonb,$9,$10,$11,$12::jsonb,$13,$14,$15)
+		) VALUES($1,$2,$3,$4::jsonb,$5::jsonb,$6::jsonb,$7,$8,$9::jsonb,$10,$11,$12,$13::jsonb,$14,$15,$16)
 		RETURNING id`,
 			g.Name, g.Enabled, g.Position,
-			marshalJSON(g.Domains), marshalJSON(g.Geosite), g.Layer,
+			marshalJSON(g.Domains), marshalJSON(nonNilStrings(g.ExcludeDomains)), marshalJSON(g.Geosite), g.Layer,
 			g.NodeID, marshalJSON(g.NodeIDs), g.AllNodes,
 			g.PoolIP, g.PoolAuto, marshalJSON(g.Ports), g.XrayOutbound,
 			unixToTime(g.Created), unixToTime(g.Updated),
@@ -385,12 +407,12 @@ func (d *DB) SaveGroup(g *Group) error {
 	}
 
 	_, err := d.Pool.Exec(ctx, `UPDATE groups SET
-		name=$1,enabled=$2,position=$3,domains=$4::jsonb,geosite=$5::jsonb,layer=$6,
-		node_id=$7,node_ids=$8::jsonb,all_nodes=$9,pool_ip=$10,pool_auto=$11,
-		ports=$12::jsonb,xray_outbound=$13,updated=$14
-		WHERE id=$15`,
+		name=$1,enabled=$2,position=$3,domains=$4::jsonb,exclude_domains=$5::jsonb,geosite=$6::jsonb,layer=$7,
+		node_id=$8,node_ids=$9::jsonb,all_nodes=$10,pool_ip=$11,pool_auto=$12,
+		ports=$13::jsonb,xray_outbound=$14,updated=$15
+		WHERE id=$16`,
 		g.Name, g.Enabled, g.Position,
-		marshalJSON(g.Domains), marshalJSON(g.Geosite), g.Layer,
+		marshalJSON(g.Domains), marshalJSON(nonNilStrings(g.ExcludeDomains)), marshalJSON(g.Geosite), g.Layer,
 		g.NodeID, marshalJSON(g.NodeIDs), g.AllNodes,
 		g.PoolIP, g.PoolAuto, marshalJSON(g.Ports), g.XrayOutbound,
 		unixToTime(g.Updated), g.ID,
@@ -427,7 +449,7 @@ func (d *DB) DeleteGroup(id int64) error {
 
 // ---- clients ----
 
-const clientCols = `id,name,enabled,ips,all_groups,group_ids,limit_gb,speed_mbps,reset,expires,used_bytes,period_start,auth_key,auth_ip,created`
+const clientCols = `id,name,enabled,ips,all_groups,group_ids,limit_gb,speed_mbps,reset,expires,used_bytes,period_start,auth_key,auth_ip,max_devices,created`
 
 func scanClient(sc interface{ Scan(...any) error }) (*Client, error) {
 	var c Client
@@ -437,7 +459,7 @@ func scanClient(sc interface{ Scan(...any) error }) (*Client, error) {
 	if err := sc.Scan(
 		&c.ID, &c.Name, &c.Enabled, &ips, &c.AllGroups, &grp,
 		&c.LimitGB, &c.SpeedMbps, &c.Reset, &c.Expires,
-		&c.UsedBytes, &periodStart, &c.AuthKey, &c.AuthIP, &created,
+		&c.UsedBytes, &periodStart, &c.AuthKey, &c.AuthIP, &c.MaxDevices, &created,
 	); err != nil {
 		return nil, err
 	}
@@ -492,6 +514,9 @@ func (d *DB) SaveClient(c *Client) error {
 	if c.Groups == nil {
 		c.Groups = []int64{}
 	}
+	if c.MaxDevices <= 0 {
+		c.MaxDevices = 3
+	}
 
 	ctx, cancel := d.queryCtx()
 	defer cancel()
@@ -503,22 +528,22 @@ func (d *DB) SaveClient(c *Client) error {
 		}
 		err := d.Pool.QueryRow(ctx, `INSERT INTO clients(
 			name,enabled,ips,all_groups,group_ids,limit_gb,speed_mbps,reset,expires,
-			used_bytes,period_start,auth_key,auth_ip,created
-		) VALUES($1,$2,$3::jsonb,$4,$5::jsonb,$6,$7,$8,$9,$10,$11,$12,$13,$14)
+			used_bytes,period_start,auth_key,auth_ip,max_devices,created
+		) VALUES($1,$2,$3::jsonb,$4,$5::jsonb,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15)
 		RETURNING id`,
 			c.Name, c.Enabled, marshalJSON(c.IPs), c.AllGroups, marshalJSON(c.Groups),
 			c.LimitGB, c.SpeedMbps, c.Reset, c.Expires,
-			c.UsedBytes, unixToNullTime(c.PeriodStart), c.AuthKey, c.AuthIP, unixToTime(c.Created),
+			c.UsedBytes, unixToNullTime(c.PeriodStart), c.AuthKey, c.AuthIP, c.MaxDevices, unixToTime(c.Created),
 		).Scan(&c.ID)
 		return uniq(err, "a client with this name exists")
 	}
 
 	_, err := d.Pool.Exec(ctx, `UPDATE clients SET
 		name=$1,enabled=$2,ips=$3::jsonb,all_groups=$4,group_ids=$5::jsonb,
-		limit_gb=$6,speed_mbps=$7,reset=$8,expires=$9,auth_key=$10,auth_ip=$11
-		WHERE id=$12`,
+		limit_gb=$6,speed_mbps=$7,reset=$8,expires=$9,auth_key=$10,auth_ip=$11,max_devices=$12
+		WHERE id=$13`,
 		c.Name, c.Enabled, marshalJSON(c.IPs), c.AllGroups, marshalJSON(c.Groups),
-		c.LimitGB, c.SpeedMbps, c.Reset, c.Expires, c.AuthKey, c.AuthIP, c.ID,
+		c.LimitGB, c.SpeedMbps, c.Reset, c.Expires, c.AuthKey, c.AuthIP, c.MaxDevices, c.ID,
 	)
 	return uniq(err, "a client with this name exists")
 }
