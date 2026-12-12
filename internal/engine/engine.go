@@ -38,13 +38,15 @@ type GroupConf struct {
 
 // ClientConf is a whitelist client as the engine sees it.
 type ClientConf struct {
-	ID         int64    `json:"id"`
-	IPs        []string `json:"ips"`
-	AuthKey    string   `json:"auth_key,omitempty"`
-	MaxDevices int      `json:"max_devices,omitempty"`
-	All        bool     `json:"all"`
-	Groups     []int64  `json:"groups"`
-	Blocked    bool     `json:"blocked"`
+	ID          int64    `json:"id"`
+	Name        string   `json:"name,omitempty"`
+	IPs         []string `json:"ips"`
+	AuthKey     string   `json:"auth_key,omitempty"`
+	MaxDevices  int      `json:"max_devices,omitempty"`
+	All         bool     `json:"all"`
+	Groups      []int64  `json:"groups"`
+	Blocked     bool     `json:"blocked"`
+	ThrottleBps int64    `json:"throttle_bps,omitempty"`
 }
 
 // Throttle limits the speed of an address or range (bytes per second, both directions).
@@ -93,9 +95,17 @@ type DNSConfig struct {
 	PanelURL            string            `json:"panel_url,omitempty"`
 }
 
+// ProbePeer is an enrolled target allowed for dedicated edge connectivity probes.
+type ProbePeer struct {
+	ID      int64  `json:"id"`
+	Address string `json:"address"`
+	Serial  string `json:"serial"`
+}
+
 // Config is what the panel sends to a node (and to its own engine).
 type Config struct {
 	Version             int64          `json:"version"`
+	ClientRevision      int64          `json:"client_revision,omitempty"`
 	NodeID              int64          `json:"node_id"`
 	L7                  bool           `json:"l7"`
 	L4                  bool           `json:"l4"`
@@ -115,6 +125,7 @@ type Config struct {
 	XrayVersion         string         `json:"xray_version,omitempty"`
 	XrayConfig          *xray.Settings `json:"xray_config,omitempty"`
 	DNS                 *DNSConfig     `json:"dns,omitempty"`
+	ProbePeers          []ProbePeer    `json:"probe_peers,omitempty"`
 }
 
 // Stats is a snapshot of counters since the last call (deltas) plus gauges.
@@ -133,11 +144,12 @@ type Stats struct {
 
 // Engine runs the proxies for one Config.
 type Engine struct {
-	log      *slog.Logger
-	geo      *geo.Store
-	events   func(logs.Conn)
-	acme     func(host, path string) ([]byte, bool) // answers HTTP-01 challenges on port 80 (panel only)
-	xrayDial func(ctx context.Context, tag, addr string) (net.Conn, error)
+	log           *slog.Logger
+	geo           *geo.Store
+	events        func(logs.Conn)
+	acme          func(host, path string) ([]byte, bool) // answers HTTP-01 challenges on port 80 (panel only)
+	xrayDial      func(ctx context.Context, tag, addr string) (net.Conn, string, error)
+	xrayActiveTag func() string
 
 	applyMu  sync.Mutex // one Apply at a time, so an older config never lands after a newer one
 	cfg      atomic.Pointer[compiled]
@@ -174,18 +186,19 @@ type compiled struct {
 
 // Options for New.
 type Options struct {
-	Log    *slog.Logger
-	Geo    *geo.Store
-	Events   func(logs.Conn)
-	ACME     func(host, path string) ([]byte, bool)
-	XrayDial func(ctx context.Context, tag, addr string) (net.Conn, error)
+	Log           *slog.Logger
+	Geo           *geo.Store
+	Events        func(logs.Conn)
+	ACME          func(host, path string) ([]byte, bool)
+	XrayDial      func(ctx context.Context, tag, addr string) (net.Conn, string, error)
+	XrayActiveTag func() string
 	// L7Ports overrides 443 and 80 (tests).
 	HTTPSPort, HTTPPort int
 }
 
 // New creates an engine with nothing running.
 func New(o Options) *Engine {
-	e := &Engine{log: o.Log, geo: o.Geo, events: o.Events, acme: o.ACME, xrayDial: o.XrayDial, usage: map[string]int64{}}
+	e := &Engine{log: o.Log, geo: o.Geo, events: o.Events, acme: o.ACME, xrayDial: o.XrayDial, xrayActiveTag: o.XrayActiveTag, usage: map[string]int64{}}
 	e.l7Ports = [2]int{443, 80}
 	if o.HTTPSPort > 0 {
 		e.l7Ports[0] = o.HTTPSPort
@@ -240,37 +253,7 @@ func (e *Engine) apply(cfg Config) error {
 		site = e.geo.Get().Site
 	}
 	c.matcher = match.BuildWithGlobalBypass(mg, cfg.GlobalBypassDomains, site)
-	for i := range cfg.Clients {
-		cl := &cfg.Clients[i]
-		for _, s := range cl.IPs {
-			if p, err := netip.ParsePrefix(s); err == nil {
-				if p.IsSingleIP() {
-					c.clients[p.Addr().Unmap()] = cl
-				} else {
-					c.prefixes = append(c.prefixes, struct {
-						p netip.Prefix
-						c *ClientConf
-					}{p.Masked(), cl})
-				}
-			} else if a, err := netip.ParseAddr(s); err == nil {
-				c.clients[a.Unmap()] = cl
-			}
-		}
-	}
-	for _, t := range cfg.Throttle {
-		p, err := netip.ParsePrefix(t.CIDR)
-		if err != nil {
-			a, err2 := netip.ParseAddr(t.CIDR)
-			if err2 != nil {
-				continue
-			}
-			p = netip.PrefixFrom(a, a.BitLen())
-		}
-		c.throttle = append(c.throttle, struct {
-			p   netip.Prefix
-			bps int64
-		}{p.Masked(), t.Bps})
-	}
+	c.buildClientAccess(cfg)
 	if r, err := resolver.New(cfg.Upstreams, 20000); err == nil {
 		e.res.Store(r)
 	}
@@ -304,32 +287,44 @@ func (e *Engine) UpdateClients(clients []ClientConf) {
 	}
 	cfgCopy := cur.cfg
 	cfgCopy.Clients = append([]ClientConf(nil), clients...)
-	next := &compiled{
-		cfg:      cfgCopy,
-		matcher:  cur.matcher,
-		groups:   cur.groups,
-		clients:  map[netip.Addr]*ClientConf{},
-		throttle: cur.throttle,
-		trusted:  cur.trusted,
-	}
-	for i := range next.cfg.Clients {
-		cl := &next.cfg.Clients[i]
+	next := &compiled{cfg: cfgCopy, matcher: cur.matcher, groups: cur.groups, trusted: cur.trusted}
+	next.buildClientAccess(cfgCopy)
+	e.cfg.Store(next)
+}
+
+func (c *compiled) buildClientAccess(cfg Config) {
+	c.clients = make(map[netip.Addr]*ClientConf, len(cfg.Clients))
+	for i := range cfg.Clients {
+		cl := &cfg.Clients[i]
 		for _, s := range cl.IPs {
 			if p, err := netip.ParsePrefix(s); err == nil {
 				if p.IsSingleIP() {
-					next.clients[p.Addr().Unmap()] = cl
+					c.clients[p.Addr().Unmap()] = cl
 				} else {
-					next.prefixes = append(next.prefixes, struct {
+					c.prefixes = append(c.prefixes, struct {
 						p netip.Prefix
 						c *ClientConf
 					}{p.Masked(), cl})
 				}
 			} else if a, err := netip.ParseAddr(s); err == nil {
-				next.clients[a.Unmap()] = cl
+				c.clients[a.Unmap()] = cl
 			}
 		}
 	}
-	e.cfg.Store(next)
+	for _, t := range cfg.Throttle {
+		p, err := netip.ParsePrefix(t.CIDR)
+		if err != nil {
+			a, err2 := netip.ParseAddr(t.CIDR)
+			if err2 != nil {
+				continue
+			}
+			p = netip.PrefixFrom(a, a.BitLen())
+		}
+		c.throttle = append(c.throttle, struct {
+			p   netip.Prefix
+			bps int64
+		}{p.Masked(), t.Bps})
+	}
 }
 
 // MapL4 points a client's traffic to a group's pool IP at the real address of name.
@@ -353,7 +348,7 @@ func (e *Engine) MapL4(ctx context.Context, groupID int64, client netip.Addr, na
 	if !real.IsValid() {
 		return netip.Addr{}, fmt.Errorf("%s has no public address", name)
 	}
-	return real, e.l4.mapClient(groupID, client, real)
+	return real, e.l4.mapClient(groupID, client, real, match.Normalize(name))
 }
 
 // Stats returns counters since the previous call.
@@ -373,6 +368,15 @@ func (e *Engine) Stats() Stats {
 	e.usageMu.Unlock()
 	for ip, b := range e.l4.usage() {
 		s.Usage[ip] += b
+	}
+	if e.events != nil {
+		var tag string
+		if e.xrayActiveTag != nil {
+			tag = e.xrayActiveTag()
+		}
+		for _, event := range e.l4.sampleFlowCounters(e.cfg.Load(), time.Now(), tag) {
+			e.events(event)
+		}
 	}
 	return s
 }

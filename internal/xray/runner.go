@@ -26,11 +26,11 @@ const maxLogLines = 500
 
 // Manager supervises the Xray-core subprocess, TUN policy routing, live logs and auto-failover.
 type Manager struct {
-	dir     string
-	geoDir  string
-	log     *slog.Logger
-	onSave  func(Settings) // optional callback when failover switches active tag or tests update delays
-	pass    string         // internal password for local SOCKS5 inbound
+	dir    string
+	geoDir string
+	log    *slog.Logger
+	onSave func(Settings) // optional callback when failover switches active tag or tests update delays
+	pass   string         // internal password for local SOCKS5 inbound
 
 	mu               sync.Mutex
 	cfg              Settings
@@ -343,6 +343,13 @@ func (m *Manager) Restart() error {
 	return m.Start()
 }
 
+// ActiveTag reports the outbound currently selected for the TUN inbound.
+func (m *Manager) ActiveTag() string {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.activeTag
+}
+
 // Status returns the current runtime state of Xray-core.
 func (m *Manager) Status() Status {
 	ver, installed := m.InstalledVersion()
@@ -397,22 +404,32 @@ func (m *Manager) setErr(s string) {
 	m.mu.Unlock()
 }
 
-// Dial connects to targetAddr ("host:port") through Xray's local SOCKS5 inbound using
-// the specified outbound tag (or "__active__" when tag is "" or "auto").
+// Dial connects to targetAddr through the specified Xray outbound.
 func (m *Manager) Dial(ctx context.Context, tag, targetAddr string) (net.Conn, error) {
+	conn, _, err := m.DialWithOutbound(ctx, tag, targetAddr)
+	return conn, err
+}
+
+// DialWithOutbound also returns the concrete outbound used for accounting.
+func (m *Manager) DialWithOutbound(ctx context.Context, tag, targetAddr string) (net.Conn, string, error) {
 	m.mu.Lock()
-	running := m.running
-	socksPort := m.cfg.SocksPort
-	pass := m.pass
+	running, socksPort, pass, active := m.running, m.cfg.SocksPort, m.pass, m.activeTag
 	m.mu.Unlock()
 	if !running {
-		return nil, errors.New("xray is not running")
+		return nil, "", errors.New("xray is not running")
+	}
+	if tag == "" || tag == "auto" || tag == "__active__" {
+		tag = active
 	}
 	user := tag
-	if user == "" || user == "auto" {
+	if user == "" {
 		user = "__active__"
 	}
-	return dialSOCKS5(ctx, fmt.Sprintf("127.0.0.1:%d", socksPort), user, pass, targetAddr)
+	conn, err := dialSOCKS5(ctx, fmt.Sprintf("127.0.0.1:%d", socksPort), user, pass, targetAddr)
+	if err != nil {
+		return nil, "", err
+	}
+	return conn, tag, nil
 }
 
 // dialSOCKS5 is a minimal RFC 1928 + RFC 1929 SOCKS5 TCP client using only the Go stdlib.

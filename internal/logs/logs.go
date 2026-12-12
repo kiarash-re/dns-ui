@@ -9,6 +9,7 @@ import (
 	"context"
 	"log/slog"
 	"os"
+	"sort"
 	"strconv"
 	"strings"
 	"sync"
@@ -57,21 +58,24 @@ type Query struct {
 
 // Conn is one proxied connection (L7) or flow (L4).
 type Conn struct {
-	ID      int64  `json:"id"`
-	TS      int64  `json:"ts"`  // start, unix ms
-	End     int64  `json:"end"` // 0 while open
-	Layer   int    `json:"layer"`
-	Client  string `json:"client"`
-	CC      string `json:"cc"`
-	Dest    string `json:"dest"` // name for L7, real IP for L4
-	Port    int    `json:"port"`
-	Proto   string `json:"proto"` // tcp or udp
-	NodeID  int64  `json:"node_id"`
-	GroupID int64  `json:"group_id"`
-	Pool    string `json:"pool"`
-	Up      int64  `json:"up"`
-	Down    int64  `json:"down"`
-	Result  string `json:"result"` // open, closed, refused, failed
+	ID          int64  `json:"id"`
+	TS          int64  `json:"ts"`  // start, unix ms
+	End         int64  `json:"end"` // 0 while open
+	Layer       int    `json:"layer"`
+	Client      string `json:"client"`
+	CC          string `json:"cc"`
+	Dest        string `json:"dest"` // SNI/host or forwarding destination
+	Port        int    `json:"port"`
+	Proto       string `json:"proto"` // tcp or udp
+	NodeID      int64  `json:"node_id"`
+	GroupID     int64  `json:"group_id"`
+	Pool        string `json:"pool"`
+	Up          int64  `json:"up"`
+	Down        int64  `json:"down"`
+	Result      string `json:"result"` // open, closed, refused, failed
+	OutboundTag string `json:"outbound_tag,omitempty"`
+	ViaXray     bool   `json:"via_xray,omitempty"`
+	ClientID    int64  `json:"client_id,omitempty"`
 }
 
 // Traffic is a node's byte counters for one minute and layer.
@@ -255,7 +259,11 @@ type rollKey struct {
 	cc                  string
 }
 
-type rollVal struct{ n, ms, hits, slow int64 }
+type rollVal struct {
+	n, ms, hits, slow  int64
+	udp, tcp, dot, doh int64
+	latency            [len(store.DNSLatencyBounds)]int64
+}
 
 func (l *Logs) logWriteErr(err error, rows int) {
 	now := time.Now().UnixNano()
@@ -299,6 +307,18 @@ func (l *Logs) write(ctx context.Context, batch []any) error {
 			if e.MS > 100 {
 				r.slow++
 			}
+			switch e.Proto {
+			case "udp":
+				r.udp++
+			case "tcp":
+				r.tcp++
+			case "dot":
+				r.dot++
+			case "doh":
+				r.doh++
+			}
+			p := min(sort.SearchInts(store.DNSLatencyBounds[:], e.MS), len(r.latency)-1)
+			r.latency[p]++
 		case Conn:
 			connRows = append(connRows, e)
 		case Traffic:
@@ -321,16 +341,18 @@ func (l *Logs) write(ctx context.Context, batch []any) error {
 	}
 
 	var (
-		rBuckets []time.Time
-		rNodes   []int64
-		rGroups  []int64
-		rLayers  []int16
-		rCCs     []string
-		rRcodes  []int16
-		rNs      []int64
-		rMSs     []int64
-		rHits    []int64
-		rSlows   []int64
+		rBuckets               []time.Time
+		rNodes                 []int64
+		rGroups                []int64
+		rLayers                []int16
+		rCCs                   []string
+		rRcodes                []int16
+		rNs                    []int64
+		rMSs                   []int64
+		rHits                  []int64
+		rSlows                 []int64
+		rUDP, rTCP, rDoT, rDoH []int64
+		rLatency               []string
 	)
 	if n := len(rollDNS); n > 0 {
 		rBuckets = make([]time.Time, 0, n)
@@ -343,6 +365,8 @@ func (l *Logs) write(ctx context.Context, batch []any) error {
 		rMSs = make([]int64, 0, n)
 		rHits = make([]int64, 0, n)
 		rSlows = make([]int64, 0, n)
+		rUDP, rTCP, rDoT, rDoH = make([]int64, 0, n), make([]int64, 0, n), make([]int64, 0, n), make([]int64, 0, n)
+		rLatency = make([]string, 0, n)
 		for k, r := range rollDNS {
 			rBuckets = append(rBuckets, time.Unix(k.minute, 0).UTC())
 			rNodes = append(rNodes, k.node)
@@ -354,6 +378,18 @@ func (l *Logs) write(ctx context.Context, batch []any) error {
 			rMSs = append(rMSs, r.ms)
 			rHits = append(rHits, r.hits)
 			rSlows = append(rSlows, r.slow)
+			rUDP = append(rUDP, r.udp)
+			rTCP = append(rTCP, r.tcp)
+			rDoT = append(rDoT, r.dot)
+			rDoH = append(rDoH, r.doh)
+			histogram := []byte{'{'}
+			for i, count := range r.latency {
+				if i != 0 {
+					histogram = append(histogram, ',')
+				}
+				histogram = strconv.AppendInt(histogram, count, 10)
+			}
+			rLatency = append(rLatency, string(append(histogram, '}')))
 		}
 	}
 
@@ -418,7 +454,7 @@ func (l *Logs) write(ctx context.Context, batch []any) error {
 				_, err := tx.CopyFrom(
 					ctx,
 					pgx.Identifier{"conn_logs"},
-					[]string{"id", "ts", "end_ts", "layer", "client", "cc", "dest", "port", "proto", "node_id", "group_id", "pool", "up", "down", "result"},
+					[]string{"id", "ts", "end_ts", "layer", "client", "cc", "dest", "port", "proto", "node_id", "group_id", "pool", "up", "down", "result", "outbound_tag", "via_xray", "client_id"},
 					pgx.CopyFromSlice(len(connRows), func(i int) ([]any, error) {
 						e := connRows[i]
 						var endTS any
@@ -441,6 +477,9 @@ func (l *Logs) write(ctx context.Context, batch []any) error {
 							e.Up,
 							e.Down,
 							e.Result,
+							e.OutboundTag,
+							e.ViaXray,
+							e.ClientID,
 						}, nil
 					}),
 				)
@@ -449,16 +488,30 @@ func (l *Logs) write(ctx context.Context, batch []any) error {
 				}
 			}
 
+			if err := writeConnRollups(ctx, tx, connRows); err != nil {
+				return err
+			}
+
 			if len(rBuckets) > 0 {
 				_, err := tx.Exec(ctx, `
-					INSERT INTO roll_dns (bucket, node_id, group_id, layer, cc, rcode, n, ms, hits, slow)
-					SELECT * FROM UNNEST($1::timestamptz[], $2::bigint[], $3::bigint[], $4::smallint[], $5::text[], $6::smallint[], $7::bigint[], $8::bigint[], $9::bigint[], $10::bigint[])
+					INSERT INTO roll_dns (bucket, node_id, group_id, layer, cc, rcode, n, ms, hits, slow, udp, tcp, dot, doh, latency)
+					SELECT bucket,node_id,group_id,layer,cc,rcode,n,ms,hits,slow,udp,tcp,dot,doh,latency::bigint[]
+					FROM UNNEST($1::timestamptz[], $2::bigint[], $3::bigint[], $4::smallint[], $5::text[], $6::smallint[],
+						$7::bigint[], $8::bigint[], $9::bigint[], $10::bigint[], $11::bigint[], $12::bigint[],
+						$13::bigint[], $14::bigint[], $15::text[])
+					AS r(bucket,node_id,group_id,layer,cc,rcode,n,ms,hits,slow,udp,tcp,dot,doh,latency)
 					ON CONFLICT (bucket, node_id, group_id, layer, cc, rcode) DO UPDATE SET
 						n = roll_dns.n + EXCLUDED.n,
 						ms = roll_dns.ms + EXCLUDED.ms,
 						hits = roll_dns.hits + EXCLUDED.hits,
-						slow = roll_dns.slow + EXCLUDED.slow`,
-					rBuckets, rNodes, rGroups, rLayers, rCCs, rRcodes, rNs, rMSs, rHits, rSlows,
+						slow = roll_dns.slow + EXCLUDED.slow,
+						udp = roll_dns.udp + EXCLUDED.udp,
+						tcp = roll_dns.tcp + EXCLUDED.tcp,
+						dot = roll_dns.dot + EXCLUDED.dot,
+						doh = roll_dns.doh + EXCLUDED.doh,
+						latency = ARRAY(SELECT COALESCE(roll_dns.latency[i],0) + EXCLUDED.latency[i]
+							FROM generate_subscripts(EXCLUDED.latency, 1) i ORDER BY i)`,
+					rBuckets, rNodes, rGroups, rLayers, rCCs, rRcodes, rNs, rMSs, rHits, rSlows, rUDP, rTCP, rDoT, rDoH, rLatency,
 				)
 				if err != nil {
 					return err
@@ -502,7 +555,7 @@ func (l *Logs) Prune(keepDays int) (int, error) {
 
 	if l.db.TimescaleDB {
 		dropped := 0
-		for _, tbl := range []string{"dns_logs", "conn_logs", "roll_dns", "roll_traffic", "syslog"} {
+		for _, tbl := range []string{"dns_logs", "conn_logs", "roll_dns", "roll_traffic", "roll_outbound_traffic", "roll_domain_traffic", "syslog"} {
 			rows, err := l.db.Pool.Query(ctx, `SELECT drop_chunks($1::regclass, older_than => $2::timestamptz)`, tbl, cut)
 			if err != nil {
 				return dropped, err
@@ -535,6 +588,8 @@ func (l *Logs) Prune(keepDays int) (int, error) {
 		{"conn_logs", "ts"},
 		{"roll_dns", "bucket"},
 		{"roll_traffic", "bucket"},
+		{"roll_outbound_traffic", "bucket"},
+		{"roll_domain_traffic", "bucket"},
 		{"syslog", "ts"},
 		{"audit", "ts"},
 	}

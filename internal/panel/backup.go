@@ -43,19 +43,22 @@ func BackupName(encrypted bool) string {
 // ---- v2 PostgreSQL snapshot schema ----
 
 type backupSnapshot struct {
-	Version     int               `json:"version"`
-	CreatedAt   time.Time         `json:"created_at"`
-	Settings    []snapSetting     `json:"settings"`
-	Admins      []snapAdmin       `json:"admins"`
-	Sessions    []snapSession     `json:"sessions"`
-	APITokens   []snapAPIToken    `json:"api_tokens"`
-	Nodes       []snapNode        `json:"nodes"`
-	Groups      []snapGroup       `json:"groups"`
-	Clients     []snapClient      `json:"clients"`
-	PublicUsage []snapPublicUsage `json:"public_usage"`
-	Audit       []snapAudit       `json:"audit"`
-	RollDNS     []snapRollDNS     `json:"roll_dns"`
-	RollTraffic []snapRollTraffic `json:"roll_traffic"`
+	Version      int               `json:"version"`
+	CreatedAt    time.Time         `json:"created_at"`
+	Settings     []snapSetting     `json:"settings"`
+	Admins       []snapAdmin       `json:"admins"`
+	Sessions     []snapSession     `json:"sessions"`
+	APITokens    []snapAPIToken    `json:"api_tokens"`
+	Nodes        []snapNode        `json:"nodes"`
+	Groups       []snapGroup       `json:"groups"`
+	Clients      []snapClient      `json:"clients"`
+	PublicUsage  []snapPublicUsage `json:"public_usage"`
+	Audit        []snapAudit       `json:"audit"`
+	RollDNS      []snapRollDNS     `json:"roll_dns"`
+	RollTraffic  []snapRollTraffic `json:"roll_traffic"`
+	RollOutbound json.RawMessage   `json:"roll_outbound_traffic,omitempty"`
+	RollDomain   json.RawMessage   `json:"roll_domain_traffic,omitempty"`
+	NodeSystems  json.RawMessage   `json:"node_sys_stats,omitempty"`
 }
 
 type snapSetting struct {
@@ -180,6 +183,11 @@ type snapRollDNS struct {
 	MS      int64     `json:"ms"`
 	Hits    int64     `json:"hits"`
 	Slow    int64     `json:"slow"`
+	UDP     int64     `json:"udp,omitempty"`
+	TCP     int64     `json:"tcp,omitempty"`
+	DoT     int64     `json:"dot,omitempty"`
+	DoH     int64     `json:"doh,omitempty"`
+	Latency []int64   `json:"latency,omitempty"`
 }
 
 type snapRollTraffic struct {
@@ -402,13 +410,13 @@ func (p *Panel) exportSnapshot(ctx context.Context) (*backupSnapshot, error) {
 	rows.Close()
 
 	// roll_dns
-	rows, err = tx.Query(ctx, `SELECT bucket, node_id, group_id, layer, cc, rcode, n, ms, hits, slow FROM roll_dns ORDER BY bucket`)
+	rows, err = tx.Query(ctx, `SELECT bucket, node_id, group_id, layer, cc, rcode, n, ms, hits, slow, udp, tcp, dot, doh, latency FROM roll_dns ORDER BY bucket`)
 	if err != nil {
 		return nil, fmt.Errorf("roll_dns: %w", err)
 	}
 	for rows.Next() {
 		var r snapRollDNS
-		if err := rows.Scan(&r.Bucket, &r.NodeID, &r.GroupID, &r.Layer, &r.CC, &r.Rcode, &r.N, &r.MS, &r.Hits, &r.Slow); err != nil {
+		if err := rows.Scan(&r.Bucket, &r.NodeID, &r.GroupID, &r.Layer, &r.CC, &r.Rcode, &r.N, &r.MS, &r.Hits, &r.Slow, &r.UDP, &r.TCP, &r.DoT, &r.DoH, &r.Latency); err != nil {
 			rows.Close()
 			return nil, err
 		}
@@ -439,7 +447,26 @@ func (p *Panel) exportSnapshot(ctx context.Context) (*backupSnapshot, error) {
 	}
 	rows.Close()
 
+	for _, table := range snap.analyticsTables() {
+		if err := tx.QueryRow(ctx, `SELECT COALESCE(jsonb_agg(t), '[]'::jsonb) FROM `+table.name+` t`).Scan(table.data); err != nil {
+			return nil, fmt.Errorf("%s: %w", table.name, err)
+		}
+	}
 	return snap, nil
+}
+
+func (snap *backupSnapshot) analyticsTables() []struct {
+	name string
+	data *json.RawMessage
+} {
+	return []struct {
+		name string
+		data *json.RawMessage
+	}{
+		{"roll_outbound_traffic", &snap.RollOutbound},
+		{"roll_domain_traffic", &snap.RollDomain},
+		{"node_sys_stats", &snap.NodeSystems},
+	}
 }
 
 func (p *Panel) importSnapshot(ctx context.Context, snap *backupSnapshot) error {
@@ -449,7 +476,7 @@ func (p *Panel) importSnapshot(ctx context.Context, snap *backupSnapshot) error 
 	}
 	defer tx.Rollback(ctx)
 
-	if _, err := tx.Exec(ctx, `TRUNCATE settings, admins, sessions, api_tokens, nodes, groups, clients, public_usage, audit, roll_dns, roll_traffic RESTART IDENTITY CASCADE`); err != nil {
+	if _, err := tx.Exec(ctx, `TRUNCATE settings, admins, sessions, api_tokens, nodes, groups, clients, public_usage, audit, roll_dns, roll_traffic, roll_outbound_traffic, roll_domain_traffic, node_sys_stats RESTART IDENTITY CASCADE`); err != nil {
 		return fmt.Errorf("truncate: %w", err)
 	}
 
@@ -515,8 +542,8 @@ func (p *Panel) importSnapshot(ctx context.Context, snap *backupSnapshot) error 
 		}
 	}
 	for _, r := range snap.RollDNS {
-		if _, err := tx.Exec(ctx, `INSERT INTO roll_dns(bucket, node_id, group_id, layer, cc, rcode, n, ms, hits, slow) VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10)`,
-			r.Bucket, r.NodeID, r.GroupID, r.Layer, r.CC, r.Rcode, r.N, r.MS, r.Hits, r.Slow); err != nil {
+		if _, err := tx.Exec(ctx, `INSERT INTO roll_dns(bucket, node_id, group_id, layer, cc, rcode, n, ms, hits, slow, udp, tcp, dot, doh, latency) VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,COALESCE($15::bigint[],'{}'))`,
+			r.Bucket, r.NodeID, r.GroupID, r.Layer, r.CC, r.Rcode, r.N, r.MS, r.Hits, r.Slow, r.UDP, r.TCP, r.DoT, r.DoH, r.Latency); err != nil {
 			return fmt.Errorf("roll_dns: %w", err)
 		}
 	}
@@ -524,6 +551,15 @@ func (p *Panel) importSnapshot(ctx context.Context, snap *backupSnapshot) error 
 		if _, err := tx.Exec(ctx, `INSERT INTO roll_traffic(bucket, node_id, layer, up, down, conns) VALUES($1,$2,$3,$4,$5,$6)`,
 			r.Bucket, r.NodeID, r.Layer, r.Up, r.Down, r.Conns); err != nil {
 			return fmt.Errorf("roll_traffic: %w", err)
+		}
+	}
+
+	for _, table := range snap.analyticsTables() {
+		if len(*table.data) == 0 {
+			continue
+		}
+		if _, err := tx.Exec(ctx, `INSERT INTO `+table.name+` SELECT * FROM jsonb_populate_recordset(NULL::`+table.name+`, $1::jsonb)`, jsonOrDefault(*table.data, "[]")); err != nil {
+			return fmt.Errorf("%s: %w", table.name, err)
 		}
 	}
 

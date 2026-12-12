@@ -17,11 +17,12 @@ type learnedEntry struct {
 // LearnStore tracks IP addresses automatically learned from token-authenticated
 // DoH and DoT queries, enforcing per-client device limits and TTL expiration.
 type LearnStore struct {
-	mu       sync.RWMutex
-	ttl      time.Duration
-	byIP     map[netip.Addr]int64
-	byClient map[int64][]learnedEntry
-	onChange func(clientID int64, ip netip.Addr)
+	mu         sync.RWMutex
+	ttl        time.Duration
+	byIP       map[netip.Addr]int64
+	byClient   map[int64][]learnedEntry
+	onChange   func(clientID int64, ip netip.Addr)
+	onReassign func(oldClientID int64)
 }
 
 // NewLearnStore creates a LearnStore with the given TTL (defaults to 6h if <= 0).
@@ -51,6 +52,12 @@ func (s *LearnStore) SetTTL(ttl time.Duration) {
 func (s *LearnStore) SetOnChange(fn func(clientID int64, ip netip.Addr)) {
 	s.mu.Lock()
 	s.onChange = fn
+	s.mu.Unlock()
+}
+
+func (s *LearnStore) SetOnReassign(fn func(oldClientID int64)) {
+	s.mu.Lock()
+	s.onReassign = fn
 	s.mu.Unlock()
 }
 
@@ -102,7 +109,9 @@ func (s *LearnStore) Record(clientID int64, maxDevices int, ip netip.Addr) bool 
 	}
 
 	// If ip was assigned to another client (e.g. CGNAT reassignment), remove it there.
+	var previousOwner int64
 	if oldCID, ok := s.byIP[ip]; ok && oldCID != clientID {
+		previousOwner = oldCID
 		oldList := s.byClient[oldCID]
 		newOld := oldList[:0]
 		for _, e := range oldList {
@@ -143,10 +152,14 @@ func (s *LearnStore) Record(clientID int64, maxDevices int, ip netip.Addr) bool 
 	}
 	s.byClient[clientID] = list
 	cb := s.onChange
+	reassign := s.onReassign
 	s.mu.Unlock()
 
 	if cb != nil {
 		go cb(clientID, ip)
+	}
+	if reassign != nil && previousOwner != 0 {
+		go reassign(previousOwner)
 	}
 	return true
 }

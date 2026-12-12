@@ -2,10 +2,8 @@ package panel
 
 import (
 	"context"
-	"fmt"
 	"net/netip"
 	"sort"
-	"strings"
 	"sync"
 	"time"
 
@@ -20,7 +18,6 @@ type usageTracker struct {
 	p       *Panel
 	mu      sync.Mutex
 	pending map[string]int64
-	last    string // the throttle set of the last rebuild, to rebuild only on changes
 }
 
 func newUsageTracker(p *Panel) *usageTracker {
@@ -45,7 +42,7 @@ func (u *usageTracker) add(m map[string]int64) {
 
 func period(t time.Time) string { return t.Format("2006-01") }
 
-// flush writes pending usage and rebuilds when somebody crossed a limit.
+// flush writes pending usage and swaps client access when a quota or period changes.
 func (u *usageTracker) flush() {
 	u.mu.Lock()
 	pending := u.pending
@@ -72,41 +69,11 @@ func (u *usageTracker) flush() {
 			cancel()
 		}
 	}
-	u.resets()
-	s, err := u.p.snapshot()
-	if err != nil {
-		return
-	}
-	key := throttleKey(u.compute(s), s.clients)
-	u.mu.Lock()
-	changed := key != u.last
-	u.mu.Unlock()
-	if changed {
-		u.p.Rebuild()
-	}
-}
-
-func throttleKey(t []engine.Throttle, clients []*store.Client) string {
-	var b strings.Builder
-	for _, x := range t {
-		b.WriteString(x.CIDR)
-		b.WriteByte(',')
-	}
-	b.WriteByte('|')
-	for _, c := range clients {
-		if clientBlocked(c) {
-			fmt.Fprintf(&b, "%d,", c.ID)
-		}
-	}
-	return b.String()
+	u.p.syncUsage()
 }
 
 // resets starts new usage periods for clients whose reset time passed.
-func (u *usageTracker) resets() {
-	clients, err := u.p.DB.Clients()
-	if err != nil {
-		return
-	}
+func (u *usageTracker) resets(clients []*store.Client) {
 	now := time.Now()
 	for _, c := range clients {
 		start := time.Unix(c.PeriodStart, 0)
@@ -122,7 +89,11 @@ func (u *usageTracker) resets() {
 			continue
 		}
 		if now.After(next) {
-			u.p.DB.ResetClientUsage(c.ID)
+			if err := u.p.DB.ResetClientUsage(c.ID); err != nil {
+				u.p.Log.Warn("reset usage period", "comp", "clients", "client", c.Name, "err", err)
+				continue
+			}
+			c.UsedBytes, c.PeriodStart = 0, now.Unix()
 			u.p.Log.Info("usage period reset", "comp", "clients", "client", c.Name)
 		}
 	}
@@ -131,26 +102,23 @@ func (u *usageTracker) resets() {
 	cancel()
 }
 
-// throttles lists the addresses slowed down after their limit and remembers the list, so
-// flush rebuilds only when it changes. Rebuild calls it.
-func (u *usageTracker) throttles(s *snapshot) []engine.Throttle {
-	out := u.compute(s)
-	u.mu.Lock()
-	u.last = throttleKey(out, s.clients)
-	u.mu.Unlock()
-	return out
+func clientThrottleRate(c *store.Client) int64 {
+	if clientBlocked(c) || c.LimitGB <= 0 || c.SpeedMbps <= 0 || float64(c.UsedBytes) < c.LimitGB*1e9 {
+		return 0
+	}
+	return int64(c.SpeedMbps * 125000)
 }
 
 // compute works the list out without remembering it.
 func (u *usageTracker) compute(s *snapshot) []engine.Throttle {
 	var out []engine.Throttle
 	if s.gen.Whitelist {
-		for _, c := range s.clients {
-			if !c.Enabled || c.LimitGB <= 0 || c.SpeedMbps <= 0 || float64(c.UsedBytes) < c.LimitGB*1e9 {
+		for _, c := range u.p.buildClientConfs(s.clients) {
+			if c.ThrottleBps <= 0 {
 				continue
 			}
 			for _, ip := range c.IPs {
-				out = append(out, engine.Throttle{CIDR: ip, Bps: int64(c.SpeedMbps * 125000)})
+				out = append(out, engine.Throttle{CIDR: ip, Bps: c.ThrottleBps})
 			}
 		}
 	} else if s.gen.PublicLimitGB > 0 && s.gen.PublicSpeedMbps > 0 {

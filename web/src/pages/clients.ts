@@ -7,10 +7,18 @@ interface Client {
   limit_gb: number; speed_mbps: number; reset: string; expires: string; used_bytes: number; blocked: boolean; throttled: boolean;
   max_devices?: number; active_devices?: number;
 }
+interface ClientPage { items: Client[]; total: number }
 
 start(async st => {
   if (st && !st.whitelist) { $('on').hidden = true; $('gate').hidden = false; return; }
   let groups: Group[] = [], clients: Client[] = [];
+  const limit = 50;
+  const search = $<HTMLInputElement>('q');
+  const status = $<HTMLSelectElement>('client-status');
+  const sort = $<HTMLSelectElement>('client-sort');
+  const prev = $<HTMLButtonElement>('client-prev');
+  const next = $<HTMLButtonElement>('client-next');
+  let page = 1, total = 0, request = 0, debounce: number | undefined;
   const gname = (id: number) => (groups.find(g => g.id === id) || { name: '#' + id }).name;
 
   function row(c: Client, i: number): string {
@@ -33,17 +41,43 @@ start(async st => {
       + '<td class="r"><button class="icon-btn" data-key="' + i + '" title="' + esc(t('clients.copy_link')) + '" aria-label="' + esc(t('clients.copy_link')) + '">' + icon('i-key', 'icon-16') + '</button><button class="icon-btn" data-edit="' + i + '" aria-label="' + esc(t('common.edit')) + '">' + icon('i-edit', 'icon-16') + '</button><button class="icon-btn danger" data-del="' + i + '" aria-label="' + esc(t('common.delete')) + '">' + icon('i-trash', 'icon-16') + '</button></td></tr>';
   }
   function draw() {
-    const q = $<HTMLInputElement>('q').value.trim().toLowerCase();
-    const list = clients.map((c, i) => [c, i] as [Client, number]).filter(([c]) => !q || c.name.toLowerCase().includes(q) || c.ips.some(ip => ip.includes(q)));
-    $('rows').innerHTML = list.length ? list.map(([c, i]) => row(c, i)).join('')
-      : '<tr><td colspan="8" class="empty">' + esc(clients.length ? t('clients.no_match') : t('clients.empty')) + '</td></tr>';
+    const filtered = search.value.trim() || status.value !== 'all';
+    $('rows').innerHTML = clients.length ? clients.map(row).join('')
+      : '<tr><td colspan="8" class="empty">' + esc(t(filtered ? 'clients.no_match' : 'clients.empty')) + '</td></tr>';
+    prev.disabled = page === 1;
+    next.disabled = page * limit >= total;
+    $('client-page').textContent = t('clients.page', { first: total ? (page - 1) * limit + 1 : 0, last: Math.min(page * limit, total), total });
   }
-  async function load() {
-    [groups, clients] = await Promise.all([get<Group[]>('groups'), get<Client[]>('clients')]);
+  async function load(): Promise<void> {
+    const id = ++request;
+    const query = new URLSearchParams({ page: String(page), limit: String(limit), q: search.value.trim(), status: status.value, sort: sort.value });
+    const result = await get<ClientPage>('clients?' + query);
+    if (id !== request) return;
+    const lastPage = Math.max(1, Math.ceil(result.total / limit));
+    if (page > lastPage) {
+      page = lastPage;
+      return load();
+    }
+    clients = result.items;
+    total = result.total;
     draw();
   }
+  groups = await get<Group[]>('groups');
   await load();
-  $('q').addEventListener('input', draw);
+  const filteredLoad = () => {
+    clearTimeout(debounce);
+    page = 1;
+    void load().catch(fail);
+  };
+  search.addEventListener('input', () => {
+    ++request;
+    clearTimeout(debounce);
+    debounce = window.setTimeout(filteredLoad, 250);
+  });
+  status.addEventListener('change', filteredLoad);
+  sort.addEventListener('change', filteredLoad);
+  prev.addEventListener('click', () => { if (page > 1) { --page; void load().catch(fail); } });
+  next.addEventListener('click', () => { if (page * limit < total) { ++page; void load().catch(fail); } });
   window.addEventListener('dns-ui:lang', draw);
 
   // editor

@@ -1,0 +1,83 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>DNS-UI · Analytics</title>
+<link rel="stylesheet" href="assets/base.css">
+<link rel="stylesheet" href="assets/console.css">
+<link rel="stylesheet" href="assets/app.css">
+<link rel="stylesheet" href="assets/analytics.css">
+</head>
+<body>
+<div class="app">
+  <aside data-rail="analytics" data-links></aside>
+  <div class="main">
+    <header data-topbar></header>
+    <main class="content analytics">
+      <div class="head analytics-head">
+        <h1 data-i18n="analytics.title">Analytics</h1>
+        <div class="analytics-filters">
+          <label><span data-i18n="analytics.server">Server</span><select id="analytics-node"><option value="" data-i18n="analytics.all_fleet">All fleet</option></select></label>
+          <label><span data-i18n="analytics.range">Range</span><select id="analytics-range">
+            <option>1h</option><option>2h</option><option>4h</option><option>6h</option><option>12h</option><option selected>24h</option><option>2d</option><option>3d</option><option>5d</option><option>1w</option><option>2w</option><option>1m</option>
+            <option value="all" data-i18n="analytics.all_time">All time</option><option value="custom" data-i18n="analytics.custom">Custom</option>
+          </select></label>
+          <label><span data-i18n="analytics.period">Period</span><select id="analytics-period"><option value="auto" data-i18n="analytics.auto">Auto</option><option>5m</option><option>1h</option><option>1d</option></select></label>
+        </div>
+      </div>
+      <form class="analytics-filters analytics-dates" id="analytics-custom" hidden>
+        <label><span data-i18n="analytics.from">From</span><input id="analytics-from" type="datetime-local" dir="ltr" required></label>
+        <label><span data-i18n="analytics.to">To</span><input id="analytics-to" type="datetime-local" dir="ltr" required></label>
+        <button class="btn" data-i18n="analytics.apply">Apply</button>
+      </form>
+      <div class="analytics-status" id="analytics-status" role="status" aria-live="polite"></div>
+      <section id="analytics-system" class="analytics-system" data-i18n-aria="analytics.system"></section>
+      <section class="c-card analytics-card analytics-traffic" aria-labelledby="analytics-traffic-title">
+        <header class="analytics-section-head">
+          <h2 id="analytics-traffic-title" data-i18n="analytics.traffic">Fleet traffic</h2>
+          <div class="analytics-actions">
+            <button type="button" class="btn" id="analytics-reset" hidden data-i18n="analytics.reset_zoom">Reset zoom</button>
+            <label class="analytics-inline"><span data-i18n="analytics.chart_type">Chart</span><select id="analytics-mode"><option value="bar" data-i18n="analytics.bar">Stacked bar</option><option value="area" data-i18n="analytics.area">Area</option><option value="pie" data-i18n="analytics.pie">Pie</option></select></label>
+          </div>
+        </header>
+        <div id="analytics-traffic" class="analytics-chart"></div>
+      </section>
+      <div class="analytics-columns">
+        <section class="c-card analytics-card" aria-labelledby="analytics-cost-title">
+          <h2 id="analytics-cost-title" data-i18n="analytics.cost">Traffic cost breakdown</h2>
+          <div id="analytics-cost"></div>
+        </section>
+        <section class="c-card analytics-card" aria-labelledby="analytics-distribution-title">
+          <h2 id="analytics-distribution-title" data-i18n="analytics.dns_split">DNS breakdown</h2>
+          <div id="analytics-distribution"></div>
+        </section>
+      </div>
+      <section class="c-card analytics-card" aria-labelledby="analytics-domains-title">
+        <h2 id="analytics-domains-title" data-i18n="analytics.domains">Top domains by bandwidth</h2>
+        <div id="analytics-domain-chart"></div>
+        <div class="analytics-table-wrap"><table class="analytics-table">
+          <thead><tr><th data-i18n="analytics.domain">Domain / SNI</th><th data-i18n="analytics.server">Server</th><th data-i18n="analytics.up">Upload</th><th data-i18n="analytics.down">Download</th><th data-i18n="analytics.total">Total</th><th data-i18n="analytics.route">Route</th><th data-i18n="analytics.action">Action</th></tr></thead>
+          <tbody id="analytics-domains"></tbody>
+        </table></div>
+      </section>
+      <section class="c-card analytics-card" aria-labelledby="analytics-dns-title">
+        <h2 id="analytics-dns-title" data-i18n="analytics.dns">DNS performance</h2>
+        <div class="analytics-columns"><div id="analytics-qps" class="analytics-chart"></div><div id="analytics-latency" class="analytics-chart"></div></div>
+      </section>
+      <div class="analytics-columns">
+        <section class="c-card analytics-card"><h2 data-i18n="analytics.groups">Traffic by group</h2><div id="analytics-groups"></div></section>
+        <section class="c-card analytics-card"><h2 data-i18n="analytics.clients">Top clients</h2><div id="analytics-clients"></div><div id="analytics-client-status" class="analytics-client-status"></div></section>
+      </div>
+      <section class="c-card analytics-card" aria-labelledby="analytics-resource-title">
+        <header class="analytics-section-head"><h2 id="analytics-resource-title" data-i18n="analytics.resources">CPU and RAM</h2>
+          <label class="analytics-inline"><span data-i18n="analytics.range">Range</span><select id="analytics-history-mode"><option value="history" data-i18n="analytics.history">Historical</option><option value="live" data-i18n="analytics.live">Live</option></select></label>
+        </header>
+        <div id="analytics-resources" class="analytics-chart"></div>
+      </section>
+    </main>
+  </div>
+</div>
+<script src="assets/js/analytics.js"></script>
+</body>
+</html>

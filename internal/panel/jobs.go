@@ -32,11 +32,17 @@ func (p *Panel) jobs(ctx context.Context) {
 		case <-usage.C:
 			p.usage.flush()
 		case <-minute.C:
+			p.sampleAnalyticsSystems(ctx)
 			now := time.Now()
 			if now.Sub(lastPrune) > time.Hour {
 				lastPrune = now
+				if !p.DB.HasTimescaleDB() {
+					if _, err := p.DB.BatchedDeleteBefore(ctx, "node_sys_stats", "ts", now.AddDate(0, 0, -30), 10000, 50); err != nil {
+						p.Log.Warn("system history retention failed", "comp", "analytics", "err", err)
+					}
+				}
 				if config.LoadGeneral(p.DB).Retention {
-					if n, err := p.Logs.Prune(31); err != nil {
+					if n, err := p.Logs.Prune(p.DB.Config.RetentionDays); err != nil {
 						p.Log.Warn("log retention failed", "comp", "logs", "err", err)
 					} else if n > 0 {
 						p.Log.Info("old logs deleted", "comp", "logs", "days", n)

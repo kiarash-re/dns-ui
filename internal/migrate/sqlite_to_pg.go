@@ -239,7 +239,7 @@ func ImportSQLiteIntoPG(ctx context.Context, sqlitePath string, dst *store.DB, o
 func truncateDest(ctx context.Context, dst *store.DB, includeLogs bool) error {
 	tables := []string{"sessions", "api_tokens", "groups", "clients", "nodes", "admins", "settings", "public_usage", "audit"}
 	if includeLogs {
-		tables = append(tables, "syslog", "dns_logs", "conn_logs", "roll_dns", "roll_traffic")
+		tables = append(tables, "syslog", "dns_logs", "conn_logs", "roll_dns", "roll_traffic", "roll_outbound_traffic", "roll_domain_traffic", "node_sys_stats")
 	}
 	_, err := dst.Pool.Exec(ctx, `TRUNCATE TABLE `+strings.Join(tables, ", ")+` RESTART IDENTITY CASCADE`)
 	return err
@@ -425,7 +425,7 @@ func migrateAdmins(ctx context.Context, src *sql.DB, dst *store.DB, dryRun bool)
 
 	for rows.Next() {
 		var (
-			id, created                          int64
+			id, created                           int64
 			username, passHash, totpSecret, theme string
 		)
 		if err := rows.Scan(&id, &username, &passHash, &totpSecret, &theme, &created); err != nil {
@@ -481,7 +481,7 @@ func migrateSessions(ctx context.Context, src *sql.DB, dst *store.DB, dryRun boo
 
 	for rows.Next() {
 		var (
-			tokenHash, ip           string
+			tokenHash, ip             string
 			adminID, created, expires int64
 		)
 		if err := rows.Scan(&tokenHash, &adminID, &created, &expires, &ip); err != nil {
@@ -685,10 +685,10 @@ func migrateGroups(ctx context.Context, src *sql.DB, dst *store.DB, dryRun bool)
 
 	for rows.Next() {
 		var (
-			id, nodeID, created, updated             int64
-			enabled, position, allNodes, poolAuto    int
-			name, domains, geosite, layer, nodeIDs   string
-			poolIP, ports, xrayOutbound              string
+			id, nodeID, created, updated           int64
+			enabled, position, allNodes, poolAuto  int
+			name, domains, geosite, layer, nodeIDs string
+			poolIP, ports, xrayOutbound            string
 		)
 		if err := rows.Scan(
 			&id, &name, &enabled, &position, &domains, &geosite, &layer, &nodeID,
@@ -885,7 +885,7 @@ func migrateAudit(ctx context.Context, src *sql.DB, dst *store.DB, dryRun bool) 
 
 	for rows.Next() {
 		var (
-			id, ts                              int64
+			id, ts                               int64
 			kind, event, details, ip, cc, result string
 		)
 		if err := rows.Scan(&id, &ts, &kind, &event, &details, &ip, &cc, &result); err != nil {
@@ -939,7 +939,7 @@ func flushCopyBatch(
 	defer tx.Rollback(ctx)
 
 	tmpName := "tmp_" + targetTable
-	if _, err := tx.Exec(ctx, fmt.Sprintf(`CREATE TEMP TABLE %s (LIKE %s) ON COMMIT DROP`, tmpName, targetTable)); err != nil {
+	if _, err := tx.Exec(ctx, fmt.Sprintf(`CREATE TEMP TABLE %s (LIKE %s INCLUDING DEFAULTS) ON COMMIT DROP`, tmpName, targetTable)); err != nil {
 		return 0, err
 	}
 	if _, err := tx.CopyFrom(ctx, pgx.Identifier{tmpName}, cols, pgx.CopyFromRows(batch)); err != nil {
@@ -1224,8 +1224,8 @@ func migrateDNSLogs(ctx context.Context, src *sql.DB, dst *store.DB, opts Option
 
 		for rows.Next() {
 			var (
-				id, ts, groupID, nodeID          int64
-				qtype, layer, rcode, cache, ms   int
+				id, ts, groupID, nodeID           int64
+				qtype, layer, rcode, cache, ms    int
 				client, cc, domain, answer, proto string
 			)
 			if err := rows.Scan(

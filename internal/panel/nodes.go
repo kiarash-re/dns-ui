@@ -40,33 +40,35 @@ type Live struct {
 }
 
 type remoteNode struct {
-	syncGate  chan struct{} // serializes config writes and their confirmation polls
-	mu        sync.Mutex
-	id        int64
-	name      string
-	host      string
-	port      int
-	client    *node.Client
-	cfg       engine.Config
-	pushed    int64
-	seq       int64
-	lastSeen  time.Time
-	since     time.Time // when the panel started watching it: a node down from the start counts from here
-	latency   time.Duration
-	hello     node.Hello
-	err       string
-	busy      bool
-	open      int64
-	maps      int
-	spark     sparkline
-	wasDown   bool
-	unhealthy bool
-	seenOnce  bool
-	failCount int
-	renewTry  time.Time // last certificate renewal attempt
-	updTry    time.Time // last update to the panel's version (see nodeupdate.go)
-	updating  bool
-	updErr    string
+	syncGate      chan struct{} // serializes config writes and their confirmation polls
+	mu            sync.Mutex
+	id            int64
+	name          string
+	host          string
+	port          int
+	client        *node.Client
+	cfg           engine.Config
+	pushed        int64
+	pushedClients int64
+	clientDelta   engine.ClientDelta
+	seq           int64
+	lastSeen      time.Time
+	since         time.Time // when the panel started watching it: a node down from the start counts from here
+	latency       time.Duration
+	hello         node.Hello
+	err           string
+	busy          bool
+	open          int64
+	maps          int
+	spark         sparkline
+	wasDown       bool
+	unhealthy     bool
+	seenOnce      bool
+	failCount     int
+	renewTry      time.Time // last certificate renewal attempt
+	updTry        time.Time // last update to the panel's version (see nodeupdate.go)
+	updating      bool
+	updErr        string
 }
 
 func newRemoteNode(id int64) *remoteNode {
@@ -86,14 +88,23 @@ func (r *remoteNode) unlockSync() { <-r.syncGate }
 
 // synced is called with r.mu held. The node must confirm the same config we sent.
 func (r *remoteNode) synced() bool {
-	return r.cfg.Version != 0 && r.pushed == r.cfg.Version && r.hello.Config == r.cfg.Version && r.err == ""
+	return r.cfg.Version != 0 && r.pushed == r.cfg.Version && r.hello.Config == r.cfg.Version &&
+		r.pushedClients == r.cfg.ClientRevision && (!r.hello.ClientDeltas || r.hello.ClientRevision == r.cfg.ClientRevision) && r.err == ""
+}
+
+// configApplied runs with r.mu held. Changes queued while the request was in flight remain pending.
+func (r *remoteNode) configApplied(cfg engine.Config) {
+	r.pushed, r.pushedClients = cfg.Version, cfg.ClientRevision
+	if r.cfg.Version == cfg.Version && r.cfg.ClientRevision == cfg.ClientRevision {
+		r.clientDelta = engine.ClientDelta{}
+	}
 }
 
 func (r *remoteNode) observeHello(hello node.Hello) {
 	if r.seenOnce && (r.hello.Started != hello.Started || r.hello.Version != hello.Version) {
 		// An older binary may have persisted the same config version without the new fields.
 		r.pushed = 0
-	} else if hello.Errors == "" && hello.Config != r.pushed {
+	} else if hello.Errors == "" && (hello.Config != r.pushed || (hello.ClientDeltas && hello.ClientRevision != r.pushedClients)) {
 		r.pushed = 0
 	}
 	r.hello, r.err = hello, hello.Errors
@@ -193,6 +204,7 @@ func (m *nodeManager) setConfig(n *store.Node, cfg engine.Config) {
 	m.mu.Unlock()
 	r.mu.Lock()
 	r.cfg = cfg
+	r.clientDelta = engine.ClientDelta{}
 	r.mu.Unlock()
 }
 
@@ -282,7 +294,7 @@ func (m *nodeManager) tick(ctx context.Context, r *remoteNode) {
 	}
 	defer r.unlockSync()
 	r.mu.Lock()
-	c, cfg, pushed, seq := r.client, r.cfg, r.pushed, r.seq
+	c, cfg, pushed, seq, delta := r.client, r.cfg, r.pushed, r.seq, r.clientDelta
 	r.mu.Unlock()
 	cctx, cancel := context.WithTimeout(ctx, 20*time.Second)
 	defer cancel()
@@ -332,11 +344,21 @@ func (m *nodeManager) tick(ctx context.Context, r *remoteNode) {
 		}
 		r.mu.Lock()
 		if r.client == c {
-			r.pushed = cfg.Version
+			r.configApplied(cfg)
 		}
 		name := r.name
 		r.mu.Unlock()
 		m.p.Log.Info("config applied", "comp", "node:"+name, "version", cfg.Version)
+	} else if delta.Revision != 0 {
+		if err := c.SyncClientDelta(cctx, cfg, delta); err != nil {
+			fail(err)
+			return // the pending delta stays queued for the next poll
+		}
+		r.mu.Lock()
+		if r.client == c {
+			r.configApplied(cfg)
+		}
+		r.mu.Unlock()
 	}
 	start := time.Now()
 	poll, err := c.Poll(cctx, seq)
@@ -612,7 +634,7 @@ func (m *nodeManager) forceSync(ctx context.Context, id int64) error {
 		return err
 	}
 	// The scheduled poll confirms the config and ingests all of its telemetry.
-	r.pushed = cfg.Version
+	r.configApplied(cfg)
 	return nil
 }
 
@@ -640,35 +662,16 @@ func (m *nodeManager) xrayUpdate(ctx context.Context, id int64, version, mirror 
 	return c.XrayInstall(ctx, node.XrayInstallRequest{Version: version, Mirror: mirror})
 }
 
-func (m *nodeManager) patchClients(clients []engine.ClientConf) {
+func (m *nodeManager) queueClientDelta(delta engine.ClientDelta) {
 	m.mu.Lock()
-	list := make([]*remoteNode, 0, len(m.remote))
+	defer m.mu.Unlock()
 	for _, r := range m.remote {
-		list = append(list, r)
-	}
-	m.mu.Unlock()
-	var needRebuild atomic.Bool
-	var wg sync.WaitGroup
-	for _, r := range list {
 		r.mu.Lock()
-		c := r.client
-		r.mu.Unlock()
-		if c == nil {
-			continue
+		if cfg, err := delta.Apply(r.cfg); err == nil {
+			r.cfg = cfg
+			r.clientDelta = engine.MergeClientDeltas(r.clientDelta, delta)
 		}
-		wg.Add(1)
-		go func(cl *node.Client) {
-			defer wg.Done()
-			cctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
-			defer cancel()
-			if err := cl.PatchClients(cctx, clients); err != nil && errors.Is(err, node.ErrUnsupported) {
-				needRebuild.Store(true)
-			}
-		}(c)
-	}
-	wg.Wait()
-	if needRebuild.Load() {
-		go m.p.Rebuild()
+		r.mu.Unlock()
 	}
 }
 

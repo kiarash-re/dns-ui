@@ -67,6 +67,7 @@ func (w *webServer) clientAuthKey(rw http.ResponseWriter, r *http.Request) {
 			writeErr(rw, 500, err.Error())
 			return
 		}
+		w.p.syncClients(c.ID)
 		ev := "Client portal key created"
 		if in.Rotate {
 			ev = "Client portal key rotated"
@@ -396,9 +397,7 @@ func (w *webServer) portalRegister(rw http.ResponseWriter, r *http.Request) {
 		writeErr(rw, http.StatusInternalServerError, err.Error())
 		return
 	}
-	if w.p.DNS != nil {
-		w.p.Rebuild()
-	}
+	w.p.syncClients(c.ID)
 	w.audit(r, "change", "Client IP self-registered", fmt.Sprintf("%s -> %s", c.Name, ipStr), "saved")
 	payload := w.portalStatusPayload(c, ipStr, ipStr, true)
 	payload["ok"] = true

@@ -122,6 +122,7 @@ export let status: Status | null = null;
 
 const NAV: [string, string, string, string][] = [
   ['overview', 'Overview', 'i-grid', './'],
+  ['analytics', 'Analytics', 'i-activity', 'analytics'],
   ['dns', 'DNS', 'i-globe', 'dns'],
   ['nodes', 'Nodes', 'i-server', 'nodes'],
   ['xray', 'Xray', 'i-zap', 'xray'],

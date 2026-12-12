@@ -131,7 +131,7 @@ func TestTimescaleHypertablesCompressionAndRetention(t *testing.T) {
 	}
 	ctx := context.Background()
 
-	expected := []string{"dns_logs", "conn_logs", "roll_dns", "roll_traffic", "syslog"}
+	expected := []string{"dns_logs", "conn_logs", "roll_dns", "roll_traffic", "syslog", "roll_outbound_traffic", "roll_domain_traffic", "node_sys_stats"}
 	for _, tbl := range expected {
 		var compressed bool
 		err := db.Pool.QueryRow(ctx,
@@ -181,19 +181,31 @@ func TestTimescaleHypertablesCompressionAndRetention(t *testing.T) {
 		t.Errorf("initial retention jobs = %d, want %d", got, len(expected))
 	}
 
+	checkSystemRetention := func() {
+		t.Helper()
+		var fixed bool
+		if err := db.Pool.QueryRow(ctx, `SELECT (config->>'drop_after')::interval = interval '30 days'
+			FROM timescaledb_information.jobs WHERE hypertable_schema = current_schema()
+			AND proc_name = 'policy_retention' AND hypertable_name = 'node_sys_stats'`).Scan(&fixed); err != nil || !fixed {
+			t.Errorf("fixed system history retention: %t, error: %v", fixed, err)
+		}
+	}
+	checkSystemRetention()
 	if err := db.SyncRetentionPolicy(ctx, false, 31); err != nil {
 		t.Fatalf("disable retention: %v", err)
 	}
-	if got := countRetentionJobs(); got != 0 {
-		t.Errorf("after disable retention jobs = %d, want 0", got)
+	if got := countRetentionJobs(); got != 1 {
+		t.Errorf("after disable retention jobs = %d, want the fixed system history job", got)
 	}
 
+	checkSystemRetention()
 	if err := db.SyncRetentionPolicy(ctx, true, 14); err != nil {
 		t.Fatalf("re-enable retention: %v", err)
 	}
 	if got := countRetentionJobs(); got != len(expected) {
 		t.Errorf("after re-enable retention jobs = %d, want %d", got, len(expected))
 	}
+	checkSystemRetention()
 }
 
 func TestPgBouncerExecModes(t *testing.T) {
@@ -581,8 +593,8 @@ func TestDBStats(t *testing.T) {
 		if st.Engine != "timescaledb" {
 			t.Fatalf("Engine = %q, want %q", st.Engine, "timescaledb")
 		}
-		if st.Hypertables != 5 {
-			t.Fatalf("Hypertables = %d, want 5", st.Hypertables)
+		if st.Hypertables != 8 {
+			t.Fatalf("Hypertables = %d, want 8", st.Hypertables)
 		}
 		if st.Chunks < 0 {
 			t.Fatalf("Chunks = %d, want >= 0", st.Chunks)

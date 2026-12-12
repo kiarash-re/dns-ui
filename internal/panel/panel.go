@@ -46,26 +46,29 @@ type Panel struct {
 	Xray    *xray.Manager
 	Started time.Time
 
-	nodes       *nodeManager
-	web         *webServer
-	cfgVer      atomic.Int64
-	localNodeID atomic.Int64
-	buildMu     sync.Mutex
-	lastDNSKey  string
-	portalMu    sync.Mutex
-	certMu      sync.RWMutex
-	cert        *tls.Certificate
-	selfCert    *tls.Certificate
-	ctx         context.Context
-	sys         *sysHandler
-	usage       *usageTracker
-	acme        *acmeState
-	restart     chan struct{}
-	m           *metrics
-	relayOnce   sync.Once
-	relayKey    []byte
-	learnMu     sync.Mutex
-	learnTimer  *time.Timer
+	nodes         *nodeManager
+	web           *webServer
+	cfgVer        atomic.Int64
+	localNodeID   atomic.Int64
+	buildMu       sync.Mutex
+	lastDNSKey    string
+	overviewCache overviewCache
+	portalMu      sync.Mutex
+	certMu        sync.RWMutex
+	cert          *tls.Certificate
+	selfCert      *tls.Certificate
+	ctx           context.Context
+	sys           *sysHandler
+	usage         *usageTracker
+	acme          *acmeState
+	restart       chan struct{}
+	m             *metrics
+	relayOnce     sync.Once
+	relayKey      []byte
+	learnMu       sync.Mutex
+	learnTimer    *time.Timer
+	learnIDs      map[int64]bool
+	monitor       monitorState
 }
 
 // Open prepares the panel from dir (database, geo files, CA). It does not start listeners.
@@ -170,12 +173,14 @@ func (p *Panel) Run(ctx context.Context) error {
 			c.NodeID = local.ID
 			p.Logs.AddConn(c)
 		},
-		ACME:     p.acme.challenge,
-		XrayDial: p.Xray.Dial,
+		ACME:          p.acme.challenge,
+		XrayDial:      p.Xray.DialWithOutbound,
+		XrayActiveTag: p.Xray.ActiveTag,
 	})
 	defer p.Engine.Close()
 	p.DNS = dnssrv.New(p.Log.With("comp", "dns"), p.Logs, p.Country, mapper{p}, p.Cert)
-	p.DNS.SetOnLearn(p.onClientLearn)
+	p.DNS.SetOnLearn(func(id int64, _ netip.Addr) { p.onClientLearn(id) })
+	p.DNS.SetOnLearnReassign(p.onClientLearn)
 	defer func() {
 		p.learnMu.Lock()
 		if p.learnTimer != nil {
@@ -222,6 +227,11 @@ func (p *Panel) Run(ctx context.Context) error {
 	go func() {
 		defer workersWG.Done()
 		p.jobs(workersCtx)
+	}()
+	workersWG.Add(1)
+	go func() {
+		defer workersWG.Done()
+		p.runMonitoring(workersCtx)
 	}()
 	p.DB.DeleteSetting("pending_node_update") // the old one-shot node update
 	p.Log.Info("panel started", "comp", "panel", "port", config.LoadGeneral(p.DB).Port)
@@ -373,34 +383,26 @@ func (p *Panel) relayToken(nodeID int64) string {
 }
 
 // onClientLearn coalesces auto-learned IP updates and pushes merged client configs to local and remote engines.
-func (p *Panel) onClientLearn(clientID int64, ip netip.Addr) {
+func (p *Panel) onClientLearn(clientID int64) {
 	p.learnMu.Lock()
 	defer p.learnMu.Unlock()
+	if p.learnIDs == nil {
+		p.learnIDs = map[int64]bool{}
+	}
+	p.learnIDs[clientID] = true
 	if p.learnTimer != nil {
 		p.learnTimer.Reset(150 * time.Millisecond)
 		return
 	}
 	p.learnTimer = time.AfterFunc(150*time.Millisecond, func() {
 		p.learnMu.Lock()
+		ids := make([]int64, 0, len(p.learnIDs))
+		for id := range p.learnIDs {
+			ids = append(ids, id)
+		}
+		p.learnIDs = nil
 		p.learnTimer = nil
 		p.learnMu.Unlock()
-		p.syncLearnedClients()
+		p.syncClients(ids...)
 	})
-}
-
-func (p *Panel) syncLearnedClients() {
-	if p.DB == nil || p.DNS == nil {
-		return
-	}
-	clients, err := p.DB.Clients()
-	if err != nil {
-		return
-	}
-	confs := p.buildClientConfs(clients)
-	if p.Engine != nil {
-		p.Engine.UpdateClients(confs)
-	}
-	if p.nodes != nil {
-		go p.nodes.patchClients(confs)
-	}
 }

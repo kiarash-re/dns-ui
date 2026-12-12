@@ -2,6 +2,7 @@ package panel
 
 import (
 	"bytes"
+	"context"
 	"os"
 	"path/filepath"
 	"testing"
@@ -69,6 +70,17 @@ func seedBackupPanel(t *testing.T) *Panel {
 	if err := p.DB.SaveClient(c); err != nil {
 		t.Fatalf("SaveClient: %v", err)
 	}
+	ctx := context.Background()
+	for _, sql := range []string{
+		`INSERT INTO roll_dns(bucket,node_id,group_id,layer,cc,rcode,n,ms,hits,slow,doh,latency) VALUES(now(),1,1,1,'',0,8,90,6,2,8,ARRAY[8]::bigint[])`,
+		`INSERT INTO roll_outbound_traffic VALUES(now(),1,'backup-outbound',true,1,2,3)`,
+		`INSERT INTO roll_domain_traffic VALUES(now(),1,1,'backup.example.org',true,4,5,6)`,
+		`INSERT INTO node_sys_stats VALUES(now(),1,10,20,30,1)`,
+	} {
+		if _, err := p.DB.Pool.Exec(ctx, sql); err != nil {
+			t.Fatal(err)
+		}
+	}
 	p.DB.Audit(store.AuditEntry{Kind: "system", Event: "seed", Details: "backup test", Result: "ok"})
 
 	if err := os.MkdirAll(filepath.Join(dir, "pki"), 0o700); err != nil {
@@ -119,6 +131,17 @@ func assertRestoredPanel(t *testing.T, dst *Panel) {
 		t.Fatalf("expected new client ID > %d, got %d", cs[0].ID, c2.ID)
 	}
 
+	ctx := context.Background()
+	for _, table := range []string{"roll_outbound_traffic", "roll_domain_traffic", "node_sys_stats"} {
+		var count int
+		if err := dst.DB.Pool.QueryRow(ctx, `SELECT COUNT(*) FROM `+table).Scan(&count); err != nil || count != 1 {
+			t.Fatalf("analytics backup %s count=%d, error=%v", table, count, err)
+		}
+	}
+	var doh, bucket int
+	if err := dst.DB.Pool.QueryRow(ctx, `SELECT doh,latency[1] FROM roll_dns`).Scan(&doh, &bucket); err != nil || doh != 8 || bucket != 8 {
+		t.Fatalf("DNS analytics backup doh=%d, latency bucket=%d, error=%v", doh, bucket, err)
+	}
 	caBytes, err := os.ReadFile(filepath.Join(dst.Dir, "pki", "ca.crt"))
 	if err != nil || string(caBytes) != "FAKE-CA-CERT" {
 		t.Fatalf("expected restored pki/ca.crt, got %q err=%v", string(caBytes), err)

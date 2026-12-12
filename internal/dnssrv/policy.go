@@ -4,6 +4,7 @@ import (
 	"net/netip"
 	"sort"
 	"strings"
+	"sync"
 	"sync/atomic"
 
 	"github.com/miekg/dns"
@@ -126,36 +127,51 @@ type Policy struct {
 	Whitelist bool
 	TTL       uint32
 	Domain    string
+	clientMu  sync.RWMutex
 	exact     map[netip.Addr]*ClientRule
 	prefixes  []prefixRule
 	byToken   map[string]*ClientRule
 	byID      map[int64]*ClientRule
+	clientIPs map[int64][]string
 }
 
 // NewPolicy returns an empty policy (public mode, no groups).
 func NewPolicy() *Policy {
 	return &Policy{
-		Groups:  map[int64]*GroupRule{},
-		Targets: map[int64]*Target{},
-		exact:   map[netip.Addr]*ClientRule{},
-		byToken: map[string]*ClientRule{},
-		byID:    map[int64]*ClientRule{},
-		TTL:     60,
+		Groups:    map[int64]*GroupRule{},
+		Targets:   map[int64]*Target{},
+		exact:     map[netip.Addr]*ClientRule{},
+		byToken:   map[string]*ClientRule{},
+		byID:      map[int64]*ClientRule{},
+		clientIPs: map[int64][]string{},
+		TTL:       60,
 	}
 }
 
 // AddClient registers a client for its IPs and ranges.
 func (p *Policy) AddClient(c *ClientRule, ips []string) {
+	p.clientMu.Lock()
+	defer p.clientMu.Unlock()
+	p.removeClient(c.ID)
+	p.addClient(c, ips)
+}
+
+func (p *Policy) addClient(c *ClientRule, ips []string) {
 	if p.byID == nil {
 		p.byID = map[int64]*ClientRule{}
 	}
 	p.byID[c.ID] = c
+	if p.clientIPs == nil {
+		p.clientIPs = map[int64][]string{}
+	}
+	p.clientIPs[c.ID] = ips
 	if c.AuthKey != "" {
 		if p.byToken == nil {
 			p.byToken = map[string]*ClientRule{}
 		}
 		p.byToken[strings.ToLower(c.AuthKey)] = c
 	}
+	prefixes := len(p.prefixes)
 	for _, s := range ips {
 		if pf, err := netip.ParsePrefix(s); err == nil {
 			if pf.IsSingleIP() {
@@ -170,7 +186,64 @@ func (p *Policy) AddClient(c *ClientRule, ips []string) {
 		}
 	}
 	// longest prefix first
-	sort.Slice(p.prefixes, func(i, j int) bool { return p.prefixes[i].p.Bits() > p.prefixes[j].p.Bits() })
+	if len(p.prefixes) != prefixes {
+		sort.SliceStable(p.prefixes, func(i, j int) bool { return p.prefixes[i].p.Bits() > p.prefixes[j].p.Bits() })
+	}
+}
+
+func (p *Policy) removeClient(id int64) {
+	client := p.byID[id]
+	if client == nil {
+		return
+	}
+	delete(p.byID, id)
+	if key := strings.ToLower(client.AuthKey); p.byToken[key] == client {
+		delete(p.byToken, key)
+	}
+	for _, raw := range p.clientIPs[id] {
+		ip, err := netip.ParseAddr(raw)
+		if err != nil {
+			prefix, err := netip.ParsePrefix(raw)
+			if err != nil || !prefix.IsSingleIP() {
+				continue
+			}
+			ip = prefix.Addr()
+		}
+		if p.exact[ip.Unmap()] == client {
+			delete(p.exact, ip.Unmap())
+		}
+	}
+	delete(p.clientIPs, id)
+	if len(p.prefixes) != 0 {
+		newPrefixes := p.prefixes[:0]
+		for _, prefix := range p.prefixes {
+			if prefix.c != client {
+				newPrefixes = append(newPrefixes, prefix)
+			}
+		}
+		clear(p.prefixes[len(newPrefixes):])
+		p.prefixes = newPrefixes
+	}
+}
+
+type ClientUpdate struct {
+	Rule *ClientRule
+	IPs  []string
+}
+
+// UpdateClients changes authorization without replacing DNS groups, targets, or caches.
+func (p *Policy) UpdateClients(upsert []ClientUpdate, remove []int64) {
+	p.clientMu.Lock()
+	defer p.clientMu.Unlock()
+	for _, id := range remove {
+		p.removeClient(id)
+	}
+	for _, next := range upsert {
+		p.removeClient(next.Rule.ID)
+	}
+	for _, next := range upsert {
+		p.addClient(next.Rule, next.IPs)
+	}
 }
 
 // ClientByToken looks up a client by its auth key (case-insensitive, O(1)).
@@ -178,12 +251,16 @@ func (p *Policy) ClientByToken(token string) (*ClientRule, bool) {
 	if token == "" {
 		return nil, false
 	}
+	p.clientMu.RLock()
+	defer p.clientMu.RUnlock()
 	c := p.byToken[strings.ToLower(token)]
 	return c, c != nil && !c.Blocked
 }
 
 // ClientByID looks up a client by its ID.
 func (p *Policy) ClientByID(id int64) (*ClientRule, bool) {
+	p.clientMu.RLock()
+	defer p.clientMu.RUnlock()
 	c := p.byID[id]
 	return c, c != nil && !c.Blocked
 }
@@ -193,6 +270,8 @@ func (p *Policy) Client(a netip.Addr) (*ClientRule, bool) {
 	if !p.Whitelist {
 		return nil, true
 	}
+	p.clientMu.RLock()
+	defer p.clientMu.RUnlock()
 	a = a.Unmap()
 	if c, ok := p.exact[a]; ok {
 		return c, !c.Blocked

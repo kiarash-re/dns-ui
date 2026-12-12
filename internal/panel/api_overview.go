@@ -6,9 +6,11 @@ import (
 	"os"
 	"runtime"
 	"sort"
+	"sync"
 	"time"
 
 	"github.com/miekg/dns"
+	"golang.org/x/sync/singleflight"
 
 	"github.com/Sir-MmD/dns-ui/internal/config"
 	"github.com/Sir-MmD/dns-ui/internal/logs"
@@ -17,6 +19,72 @@ import (
 type kpi struct {
 	By    map[int64]float64   `json:"by"`
 	Spark map[int64][]float64 `json:"spark"`
+}
+
+type overviewRollups struct {
+	traffic   map[int64]int64
+	top       []logs.ValCount
+	throttled int
+}
+
+type overviewCache struct {
+	mu      sync.RWMutex
+	flight  singleflight.Group
+	expires time.Time
+	value   overviewRollups
+}
+
+func (c *overviewCache) fresh() (overviewRollups, bool) {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	return c.value, time.Now().Before(c.expires)
+}
+
+func (c *overviewCache) get(load func() overviewRollups) overviewRollups {
+	if v, ok := c.fresh(); ok {
+		return v
+	}
+	result, _, _ := c.flight.Do("overview", func() (any, error) {
+		if v, ok := c.fresh(); ok {
+			return v, nil
+		}
+		v := load()
+		c.mu.Lock()
+		c.value, c.expires = v, time.Now().Add(5*time.Second)
+		c.mu.Unlock()
+		return v, nil
+	})
+	return result.(overviewRollups)
+}
+
+func (w *webServer) overviewRollups() overviewRollups {
+	p := w.p
+	result := overviewRollups{traffic: w.traffic24h()}
+	result.top, _ = p.Logs.Values("conn", "dest", logs.Filter{
+		F: []logs.Cond{{K: "layer", Vals: []string{"L7"}}}, From: time.Now().Add(-time.Hour).UnixMilli(),
+	}, 20000)
+	if len(result.top) > 6 {
+		result.top = result.top[:6]
+	}
+	if s, err := p.snapshot(); err == nil {
+		seen := map[string]bool{}
+		for _, t := range p.usage.compute(s) {
+			seen[t.CIDR] = true
+		}
+		if s.gen.Whitelist {
+			for _, c := range s.clients {
+				for _, ip := range c.IPs {
+					if seen[ip] {
+						result.throttled++
+						break
+					}
+				}
+			}
+		} else {
+			result.throttled = len(seen)
+		}
+	}
+	return result
 }
 
 // proxiedShare is the percentage of proxied answers among the recent queries.
@@ -42,7 +110,7 @@ func (p *Panel) proxiedShare(window time.Duration) float64 {
 func (w *webServer) overview(rw http.ResponseWriter, r *http.Request) {
 	p := w.p
 	nodes, _ := p.DB.Nodes()
-	tr := w.traffic24h()
+	rollups := p.overviewCache.get(w.overviewRollups)
 	local, _ := p.DB.LocalNode()
 	type server struct {
 		ID     int64   `json:"id"`
@@ -65,7 +133,7 @@ func (w *webServer) overview(rw http.ResponseWriter, r *http.Request) {
 			continue
 		}
 		lv := p.nodes.live(n)
-		s := server{ID: n.ID, Name: n.Name, Local: n.Local, Status: lv.Status, Lat: lv.Latency, Tr: tr[n.ID], Spark: lv.Spark}
+		s := server{ID: n.ID, Name: n.Name, Local: n.Local, Status: lv.Status, Lat: lv.Latency, Tr: rollups.traffic[n.ID], Spark: lv.Spark}
 		if a, err := netip.ParseAddr(n.Addr); err == nil {
 			s.CC = p.Country(a)
 		}
@@ -89,27 +157,6 @@ func (w *webServer) overview(rw http.ResponseWriter, r *http.Request) {
 	}
 	cpu, netBps := p.m.cpuPct, p.m.netBps
 	p.m.mu.Unlock()
-
-	// throttled clients or addresses
-	th := 0
-	if s, err := p.snapshot(); err == nil {
-		seen := map[string]bool{}
-		for _, t := range p.usage.compute(s) {
-			seen[t.CIDR] = true
-		}
-		if s.gen.Whitelist {
-			for _, c := range s.clients {
-				for _, ip := range c.IPs {
-					if seen[ip] {
-						th++
-						break
-					}
-				}
-			}
-		} else {
-			th = len(seen)
-		}
-	}
 
 	// answers per second (last 60 s), mix and upstream speed from recent queries
 	qs := p.Logs.LastQueries(50000)
@@ -177,11 +224,6 @@ func (w *webServer) overview(rw http.ResponseWriter, r *http.Request) {
 	free, disk := diskFree(p.Dir)
 	host, _ := os.Hostname()
 
-	top, _ := p.Logs.Values("conn", "dest", logs.Filter{F: []logs.Cond{{K: "layer", Vals: []string{"L7"}}}, From: now.Add(-time.Hour).UnixMilli()}, 20000)
-	if len(top) > 6 {
-		top = top[:6]
-	}
-
 	var localID int64
 	if local != nil {
 		localID = local.ID
@@ -190,12 +232,12 @@ func (w *webServer) overview(rw http.ResponseWriter, r *http.Request) {
 	writeJSON(rw, map[string]any{
 		"servers":   servers,
 		"kpi":       k,
-		"throttled": th,
+		"throttled": rollups.throttled,
 		"hist":      hist,
 		"mix":       map[string]any{"l7": mix[logs.L7], "l4": mix[logs.L4], "direct": mix[logs.Direct], "total": total, "nx": nx, "p50": pct(.5), "p95": pct(.95)},
 		"dns":       map[string]any{"running": running, "since": since.Unix(), "stopped": dcfg.Stopped, "panel_dns": dcfg.PanelDNS, "listeners": listeners},
 		"host":      map[string]any{"name": host, "os": osName(), "arch": runtime.GOARCH, "cpu": cpu, "cpus": runtime.NumCPU(), "ram_used": used, "ram_total": totalMem, "disk_used": disk - free, "disk_total": disk, "net_bps": netBps},
-		"top_sni":   top,
+		"top_sni":   rollups.top,
 		"local":     localID,
 	})
 }

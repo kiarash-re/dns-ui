@@ -157,7 +157,7 @@ var dnsKind = kind{
 var connKind = kind{
 	prefix: "conn",
 	table:  "conn_logs",
-	cols:   "t.id,t.ts,t.end_ts,t.layer,t.client,t.cc,t.dest,t.port,t.proto,t.node_id,t.group_id,t.pool,t.up,t.down,t.result",
+	cols:   "t.id,t.ts,t.end_ts,t.layer,t.client,t.cc,t.dest,t.port,t.proto,t.node_id,t.group_id,t.pool,t.up,t.down,t.result,t.outbound_tag,t.via_xray,t.client_id",
 	fields: map[string]field{
 		"cc":     {col: "t.cc", conv: upper, show: showAny},
 		"client": {col: "t.client", conv: str, show: showAny},
@@ -298,7 +298,7 @@ func (l *Logs) ListConns(f Filter, before int64, offset, limit int) ([]Conn, int
 			layer int16
 			port  int32
 		)
-		if err := sc.Scan(&c.ID, &ts, &endTS, &layer, &c.Client, &c.CC, &c.Dest, &port, &c.Proto, &c.NodeID, &c.GroupID, &c.Pool, &c.Up, &c.Down, &c.Result); err != nil {
+		if err := sc.Scan(&c.ID, &ts, &endTS, &layer, &c.Client, &c.CC, &c.Dest, &port, &c.Proto, &c.NodeID, &c.GroupID, &c.Pool, &c.Up, &c.Down, &c.Result, &c.OutboundTag, &c.ViaXray, &c.ClientID); err != nil {
 			return err
 		}
 		c.TS = ts.UnixMilli()

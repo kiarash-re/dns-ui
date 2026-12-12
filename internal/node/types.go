@@ -18,6 +18,9 @@ type SysStats struct {
 	DiskUsed  uint64  `json:"disk_used"`
 	DiskTotal uint64  `json:"disk_total"`
 	Load1     float64 `json:"load1"`
+	Uptime    int64   `json:"uptime,omitempty"`
+	RxBPS     float64 `json:"rx_bps,omitempty"`
+	TxBPS     float64 `json:"tx_bps,omitempty"`
 }
 
 // XrayTestRequest asks a remote node to run delay test(s) through its local Xray instance.

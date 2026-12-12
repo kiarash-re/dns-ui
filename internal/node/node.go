@@ -127,18 +127,20 @@ type State struct {
 
 // Hello is a node's description of itself.
 type Hello struct {
-	Version    string       `json:"version"`
-	Arch       string       `json:"arch"`
-	Addrs      []string     `json:"addrs"`
-	Started    int64        `json:"started"`
-	Config     int64        `json:"config"` // version of the config in use
-	Errors     string       `json:"errors,omitempty"`
-	Docker     bool         `json:"docker,omitempty"` // runs in the Docker image: updated by pulling it
-	Xray       *xray.Status `json:"xray,omitempty"`
-	Sys        *SysStats    `json:"sys,omitempty"`
-	GeoVersion string       `json:"geo_version,omitempty"`
-	DNSRunning bool         `json:"dns_running,omitempty"`
-	DNSTotal   int64        `json:"dns_total,omitempty"`
+	Version        string       `json:"version"`
+	Arch           string       `json:"arch"`
+	Addrs          []string     `json:"addrs"`
+	Started        int64        `json:"started"`
+	Config         int64        `json:"config"` // version of the config in use
+	ClientRevision int64        `json:"client_revision,omitempty"`
+	ClientDeltas   bool         `json:"client_deltas,omitempty"`
+	Errors         string       `json:"errors,omitempty"`
+	Docker         bool         `json:"docker,omitempty"` // runs in the Docker image: updated by pulling it
+	Xray           *xray.Status `json:"xray,omitempty"`
+	Sys            *SysStats    `json:"sys,omitempty"`
+	GeoVersion     string       `json:"geo_version,omitempty"`
+	DNSRunning     bool         `json:"dns_running,omitempty"`
+	DNSTotal       int64        `json:"dns_total,omitempty"`
 }
 
 // Poll is the panel's periodic pull.
@@ -257,6 +259,7 @@ type Server struct {
 	relayKey  string
 	relayCert string
 	relayHTTP *http.Client
+	configMu  sync.Mutex
 
 	mu          sync.Mutex
 	events      []logs.Conn
@@ -292,7 +295,7 @@ func Run(ctx context.Context, dir string, log *slog.Logger) error {
 	}
 	s.geo = gs
 	s.xray = xray.NewManager(dir, filepath.Join(dir, "geo"), log.With("comp", "xray"), nil)
-	s.eng = engine.New(engine.Options{Log: log, Geo: gs, Events: s.addEvent, XrayDial: s.xray.Dial})
+	s.eng = engine.New(engine.Options{Log: log, Geo: gs, Events: s.addEvent, XrayDial: s.xray.DialWithOutbound, XrayActiveTag: s.xray.ActiveTag})
 	s.dns = dnssrv.New(log, nil, s.country, nodeMapper{s}, s.dnsCert.Load)
 	s.dns.SetOnQuery(s.addQuery)
 	s.dns.SetOnLearn(s.onDNSLearn)
@@ -357,9 +360,15 @@ func Run(ctx context.Context, dir string, log *slog.Logger) error {
 	mux.HandleFunc("POST /v1/dns/lookup", s.dnsLookup)
 	mux.HandleFunc("POST /v1/dns/flush", s.dnsFlush)
 	mux.HandleFunc("GET /v1/logs", s.nodeLogs)
+	mux.HandleFunc("POST /v1/probe", s.serviceProbe)
+	mux.HandleFunc("POST /v1/probe/edge", s.edgeProbe)
 	mux.HandleFunc("POST /v1/geo/update", s.geoUpdate)
 	mux.HandleFunc("PATCH /v1/clients", s.patchClients)
+	mux.HandleFunc("POST /v1/clients/delta", s.clientDelta)
 	srv := &http.Server{Addr: fmt.Sprintf(":%d", s.state.Port), Handler: mux, TLSConfig: tc, ReadHeaderTimeout: 10 * time.Second}
+	if err := configureEdgeProbe(srv); err != nil {
+		return fmt.Errorf("node probe protocol: %w", err)
+	}
 	ln, err := net.Listen("tcp", srv.Addr)
 	if err != nil {
 		return err
@@ -530,19 +539,22 @@ func (s *Server) hello() Hello {
 		dnsRunning = true
 	}
 	s.mu.Unlock()
+	cfg := s.eng.Config()
 	return Hello{
-		Version:    version.Version,
-		Arch:       runtime.GOARCH,
-		Addrs:      addrStrings(),
-		Started:    s.started.Unix(),
-		Config:     s.eng.Config().Version,
-		Errors:     cfgErr,
-		Docker:     version.Docker(),
-		Xray:       xr,
-		Sys:        sys,
-		GeoVersion: geoVer,
-		DNSRunning: dnsRunning,
-		DNSTotal:   dnsTotal,
+		Version:        version.Version,
+		Arch:           runtime.GOARCH,
+		Addrs:          addrStrings(),
+		Started:        s.started.Unix(),
+		Config:         cfg.Version,
+		ClientRevision: cfg.ClientRevision,
+		ClientDeltas:   true,
+		Errors:         cfgErr,
+		Docker:         version.Docker(),
+		Xray:           xr,
+		Sys:            sys,
+		GeoVersion:     geoVer,
+		DNSRunning:     dnsRunning,
+		DNSTotal:       dnsTotal,
 	}
 }
 
@@ -550,6 +562,8 @@ type sysSampler struct {
 	mu           sync.Mutex
 	prevCPUTotal uint64
 	prevCPUIdle  uint64
+	netAt        time.Time
+	netRx, netTx uint64
 }
 
 var defaultSysSampler sysSampler
@@ -633,6 +647,29 @@ func (sm *sysSampler) read() *SysStats {
 		anyOK = true
 	}
 
+	if b, err := os.ReadFile("/proc/uptime"); err == nil {
+		if fields := strings.Fields(string(b)); len(fields) > 0 {
+			if seconds, err := strconv.ParseFloat(fields[0], 64); err == nil {
+				stats.Uptime = int64(seconds)
+			}
+		}
+	}
+	if b, err := os.ReadFile("/proc/net/dev"); err == nil {
+		rx, tx := networkTotals(string(b))
+		now := time.Now()
+		sm.mu.Lock()
+		if elapsed := now.Sub(sm.netAt).Seconds(); !sm.netAt.IsZero() && elapsed > 0 {
+			if rx >= sm.netRx {
+				stats.RxBPS = float64(rx-sm.netRx) / elapsed
+			}
+			if tx >= sm.netTx {
+				stats.TxBPS = float64(tx-sm.netTx) / elapsed
+			}
+		}
+		sm.netAt, sm.netRx, sm.netTx = now, rx, tx
+		sm.mu.Unlock()
+	}
+
 	// CPU percentage delta from /proc/stat
 	if b, err := os.ReadFile("/proc/stat"); err == nil {
 		for _, line := range strings.Split(string(b), "\n") {
@@ -676,6 +713,25 @@ func (sm *sysSampler) read() *SysStats {
 		return nil
 	}
 	return &stats
+}
+
+func networkTotals(procNetDev string) (rx, tx uint64) {
+	for _, line := range strings.Split(procNetDev, "\n") {
+		iface, stats, ok := strings.Cut(line, ":")
+		if !ok || strings.TrimSpace(iface) == "lo" {
+			continue
+		}
+		fields := strings.Fields(stats)
+		if len(fields) < 9 {
+			continue
+		}
+		r, re := strconv.ParseUint(fields[0], 10, 64)
+		t, te := strconv.ParseUint(fields[8], 10, 64)
+		if re == nil && te == nil {
+			rx, tx = rx+r, tx+t
+		}
+	}
+	return rx, tx
 }
 
 func (s *Server) addEvent(c logs.Conn) {
@@ -1117,9 +1173,16 @@ func remoteIPFromReq(r *http.Request) netip.Addr {
 }
 
 func (s *Server) putConfig(w http.ResponseWriter, r *http.Request) {
+	s.configMu.Lock()
+	defer s.configMu.Unlock()
 	var cfg engine.Config
 	if err := json.NewDecoder(io.LimitReader(r.Body, 32<<20)).Decode(&cfg); err != nil {
 		http.Error(w, err.Error(), 400)
+		return
+	}
+	current := s.eng.Config()
+	if cfg.Version == current.Version && cfg.ClientRevision < current.ClientRevision {
+		writeJSON(w, map[string]bool{"ok": true})
 		return
 	}
 	err := s.applyAll(cfg)
@@ -1130,8 +1193,8 @@ func (s *Server) putConfig(w http.ResponseWriter, r *http.Request) {
 		s.cfgErr = err.Error()
 	}
 	s.mu.Unlock()
-	if b, e := json.Marshal(cfg); e == nil {
-		os.WriteFile(filepath.Join(s.dir, "config.json"), b, 0o600)
+	if e := s.saveConfig(cfg); e != nil {
+		err = errors.Join(err, e)
 	}
 	out := map[string]any{"ok": err == nil}
 	if err != nil {
@@ -1490,6 +1553,8 @@ func (s *Server) geoUpdate(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) patchClients(w http.ResponseWriter, r *http.Request) {
+	s.configMu.Lock()
+	defer s.configMu.Unlock()
 	var req ClientsPatchRequest
 	if err := json.NewDecoder(io.LimitReader(r.Body, 16<<20)).Decode(&req); err != nil {
 		http.Error(w, err.Error(), 400)

@@ -1,0 +1,135 @@
+package panel
+
+import (
+	"context"
+	"time"
+
+	"github.com/Sir-MmD/dns-ui/internal/config"
+	"github.com/Sir-MmD/dns-ui/internal/dnssrv"
+	"github.com/Sir-MmD/dns-ui/internal/engine"
+	"github.com/Sir-MmD/dns-ui/internal/store"
+)
+
+func dnsClient(c *store.Client) dnssrv.ClientUpdate {
+	rule := &dnssrv.ClientRule{ID: c.ID, Name: c.Name, AuthKey: c.AuthKey, MaxDevices: c.EffectiveMaxDevices(),
+		All: c.AllGroups, Blocked: clientBlocked(c), Groups: make(map[int64]bool, len(c.Groups))}
+	for _, gid := range c.Groups {
+		rule.Groups[gid] = true
+	}
+	return dnssrv.ClientUpdate{Rule: rule, IPs: c.IPs}
+}
+
+func (p *Panel) syncClients(ids ...int64) {
+	if p.Engine == nil || len(ids) == 0 {
+		return
+	}
+	p.buildMu.Lock()
+	defer p.buildMu.Unlock()
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	rows, err := p.DB.ClientsByID(ctx, ids)
+	if err != nil {
+		p.Log.Warn("read changed client access", "err", err)
+		return
+	}
+	p.applyClientChanges(rows, ids, false)
+}
+
+func (p *Panel) syncUsage() {
+	if p.Engine == nil {
+		return
+	}
+	p.buildMu.Lock()
+	defer p.buildMu.Unlock()
+	rows, err := p.DB.Clients()
+	if err != nil {
+		p.Log.Warn("read client usage", "err", err)
+		return
+	}
+	p.usage.resets(rows)
+	p.applyClientChanges(rows, nil, true)
+}
+
+// applyClientChanges is serialized with the full config builder by buildMu.
+func (p *Panel) applyClientChanges(rows []*store.Client, ids []int64, full bool) {
+	current := p.Engine.Config()
+	if current.Version == 0 {
+		return
+	}
+	delta := engine.ClientDelta{
+		Version: current.Version, BaseRevision: current.ClientRevision, Revision: current.ClientRevision + 1,
+		Upsert: map[int64]engine.ClientConf{}, Remove: map[int64]bool{}, Throttle: map[string]int64{},
+	}
+	previous := make(map[int64]engine.ClientConf, len(current.Clients))
+	for _, c := range current.Clients {
+		previous[c.ID] = c
+	}
+	for _, id := range ids {
+		delta.Remove[id] = true
+	}
+	if full {
+		for id := range previous {
+			delta.Remove[id] = true
+		}
+	}
+	var dnsUpdates []dnssrv.ClientUpdate
+	for i, entry := range p.buildClientConfs(rows) {
+		delete(delta.Remove, entry.ID)
+		if !entry.Equal(previous[entry.ID]) {
+			delta.Upsert[entry.ID] = entry
+			dnsUpdates = append(dnsUpdates, dnsClient(rows[i]))
+		}
+	}
+	var removed []int64
+	for id := range delta.Remove {
+		if _, ok := previous[id]; !ok {
+			delete(delta.Remove, id)
+			continue
+		}
+		removed = append(removed, id)
+		delete(previous, id)
+	}
+	for id, entry := range delta.Upsert {
+		previous[id] = entry
+	}
+	var nextRates map[string]int64
+	if current.Whitelist {
+		nextRates = map[string]int64{}
+		for _, c := range previous {
+			if c.ThrottleBps > 0 {
+				for _, ip := range c.IPs {
+					nextRates[ip] = max(nextRates[ip], c.ThrottleBps)
+				}
+			}
+		}
+	} else if full {
+		nextRates = map[string]int64{}
+		for _, t := range p.usage.compute(&snapshot{gen: config.LoadGeneral(p.DB)}) {
+			nextRates[t.CIDR] = t.Bps
+		}
+	}
+	if nextRates != nil {
+		for _, throttle := range current.Throttle {
+			if value := nextRates[throttle.CIDR]; value != throttle.Bps {
+				delta.Throttle[throttle.CIDR] = value
+			}
+			delete(nextRates, throttle.CIDR)
+		}
+		for ip, value := range nextRates {
+			delta.Throttle[ip] = value
+		}
+	}
+	if len(delta.Upsert)+len(delta.Remove)+len(delta.Throttle) == 0 {
+		return
+	}
+	if _, err := p.Engine.ApplyClientDelta(delta); err != nil {
+		p.Log.Warn("apply client changes", "err", err)
+		return
+	}
+	if p.DNS != nil {
+		p.DNS.Policy().UpdateClients(dnsUpdates, removed)
+	}
+	if p.nodes != nil {
+		p.nodes.queueClientDelta(delta)
+	}
+}

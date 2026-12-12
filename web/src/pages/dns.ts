@@ -1,5 +1,6 @@
 import { $, busy, closeModals, confirmBox, del, esc, fail, flag, get, icon, openModal, patch, post, put, short, start, toast } from '../common';
 import { t } from '../i18n';
+import { mountProbes } from '../probes';
 
 interface Port { proto: string; from: number | ''; to?: number | '' }
 interface Group {
@@ -86,6 +87,7 @@ start(async () => {
     draw();
   }
   await load();
+  mountProbes(load);
   get<{ sites: { name: string; rules: number }[] }>('geo/sites').then(r => { sites = r.sites; }).catch(fail);
   get<{ settings: { enabled?: boolean; outbounds: { tag: string; name: string; enabled: boolean }[] } }>('xray').then(r => {
     xrayEnabled = !!(r.settings && r.settings.enabled);

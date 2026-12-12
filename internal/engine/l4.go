@@ -34,20 +34,24 @@ const (
 )
 
 type mapping struct {
+	name    string
 	real    netip.Addr
 	expires time.Time
 }
 
 type nftL4 struct {
-	log     *slog.Logger
-	fwdWarn bool // warned that IP forwarding is off
-	mu      sync.Mutex
-	active  bool
-	groups  map[int64]bool
-	maps    map[int64]map[netip.Addr]mapping
-	last    map[string][2]int64 // counters at the previous read: "up"/"down" and per client
-	lastAcc map[string]int64
-	usageAc map[string]int64
+	log            *slog.Logger
+	fwdWarn        bool // warned that IP forwarding is off
+	mu             sync.Mutex
+	active         bool
+	groups         map[int64]bool
+	maps           map[int64]map[netip.Addr]mapping
+	last           map[string][2]int64 // counters at the previous read: "up"/"down" and per client
+	lastAcc        map[string]int64
+	usageAc        map[string]int64
+	flowGeneration uint64
+	flowAt         time.Time
+	flowLast       map[l4FlowCounter]int64
 }
 
 func newL4(log *slog.Logger) *nftL4 {
@@ -77,6 +81,9 @@ func ruleset(cfg Config) (string, map[int64]bool) {
 	b.WriteString("\tcounter up {}\n\tcounter down {}\n")
 	b.WriteString("\tset acct_up { type ipv4_addr; size 65535; flags dynamic,timeout; timeout 2h; }\n")
 	b.WriteString("\tset acct_down { type ipv4_addr; size 65535; flags dynamic,timeout; timeout 2h; }\n")
+	b.WriteString("\tset flow_up { type mark . ipv4_addr . ipv4_addr . ifname; size 65535; flags dynamic,timeout; timeout 2h; }\n")
+	b.WriteString("\tset flow_down { type mark . ipv4_addr . ipv4_addr . ifname; size 65535; flags dynamic,timeout; timeout 2h; }\n")
+
 	var rules []string
 	ids := make([]int, 0)
 	for _, g := range cfg.Groups {
@@ -130,28 +137,19 @@ func ruleset(cfg Config) (string, map[int64]bool) {
 	}
 	b.WriteString("\t}\n")
 	fmt.Fprintf(&b, "\tchain l4_post {\n\t\ttype nat hook postrouting priority srcnat; policy accept;\n\t\tct mark & 0x%08x == 0x%08x masquerade\n\t}\n", markAllMask, markBase)
+	fmt.Fprintf(&b, "\tchain %s {\n", l4ThrottleChain)
+	for prefix, rate := range ipv4ThrottleRates(cfg.Throttle) {
+		l4ThrottleRules(&b, "\t\t", prefix, rate)
+	}
+	b.WriteString("\t}\n")
 	fmt.Fprintf(&b, "\tchain l4_count {\n\t\ttype filter hook forward priority filter; policy accept;\n")
 	if cfg.XrayEnabled && cfg.XrayKillSwitch && isSafeIface(cfg.XrayTUN) {
 		// Fail-closed L4 kill switch: drop Xray-marked flows if they would ever leave a non-TUN interface.
 		fmt.Fprintf(&b, "\t\tct mark & 0x%08x == 0x%08x ct direction original oifname != %q drop\n", markMask, markXray, cfg.XrayTUN)
 	}
-	for _, t := range cfg.Throttle {
-		p, err := netip.ParsePrefix(t.CIDR)
-		if err != nil {
-			a, err2 := netip.ParseAddr(t.CIDR)
-			if err2 != nil {
-				continue
-			}
-			p = netip.PrefixFrom(a, a.BitLen())
-		}
-		if !p.Addr().Is4() || t.Bps <= 0 {
-			continue
-		}
-		for _, d := range [][2]string{{"original", "saddr"}, {"reply", "daddr"}} {
-			fmt.Fprintf(&b, "\t\tct mark & 0x%08x == 0x%08x ct direction %s ip %s %s limit rate over %d bytes/second burst %d bytes drop\n",
-				markAllMask, markBase, d[0], d[1], p.Masked(), t.Bps, t.Bps)
-		}
-	}
+	fmt.Fprintf(&b, "\t\tjump %s\n", l4ThrottleChain)
+	fmt.Fprintf(&b, "\t\tct mark & 0x%08x == 0x%08x ct direction original update @flow_up { ct mark . ip saddr . ip daddr . meta oifname counter }\n", markAllMask, markBase)
+	fmt.Fprintf(&b, "\t\tct mark & 0x%08x == 0x%08x ct direction reply update @flow_down { ct mark . ip daddr . ip saddr . meta iifname counter }\n", markAllMask, markBase)
 	fmt.Fprintf(&b, "\t\tct mark & 0x%08x == 0x%08x ct direction original counter name up update @acct_up { ip saddr counter } accept\n", markAllMask, markBase)
 	fmt.Fprintf(&b, "\t\tct mark & 0x%08x == 0x%08x ct direction reply counter name down update @acct_down { ip daddr counter } accept\n", markAllMask, markBase)
 	b.WriteString("\t}\n}\n")
@@ -170,6 +168,7 @@ func (l *nftL4) apply(cfg Config, allowed func(client netip.Addr, gid int64) boo
 		l.groups = map[int64]bool{}
 		l.last = map[string][2]int64{}
 		l.lastAcc = map[string]int64{}
+		l.resetFlowCounters()
 		return nil
 	}
 	if _, err := exec.LookPath("nft"); err != nil {
@@ -210,10 +209,11 @@ func (l *nftL4) apply(cfg Config, allowed func(client netip.Addr, gid int64) boo
 	l.groups = groups
 	l.last = map[string][2]int64{}
 	l.lastAcc = map[string]int64{}
+	l.resetFlowCounters()
 	return nil
 }
 
-func (l *nftL4) mapClient(gid int64, client, real netip.Addr) error {
+func (l *nftL4) mapClient(gid int64, client, real netip.Addr, name string) error {
 	if !client.Is4() || !real.Is4() {
 		return fmt.Errorf("Layer 4 needs IPv4 (client %s, destination %s)", client, real)
 	}
@@ -223,7 +223,12 @@ func (l *nftL4) mapClient(gid int64, client, real netip.Addr) error {
 		return fmt.Errorf("group %d has no Layer 4 rules on this server", gid)
 	}
 	cur, ok := l.maps[gid][client]
+	if ok && cur.real == real && time.Until(cur.expires) > 0 && cur.name != name {
+		name = "" // The same address currently serves more than one candidate name.
+	}
 	if ok && cur.real == real && time.Until(cur.expires) > mapTTL-2*time.Minute {
+		cur.name = name
+		l.maps[gid][client] = cur
 		return nil
 	}
 	add := fmt.Sprintf("add element ip %s g%d { %s timeout %ds : %s }\n", nftTable, gid, client, int(mapTTL.Seconds()), real)
@@ -242,7 +247,7 @@ func (l *nftL4) mapClient(gid int64, client, real netip.Addr) error {
 	if l.maps[gid] == nil {
 		l.maps[gid] = map[netip.Addr]mapping{}
 	}
-	l.maps[gid][client] = mapping{real: real, expires: time.Now().Add(mapTTL)}
+	l.maps[gid][client] = mapping{name: name, real: real, expires: time.Now().Add(mapTTL)}
 	return nil
 }
 

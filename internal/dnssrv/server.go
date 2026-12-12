@@ -98,6 +98,9 @@ func New(log *slog.Logger, lg *logs.Logs, country Country, mapper Mapper, certs 
 // SetOnLearn registers a callback invoked asynchronously when a client IP is learned.
 func (s *Server) SetOnLearn(fn func(clientID int64, ip netip.Addr)) { s.learned.SetOnChange(fn) }
 
+// SetOnLearnReassign reports the client that lost an IP when it was assigned to someone else.
+func (s *Server) SetOnLearnReassign(fn func(oldClientID int64)) { s.learned.SetOnReassign(fn) }
+
 // SetLearnTTL updates the auto-learn TTL for newly learned client IPs.
 func (s *Server) SetLearnTTL(ttl time.Duration) { s.learned.SetTTL(ttl) }
 

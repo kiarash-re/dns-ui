@@ -58,6 +58,18 @@
 .l7-node input{ accent-color:var(--accent); width:15px; height:15px; margin:0; }
 .l7-node .nm{ font-family:var(--font-mono); font-size:calc(12.5px*var(--fs)); }
 .l7-node .meta{ margin-left:auto; display:inline-flex; align-items:center; gap:5px; font-size:calc(11px*var(--fs)); color:var(--text-3); }
+#probe-settings { margin-top: 16px; }
+#probe-settings summary { cursor: pointer; font-weight: 650; }
+#probe-settings .probe-form { display: grid; gap: 14px; margin-block-start: 16px; }
+#probe-settings .probe-fields { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 210px), 1fr)); gap: 12px; align-items: end; }
+#probe-settings .probe-fields label { display: grid; gap: 5px; }
+#probe-settings .probe-fields .select, #probe-settings .probe-fields .input { min-width: 0; width: 100%; }
+#probe-settings .probe-check { display: inline-flex; gap: 8px; align-items: center; }
+#probe-settings .probe-check input { accent-color: var(--accent); }
+#probe-settings .probe-list { display: grid; gap: 8px; margin: 0; padding: 0; list-style: none; }
+#probe-settings .probe-list li { background: var(--surface-2); border-radius: 8px; padding: 8px 10px; display: flex; flex-wrap: wrap; align-items: center; gap: 6px 12px; overflow-wrap: anywhere; }
+#probe-settings .probe-diff { max-height: 200px; overflow: auto; overflow-wrap: anywhere; }
+#probe-settings .probe-empty { color: var(--text-3); }
 @media (max-width:760px){
   .prow{ grid-template-columns:minmax(0,1fr) 18px minmax(0,1fr) 28px; }
   .prow .radios{ grid-column:1 / -1; width:auto; }
@@ -91,6 +103,44 @@
           <tbody id="rows"><tr><td colspan="7" class="empty">Loading…</td></tr></tbody>
         </table>
       </section>
+      <details class="c-card" id="probe-settings">
+        <summary data-i18n="probes.title">Proactive DNS monitoring</summary>
+        <div class="probe-form">
+          <label class="probe-check"><input type="checkbox" id="probe-enabled"><span data-i18n="probes.enabled">Run probes and alerts</span></label>
+          <div class="probe-fields">
+            <label><span data-i18n="probes.interval">Probe interval (minutes)</span><input type="number" class="input mono" id="probe-interval" min="5" max="15" value="10"></label>
+            <label><span data-i18n="probes.threshold">CDN leak threshold (GB/hour)</span><input type="number" class="input mono" id="probe-threshold" min="0.01" max="10000" step="0.01" value="5"></label>
+          </div>
+          <div class="probe-fields">
+            <label><span data-i18n="probes.group">DNS group</span><select class="select" id="probe-group"></select></label>
+            <label><span data-i18n="probes.url">Service HTTPS URL</span><input type="url" class="input mono" id="probe-url" maxlength="2000"></label>
+            <label><span data-i18n="probes.subscription">Domain list HTTPS URL</span><input type="url" class="input mono" id="probe-subscription" maxlength="2000" placeholder="https://"></label>
+          </div>
+          <label class="probe-check"><input type="checkbox" id="probe-exclude"><span data-i18n="probes.autoexclude">Exclude a blocked edge while a healthy alternative is available</span></label>
+          <label class="probe-check"><input type="checkbox" id="probe-autoapply"><span data-i18n="probes.autoapply">Apply subscription changes automatically</span></label>
+          <p class="hint" data-i18n="probes.listformat">Use one exact hostname per line. Global and group bypass rules are filtered automatically.</p>
+          <div class="btn-row">
+            <button type="button" class="btn" id="probe-preview" data-i18n="probes.preview">Preview subscription diff</button>
+            <button type="button" class="btn" id="probe-apply" data-i18n="probes.apply" hidden>Apply diff</button>
+          </div>
+          <div class="probe-diff" id="probe-diff" aria-live="polite"></div>
+          <h3 data-i18n="probes.paths">Iran-to-edge paths</h3>
+          <div class="probe-fields">
+            <label><span data-i18n="probes.source">Iran source node</span><select class="select" id="probe-source"></select></label>
+            <label><span data-i18n="probes.target">Foreign edge</span><select class="select" id="probe-target"></select></label>
+            <button type="button" class="btn" id="probe-add-path" data-i18n="probes.addpath">Add path</button>
+          </div>
+          <ul class="probe-list" id="probe-paths"></ul>
+          <div class="btn-row">
+            <button type="button" class="btn btn--primary" id="probe-save" data-i18n="probes.save">Save monitoring</button>
+            <button type="button" class="btn" id="probe-refresh" data-i18n="probes.refresh">Refresh results</button>
+          </div>
+          <h3 data-i18n="probes.suggestions">Suggested domains</h3>
+          <ul class="probe-list" id="probe-suggestions"></ul>
+          <h3 data-i18n="probes.results">Latest probe results</h3>
+          <ul class="probe-list" id="probe-results"></ul>
+        </div>
+      </details>
           </main>
   </div>
 </div>

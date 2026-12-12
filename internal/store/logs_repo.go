@@ -328,12 +328,15 @@ func (d *DB) SingleGroupDNS24h(ctx context.Context, since time.Time, groupID int
 }
 
 var allowedDeleteTables = map[string]bool{
-	"dns_logs":     true,
-	"conn_logs":    true,
-	"roll_dns":     true,
-	"roll_traffic": true,
-	"syslog":       true,
-	"audit":        true,
+	"roll_outbound_traffic": true,
+	"roll_domain_traffic":   true,
+	"node_sys_stats":        true,
+	"dns_logs":              true,
+	"conn_logs":             true,
+	"roll_dns":              true,
+	"roll_traffic":          true,
+	"syslog":                true,
+	"audit":                 true,
 }
 
 var allowedDeleteCols = map[string]bool{

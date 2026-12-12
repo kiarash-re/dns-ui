@@ -191,6 +191,7 @@ var schemaMigrations = []migration{
 			`ALTER TABLE clients ADD COLUMN IF NOT EXISTS max_devices INTEGER NOT NULL DEFAULT 3`,
 		},
 	},
+	{version: 3, stmts: analyticsMigration},
 }
 
 // Non-blocking indexes on standard relational tables (executed outside any transaction).
@@ -221,15 +222,18 @@ var timeSeriesIndexes = []string{
 	`CREATE INDEX IF NOT EXISTS idx_syslog_level_ts ON syslog (level, ts DESC)`,
 	`CREATE INDEX IF NOT EXISTS idx_syslog_comp_ts ON syslog (comp, ts DESC)`,
 	`CREATE INDEX IF NOT EXISTS idx_syslog_id ON syslog (id DESC)`,
+	`CREATE INDEX IF NOT EXISTS idx_roll_outbound_node_bucket ON roll_outbound_traffic (node_id, bucket DESC)`,
+	`CREATE INDEX IF NOT EXISTS idx_roll_domain_node_bucket ON roll_domain_traffic (node_id, bucket DESC)`,
+	`CREATE INDEX IF NOT EXISTS idx_node_sys_stats_node_ts ON node_sys_stats (node_id, ts DESC)`,
 }
 
 type hypertableSpec struct {
-	table           string
-	timeCol         string
-	chunkInterval   string
-	segmentBy       string
-	orderBy         string
-	compressAfter   string
+	table         string
+	timeCol       string
+	chunkInterval string
+	segmentBy     string
+	orderBy       string
+	compressAfter string
 }
 
 var hypertables = []hypertableSpec{
@@ -273,6 +277,9 @@ var hypertables = []hypertableSpec{
 		orderBy:       "ts DESC, id DESC",
 		compressAfter: "2 days",
 	},
+	{table: "roll_outbound_traffic", timeCol: "bucket", chunkInterval: "7 days", segmentBy: "node_id, outbound_tag", orderBy: "bucket DESC", compressAfter: "2 days"},
+	{table: "roll_domain_traffic", timeCol: "bucket", chunkInterval: "7 days", segmentBy: "node_id, group_id", orderBy: "bucket DESC", compressAfter: "2 days"},
+	{table: "node_sys_stats", timeCol: "ts", chunkInterval: "7 days", segmentBy: "node_id", orderBy: "ts DESC", compressAfter: "2 days"},
 }
 
 func (d *DB) migrate(ctx context.Context) error {
@@ -331,8 +338,15 @@ func (d *DB) migrate(ctx context.Context) error {
 		}
 	}
 
+	if err := d.setupClientIndexes(ctx); err != nil {
+		return err
+	}
+
 	if d.TimescaleDB {
 		if err := d.setupTimescale(ctx); err != nil {
+			return err
+		}
+		if err := d.setupAnalyticsAggregates(ctx); err != nil {
 			return err
 		}
 	}
@@ -404,10 +418,14 @@ func (d *DB) SyncRetentionPolicy(ctx context.Context, enabled bool, keepDays int
 		); err != nil {
 			return fmt.Errorf("remove_retention_policy %s: %w", ht.table, err)
 		}
-		if enabled && keepDays > 0 {
+		days := keepDays
+		if ht.table == "node_sys_stats" {
+			days = 30
+		}
+		if (enabled || ht.table == "node_sys_stats") && days > 0 {
 			if _, err := d.Pool.Exec(ctx,
 				`SELECT add_retention_policy($1::regclass, drop_after => make_interval(days => $2), if_not_exists => TRUE)`,
-				ht.table, keepDays,
+				ht.table, days,
 			); err != nil {
 				return fmt.Errorf("add_retention_policy %s: %w", ht.table, err)
 			}

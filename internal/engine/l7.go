@@ -131,6 +131,9 @@ func (e *Engine) handle(c net.Conn, tlsPort bool) {
 	gid := cfg.matcher.Match(name)
 	ev.GroupID = gid
 	cl, ok := cfg.client(client)
+	if cl != nil {
+		ev.ClientID = cl.ID
+	}
 	allowed := gid != 0 && ok && cl.allows(gid)
 	if cfg.trusted[client] {
 		allowed = true // the panel itself, for example Telegram through this node
@@ -145,7 +148,8 @@ func (e *Engine) handle(c net.Conn, tlsPort bool) {
 	useXray := g != nil && g.XrayOutbound != "" && cfg.cfg.XrayEnabled && e.xrayDial != nil
 	if useXray {
 		dctx, dcancel := context.WithTimeout(context.Background(), 10*time.Second)
-		up, err = e.xrayDial(dctx, g.XrayOutbound, net.JoinHostPort(name, strconv.Itoa(port)))
+		var outbound string
+		up, outbound, err = e.xrayDial(dctx, g.XrayOutbound, net.JoinHostPort(name, strconv.Itoa(port)))
 		dcancel()
 		if err != nil {
 			if cfg.cfg.XrayKillSwitch {
@@ -154,6 +158,8 @@ func (e *Engine) handle(c net.Conn, tlsPort bool) {
 			}
 			// Fall back to direct dial when kill switch is off.
 			up = nil
+		} else {
+			ev.ViaXray, ev.OutboundTag = true, outbound
 		}
 	}
 	if up == nil {

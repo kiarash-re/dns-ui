@@ -1,8 +1,11 @@
 package panel
 
 import (
+	"context"
+	"errors"
 	"net/http"
 	"net/netip"
+	"strconv"
 	"strings"
 	"time"
 
@@ -42,14 +45,47 @@ func (w *webServer) clientView(c *store.Client) clientOut {
 }
 
 func (w *webServer) listClients(rw http.ResponseWriter, r *http.Request) {
-	cs, err := w.p.DB.Clients()
+	q := r.URL.Query()
+	paged := q.Has("page") || q.Has("limit")
+	in := store.ClientSearch{Query: strings.TrimSpace(q.Get("q")), Status: q.Get("status"), Sort: q.Get("sort")}
+	if paged {
+		in.Page, in.Limit = 1, 50
+		for _, option := range []struct {
+			name string
+			dest *int
+			max  int
+		}{{"page", &in.Page, 1_000_000_000}, {"limit", &in.Limit, 200}} {
+			if v := q.Get(option.name); v != "" {
+				n, err := strconv.Atoi(v)
+				if err != nil || n < 1 || n > option.max {
+					writeErr(rw, 400, "invalid "+option.name)
+					return
+				}
+				*option.dest = n
+			}
+		}
+		if in.Sort == "" {
+			in.Sort = "name"
+		}
+	}
+	ctx, cancel := context.WithTimeout(r.Context(), 10*time.Second)
+	defer cancel()
+	cs, total, err := w.p.DB.SearchClients(ctx, in)
 	if err != nil {
+		if errors.Is(err, store.ErrClientSearch) {
+			writeErr(rw, 400, err.Error())
+			return
+		}
 		writeErr(rw, 500, err.Error())
 		return
 	}
 	out := make([]clientOut, 0, len(cs))
 	for _, c := range cs {
 		out = append(out, w.clientView(c))
+	}
+	if paged {
+		writeJSON(rw, map[string]any{"items": out, "total": total, "page": in.Page, "limit": in.Limit})
+		return
 	}
 	writeJSON(rw, out)
 }
@@ -186,7 +222,7 @@ func (w *webServer) saveClient(rw http.ResponseWriter, r *http.Request) {
 		writeErr(rw, 500, err.Error())
 		return
 	}
-	w.p.Rebuild()
+	w.p.syncClients(c.ID)
 	ev := "Client changed"
 	if id == 0 {
 		ev = "Client added"
@@ -209,8 +245,11 @@ func (w *webServer) toggleClient(rw http.ResponseWriter, r *http.Request) {
 		return
 	}
 	c.Enabled = in.Enabled
-	w.p.DB.SaveClient(c)
-	w.p.Rebuild()
+	if err := w.p.DB.SaveClient(c); err != nil {
+		writeErr(rw, 500, err.Error())
+		return
+	}
+	w.p.syncClients(c.ID)
 	state := "disabled"
 	if in.Enabled {
 		state = "enabled"
@@ -225,8 +264,11 @@ func (w *webServer) deleteClient(rw http.ResponseWriter, r *http.Request) {
 		writeErr(rw, 404, "no such client")
 		return
 	}
-	w.p.DB.DeleteClient(c.ID)
-	w.p.Rebuild()
+	if err := w.p.DB.DeleteClient(c.ID); err != nil {
+		writeErr(rw, 500, err.Error())
+		return
+	}
+	w.p.syncClients(c.ID)
 	w.audit(r, "change", "Client deleted", c.Name, "saved")
 	writeJSON(rw, map[string]bool{"ok": true})
 }
@@ -237,8 +279,11 @@ func (w *webServer) resetClient(rw http.ResponseWriter, r *http.Request) {
 		writeErr(rw, 404, "no such client")
 		return
 	}
-	w.p.DB.ResetClientUsage(c.ID)
-	w.p.Rebuild()
+	if err := w.p.DB.ResetClientUsage(c.ID); err != nil {
+		writeErr(rw, 500, err.Error())
+		return
+	}
+	w.p.syncClients(c.ID)
 	w.audit(r, "change", "Client changed", c.Name+": usage reset", "saved")
 	c, _ = w.p.DB.Client(c.ID)
 	writeJSON(rw, w.clientView(c))

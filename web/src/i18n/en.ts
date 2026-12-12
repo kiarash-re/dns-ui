@@ -209,6 +209,18 @@ export const en: Record<string, string> = {
   'clients.throttled': 'throttled',
   'clients.no_match': 'No client matches',
   'clients.empty': 'No clients yet. Add one with the IPs it uses.',
+  'clients.active': 'Active',
+  'clients.disabled': 'Disabled',
+  'clients.expired': 'Expired',
+  'clients.sort': 'Sort',
+  'clients.sort_name_desc': 'Name (descending)',
+  'clients.sort_usage': 'Most usage',
+  'clients.sort_usage_asc': 'Least usage',
+  'clients.sort_newest': 'Newest',
+  'clients.sort_oldest': 'Oldest',
+  'clients.page': '{first}–{last} of {total}',
+  'clients.previous': 'Previous',
+  'clients.next': 'Next',
   'clients.copy_link': 'Copy self-registration PWA link',
 
   // Settings

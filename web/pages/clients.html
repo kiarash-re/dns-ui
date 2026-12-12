@@ -18,6 +18,9 @@
 .gate .icon{ width:32px; height:32px; color:var(--text-3); }
 .gate b{ color:var(--text); font-size:calc(15px*var(--fs)); }
 .two-in{ display:grid; grid-template-columns:1fr 1fr; gap:8px; }
+.client-filters,.client-pager{ display:flex; flex-wrap:wrap; align-items:center; gap:8px; }
+.client-filters{ margin-block:0 12px; }
+.client-pager{ justify-content:flex-end; padding:12px; }
 @media (max-width:760px){
   .lt td:nth-child(3),.lt td:nth-child(4){ flex:1 1 40%; }
   .use{ min-width:0; }
@@ -38,11 +41,35 @@
             <button class="btn btn--primary" data-modal="m-client" data-new><svg class="icon icon-14"><use href="#i-plus"></use></svg><span data-i18n="clients.add_client">Add client</span></button>
           </div>
         </div>
+        <div class="client-filters">
+          <label for="client-status" data-i18n="common.status">Status</label>
+          <select class="select" id="client-status">
+            <option value="all" data-i18n="common.all">All</option>
+            <option value="active" data-i18n="clients.active">Active</option>
+            <option value="disabled" data-i18n="clients.disabled">Disabled</option>
+            <option value="throttled" data-i18n="clients.throttled">Throttled</option>
+            <option value="expired" data-i18n="clients.expired">Expired</option>
+          </select>
+          <label for="client-sort" data-i18n="clients.sort">Sort</label>
+          <select class="select" id="client-sort">
+            <option value="name" data-i18n="clients.col_name">Name</option>
+            <option value="name_desc" data-i18n="clients.sort_name_desc">Name (descending)</option>
+            <option value="usage" data-i18n="clients.sort_usage">Most usage</option>
+            <option value="usage_asc" data-i18n="clients.sort_usage_asc">Least usage</option>
+            <option value="newest" data-i18n="clients.sort_newest">Newest</option>
+            <option value="oldest" data-i18n="clients.sort_oldest">Oldest</option>
+          </select>
+        </div>
         <section class="c-card flush">
           <table class="lt">
             <thead><tr><th style="width:56px"></th><th data-i18n="clients.col_name">Name</th><th data-i18n="clients.col_ips">IPs</th><th data-i18n="clients.col_groups">DNS groups</th><th data-i18n="clients.col_usage">Usage</th><th data-i18n="clients.col_after_limit">After limit</th><th data-i18n="clients.col_expires">Expires</th><th style="width:110px"></th></tr></thead>
             <tbody id="rows"><tr><td colspan="8" class="empty" data-i18n="common.loading">Loading…</td></tr></tbody>
           </table>
+          <div class="client-pager">
+            <span id="client-page" aria-live="polite"></span>
+            <button type="button" class="btn" id="client-prev" disabled data-i18n="clients.previous">Previous</button>
+            <button type="button" class="btn" id="client-next" disabled data-i18n="clients.next">Next</button>
+          </div>
         </section>
       </div>
       <div class="gate" id="gate" hidden>

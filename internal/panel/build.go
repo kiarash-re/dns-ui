@@ -97,6 +97,7 @@ func (p *Panel) Rebuild() {
 		t.Addr6, _ = netip.ParseAddr(n.Addr6)
 		pol.Targets[n.ID] = t
 	}
+	monitoring, _ := p.monitoring()
 	groupTargets := map[int64][]int64{}
 	var mg []match.Group
 	for _, g := range s.groups {
@@ -128,6 +129,7 @@ func (p *Panel) Rebuild() {
 			continue
 		}
 		groupTargets[g.ID] = targetIDs
+		targetIDs = p.monitorTargets(monitoring, 0, g.ID, targetIDs, nodeByID)
 		r := &dnssrv.GroupRule{ID: g.ID, Name: g.Name, Layer: logs.L7, NodeID: targetIDs[0], NodeIDs: targetIDs}
 		if g.Layer == "L4" {
 			r.Layer = logs.L4
@@ -141,19 +143,8 @@ func (p *Panel) Rebuild() {
 		p.Log.Warn("geosite categories not found", "comp", "dns", "names", pol.Matcher.Missing)
 	}
 	for _, c := range s.clients {
-		cr := &dnssrv.ClientRule{
-			ID:         c.ID,
-			Name:       c.Name,
-			AuthKey:    c.AuthKey,
-			MaxDevices: c.EffectiveMaxDevices(),
-			All:        c.AllGroups,
-			Groups:     map[int64]bool{},
-			Blocked:    clientBlocked(c),
-		}
-		for _, g := range c.Groups {
-			cr.Groups[g] = true
-		}
-		pol.AddClient(cr, c.IPs)
+		update := dnsClient(c)
+		pol.AddClient(update.Rule, update.IPs)
 	}
 	ccs := p.buildClientConfs(s.clients)
 	p.DNS.SetPolicy(pol)
@@ -173,7 +164,7 @@ func (p *Panel) Rebuild() {
 	p.Log.Info("rules loaded", "comp", "dns", "groups", len(pol.Groups), "rules", pol.Matcher.Rules)
 
 	// engine configs, one per node
-	throttle := p.usage.throttles(s)
+	throttle := p.usage.compute(s)
 	var trusted []string
 	for _, n := range s.nodes {
 		if n.Local {
@@ -238,9 +229,18 @@ func (p *Panel) Rebuild() {
 			Whitelist:           s.gen.Whitelist, Clients: ccs, Throttle: throttle, Upstreams: s.dns.Upstreams, Geo: p.Geo.Get().Version,
 			XrayEnabled: n.Enabled && n.Xray && xcfg.Enabled, XrayKillSwitch: xcfg.KillSwitch, XrayTUN: xcfg.TUNName}
 		if !n.Local {
+			cfg.ProbePeers = p.monitorPeers(monitoring, n.ID, nodeByID)
 			cfg.Trusted = trusted
 			if n.Enabled && n.DNS {
 				nodeDNS := *edgeDNS
+				if monitoring.Enabled {
+					nodeDNS.Groups = append([]engine.DNSGroup(nil), edgeDNS.Groups...)
+					for i, group := range nodeDNS.Groups {
+						ids := p.monitorTargets(monitoring, n.ID, group.ID, group.NodeIDs, nodeByID)
+						nodeDNS.Groups[i].NodeIDs = ids
+						nodeDNS.Groups[i].NodeID = ids[0]
+					}
+				}
 				nodeDNS.RelayToken = p.relayToken(n.ID)
 				cfg.DNS = &nodeDNS
 			}
@@ -302,13 +302,15 @@ func (p *Panel) buildClientConfs(clients []*store.Client) []engine.ClientConf {
 			}
 		}
 		ccs = append(ccs, engine.ClientConf{
-			ID:         c.ID,
-			IPs:        ips,
-			AuthKey:    c.AuthKey,
-			MaxDevices: c.EffectiveMaxDevices(),
-			All:        c.AllGroups,
-			Groups:     c.Groups,
-			Blocked:    clientBlocked(c),
+			ID:          c.ID,
+			Name:        c.Name,
+			IPs:         ips,
+			AuthKey:     c.AuthKey,
+			MaxDevices:  c.EffectiveMaxDevices(),
+			All:         c.AllGroups,
+			Groups:      c.Groups,
+			Blocked:     clientBlocked(c),
+			ThrottleBps: clientThrottleRate(c),
 		})
 	}
 	return ccs

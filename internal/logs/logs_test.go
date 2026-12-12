@@ -573,11 +573,11 @@ func TestPrunePlainPGFallback(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Prune(31): %v", err)
 	}
-	if pruned != 6 {
-		t.Fatalf("Prune(31) deleted %d rows, want 6", pruned)
+	if pruned != 8 {
+		t.Fatalf("Prune(31) deleted %d rows, want 8", pruned)
 	}
 
-	for _, tbl := range []string{"dns_logs", "conn_logs", "roll_dns", "roll_traffic", "syslog", "audit"} {
+	for _, tbl := range []string{"dns_logs", "conn_logs", "roll_dns", "roll_traffic", "roll_outbound_traffic", "roll_domain_traffic", "syslog", "audit"} {
 		var count int
 		if err := db.Pool.QueryRow(ctx, `SELECT COUNT(*) FROM `+tbl).Scan(&count); err != nil {
 			t.Fatalf("count %s: %v", tbl, err)

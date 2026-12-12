@@ -209,6 +209,18 @@ export const fa: Record<string, string> = {
   'clients.throttled': 'محدودشده',
   'clients.no_match': 'کاربری یافت نشد',
   'clients.empty': 'هنوز کاربری ثبت نشده. یک کاربر با IPهای آن اضافه کنید.',
+  'clients.active': 'فعال',
+  'clients.disabled': 'غیرفعال',
+  'clients.expired': 'منقضی',
+  'clients.sort': 'مرتب‌سازی',
+  'clients.sort_name_desc': 'نام (نزولی)',
+  'clients.sort_usage': 'بیشترین مصرف',
+  'clients.sort_usage_asc': 'کمترین مصرف',
+  'clients.sort_newest': 'جدیدترین',
+  'clients.sort_oldest': 'قدیمی‌ترین',
+  'clients.page': '{first} تا {last} از {total}',
+  'clients.previous': 'قبلی',
+  'clients.next': 'بعدی',
   'clients.copy_link': 'کپی لینک پورتال ثبت IP',
 
   // Settings
