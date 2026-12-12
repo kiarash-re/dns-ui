@@ -113,6 +113,21 @@ export function country(cc: string): string {
 
 // ---------- status (top bar) ----------
 
+export interface Me {
+  id: number;
+  username: string;
+  role?: string;
+  enabled?: boolean;
+  max_clients?: number;
+  max_traffic_gb?: number;
+  allowed_group_ids?: number[];
+  totp?: boolean;
+  theme?: (Style & { mode?: string }) | null;
+}
+export let me: Me | null = null;
+export function currentUser(): Me | null { return me; }
+export function isSuperadmin(): boolean { return !me || !me.role || me.role === 'superadmin'; }
+
 export interface Status {
   version: string; latest: string; update: boolean; whitelist: boolean; host: string; arch: string;
   nodes: { total: number; ok: number; warn: number; down: number };
@@ -144,7 +159,9 @@ export function renderRail() {
   const active = el.getAttribute('data-rail');
   const wl = status ? status.whitelist : true;
   let h = '<div class="brand"><svg class="logo" viewBox="0 0 48 48" aria-hidden="true"><use href="#logo"></use></svg><span>DNS-UI</span></div><nav class="rail-nav" aria-label="Primary">';
+  const superAdmin = isSuperadmin();
   for (const n of NAV) {
+    if (!superAdmin && (n[0] === 'analytics' || n[0] === 'dns' || n[0] === 'nodes' || n[0] === 'xray' || n[0] === 'logs')) continue;
     const off = n[0] === 'clients' && !wl;
     h += '<a href="' + n[3] + '" class="rail-item' + (off ? ' is-off' : '') + (n[0] === active ? ' is-active" aria-current="page' : '') + '"' + (off ? ' title="' + esc(t('nav.clients_off')) + '"' : '') + '>' + icon(n[2], 'icon-20') + '<span>' + esc(t('nav.' + n[0])) + '</span></a>';
   }
@@ -168,13 +185,14 @@ export function renderTopbar() {
       ? '<span class="pill pill--ok"><span class="dot dot--ok dot--live"></span>' + esc(s.nodes.total === 1 ? t('top.healthy_one') : t('top.healthy_all', { total: s.nodes.total })) + '</span>'
       : '<a class="pill ' + (s.nodes.down ? 'pill--error' : 'pill--warn') + '" href="nodes" style="text-decoration:none"><span class="dot ' + (s.nodes.down ? 'dot--error' : 'dot--warn') + ' dot--live"></span>' + esc(t('top.healthy_partial', { ok: s.nodes.ok, total: s.nodes.total })) + '</a>';
   }
+  const superAdmin = isSuperadmin();
   const langLabel = getLang() === 'fa' ? 'EN' : 'فارسی';
   el.innerHTML = '<div class="topbar-inner">'
     + '<span class="chip">' + icon('i-server', 'icon-16') + esc(s ? s.host : '') + '</span>'
-    + nodes
-    + (s ? '<button type="button" class="pill pill-btn ' + (s.whitelist ? 'pill--accent' : 'pill--warn') + '" data-mode-toggle title="' + esc(t(s.whitelist ? 'top.switch_to_public' : 'top.switch_to_whitelist')) + '">'
+    + (superAdmin ? nodes : '')
+    + (s && superAdmin ? '<button type="button" class="pill pill-btn ' + (s.whitelist ? 'pill--accent' : 'pill--warn') + '" data-mode-toggle title="' + esc(t(s.whitelist ? 'top.switch_to_public' : 'top.switch_to_whitelist')) + '">'
       + (s.whitelist ? icon('i-shield', 'icon-14') + esc(t('top.whitelist')) : icon('i-globe', 'icon-14') + esc(t('top.public'))) + '</button>' : '')
-    + (s ? (s.update
+    + (s && superAdmin ? (s.update
       ? '<a class="pill pill--update" href="settings#update" title="' + esc(t('top.update_to', { version: s.latest })) + '"><span class="dot dot--live"></span>' + esc(t('top.update_to', { version: s.latest })) + '</a>'
       : '<a class="pill pill--off" href="settings#update" style="text-decoration:none" title="' + esc(t('top.up_to_date')) + '">' + esc(s.version) + '</a>') : '')
     + '<span class="topbar-spacer"></span>'
@@ -279,15 +297,18 @@ function setMode(v: string) {
   setTimeout(() => docEl.classList.remove('theme-anim'), 350);
   saveStyle();
 }
-/** loads the admin's theme from the database (after sign-in on a new browser) */
+/** loads the admin's profile and theme from the database (after sign-in on a new browser) */
 async function loadTheme() {
   try {
-    const me = await get<{ theme: (Style & { mode?: string }) | null }>('me');
-    if (me && me.theme) {
-      const t = me.theme;
-      if (t.mode) { try { if (t.mode === 'system') localStorage.removeItem('dns-ui-theme'); else localStorage.setItem('dns-ui-theme', t.mode); } catch { /* ignore */ } }
-      delete t.mode;
-      style = Object.assign({}, SDEF, t);
+    const res = await get<Me>('me');
+    me = res;
+    renderRail();
+    renderTopbar();
+    if (res && res.theme) {
+      const th = res.theme;
+      if (th.mode) { try { if (th.mode === 'system') localStorage.removeItem('dns-ui-theme'); else localStorage.setItem('dns-ui-theme', th.mode); } catch { /* ignore */ } }
+      delete th.mode;
+      style = Object.assign({}, SDEF, th);
       try { localStorage.setItem(SKEY, JSON.stringify(style)); } catch { /* ignore */ }
       applyStyle();
     }

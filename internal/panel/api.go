@@ -69,7 +69,7 @@ func (w *webServer) login(rw http.ResponseWriter, r *http.Request) {
 	}
 	a, err := w.p.DB.AdminByName(strings.TrimSpace(in.Username))
 	passOK := false
-	if err == nil {
+	if err == nil && a.Enabled {
 		passOK = store.CheckPassword(a.PassHash, in.Password)
 	} else {
 		store.CheckPassword(dummyHash(), in.Password) // as slow as a real user, so names do not show
@@ -130,7 +130,17 @@ func (w *webServer) me(rw http.ResponseWriter, r *http.Request) {
 		writeErr(rw, 401, "sign in first")
 		return
 	}
-	writeJSON(rw, map[string]any{"username": a.Username, "totp": a.TOTPSecret != "", "theme": rawJSON(a.Theme)})
+	writeJSON(rw, map[string]any{
+		"id":                a.ID,
+		"username":          a.Username,
+		"role":              a.Role,
+		"enabled":           a.Enabled,
+		"max_clients":       a.MaxClients,
+		"max_traffic_gb":    a.MaxTrafficGB,
+		"allowed_group_ids": a.AllowedGroupIDs,
+		"totp":              a.TOTPSecret != "",
+		"theme":             rawJSON(a.Theme),
+	})
 }
 
 type rawJSON string

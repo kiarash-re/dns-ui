@@ -103,7 +103,8 @@ func (d ClientDelta) Apply(cfg Config) (Config, error) {
 func (c ClientConf) Equal(other ClientConf) bool {
 	return c.ID == other.ID && c.Name == other.Name && c.AuthKey == other.AuthKey &&
 		c.MaxDevices == other.MaxDevices && c.All == other.All && c.Blocked == other.Blocked &&
-		c.ThrottleBps == other.ThrottleBps && slices.Equal(c.IPs, other.IPs) && slices.Equal(c.Groups, other.Groups)
+		c.OnHold == other.OnHold && c.ThrottleBps == other.ThrottleBps &&
+		slices.Equal(c.IPs, other.IPs) && slices.Equal(c.Groups, other.Groups)
 }
 
 // ApplyClientDelta preserves routing, listeners and resolver state while changing client access.

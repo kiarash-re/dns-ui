@@ -18,9 +18,11 @@
 .gate .icon{ width:32px; height:32px; color:var(--text-3); }
 .gate b{ color:var(--text); font-size:calc(15px*var(--fs)); }
 .two-in{ display:grid; grid-template-columns:1fr 1fr; gap:8px; }
-.client-filters,.client-pager{ display:flex; flex-wrap:wrap; align-items:center; gap:8px; }
+.client-filters,.client-pager,.bulk-bar{ display:flex; flex-wrap:wrap; align-items:center; gap:8px; }
 .client-filters{ margin-block:0 12px; }
 .client-pager{ justify-content:flex-end; padding:12px; }
+.bulk-bar{ position:sticky; bottom:12px; z-index:20; margin-top:12px; padding:10px 14px; border-radius:10px; background:var(--surface); border:1px solid var(--border-strong); box-shadow:0 8px 24px rgba(0,0,0,.22); }
+.bulk-bar[hidden]{ display:none; }
 @media (max-width:760px){
   .lt td:nth-child(3),.lt td:nth-child(4){ flex:1 1 40%; }
   .use{ min-width:0; }
@@ -38,6 +40,10 @@
           <h1 data-i18n="clients.title">Clients</h1>
           <div class="btn-row">
             <label class="search"><svg class="icon icon-16"><use href="#i-search"></use></svg><input id="q" placeholder="Search name or IP" data-i18n-placeholder="clients.search_placeholder" aria-label="Search clients"></label>
+            <button type="button" class="btn" id="btn-templates" data-modal="m-templates" data-i18n="clients.templates_btn">Templates</button>
+            <button type="button" class="btn" id="btn-export-csv" data-i18n="clients.export_csv">Export CSV</button>
+            <button type="button" class="btn" id="btn-export-json" data-i18n="clients.export_json">Export JSON</button>
+            <button type="button" class="btn" id="btn-import" data-modal="m-import" data-i18n="clients.import_btn">Import</button>
             <button class="btn btn--primary" data-modal="m-client" data-new><svg class="icon icon-14"><use href="#i-plus"></use></svg><span data-i18n="clients.add_client">Add client</span></button>
           </div>
         </div>
@@ -46,7 +52,9 @@
           <select class="select" id="client-status">
             <option value="all" data-i18n="common.all">All</option>
             <option value="active" data-i18n="clients.active">Active</option>
+            <option value="on_hold" data-i18n="clients.on_hold">On hold</option>
             <option value="disabled" data-i18n="clients.disabled">Disabled</option>
+            <option value="limited" data-i18n="clients.limited">Limited</option>
             <option value="throttled" data-i18n="clients.throttled">Throttled</option>
             <option value="expired" data-i18n="clients.expired">Expired</option>
           </select>
@@ -62,8 +70,8 @@
         </div>
         <section class="c-card flush">
           <table class="lt">
-            <thead><tr><th style="width:56px"></th><th data-i18n="clients.col_name">Name</th><th data-i18n="clients.col_ips">IPs</th><th data-i18n="clients.col_groups">DNS groups</th><th data-i18n="clients.col_usage">Usage</th><th data-i18n="clients.col_after_limit">After limit</th><th data-i18n="clients.col_expires">Expires</th><th style="width:110px"></th></tr></thead>
-            <tbody id="rows"><tr><td colspan="8" class="empty" data-i18n="common.loading">Loading…</td></tr></tbody>
+            <thead><tr><th style="width:34px"><input type="checkbox" id="c-select-all" aria-label="Select all"></th><th style="width:56px"></th><th data-i18n="clients.col_name">Name</th><th data-i18n="clients.col_ips">IPs</th><th data-i18n="clients.col_groups">DNS groups</th><th data-i18n="clients.col_usage">Usage</th><th data-i18n="clients.col_after_limit">After limit</th><th data-i18n="clients.col_expires">Expires</th><th style="width:110px"></th></tr></thead>
+            <tbody id="rows"><tr><td colspan="9" class="empty" data-i18n="common.loading">Loading…</td></tr></tbody>
           </table>
           <div class="client-pager">
             <span id="client-page" aria-live="polite"></span>
@@ -71,6 +79,18 @@
             <button type="button" class="btn" id="client-next" disabled data-i18n="clients.next">Next</button>
           </div>
         </section>
+        <div class="bulk-bar" id="bulk-bar" hidden>
+          <b id="bulk-count"></b>
+          <button type="button" class="btn" data-bulk="enable" data-i18n="clients.bulk_enable">Enable</button>
+          <button type="button" class="btn" data-bulk="disable" data-i18n="clients.bulk_disable">Disable</button>
+          <button type="button" class="btn" data-bulk="resetusage" data-i18n="clients.bulk_reset">Reset usage</button>
+          <button type="button" class="btn" data-bulk="extenddays" data-i18n="clients.bulk_extend">Extend days</button>
+          <button type="button" class="btn" data-bulk="setgroups" data-i18n="clients.bulk_groups">Set groups</button>
+          <button type="button" class="btn" data-bulk="applytemplate" data-i18n="clients.bulk_template">Apply template</button>
+          <button type="button" class="btn btn--danger" data-bulk="delete" data-i18n="clients.bulk_delete">Delete</button>
+          <span style="flex:1"></span>
+          <button type="button" class="btn btn--ghost" id="bulk-clear" data-i18n="clients.bulk_clear">Clear</button>
+        </div>
       </div>
       <div class="gate" id="gate" hidden>
         <svg class="icon"><use href="#i-shield"></use></svg>
@@ -86,10 +106,13 @@
   <div class="dialog" role="dialog" aria-modal="true" aria-labelledby="c-title">
     <div class="dialog-head"><h2 id="c-title" data-i18n="clients.add_client">Add client</h2><button class="icon-btn" data-close aria-label="Close" data-i18n-aria="common.close"><svg class="icon icon-16"><use href="#i-x"></use></svg></button></div>
     <div class="dialog-body">
+      <div class="frow"><label for="c-tpl" data-i18n="clients.apply_template">Apply template</label><div><select class="select" id="c-tpl"><option value="0" data-i18n="clients.template_none">— None —</option></select></div></div>
       <div class="frow"><label class="mid" data-i18n="common.enabled">Enabled</label><div><label class="switch"><input type="checkbox" id="c-on" checked><i></i></label></div></div>
+      <div class="frow"><label for="c-status" data-i18n="clients.status_label">Status</label><div><select class="select" id="c-status"><option value="active" data-i18n="clients.active">Active</option><option value="on_hold" data-i18n="clients.on_hold">On hold</option><option value="disabled" data-i18n="clients.disabled">Disabled</option></select></div></div>
+      <div class="frow" id="c-hold-row" hidden><label for="c-hold-days" data-i18n="clients.on_hold_days">On-hold duration (days)</label><div><input class="input mono" dir="ltr" id="c-hold-days" type="number" min="0" max="3650" value="30" style="max-width:140px"><div class="hint" data-i18n="clients.on_hold_hint">Starts counting down from the first DNS query or /connect registration.</div></div></div>
       <div class="frow"><label for="c-name" data-i18n="clients.col_name">Name</label><div><input class="input" id="c-name"></div></div>
-      <div class="frow"><label for="c-ips" data-i18n="clients.col_ips">IPs</label><div><textarea class="textarea mono" id="c-ips" rows="3" placeholder="5.112.44.10&#10;5.112.44.0/24"></textarea><div class="hint" data-i18n="clients.ips_hint">IP or range, one per line.</div></div></div>
-      <div class="frow"><label for="c-max-dev" data-i18n="clients.max_devices">Max devices</label><div><input class="input mono" id="c-max-dev" type="number" min="1" max="100" value="3" style="max-width:120px"><div class="hint" data-i18n="clients.max_devices_hint">Maximum active IPs allowed at once via portal &amp; auto-learn (oldest evicted first).</div></div></div>
+      <div class="frow"><label for="c-ips" data-i18n="clients.col_ips">IPs</label><div><textarea class="textarea mono" dir="ltr" id="c-ips" rows="3" placeholder="5.112.44.10&#10;5.112.44.0/24"></textarea><div class="hint" data-i18n="clients.ips_hint">IP or range, one per line.</div></div></div>
+      <div class="frow"><label for="c-max-dev" data-i18n="clients.max_devices">Max devices</label><div><input class="input mono" dir="ltr" id="c-max-dev" type="number" min="1" max="100" value="3" style="max-width:120px"><div class="hint" data-i18n="clients.max_devices_hint">Maximum active IPs allowed at once via portal &amp; auto-learn (oldest evicted first).</div></div></div>
       <div class="frow"><label class="mid" data-i18n="clients.col_groups">DNS groups</label><div>
         <div class="radios" id="c-scope"><button type="button" data-v="all" class="on" data-i18n="common.all">All</button><button type="button" data-v="sel" data-i18n="clients.selected">Selected</button></div>
         <div class="picker" id="picker" style="margin-top:8px" hidden>
@@ -97,12 +120,51 @@
           <div class="picker-list" id="c-grp-list" hidden></div>
         </div>
       </div></div>
-      <div class="frow"><label for="c-limit" data-i18n="clients.traffic_limit">Traffic limit</label><div><div class="input-group"><input class="input mono" id="c-limit" value="50"><span class="addon">GB</span></div><div class="hint" data-i18n="clients.traffic_limit_hint">0 means no limit.</div></div></div>
-      <div class="frow"><label for="c-speed" data-i18n="clients.speed_after_limit">Speed after limit</label><div><div class="input-group"><input class="input mono" id="c-speed" value="2"><span class="addon">Mbps</span></div><div class="hint" data-i18n="clients.speed_after_limit_hint">0 stops the client at the limit.</div></div></div>
+      <div class="frow"><label for="c-limit" data-i18n="clients.traffic_limit">Traffic limit</label><div><div class="input-group"><input class="input mono" dir="ltr" id="c-limit" value="50"><span class="addon">GB</span></div><div class="hint" data-i18n="clients.traffic_limit_hint">0 means no limit.</div></div></div>
+      <div class="frow"><label for="c-speed" data-i18n="clients.speed_after_limit">Speed after limit</label><div><div class="input-group"><input class="input mono" dir="ltr" id="c-speed" value="2"><span class="addon">Mbps</span></div><div class="hint" data-i18n="clients.speed_after_limit_hint">0 stops the client at the limit.</div></div></div>
       <div class="frow"><label data-i18n="clients.reset_usage">Reset usage</label><div><select class="select" id="c-reset"><option value="never" data-i18n="common.never">Never</option><option value="month" selected data-i18n="clients.reset_month">Every month</option><option value="week" data-i18n="clients.reset_week">Every week</option><option value="day" data-i18n="clients.reset_day">Every day</option></select></div></div>
-      <div class="frow"><label for="c-exp" data-i18n="clients.col_expires">Expires</label><div><input class="input mono" id="c-exp" type="date"></div></div>
+      <div class="frow"><label for="c-exp" data-i18n="clients.col_expires">Expires</label><div><input class="input mono" dir="ltr" id="c-exp" type="date"></div></div>
+      <div class="frow"><label for="c-next-tpl" data-i18n="clients.next_plan">Next plan (auto-renewal)</label><div><select class="select" id="c-next-tpl"><option value="0" data-i18n="clients.template_none">— None —</option></select><div class="hint" data-i18n="clients.next_plan_hint">Automatically applied when quota or expiry is reached.</div></div></div>
     </div>
     <div class="dialog-foot" style="flex-wrap:wrap"><button class="btn btn--ghost" id="c-reset-use" hidden><svg class="icon icon-14"><use href="#i-refresh"></use></svg><span data-i18n="clients.reset_usage">Reset usage</span></button><button class="btn btn--ghost" id="c-rotate-key" hidden><svg class="icon icon-14"><use href="#i-key"></use></svg><span data-i18n="clients.rotate_key">Rotate portal key</span></button><span style="flex:1"></span><button class="btn" data-close data-i18n="common.cancel">Cancel</button><button class="btn btn--primary" id="c-save" data-i18n="common.save">Save</button></div>
+  </div>
+</div>
+
+<div class="modal" id="m-templates" hidden>
+  <div class="dialog" role="dialog" aria-modal="true" style="max-width:680px">
+    <div class="dialog-head"><h2 data-i18n="templates.title">Plan templates</h2><button class="icon-btn" data-close aria-label="Close"><svg class="icon icon-16"><use href="#i-x"></use></svg></button></div>
+    <div class="dialog-body">
+      <table class="lt inset" style="margin-bottom:14px">
+        <thead><tr><th data-i18n="templates.name">Name</th><th data-i18n="clients.traffic_limit">Limit</th><th data-i18n="templates.duration_days">Days</th><th data-i18n="clients.on_hold">On hold</th><th style="width:90px"></th></tr></thead>
+        <tbody id="tpl-rows"></tbody>
+      </table>
+      <div id="tpl-form">
+        <div class="frow"><label for="tpl-name" data-i18n="templates.name">Template name</label><div><input class="input" id="tpl-name"></div></div>
+        <div class="two-in">
+          <div class="frow"><label for="tpl-limit" data-i18n="clients.traffic_limit">Limit GB</label><div><input class="input mono" dir="ltr" id="tpl-limit" type="number" min="0" value="50"></div></div>
+          <div class="frow"><label for="tpl-speed" data-i18n="clients.speed_after_limit">Speed Mbps</label><div><input class="input mono" dir="ltr" id="tpl-speed" type="number" min="0" value="2"></div></div>
+        </div>
+        <div class="two-in">
+          <div class="frow"><label for="tpl-days" data-i18n="templates.duration_days">Duration (days)</label><div><input class="input mono" dir="ltr" id="tpl-days" type="number" min="0" value="30"></div></div>
+          <div class="frow"><label for="tpl-dev" data-i18n="clients.max_devices">Max devices</label><div><input class="input mono" dir="ltr" id="tpl-dev" type="number" min="1" max="100" value="3"></div></div>
+        </div>
+        <div class="frow"><label class="mid" data-i18n="templates.on_hold_default">Start on hold by default</label><div><label class="switch"><input type="checkbox" id="tpl-hold"><i></i></label></div></div>
+      </div>
+    </div>
+    <div class="dialog-foot"><button class="btn" data-close data-i18n="common.close">Close</button><button class="btn btn--primary" id="tpl-save" data-i18n="templates.add">Add template</button></div>
+  </div>
+</div>
+
+<div class="modal" id="m-import" hidden>
+  <div class="dialog" role="dialog" aria-modal="true" style="max-width:620px">
+    <div class="dialog-head"><h2 data-i18n="clients.import_title">Import clients</h2><button class="icon-btn" data-close aria-label="Close"><svg class="icon icon-16"><use href="#i-x"></use></svg></button></div>
+    <div class="dialog-body">
+      <div class="frow"><label for="imp-fmt" data-i18n="clients.import_format">Format</label><div><select class="select" id="imp-fmt"><option value="csv">CSV</option><option value="json">JSON</option></select></div></div>
+      <div class="frow"><label for="imp-tpl" data-i18n="clients.import_template">Default template</label><div><select class="select" id="imp-tpl"><option value="0" data-i18n="clients.template_none">— None —</option></select></div></div>
+      <div class="frow"><label for="imp-data" data-i18n="clients.import_data">CSV or JSON data</label><div><textarea class="textarea mono" dir="ltr" id="imp-data" rows="6" placeholder="name,ips,limit_gb,expires&#10;Alice,198.51.100.10,50,2027-03-01"></textarea></div></div>
+      <div id="imp-preview" class="callout" hidden></div>
+    </div>
+    <div class="dialog-foot"><button class="btn" data-close data-i18n="common.cancel">Cancel</button><button class="btn" id="imp-dry" data-i18n="clients.import_dry_run">Preview (Dry run)</button><button class="btn btn--primary" id="imp-go" data-i18n="clients.import_confirm">Confirm import</button></div>
   </div>
 </div>
 

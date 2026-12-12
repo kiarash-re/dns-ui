@@ -87,6 +87,7 @@ func (w *webServer) start() error {
 		handle(main, "/", http.NotFoundHandler())
 	}
 	w.mountPortal(main, gen)
+	_ = handle(main, "/metrics", http.HandlerFunc(w.prometheusMetrics))
 	if doh != nil && (doh.Port == 0 || doh.Port == gen.Port) {
 		dp := strings.TrimRight(dohPath(doh), "/")
 		if err := handle(main, dp, http.HandlerFunc(w.doh)); err != nil {
@@ -494,16 +495,14 @@ func (w *webServer) authed(h http.HandlerFunc) http.HandlerFunc {
 				writeErr(rw, 403, "the API is turned off in Settings > API")
 				return
 			}
-			if !w.p.DB.CheckToken(strings.TrimPrefix(auth, "Bearer ")) {
+			a, err := w.p.DB.ResolveToken(strings.TrimPrefix(auth, "Bearer "))
+			if err != nil {
 				writeErr(rw, 401, "invalid token")
 				return
 			}
-			a, err := w.p.DB.FirstAdmin()
-			if err != nil {
-				writeErr(rw, 500, "no admin")
-				return
-			}
-			h(rw, r.WithContext(context.WithValue(r.Context(), adminKey, a.ID)))
+			ctx := context.WithValue(r.Context(), adminKey, a.ID)
+			ctx = context.WithValue(ctx, adminObjKey, a)
+			h(rw, r.WithContext(ctx))
 			return
 		}
 		id, ok := w.session(r)
@@ -511,11 +510,18 @@ func (w *webServer) authed(h http.HandlerFunc) http.HandlerFunc {
 			writeErr(rw, 401, "sign in first")
 			return
 		}
+		a, err := w.p.DB.Admin(id)
+		if err != nil || !a.Enabled {
+			writeErr(rw, 401, "sign in first")
+			return
+		}
 		if r.Method != http.MethodGet && r.Header.Get("X-DNS-UI") != "1" {
 			writeErr(rw, 403, "missing request header")
 			return
 		}
-		h(rw, r.WithContext(context.WithValue(r.Context(), adminKey, id)))
+		ctx := context.WithValue(r.Context(), adminKey, a.ID)
+		ctx = context.WithValue(ctx, adminObjKey, a)
+		h(rw, r.WithContext(ctx))
 	}
 }
 

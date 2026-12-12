@@ -39,7 +39,12 @@ func (w *webServer) mcpEndpoint(rw http.ResponseWriter, r *http.Request) {
 		return
 	}
 	tok := strings.TrimSpace(strings.TrimPrefix(auth, "Bearer "))
-	if tok == "" || !w.p.DB.CheckToken(tok) {
+	var admin *store.Admin
+	var tokErr error
+	if tok != "" {
+		admin, tokErr = w.p.DB.ResolveToken(tok)
+	}
+	if tok == "" || tokErr != nil || admin == nil {
 		blocked := w.tryFailed(key, attempt)
 		res := "failed"
 		if blocked {
@@ -51,11 +56,11 @@ func (w *webServer) mcpEndpoint(rw http.ResponseWriter, r *http.Request) {
 	}
 	w.tryOK(key)
 
-	srv := w.newMCPServer(r)
+	srv := w.newMCPServer(r, admin)
 	srv.ServeHTTP(rw, r, apiCfg.MCPReadOnly)
 }
 
-func (w *webServer) newMCPServer(r *http.Request) *mcp.Server {
+func (w *webServer) newMCPServer(r *http.Request, admin *store.Admin) *mcp.Server {
 	audit := func(tool string, readOnly bool, err error) {
 		if readOnly && err == nil {
 			return // avoid flooding audit log with routine reads
@@ -67,8 +72,8 @@ func (w *webServer) newMCPServer(r *http.Request) *mcp.Server {
 		w.audit(r, "change", "MCP tool "+tool, fmt.Sprintf("read_only=%v", readOnly), res)
 	}
 	s := mcp.NewServer("dns-ui", version.Version, audit)
-	w.registerMCPTools(s)
-	w.registerMCPResources(s)
+	w.registerMCPTools(s, admin)
+	w.registerMCPResources(s, admin)
 	w.registerMCPPrompts(s)
 	return s
 }
@@ -81,12 +86,44 @@ func schema(props map[string]any, required ...string) map[string]any {
 	return m
 }
 
-func (w *webServer) registerMCPTools(s *mcp.Server) {
+func (w *webServer) mcpGroupsForAdmin(admin *store.Admin) (any, error) {
+	gs, err := w.p.DB.Groups()
+	if err != nil {
+		return nil, err
+	}
+	if isSuperadmin(admin) {
+		return w.mcpGroups()
+	}
+	allowed := allowedGroupSet(admin)
+	out := make([]*store.Group, 0, len(gs))
+	for _, g := range gs {
+		if allowed[g.ID] {
+			out = append(out, g)
+		}
+	}
+	return out, nil
+}
+
+func (w *webServer) mcpClientsForAdmin(ctx context.Context, admin *store.Admin) ([]*store.Client, error) {
+	if isSuperadmin(admin) {
+		return w.p.DB.Clients()
+	}
+	cs, _, err := w.p.DB.SearchClients(ctx, store.ClientSearch{OwnerID: &admin.ID})
+	return cs, err
+}
+
+func (w *webServer) registerMCPTools(s *mcp.Server, admin *store.Admin) {
 	ro := mcp.ToolAnnotations{ReadOnlyHint: true, IdempotentHint: true}
 	wr := mcp.ToolAnnotations{ReadOnlyHint: false, DestructiveHint: false}
 	ds := mcp.ToolAnnotations{ReadOnlyHint: false, DestructiveHint: true}
+	super := isSuperadmin(admin)
+	regSuper := func(t mcp.Tool) {
+		if super {
+			s.RegisterTool(t)
+		}
+	}
 
-	// ---- Read-only tools (11) ----
+	// ---- Read-only tools ----
 
 	s.RegisterTool(mcp.Tool{
 		Name: "get_status", Description: "Get DNS-UI version, whitelist mode, DNS server state and node health counts.",
@@ -94,7 +131,7 @@ func (w *webServer) registerMCPTools(s *mcp.Server) {
 		Handler: func(ctx context.Context, _ json.RawMessage) (any, error) { return w.mcpStatus(), nil },
 	})
 
-	s.RegisterTool(mcp.Tool{
+	regSuper(mcp.Tool{
 		Name: "list_nodes", Description: "List all forwarding servers (including the local panel server) with live status, roles (L7/L4/DNS/Xray), pool IPs and 24h traffic.",
 		ReadOnly: true, Annotations: ro,
 		Handler: func(ctx context.Context, _ json.RawMessage) (any, error) { return w.mcpNodes() },
@@ -103,10 +140,31 @@ func (w *webServer) registerMCPTools(s *mcp.Server) {
 	s.RegisterTool(mcp.Tool{
 		Name: "list_groups", Description: "List all DNS groups in priority order (first match wins), with domains, geosite categories, layer (L7/L4), node_id, node_ids, all_nodes, xray_outbound and 24h query counts.",
 		ReadOnly: true, Annotations: ro,
-		Handler: func(ctx context.Context, _ json.RawMessage) (any, error) { return w.mcpGroups() },
+		Handler: func(ctx context.Context, _ json.RawMessage) (any, error) { return w.mcpGroupsForAdmin(admin) },
 	})
 
 	s.RegisterTool(mcp.Tool{
+		Name: "list_templates", Description: "List reusable commercial plan templates available to this account.",
+		ReadOnly: true, Annotations: ro,
+		Handler: func(ctx context.Context, _ json.RawMessage) (any, error) {
+			ts, err := w.p.DB.Templates()
+			if err != nil {
+				return nil, err
+			}
+			if super {
+				return ts, nil
+			}
+			out := make([]*store.Template, 0, len(ts))
+			for _, t := range ts {
+				if templateAllowedForAdmin(admin, t) {
+					out = append(out, t)
+				}
+			}
+			return out, nil
+		},
+	})
+
+	regSuper(mcp.Tool{
 		Name: "search_geosite", Description: "Search available geosite.dat categories by substring.",
 		ReadOnly: true, Annotations: ro,
 		InputSchema: schema(map[string]any{
@@ -144,10 +202,10 @@ func (w *webServer) registerMCPTools(s *mcp.Server) {
 	s.RegisterTool(mcp.Tool{
 		Name: "list_clients", Description: "List whitelisted clients, their IP ranges, allowed groups, limits, usage and expiry.",
 		ReadOnly: true, Annotations: ro,
-		Handler: func(ctx context.Context, _ json.RawMessage) (any, error) { return w.p.DB.Clients() },
+		Handler: func(ctx context.Context, _ json.RawMessage) (any, error) { return w.mcpClientsForAdmin(ctx, admin) },
 	})
 
-	s.RegisterTool(mcp.Tool{
+	regSuper(mcp.Tool{
 		Name: "get_dns_status", Description: "Get DNS server running state, panel_dns mode, active listeners, upstream resolvers, cache size and query count.",
 		ReadOnly: true, Annotations: ro,
 		Handler: func(ctx context.Context, _ json.RawMessage) (any, error) {
@@ -166,7 +224,7 @@ func (w *webServer) registerMCPTools(s *mcp.Server) {
 		},
 	})
 
-	s.RegisterTool(mcp.Tool{
+	regSuper(mcp.Tool{
 		Name: "search_dns_logs", Description: "Search recent DNS query logs by free text, client IP, mode (L7/L4/DIRECT), group or time window.",
 		ReadOnly: true, Annotations: ro,
 		InputSchema: schema(map[string]any{
@@ -205,7 +263,7 @@ func (w *webServer) registerMCPTools(s *mcp.Server) {
 		},
 	})
 
-	s.RegisterTool(mcp.Tool{
+	regSuper(mcp.Tool{
 		Name: "get_live_dns_logs", Description: "Get the newest in-memory DNS queries (oldest first), useful for discovering domains a game or app just queried.",
 		ReadOnly: true, Annotations: ro,
 		InputSchema: schema(map[string]any{
@@ -228,7 +286,7 @@ func (w *webServer) registerMCPTools(s *mcp.Server) {
 		},
 	})
 
-	s.RegisterTool(mcp.Tool{
+	regSuper(mcp.Tool{
 		Name: "search_conn_logs", Description: "Search Layer 7 / Layer 4 connection logs by destination, client IP or result.",
 		ReadOnly: true, Annotations: ro,
 		InputSchema: schema(map[string]any{
@@ -261,7 +319,7 @@ func (w *webServer) registerMCPTools(s *mcp.Server) {
 		},
 	})
 
-	s.RegisterTool(mcp.Tool{
+	regSuper(mcp.Tool{
 		Name: "check_l4_ports", Description: "Check whether a Layer 4 group's ports collide on a target node's pool IPs before saving.",
 		ReadOnly: true, Annotations: ro,
 		InputSchema: schema(map[string]any{
@@ -290,7 +348,7 @@ func (w *webServer) registerMCPTools(s *mcp.Server) {
 		},
 	})
 
-	s.RegisterTool(mcp.Tool{
+	regSuper(mcp.Tool{
 		Name: "get_settings", Description: "Get non-sensitive panel settings (all secrets, tokens, key paths and the secret panel URI path are redacted).",
 		ReadOnly: true, Annotations: ro,
 		Handler: func(ctx context.Context, _ json.RawMessage) (any, error) {
@@ -316,7 +374,7 @@ func (w *webServer) registerMCPTools(s *mcp.Server) {
 
 	// ---- Write tools (9, disabled when MCPReadOnly is true) ----
 
-	s.RegisterTool(mcp.Tool{
+	regSuper(mcp.Tool{
 		Name: "save_group", Description: "Create a new DNS group (id=0) or update an existing DNS group (id>0) and rebuild forwarding rules. Supports multi-node L7 routing (node_ids, all_nodes) and Xray outbound routing (xray_outbound).",
 		ReadOnly: false, Annotations: wr,
 		InputSchema: schema(map[string]any{
@@ -405,7 +463,7 @@ func (w *webServer) registerMCPTools(s *mcp.Server) {
 		},
 	})
 
-	s.RegisterTool(mcp.Tool{
+	regSuper(mcp.Tool{
 		Name: "toggle_group", Description: "Enable or disable a DNS group by ID.",
 		ReadOnly: false, Annotations: wr,
 		InputSchema: schema(map[string]any{
@@ -433,7 +491,7 @@ func (w *webServer) registerMCPTools(s *mcp.Server) {
 		},
 	})
 
-	s.RegisterTool(mcp.Tool{
+	regSuper(mcp.Tool{
 		Name: "delete_group", Description: "Delete a DNS group by ID.",
 		ReadOnly: false, Annotations: ds,
 		InputSchema: schema(map[string]any{"id": map[string]any{"type": "integer"}}, "id"),
@@ -474,48 +532,73 @@ func (w *webServer) registerMCPTools(s *mcp.Server) {
 		Name: "save_client", Description: "Create (id=0) or update (id>0) a whitelisted client.",
 		ReadOnly: false, Annotations: wr,
 		InputSchema: schema(map[string]any{
-			"id":         map[string]any{"type": "integer"},
-			"name":       map[string]any{"type": "string"},
-			"enabled":    map[string]any{"type": "boolean"},
-			"ips":        map[string]any{"type": "array", "items": map[string]any{"type": "string"}},
-			"all_groups": map[string]any{"type": "boolean"},
-			"groups":     map[string]any{"type": "array", "items": map[string]any{"type": "integer"}},
-			"limit_gb":    map[string]any{"type": "number"},
-			"speed_mbps":  map[string]any{"type": "number"},
-			"reset":       map[string]any{"type": "string", "enum": []string{"never", "month", "week", "day"}},
-			"expires":     map[string]any{"type": "string", "description": "YYYY-MM-DD or empty"},
-			"max_devices": map[string]any{"type": "integer", "description": "Max auto-learned DoH/DoT device IPs (1-100, default 3)"},
+			"id":           map[string]any{"type": "integer"},
+			"name":         map[string]any{"type": "string"},
+			"enabled":      map[string]any{"type": "boolean"},
+			"status":       map[string]any{"type": "string", "enum": []string{"active", "on_hold", "disabled"}},
+			"on_hold_days": map[string]any{"type": "integer"},
+			"template_id":  map[string]any{"type": "integer"},
+			"next_plan":    map[string]any{"type": "object"},
+			"ips":          map[string]any{"type": "array", "items": map[string]any{"type": "string"}},
+			"all_groups":   map[string]any{"type": "boolean"},
+			"groups":       map[string]any{"type": "array", "items": map[string]any{"type": "integer"}},
+			"limit_gb":     map[string]any{"type": "number"},
+			"speed_mbps":   map[string]any{"type": "number"},
+			"reset":        map[string]any{"type": "string", "enum": []string{"never", "month", "week", "day"}},
+			"expires":      map[string]any{"type": "string", "description": "YYYY-MM-DD or empty"},
+			"max_devices":  map[string]any{"type": "integer", "description": "Max auto-learned DoH/DoT device IPs (1-100, default 3)"},
 		}, "name"),
 		Handler: func(ctx context.Context, raw json.RawMessage) (any, error) {
 			var in struct {
-				ID         int64    `json:"id"`
-				Name       string   `json:"name"`
-				Enabled    *bool    `json:"enabled"`
-				IPs        []string `json:"ips"`
-				AllGroups  *bool    `json:"all_groups"`
-				Groups     []int64  `json:"groups"`
-				LimitGB    *float64 `json:"limit_gb"`
-				SpeedMbps  *float64 `json:"speed_mbps"`
-				Reset      string   `json:"reset"`
-				Expires    *string  `json:"expires"`
-				MaxDevices *int     `json:"max_devices"`
+				ID         int64           `json:"id"`
+				Name       string          `json:"name"`
+				Enabled    *bool           `json:"enabled"`
+				Status     string          `json:"status"`
+				OnHoldDays *int            `json:"on_hold_days"`
+				TemplateID int64           `json:"template_id"`
+				NextPlan   *store.NextPlan `json:"next_plan"`
+				IPs        []string        `json:"ips"`
+				AllGroups  *bool           `json:"all_groups"`
+				Groups     []int64         `json:"groups"`
+				LimitGB    *float64        `json:"limit_gb"`
+				SpeedMbps  *float64        `json:"speed_mbps"`
+				Reset      string          `json:"reset"`
+				Expires    *string         `json:"expires"`
+				MaxDevices *int            `json:"max_devices"`
 			}
 			if err := json.Unmarshal(raw, &in); err != nil {
 				return nil, err
 			}
 			var c *store.Client
+			var existing *store.Client
 			if in.ID > 0 {
 				var err error
 				c, err = w.p.DB.Client(in.ID)
 				if err != nil {
 					return nil, errors.New("client not found")
 				}
+				if !canAccessClient(admin, c) {
+					return nil, errors.New("forbidden")
+				}
+				cp := *c
+				existing = &cp
 			} else {
 				c = &store.Client{
 					Enabled:   true,
-					AllGroups: true,
+					Status:    "active",
+					AllGroups: super,
 					Reset:     "month",
 				}
+			}
+			if in.TemplateID > 0 {
+				tpl, err := w.p.DB.Template(in.TemplateID)
+				if err != nil {
+					return nil, errors.New("template not found")
+				}
+				if !templateAllowedForAdmin(admin, tpl) {
+					return nil, errors.New("template is not allowed for this reseller")
+				}
+				applyTemplateToClient(c, tpl, time.Now())
 			}
 			c.Name = strings.TrimSpace(in.Name)
 			allowEmptyIPs := config.LoadGeneral(w.p.DB).ClientPortal
@@ -567,6 +650,15 @@ func (w *webServer) registerMCPTools(s *mcp.Server) {
 			if in.Enabled != nil {
 				c.Enabled = *in.Enabled
 			}
+			if in.Status != "" {
+				c.Status = in.Status
+			}
+			if in.OnHoldDays != nil {
+				c.OnHoldDays = *in.OnHoldDays
+			}
+			if in.NextPlan != nil {
+				c.NextPlan = in.NextPlan
+			}
 			if in.AllGroups != nil {
 				c.AllGroups = *in.AllGroups
 			} else if len(in.Groups) > 0 {
@@ -617,10 +709,61 @@ func (w *webServer) registerMCPTools(s *mcp.Server) {
 					c.MaxDevices = *in.MaxDevices
 				}
 			}
+			if !super {
+				ownerID := admin.ID
+				c.OwnerID = &ownerID
+				if err := validateResellerClient(ctx, w.p.DB, admin, c.AllGroups, c.Groups, c.LimitGB, existing, 0, 0); err != nil {
+					return nil, err
+				}
+			}
 			if err := w.p.DB.SaveClient(c); err != nil {
 				return nil, err
 			}
-			w.p.Rebuild()
+			w.p.syncClients(c.ID)
+			return c, nil
+		},
+	})
+
+	s.RegisterTool(mcp.Tool{
+		Name: "apply_template", Description: "Apply a commercial plan template to an existing client by ID.",
+		ReadOnly: false, Annotations: wr,
+		InputSchema: schema(map[string]any{
+			"client_id":   map[string]any{"type": "integer"},
+			"template_id": map[string]any{"type": "integer"},
+		}, "client_id", "template_id"),
+		Handler: func(ctx context.Context, raw json.RawMessage) (any, error) {
+			var in struct {
+				ClientID   int64 `json:"client_id"`
+				TemplateID int64 `json:"template_id"`
+			}
+			if err := json.Unmarshal(raw, &in); err != nil {
+				return nil, err
+			}
+			c, err := w.p.DB.Client(in.ClientID)
+			if err != nil {
+				return nil, errors.New("client not found")
+			}
+			if !canAccessClient(admin, c) {
+				return nil, errors.New("forbidden")
+			}
+			tpl, err := w.p.DB.Template(in.TemplateID)
+			if err != nil {
+				return nil, errors.New("template not found")
+			}
+			if !templateAllowedForAdmin(admin, tpl) {
+				return nil, errors.New("template is not allowed for this reseller")
+			}
+			existing := *c
+			applyTemplateToClient(c, tpl, time.Now())
+			if !super {
+				if err := validateResellerClient(ctx, w.p.DB, admin, c.AllGroups, c.Groups, c.LimitGB, &existing, 0, 0); err != nil {
+					return nil, err
+				}
+			}
+			if err := w.p.DB.SaveClient(c); err != nil {
+				return nil, err
+			}
+			w.p.syncClients(c.ID)
 			return c, nil
 		},
 	})
@@ -636,13 +779,17 @@ func (w *webServer) registerMCPTools(s *mcp.Server) {
 			if err := json.Unmarshal(raw, &in); err != nil {
 				return nil, err
 			}
-			if _, err := w.p.DB.Client(in.ID); err != nil {
+			c, err := w.p.DB.Client(in.ID)
+			if err != nil {
 				return nil, errors.New("client not found")
+			}
+			if !canAccessClient(admin, c) {
+				return nil, errors.New("forbidden")
 			}
 			if err := w.p.DB.DeleteClient(in.ID); err != nil {
 				return nil, err
 			}
-			w.p.Rebuild()
+			w.p.syncClients(in.ID)
 			return map[string]bool{"ok": true}, nil
 		},
 	})
@@ -658,15 +805,22 @@ func (w *webServer) registerMCPTools(s *mcp.Server) {
 			if err := json.Unmarshal(raw, &in); err != nil {
 				return nil, err
 			}
+			c, err := w.p.DB.Client(in.ID)
+			if err != nil {
+				return nil, errors.New("client not found")
+			}
+			if !canAccessClient(admin, c) {
+				return nil, errors.New("forbidden")
+			}
 			if err := w.p.DB.ResetClientUsage(in.ID); err != nil {
 				return nil, err
 			}
-			w.p.Rebuild()
+			w.p.syncClients(in.ID)
 			return w.p.DB.Client(in.ID)
 		},
 	})
 
-	s.RegisterTool(mcp.Tool{
+	regSuper(mcp.Tool{
 		Name: "save_node", Description: "Create a new remote node (id=0) or update an existing node (id>0), including L7, L4, DNS, Xray roles and pool IPs.",
 		ReadOnly: false, Annotations: wr,
 		InputSchema: schema(map[string]any{
@@ -814,7 +968,7 @@ func (w *webServer) registerMCPTools(s *mcp.Server) {
 		},
 	})
 
-	s.RegisterTool(mcp.Tool{
+	regSuper(mcp.Tool{
 		Name: "toggle_node", Description: "Enable or disable a node by ID.",
 		ReadOnly: false, Annotations: wr,
 		InputSchema: schema(map[string]any{
@@ -845,7 +999,7 @@ func (w *webServer) registerMCPTools(s *mcp.Server) {
 		},
 	})
 
-	s.RegisterTool(mcp.Tool{
+	regSuper(mcp.Tool{
 		Name: "dns_action", Description: "Start, stop or restart the DNS server, or toggle panel_dns mode (true = run DNS on panel, false = Panel-Only Mode).",
 		ReadOnly: false, Annotations: ds,
 		InputSchema: schema(map[string]any{
@@ -919,22 +1073,24 @@ func (w *webServer) registerMCPTools(s *mcp.Server) {
 	})
 }
 
-func (w *webServer) registerMCPResources(s *mcp.Server) {
+func (w *webServer) registerMCPResources(s *mcp.Server, admin *store.Admin) {
 	s.RegisterResource(mcp.Resource{
 		URI: "dns-ui://status", Name: "Panel Status", Description: "Live version, DNS server state, whitelist mode and node health.",
 		Handler: func(ctx context.Context) (any, error) { return w.mcpStatus(), nil },
 	})
 	s.RegisterResource(mcp.Resource{
 		URI: "dns-ui://groups", Name: "DNS Groups", Description: "All configured DNS groups in priority order.",
-		Handler: func(ctx context.Context) (any, error) { return w.mcpGroups() },
+		Handler: func(ctx context.Context) (any, error) { return w.mcpGroupsForAdmin(admin) },
 	})
-	s.RegisterResource(mcp.Resource{
-		URI: "dns-ui://nodes", Name: "Nodes", Description: "All forwarding servers and their live status.",
-		Handler: func(ctx context.Context) (any, error) { return w.mcpNodes() },
-	})
+	if isSuperadmin(admin) {
+		s.RegisterResource(mcp.Resource{
+			URI: "dns-ui://nodes", Name: "Nodes", Description: "All forwarding servers and their live status.",
+			Handler: func(ctx context.Context) (any, error) { return w.mcpNodes() },
+		})
+	}
 	s.RegisterResource(mcp.Resource{
 		URI: "dns-ui://clients", Name: "Clients", Description: "All whitelisted clients and their usage.",
-		Handler: func(ctx context.Context) (any, error) { return w.p.DB.Clients() },
+		Handler: func(ctx context.Context) (any, error) { return w.mcpClientsForAdmin(ctx, admin) },
 	})
 }
 

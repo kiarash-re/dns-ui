@@ -15,6 +15,7 @@ var ErrClientSearch = errors.New("invalid client search")
 type ClientSearch struct {
 	Query, Status, Sort string
 	Page, Limit         int
+	OwnerID             *int64
 }
 
 func (d *DB) SearchClients(ctx context.Context, in ClientSearch) ([]*Client, int, error) {
@@ -43,6 +44,9 @@ func (d *DB) SearchClients(ctx context.Context, in ClientSearch) ([]*Client, int
 		args = append(args, value)
 		return fmt.Sprintf("$%d", len(args))
 	}
+	if in.OwnerID != nil {
+		conditions = append(conditions, "owner_id = "+bind(*in.OwnerID))
+	}
 	if in.Query != "" {
 		escaped := strings.NewReplacer("\\", "\\\\", "%", "\\%", "_", "\\_").Replace(in.Query)
 		q := bind("%" + strings.ToLower(escaped) + "%")
@@ -52,11 +56,15 @@ func (d *DB) SearchClients(ctx context.Context, in ClientSearch) ([]*Client, int
 	switch in.Status {
 	case "", "all":
 	case "disabled":
-		conditions = append(conditions, "NOT enabled")
+		conditions = append(conditions, "(NOT enabled OR status = 'disabled')")
+	case "on_hold":
+		conditions = append(conditions, "enabled", "status = 'on_hold'")
 	case "expired":
-		conditions = append(conditions, "enabled", "expires <> ''", "expires < "+bind(today))
+		conditions = append(conditions, "enabled", "status <> 'on_hold'", "expires <> ''", "expires < "+bind(today))
+	case "limited":
+		conditions = append(conditions, "enabled", "status <> 'on_hold'", "(expires = '' OR expires >= "+bind(today)+")", "limit_gb > 0", "used_bytes >= limit_gb * 1e9")
 	case "active", "throttled":
-		conditions = append(conditions, "enabled", "(expires = '' OR expires >= "+bind(today)+")")
+		conditions = append(conditions, "enabled", "status <> 'on_hold'", "(expires = '' OR expires >= "+bind(today)+")")
 		if in.Status == "throttled" {
 			conditions = append(conditions, "speed_mbps > 0", "limit_gb > 0", "used_bytes >= limit_gb * 1e9")
 		} else {

@@ -61,8 +61,8 @@ func TestAnalyticsMigrationFromV2(t *testing.T) {
 		var version, up, down, hits, udp int
 		var tag string
 		var via bool
-		if err := db.Pool.QueryRow(ctx, `SELECT MAX(version) FROM schema_migrations`).Scan(&version); err != nil || version != 3 {
-			t.Fatalf("version=%d, error=%v", version, err)
+		if err := db.Pool.QueryRow(ctx, `SELECT MAX(version) FROM schema_migrations`).Scan(&version); err != nil || version != len(schemaMigrations) {
+			t.Fatalf("version=%d, want=%d, error=%v", version, len(schemaMigrations), err)
 		}
 		if err := db.Pool.QueryRow(ctx, `SELECT up,down,outbound_tag,via_xray FROM conn_logs WHERE id=1`).Scan(&up, &down, &tag, &via); err != nil || up != 10 || down != 20 || tag != "" || via {
 			t.Fatalf("legacy connection changed: up=%d down=%d tag=%q via=%t error=%v", up, down, tag, via, err)

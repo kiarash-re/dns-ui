@@ -630,3 +630,23 @@ func (w *webServer) nodeLearnRelay(rw http.ResponseWriter, r *http.Request) {
 	}
 	writeJSON(rw, map[string]bool{"ok": true})
 }
+
+func (w *webServer) nodeActivateRelay(rw http.ResponseWriter, r *http.Request) {
+	body, err := io.ReadAll(http.MaxBytesReader(rw, r.Body, 4096))
+	var req node.RelayActivateRequest
+	if err != nil || json.Unmarshal(body, &req) != nil {
+		writeErr(rw, 400, "invalid relay request")
+		return
+	}
+	if !w.relayAuth.Authorized(req.NodeID, w.p.relayToken(req.NodeID), node.RelayActivatePath, r, body, time.Now()) {
+		writeErr(rw, 403, "unauthorized relay")
+		return
+	}
+	n, err := w.p.DB.Node(req.NodeID)
+	if err != nil || !n.Enabled || !n.Joined || !n.DNS {
+		writeErr(rw, 403, "node is not authorized for DNS relay")
+		return
+	}
+	w.p.activateOnHold(req.ClientID)
+	writeJSON(rw, map[string]bool{"ok": true})
+}

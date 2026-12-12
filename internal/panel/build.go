@@ -43,8 +43,11 @@ func (p *Panel) snapshot() (*snapshot, error) {
 
 // clientBlocked reports whether a client may not use the service now.
 func clientBlocked(c *store.Client) bool {
-	if !c.Enabled {
+	if !c.Enabled || c.Status == "disabled" {
 		return true
+	}
+	if c.Status == "on_hold" {
+		return false
 	}
 	if c.Expires != "" {
 		if t, err := time.ParseInLocation("2006-01-02", c.Expires, time.Local); err == nil && time.Now().After(t.Add(24*time.Hour)) {
@@ -310,6 +313,7 @@ func (p *Panel) buildClientConfs(clients []*store.Client) []engine.ClientConf {
 			All:         c.AllGroups,
 			Groups:      c.Groups,
 			Blocked:     clientBlocked(c),
+			OnHold:      c.Enabled && c.Status == "on_hold",
 			ThrottleBps: clientThrottleRate(c),
 		})
 	}

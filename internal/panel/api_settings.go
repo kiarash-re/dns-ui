@@ -336,7 +336,7 @@ func (w *webServer) putSettings(rw http.ResponseWriter, r *http.Request) {
 			return
 		}
 		w.p.DB.PutJSON(config.KeyAPI, v)
-		w.audit(r, "change", "Settings changed", fmt.Sprintf("API enabled: %v, MCP: %v (read-only: %v)", v.Enabled, v.MCPEnabled, v.MCPReadOnly), "saved")
+		w.audit(r, "change", "Settings changed", fmt.Sprintf("API enabled: %v, MCP: %v (read-only: %v), metrics: %v", v.Enabled, v.MCPEnabled, v.MCPReadOnly, v.MetricsEnabled), "saved")
 	case config.KeyUpdate:
 		old := config.LoadUpdate(w.p.DB)
 		var v struct {
@@ -675,7 +675,14 @@ func (w *webServer) telegramTest(rw http.ResponseWriter, r *http.Request) {
 }
 
 func (w *webServer) listTokens(rw http.ResponseWriter, r *http.Request) {
-	ts, err := w.p.DB.Tokens()
+	admin := reqAdmin(r)
+	var ts []*store.Token
+	var err error
+	if admin == nil || isSuperadmin(admin) {
+		ts, err = w.p.DB.Tokens()
+	} else {
+		ts, err = w.p.DB.TokensForAdmin(admin.ID)
+	}
 	if err != nil {
 		writeErr(rw, 500, err.Error())
 		return
@@ -701,7 +708,13 @@ func (w *webServer) newToken(rw http.ResponseWriter, r *http.Request) {
 	if in.Days > 0 {
 		exp = time.Now().AddDate(0, 0, in.Days).Unix()
 	}
-	t, secret, err := w.p.DB.NewToken(in.Name, exp)
+	admin := reqAdmin(r)
+	var ownerID *int64
+	if admin != nil {
+		id := admin.ID
+		ownerID = &id
+	}
+	t, secret, err := w.p.DB.NewTokenForAdmin(ownerID, in.Name, exp)
 	if err != nil {
 		writeErr(rw, 500, err.Error())
 		return
@@ -711,7 +724,20 @@ func (w *webServer) newToken(rw http.ResponseWriter, r *http.Request) {
 }
 
 func (w *webServer) deleteToken(rw http.ResponseWriter, r *http.Request) {
-	w.p.DB.DeleteToken(pathID(r))
+	id := pathID(r)
+	admin := reqAdmin(r)
+	if !isSuperadmin(admin) {
+		t, err := w.p.DB.TokenByID(id)
+		if err != nil {
+			writeErr(rw, 404, "no such token")
+			return
+		}
+		if t.AdminID == nil || *t.AdminID != admin.ID {
+			writeErr(rw, 403, "forbidden")
+			return
+		}
+	}
+	w.p.DB.DeleteToken(id)
 	w.audit(r, "change", "API token revoked", "", "saved")
 	writeJSON(rw, map[string]bool{"ok": true})
 }

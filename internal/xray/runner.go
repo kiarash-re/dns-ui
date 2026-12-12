@@ -29,7 +29,8 @@ type Manager struct {
 	dir    string
 	geoDir string
 	log    *slog.Logger
-	onSave func(Settings) // optional callback when failover switches active tag or tests update delays
+	onSave     func(Settings)                      // optional callback when failover switches active tag or tests update delays
+	onFailover func(from, to string, delayMS int)  // optional callback when failover switches outbound
 	pass   string         // internal password for local SOCKS5 inbound
 
 	mu               sync.Mutex
@@ -68,6 +69,13 @@ func NewManager(dataDir, geoDir string, log *slog.Logger, onSave func(Settings))
 func (m *Manager) Dir() string        { return m.dir }
 func (m *Manager) BinPath() string    { return filepath.Join(m.dir, "xray") }
 func (m *Manager) ConfigPath() string { return filepath.Join(m.dir, "config.json") }
+
+// SetOnFailover registers a callback invoked whenever automatic failover switches outbounds.
+func (m *Manager) SetOnFailover(fn func(from, to string, delayMS int)) {
+	m.mu.Lock()
+	m.onFailover = fn
+	m.mu.Unlock()
+}
 
 // EffectiveConfigHash returns a deterministic SHA-256 hash of cfg with volatile fields
 // (DelayMS, LastCheck, LastError, Subscriptions, MirrorURL) stripped so remote nodes do not

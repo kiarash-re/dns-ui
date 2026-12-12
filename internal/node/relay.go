@@ -25,6 +25,7 @@ const (
 	RelayAuthorizationHeader = "X-Node-Relay"
 	RelayMapL4Path           = "/api/v1/node/mapl4"
 	RelayLearnPath           = "/api/v1/node/learn"
+	RelayActivatePath        = "/api/v1/node/activate"
 
 	relayClockSkew = 30 * time.Second
 	maxRelayNonces = 65536

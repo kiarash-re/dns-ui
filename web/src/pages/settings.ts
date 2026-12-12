@@ -1,4 +1,5 @@
-import { $, ago, busy, bytes, closeModals, confirmBox, copyText, dateOnly, del, esc, fail, get, icon, openModal, post, put, refreshStatus, start, toast } from '../common';
+import { $, ago, busy, bytes, closeModals, confirmBox, copyText, currentUser, dateOnly, del, esc, fail, get, icon, openModal, post, put, refreshStatus, start, toast } from '../common';
+import { t } from '../i18n';
 import { bindSvc, refresh as refreshDns } from '../svc';
 
 interface Listener { proto: string; ip: string; port: number; path?: string; enabled: boolean }
@@ -9,7 +10,7 @@ interface Settings {
   dns: { panel_dns?: boolean; listeners: Listener[]; upstreams: string[]; cache: boolean; ttl: number; global_bypass_domains?: string[]; auto_learn_ttl_h?: number };
   geo: { interval_h: number };
   telegram: { enabled: boolean; token: string; chat_id: string; via: number; notify: { login: boolean; failed_login: boolean; node_down: boolean; cert_expiry: boolean }; backup: boolean; backup_interval_h: number; backup_password: string };
-  api: { enabled: boolean; mcp_enabled: boolean; mcp_read_only: boolean };
+  api: { enabled: boolean; mcp_enabled: boolean; mcp_read_only: boolean; metrics_enabled?: boolean };
   update: { nodes_too: boolean; check_daily: boolean; last_check: number; latest: string; latest_date: string; notes: string[] };
   account: { username: string; totp: boolean };
   base_url: string; server_ip: string; version: string; built: string;
@@ -29,17 +30,81 @@ const sel = (id: string) => $<HTMLSelectElement>(id);
 const NAMES: Record<string, [string, string]> = { udp: ['UDP', 'Plain DNS'], tcp: ['TCP', 'Plain DNS'], dot: ['DoT', 'DNS over TLS'], doh: ['DoH', 'DNS over HTTPS'], doq: ['DoQ', 'DNS over QUIC'] };
 
 start(async () => {
-  // tabs
+  // Check role first so resellers only see API tokens + Account without hitting superadmin-only endpoints
+  let meObj = currentUser();
+  if (!meObj) {
+    try { meObj = await get('me'); } catch { /* ignore */ }
+  }
+  const superAdmin = !meObj || !meObj.role || meObj.role === 'superadmin';
   const tabs = document.querySelectorAll<HTMLElement>('.vtab'), panes = document.querySelectorAll<HTMLElement>('.spane');
-  function go(t: string) {
-    if (!document.querySelector('.spane[data-pane="' + t + '"]')) t = 'general';
-    tabs.forEach(b => b.classList.toggle('on', b.getAttribute('data-tab') === t));
-    panes.forEach(p => p.classList.toggle('on', p.getAttribute('data-pane') === t));
-    if (location.hash !== '#' + t) history.replaceState(null, '', '#' + t);
+  if (!superAdmin) {
+    tabs.forEach(b => {
+      const k = b.getAttribute('data-tab') || '';
+      if (k !== 'api' && k !== 'account') b.hidden = true;
+    });
+    document.querySelectorAll<HTMLElement>('[data-super-only]').forEach(el => { el.hidden = true; });
+  }
+  function go(tab: string) {
+    if (!superAdmin && tab !== 'api' && tab !== 'account') tab = 'api';
+    if (!document.querySelector('.spane[data-pane="' + tab + '"]')) tab = superAdmin ? 'general' : 'api';
+    tabs.forEach(b => b.classList.toggle('on', b.getAttribute('data-tab') === tab));
+    panes.forEach(p => p.classList.toggle('on', p.getAttribute('data-pane') === tab));
+    if (location.hash !== '#' + tab) history.replaceState(null, '', '#' + tab);
   }
   tabs.forEach(b => b.addEventListener('click', () => go(b.getAttribute('data-tab')!)));
   window.addEventListener('hashchange', () => go(location.hash.slice(1)));
-  go(location.hash.slice(1) || 'general');
+  go(location.hash.slice(1) || (superAdmin ? 'general' : 'api'));
+
+  if (!superAdmin) {
+    const loadResellerTokens = async () => {
+      const list = await get<{ id: number; name: string; last4: string; created: number; last_used: number; expires: number }[]>('tokens');
+      $('toks').innerHTML = list.length ? list.map(tk => '<tr><td><b>' + esc(tk.name) + '</b></td><td class="mono muted" dir="ltr">…' + esc(tk.last4) + '</td><td class="mono muted" dir="ltr">' + dateOnly(tk.created) + '</td><td class="mono muted">' + (tk.last_used ? ago(tk.last_used) : 'never') + '</td><td class="mono muted" dir="ltr">' + (tk.expires ? dateOnly(tk.expires) : 'never') + '</td><td class="r"><button class="icon-btn danger" data-tok-del="' + tk.id + '" aria-label="Revoke">' + icon('i-trash', 'icon-16') + '</button></td></tr>').join('') : '<tr><td colspan="6" class="empty">No tokens yet.</td></tr>';
+    };
+    loadResellerTokens().catch(fail);
+    $('tok-new').addEventListener('click', () => { inp('t-name').value = ''; sel('t-exp').value = '0'; $('t-out-row').hidden = true; $('t-create').hidden = false; $('t-cancel').textContent = 'Cancel'; openModal('m-token'); });
+    $('t-create').addEventListener('click', () => busy($('t-create'), async () => {
+      try {
+        const r = await post<{ secret: string }>('tokens', { name: inp('t-name').value, days: +sel('t-exp').value });
+        $('t-out').textContent = r.secret; $('t-out-row').hidden = false; $('t-create').hidden = true; $('t-cancel').textContent = 'Done';
+        loadResellerTokens();
+      } catch (e) { fail(e); }
+    }));
+    $('t-copy').addEventListener('click', () => copyText($('t-out').textContent || '').then(() => toast('Copied')));
+    document.addEventListener('click', async e => {
+      const d = (e.target as HTMLElement).closest('[data-tok-del]'); if (!d) return;
+      if (await confirmBox('Revoke token?', 'Any bot or script using this token will lose access.', 'Revoke', true)) {
+        try { await del('tokens/' + d.getAttribute('data-tok-del')); toast('Revoked'); loadResellerTokens(); } catch (er) { fail(er); }
+      }
+    });
+    if (meObj) {
+      inp('ac-user').value = meObj.username || '';
+      inp('ac-2fa').checked = !!meObj.totp;
+    }
+    let rSecret = '', rTotpUrl = '';
+    inp('ac-2fa').addEventListener('change', async () => {
+      if (inp('ac-2fa').checked && !(meObj && meObj.totp)) {
+        try {
+          const r = await post<{ secret: string; url: string }>('account/totp');
+          rSecret = r.secret; rTotpUrl = r.url || '';
+          $('ac-secret').textContent = r.secret; $('ac-uri').textContent = rTotpUrl;
+          $('ac-2fa-setup').hidden = false; inp('ac-code').focus();
+        } catch (e) { fail(e); inp('ac-2fa').checked = false; }
+      } else $('ac-2fa-setup').hidden = true;
+    });
+    $('ac-secret-copy').addEventListener('click', () => copyText(rSecret).then(() => toast('Secret copied')));
+    $('ac-uri-copy').addEventListener('click', () => copyText(rTotpUrl).then(() => toast('otpauth URI copied')));
+    $('ac-save').addEventListener('click', () => busy($('ac-save'), async () => {
+      const body: Record<string, unknown> = { username: inp('ac-user').value, current: inp('ac-cur').value, password: inp('ac-new').value, totp: inp('ac-2fa').checked };
+      if (inp('ac-2fa').checked && !(meObj && meObj.totp)) { body.secret = rSecret; body.code = inp('ac-code').value; }
+      try {
+        await put('account', body);
+        if (meObj) { meObj.totp = inp('ac-2fa').checked; meObj.username = inp('ac-user').value; }
+        inp('ac-cur').value = ''; inp('ac-new').value = ''; $('ac-2fa-setup').hidden = true;
+        toast('Account saved');
+      } catch (e) { fail(e); }
+    }));
+    return;
+  }
 
   let S: Settings = await get<Settings>('settings');
   let logInfo: {
@@ -288,11 +353,14 @@ start(async () => {
     catch (e) { fail(e); } finally { b.classList.remove('busy'); }
   });
 
-  // ---- API tokens & MCP ----
+  // ---- API tokens, MCP & Prometheus /metrics ----
   inp('api-on').checked = S.api.enabled;
   inp('api-url').value = S.base_url + 'api/v1';
   inp('mcp-on').checked = !!S.api.mcp_enabled;
   inp('mcp-ro').checked = S.api.mcp_read_only !== false;
+  inp('metrics-on').checked = !!S.api.metrics_enabled;
+  inp('metrics-url').value = location.origin + '/metrics';
+  $('metrics-copy').addEventListener('click', () => copyText(inp('metrics-url').value).then(() => toast('Copied')));
   const mcpUrl = S.base_url + 'api/v1/mcp';
   inp('mcp-url').value = mcpUrl;
   const mcpSnippet = JSON.stringify({
@@ -308,10 +376,12 @@ start(async () => {
     enabled: inp('api-on').checked,
     mcp_enabled: inp('mcp-on').checked,
     mcp_read_only: inp('mcp-ro').checked,
+    metrics_enabled: inp('metrics-on').checked,
   }).then(() => toast(msg)).catch(e => { el.checked = !el.checked; fail(e); });
   inp('api-on').addEventListener('change', () => saveAPI(inp('api-on'), inp('api-on').checked ? 'API on' : 'API off'));
   inp('mcp-on').addEventListener('change', () => saveAPI(inp('mcp-on'), inp('mcp-on').checked ? 'MCP server on' : 'MCP server off'));
   inp('mcp-ro').addEventListener('change', () => saveAPI(inp('mcp-ro'), inp('mcp-ro').checked ? 'MCP read-only mode on' : 'MCP write tools enabled'));
+  inp('metrics-on').addEventListener('change', () => saveAPI(inp('metrics-on'), inp('metrics-on').checked ? 'Prometheus /metrics on' : 'Prometheus /metrics off'));
   $('api-copy').addEventListener('click', () => copyText(inp('api-url').value).then(() => toast('Copied')));
   $('mcp-copy').addEventListener('click', () => copyText(mcpUrl).then(() => toast('MCP URL copied')));
   $('mcp-snip-copy').addEventListener('click', () => copyText(mcpSnippet).then(() => toast('MCP config copied')));
@@ -437,5 +507,131 @@ start(async () => {
       } else if (sec === 'geo') { await put('settings/geo', { interval_h: +sel('geo-int').value }); toast('Saved'); }
       else if (sec === 'telegram') { await put('settings/telegram', tgBody()); toast('Saved'); }
     } catch (er) { fail(er); } finally { b.classList.remove('busy'); }
+  });
+
+  // ---- Webhooks (superadmin) ----
+  interface WebhookRow { id: number; name: string; url: string; has_secret: boolean; enabled: boolean; events: string[] }
+  let webhooks: WebhookRow[] = [], editWh: WebhookRow | null = null;
+  async function loadWebhooks() {
+    webhooks = await get<WebhookRow[]>('webhooks');
+    $('wh-rows').innerHTML = webhooks.length ? webhooks.map(h =>
+      '<tr><td><b>' + esc(h.name) + '</b>' + (h.has_secret ? ' <span class="badge">HMAC</span>' : '') + '</td>'
+      + '<td class="mono muted" dir="ltr" style="max-width:240px;overflow:hidden;text-overflow:ellipsis">' + esc(h.url) + '</td>'
+      + '<td>' + (h.events.length ? h.events.map(ev => '<span class="tag" dir="ltr">' + esc(ev) + '</span>').join(' ') : '<span class="tag">*</span>') + '</td>'
+      + '<td><span class="pill ' + (h.enabled ? 'pill--ok' : 'pill--off') + '">' + esc(h.enabled ? 'on' : 'off') + '</span></td>'
+      + '<td class="r"><button class="btn" style="padding:3px 8px;font-size:12px" data-wh-test="' + h.id + '">' + esc(t('webhooks.test')) + '</button> '
+      + '<button class="icon-btn" data-wh-edit="' + h.id + '" aria-label="Edit">' + icon('i-edit', 'icon-16') + '</button>'
+      + '<button class="icon-btn danger" data-wh-del="' + h.id + '" aria-label="Delete">' + icon('i-trash', 'icon-16') + '</button></td></tr>'
+    ).join('') : '<tr><td colspan="5" class="empty">' + esc(t('webhooks.empty')) + '</td></tr>';
+  }
+  loadWebhooks().catch(() => { /* ignore */ });
+  $('wh-new').addEventListener('click', () => {
+    editWh = null; $('wh-title').textContent = t('webhooks.add');
+    inp('wh-on').checked = true; inp('wh-name').value = ''; inp('wh-url').value = ''; inp('wh-secret').value = '';
+    inp('wh-events').value = 'quota_warning,quota_reached,expired,activated_from_hold,plan_renewed,node_down,xray_failover';
+    openModal('m-webhook');
+  });
+  $('wh-save').addEventListener('click', () => busy($('wh-save'), async () => {
+    const body = {
+      name: inp('wh-name').value.trim(),
+      url: inp('wh-url').value.trim(),
+      secret: inp('wh-secret').value,
+      enabled: inp('wh-on').checked,
+      events: inp('wh-events').value.split(',').map(x => x.trim()).filter(Boolean),
+    };
+    try {
+      await (editWh ? put('webhooks/' + editWh.id, body) : post('webhooks', body));
+      closeModals(); toast('Webhook saved'); loadWebhooks();
+    } catch (e) { fail(e); }
+  }));
+
+  // ---- Resellers & Admins (superadmin) ----
+  interface AdminRow { id: number; username: string; role: string; enabled: boolean; max_clients: number; max_traffic_gb: number; allowed_group_ids: number[]; client_count: number; allocated_gb: number; used_bytes: number }
+  let admins: AdminRow[] = [], editAdm: AdminRow | null = null;
+  async function loadAdmins() {
+    admins = await get<AdminRow[]>('admins');
+    $('adm-rows').innerHTML = admins.map(a => {
+      const cQuota = a.max_clients > 0 ? a.client_count + ' / ' + a.max_clients : String(a.client_count);
+      const gbQuota = a.max_traffic_gb > 0 ? a.allocated_gb.toFixed(1) + ' / ' + a.max_traffic_gb + ' GB' : a.allocated_gb.toFixed(1) + ' GB';
+      return '<tr><td><b>' + esc(a.username) + '</b></td>'
+        + '<td><span class="badge">' + esc(a.role || 'superadmin') + '</span></td>'
+        + '<td class="mono muted" dir="ltr">' + esc(cQuota) + ' clients · ' + esc(gbQuota) + '</td>'
+        + '<td><span class="pill ' + (a.enabled ? 'pill--ok' : 'pill--error') + '">' + esc(a.enabled ? 'active' : 'disabled') + '</span></td>'
+        + '<td class="r"><button class="icon-btn" data-adm-edit="' + a.id + '" aria-label="Edit">' + icon('i-edit', 'icon-16') + '</button>'
+        + '<button class="icon-btn danger" data-adm-del="' + a.id + '" aria-label="Delete">' + icon('i-trash', 'icon-16') + '</button></td></tr>';
+    }).join('');
+  }
+  loadAdmins().catch(() => { /* ignore */ });
+  $('adm-new').addEventListener('click', () => {
+    editAdm = null; $('adm-title').textContent = t('admins.add');
+    inp('adm-on').checked = true; inp('adm-user').value = ''; inp('adm-pass').value = '';
+    sel('adm-role').value = 'reseller'; inp('adm-max-c').value = '50'; inp('adm-max-gb').value = '500'; inp('adm-groups').value = '';
+    openModal('m-admin');
+  });
+  $('adm-save').addEventListener('click', () => busy($('adm-save'), async () => {
+    const groups = inp('adm-groups').value.split(',').map(x => +x.trim()).filter(Boolean);
+    const body: Record<string, unknown> = {
+      username: inp('adm-user').value.trim(),
+      role: sel('adm-role').value,
+      enabled: inp('adm-on').checked,
+      max_clients: +inp('adm-max-c').value || 0,
+      max_traffic_gb: +inp('adm-max-gb').value || 0,
+      allowed_group_ids: groups,
+    };
+    if (inp('adm-pass').value) body.password = inp('adm-pass').value;
+    try {
+      await (editAdm ? put('admins/' + editAdm.id, body) : post('admins', body));
+      closeModals(); toast('Account saved'); loadAdmins();
+    } catch (e) { fail(e); }
+  }));
+
+  document.addEventListener('click', async e => {
+    const el = e.target as HTMLElement;
+    const wt = el.closest<HTMLElement>('[data-wh-test]');
+    if (wt) {
+      const id = +wt.getAttribute('data-wh-test')!;
+      busy(wt, async () => {
+        try { const r = await post<{ status: number }>('webhooks/' + id + '/test'); toast('Webhook OK (HTTP ' + r.status + ')'); } catch (er) { fail(er); }
+      });
+      return;
+    }
+    const we = el.closest('[data-wh-edit]');
+    if (we) {
+      const h = webhooks.find(x => x.id === +we.getAttribute('data-wh-edit')!);
+      if (!h) return;
+      editWh = h; $('wh-title').textContent = t('webhooks.edit');
+      inp('wh-on').checked = h.enabled; inp('wh-name').value = h.name; inp('wh-url').value = h.url; inp('wh-secret').value = '';
+      inp('wh-events').value = (h.events || []).join(',');
+      openModal('m-webhook');
+      return;
+    }
+    const wd = el.closest('[data-wh-del]');
+    if (wd) {
+      const id = +wd.getAttribute('data-wh-del')!;
+      if (await confirmBox('Delete webhook?', 'This webhook will stop receiving events.', 'Delete', true)) {
+        try { await del('webhooks/' + id); toast('Deleted'); loadWebhooks(); } catch (er) { fail(er); }
+      }
+      return;
+    }
+    const ae = el.closest('[data-adm-edit]');
+    if (ae) {
+      const a = admins.find(x => x.id === +ae.getAttribute('data-adm-edit')!);
+      if (!a) return;
+      editAdm = a; $('adm-title').textContent = t('admins.edit');
+      inp('adm-on').checked = a.enabled; inp('adm-user').value = a.username; inp('adm-pass').value = '';
+      sel('adm-role').value = a.role || 'superadmin';
+      inp('adm-max-c').value = String(a.max_clients || 0);
+      inp('adm-max-gb').value = String(a.max_traffic_gb || 0);
+      inp('adm-groups').value = (a.allowed_group_ids || []).join(',');
+      openModal('m-admin');
+      return;
+    }
+    const ad = el.closest('[data-adm-del]');
+    if (ad) {
+      const id = +ad.getAttribute('data-adm-del')!;
+      if (await confirmBox('Delete account?', 'This account and its API tokens will be removed.', 'Delete', true)) {
+        try { await del('admins/' + id); toast('Deleted'); loadAdmins(); } catch (er) { fail(er); }
+      }
+    }
   });
 });

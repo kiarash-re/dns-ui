@@ -13,6 +13,7 @@ import (
 func dnsClient(c *store.Client) dnssrv.ClientUpdate {
 	rule := &dnssrv.ClientRule{ID: c.ID, Name: c.Name, AuthKey: c.AuthKey, MaxDevices: c.EffectiveMaxDevices(),
 		All: c.AllGroups, Blocked: clientBlocked(c), Groups: make(map[int64]bool, len(c.Groups))}
+	rule.OnHold.Store(c.Enabled && c.Status == "on_hold")
 	for _, gid := range c.Groups {
 		rule.Groups[gid] = true
 	}
@@ -47,6 +48,7 @@ func (p *Panel) syncUsage() {
 		return
 	}
 	p.usage.resets(rows)
+	p.processClientLifecycle(rows)
 	p.applyClientChanges(rows, nil, true)
 }
 

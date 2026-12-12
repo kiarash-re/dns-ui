@@ -52,6 +52,8 @@
           <button class="vtab" data-tab="geo"><svg class="icon icon-16"><use href="#i-map"></use></svg><span data-i18n="settings.tab_geo">Geo files</span></button>
           <button class="vtab" data-tab="backup"><svg class="icon icon-16"><use href="#i-archive"></use></svg><span data-i18n="settings.tab_backup">Backup</span></button>
           <button class="vtab" data-tab="telegram"><svg class="icon icon-16"><use href="#i-send"></use></svg><span data-i18n="settings.tab_telegram">Telegram</span></button>
+          <button class="vtab" data-tab="webhooks"><svg class="icon icon-16"><use href="#i-zap"></use></svg><span data-i18n="settings.tab_webhooks">Webhooks</span></button>
+          <button class="vtab" data-tab="admins"><svg class="icon icon-16"><use href="#i-users"></use></svg><span data-i18n="settings.tab_admins">Resellers &amp; Admins</span></button>
           <button class="vtab" data-tab="api"><svg class="icon icon-16"><use href="#i-key"></use></svg><span data-i18n="settings.tab_api">API</span></button>
           <button class="vtab" data-tab="account"><svg class="icon icon-16"><use href="#i-user"></use></svg><span data-i18n="settings.tab_account">Account</span></button>
           <button class="vtab" data-tab="update"><svg class="icon icon-16"><use href="#i-download"></use></svg><span data-i18n="settings.tab_update">Update</span><span class="badge" id="up-badge" style="background:var(--info-weak);color:var(--info);margin-left:auto" hidden data-i18n="settings.new_badge">new</span></button>
@@ -197,13 +199,40 @@
             </div>
           </section>
 
+          <!-- WEBHOOKS -->
+          <section class="spane" data-pane="webhooks">
+            <div class="set-card">
+              <div class="set-title" style="display:flex;justify-content:space-between;align-items:center"><span data-i18n="webhooks.title">Signed Webhooks</span><button class="btn btn--primary" id="wh-new"><svg class="icon icon-14"><use href="#i-plus"></use></svg><span data-i18n="webhooks.add">Add webhook</span></button></div>
+              <table class="lt inset" style="margin-bottom:8px">
+                <thead><tr><th data-i18n="webhooks.name">Name</th><th data-i18n="webhooks.url">Endpoint URL</th><th data-i18n="webhooks.events">Events</th><th data-i18n="common.status">Status</th><th style="width:140px"></th></tr></thead>
+                <tbody id="wh-rows"></tbody>
+              </table>
+            </div>
+          </section>
+
+          <!-- RESELLERS & ADMINS -->
+          <section class="spane" data-pane="admins">
+            <div class="set-card">
+              <div class="set-title" style="display:flex;justify-content:space-between;align-items:center"><span data-i18n="admins.title">Resellers &amp; Admins</span><button class="btn btn--primary" id="adm-new"><svg class="icon icon-14"><use href="#i-plus"></use></svg><span data-i18n="admins.add">Add account</span></button></div>
+              <table class="lt inset" style="margin-bottom:8px">
+                <thead><tr><th data-i18n="admins.username">Username</th><th data-i18n="admins.role">Role</th><th data-i18n="admins.quota_usage">Quota usage</th><th data-i18n="common.status">Status</th><th style="width:100px"></th></tr></thead>
+                <tbody id="adm-rows"></tbody>
+              </table>
+            </div>
+          </section>
+
           <!-- API -->
           <section class="spane" data-pane="api">
-            <div class="set-card">
+            <div class="set-card" data-super-only>
               <div class="set-row"><div><b>API</b><small>Full control of the panel with a token: DNS groups, nodes, clients and settings.</small></div><div class="ctl"><label class="switch"><input type="checkbox" id="api-on" aria-label="API enabled"><i></i></label></div></div>
-              <div class="set-row"><div><b>Base URL</b><small>Send the token as <span class="mono">Authorization: Bearer</span>. Every call is in the <a href="api-docs">API documentation</a>.</small></div><div class="ctl" style="max-width:420px;width:100%"><div class="ro"><input class="input mono" readonly id="api-url"><button class="icon-btn" id="api-copy" aria-label="Copy"><svg class="icon icon-16"><use href="#i-copy"></use></svg></button></div></div></div>
+              <div class="set-row"><div><b>Base URL</b><small>Send the token as <span class="mono">Authorization: Bearer</span>. Every call is in the <a href="api-docs">API documentation</a>.</small></div><div class="ctl" style="max-width:420px;width:100%"><div class="ro"><input class="input mono" dir="ltr" readonly id="api-url"><button class="icon-btn" id="api-copy" aria-label="Copy"><svg class="icon icon-16"><use href="#i-copy"></use></svg></button></div></div></div>
             </div>
-            <div class="set-card">
+            <div class="set-card" data-super-only>
+              <div class="set-title" data-i18n="metrics.title">Prometheus /metrics</div>
+              <div class="set-row"><div><b data-i18n="metrics.title">Prometheus /metrics</b><small data-i18n="metrics.desc">Expose Prometheus metrics at GET /metrics (requires superadmin Bearer API token).</small></div><div class="ctl"><label class="switch"><input type="checkbox" id="metrics-on" aria-label="Prometheus metrics enabled"><i></i></label></div></div>
+              <div class="set-row"><div><b>Scrape URL</b><small>Use <span class="mono">Authorization: Bearer &lt;token&gt;</span> in your Prometheus scrape config.</small></div><div class="ctl" style="max-width:420px;width:100%"><div class="ro"><input class="input mono" dir="ltr" readonly id="metrics-url"><button class="icon-btn" id="metrics-copy" aria-label="Copy"><svg class="icon icon-16"><use href="#i-copy"></use></svg></button></div></div></div>
+            </div>
+            <div class="set-card" data-super-only>
               <div class="set-title">MCP Server (AI Clients)</div>
               <div class="set-row"><div><b>MCP server</b><small>Expose Model Context Protocol tools, resources and prompts over Streamable HTTP for Claude, Cursor or Antigravity. Requires API enabled and a Bearer token.</small></div><div class="ctl"><label class="switch"><input type="checkbox" id="mcp-on" aria-label="MCP enabled"><i></i></label></div></div>
               <div class="set-row"><div><b>Read-only mode</b><small>Only expose read-only inspection tools (recommended). Turn off to let AI clients create or modify DNS groups and clients.</small></div><div class="ctl"><label class="switch"><input type="checkbox" id="mcp-ro" aria-label="MCP read-only"><i></i></label></div></div>
@@ -302,6 +331,36 @@
       <div class="frow"><label for="rs-pw">Password</label><div><input class="input" type="password" id="rs-pw" autocomplete="off"><div class="hint">Only for encrypted backups (.enc).</div></div></div>
     </div>
     <div class="dialog-foot"><button class="btn" data-close>Cancel</button><button class="btn btn--danger-solid" id="rs-go">Restore</button></div>
+  </div>
+</div>
+
+<div class="modal" id="m-webhook" hidden>
+  <div class="dialog" role="dialog" aria-modal="true" style="max-width:520px">
+    <div class="dialog-head"><h2 id="wh-title" data-i18n="webhooks.add">Add webhook</h2><button class="icon-btn" data-close aria-label="Close"><svg class="icon icon-16"><use href="#i-x"></use></svg></button></div>
+    <div class="dialog-body">
+      <div class="frow"><label class="mid" data-i18n="common.enabled">Enabled</label><div><label class="switch"><input type="checkbox" id="wh-on" checked><i></i></label></div></div>
+      <div class="frow"><label for="wh-name" data-i18n="webhooks.name">Name</label><div><input class="input" id="wh-name"></div></div>
+      <div class="frow"><label for="wh-url" data-i18n="webhooks.url">Endpoint URL</label><div><input class="input mono" dir="ltr" id="wh-url" placeholder="https://bot.example.com/hook"></div></div>
+      <div class="frow"><label for="wh-secret" data-i18n="webhooks.secret">HMAC secret</label><div><input class="input mono" dir="ltr" type="password" id="wh-secret" autocomplete="new-password"><div class="hint" data-i18n="webhooks.secret_hint">Signs X-DNS-UI-Signature with HMAC-SHA256. Leave empty on edit to keep existing secret.</div></div></div>
+      <div class="frow"><label for="wh-events" data-i18n="webhooks.events">Events</label><div><input class="input mono" dir="ltr" id="wh-events" placeholder="quota_warning,quota_reached,expired,activated_from_hold,plan_renewed,node_down,xray_failover"></div></div>
+    </div>
+    <div class="dialog-foot"><button class="btn" data-close data-i18n="common.cancel">Cancel</button><button class="btn btn--primary" id="wh-save" data-i18n="common.save">Save</button></div>
+  </div>
+</div>
+
+<div class="modal" id="m-admin" hidden>
+  <div class="dialog" role="dialog" aria-modal="true" style="max-width:520px">
+    <div class="dialog-head"><h2 id="adm-title" data-i18n="admins.add">Add account</h2><button class="icon-btn" data-close aria-label="Close"><svg class="icon icon-16"><use href="#i-x"></use></svg></button></div>
+    <div class="dialog-body">
+      <div class="frow"><label class="mid" data-i18n="common.enabled">Enabled</label><div><label class="switch"><input type="checkbox" id="adm-on" checked><i></i></label></div></div>
+      <div class="frow"><label for="adm-user" data-i18n="admins.username">Username</label><div><input class="input" id="adm-user"></div></div>
+      <div class="frow"><label for="adm-pass" data-i18n="admins.password">Password</label><div><input class="input" type="password" id="adm-pass" autocomplete="new-password"></div></div>
+      <div class="frow"><label for="adm-role" data-i18n="admins.role">Role</label><div><select class="select" id="adm-role"><option value="reseller" data-i18n="admins.role_reseller">Reseller</option><option value="superadmin" data-i18n="admins.role_superadmin">Superadmin</option></select></div></div>
+      <div class="frow"><label for="adm-max-c" data-i18n="admins.max_clients">Max clients (0 = unlimited)</label><div><input class="input mono" dir="ltr" type="number" min="0" id="adm-max-c" value="50"></div></div>
+      <div class="frow"><label for="adm-max-gb" data-i18n="admins.max_traffic_gb">Max traffic quota GB (0 = unlimited)</label><div><input class="input mono" dir="ltr" type="number" min="0" id="adm-max-gb" value="500"></div></div>
+      <div class="frow"><label for="adm-groups" data-i18n="admins.allowed_groups">Allowed DNS groups</label><div><input class="input mono" dir="ltr" id="adm-groups" placeholder="1,2,3"></div></div>
+    </div>
+    <div class="dialog-foot"><button class="btn" data-close data-i18n="common.cancel">Cancel</button><button class="btn btn--primary" id="adm-save" data-i18n="common.save">Save</button></div>
   </div>
 </div>
 

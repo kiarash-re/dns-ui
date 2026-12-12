@@ -61,6 +61,10 @@ func (w *webServer) clientAuthKey(rw http.ResponseWriter, r *http.Request) {
 		writeErr(rw, 404, "no such client")
 		return
 	}
+	if !canAccessClient(reqAdmin(r), c) {
+		writeErr(rw, 403, "forbidden")
+		return
+	}
 	if c.AuthKey == "" || in.Rotate {
 		c.AuthKey = store.RandomAlnum(24)
 		if err := w.p.DB.SetClientAuthKey(c.ID, c.AuthKey); err != nil {
@@ -396,6 +400,11 @@ func (w *webServer) portalRegister(rw http.ResponseWriter, r *http.Request) {
 	if err := w.p.DB.SetClientAuthIP(c.ID, nextIPs, ipStr); err != nil {
 		writeErr(rw, http.StatusInternalServerError, err.Error())
 		return
+	}
+	if c.Status == "on_hold" {
+		if activated, ok := w.p.activateOnHold(c.ID); ok && activated != nil {
+			c = activated
+		}
 	}
 	w.p.syncClients(c.ID)
 	w.audit(r, "change", "Client IP self-registered", fmt.Sprintf("%s -> %s", c.Name, ipStr), "saved")

@@ -109,3 +109,9 @@ type RelayLearnRequest struct {
 	MaxDevices int    `json:"max_devices,omitempty"`
 	IP         string `json:"ip"`
 }
+
+// RelayActivateRequest notifies the panel that an on_hold client sent its first DNS query on a remote DNS node.
+type RelayActivateRequest struct {
+	NodeID   int64 `json:"node_id"`
+	ClientID int64 `json:"client_id"`
+}

@@ -33,6 +33,7 @@ func (p *Panel) jobs(ctx context.Context) {
 			p.usage.flush()
 		case <-minute.C:
 			p.sampleAnalyticsSystems(ctx)
+			p.checkOperationalAlerts(ctx)
 			now := time.Now()
 			if now.Sub(lastPrune) > time.Hour {
 				lastPrune = now

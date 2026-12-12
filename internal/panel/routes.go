@@ -21,8 +21,9 @@ type route struct {
 	Params  []param `json:"params,omitempty"`  // path, query, body and form fields
 	Body    string  `json:"body,omitempty"`    // example JSON body
 	Returns string  `json:"returns,omitempty"` // example JSON answer
-	File    string  `json:"file,omitempty"`    // the answer is a file of this type
-	Upload  bool    `json:"upload,omitempty"`  // the body is multipart/form-data
+	File          string  `json:"file,omitempty"`           // the answer is a file of this type
+	Upload        bool    `json:"upload,omitempty"`         // the body is multipart/form-data
+	AllowReseller bool    `json:"allow_reseller,omitempty"` // resellers may call this admin route
 
 	h http.HandlerFunc
 }
@@ -110,16 +111,16 @@ func (w *webServer) routes() []route {
 			Params: []param{p("username", "body", "string", true, ""), p("password", "body", "string", true, ""), p("code", "body", "string", false, "the 6 digit two-factor code, when it is on")},
 			Body:   `{"username": "admin", "password": "secret password", "code": "123456"}`, Returns: `{"ok": true}  or  {"need_code": true}`, h: w.login},
 		{Method: "POST", Path: "/logout", Group: "Sign in", Title: "Sign out", Auth: public, Desc: "Ends the session of the cookie sent.", Returns: okJSON, h: w.logout},
-		{Method: "GET", Path: "/me", Group: "Sign in", Title: "Who am I", Auth: admin, Desc: "The admin the session or token acts as.",
-			Returns: `{"username": "admin", "totp": true, "theme": {"mode": "dark"}}`, h: w.me},
-		{Method: "PUT", Path: "/ui/theme", Group: "Sign in", Title: "Save the theme", Auth: admin, Desc: "Stores the panel's look for this admin (any JSON object; the panel's own editor writes it).",
+		{Method: "GET", Path: "/me", Group: "Sign in", Title: "Who am I", Auth: admin, AllowReseller: true, Desc: "The admin the session or token acts as.",
+			Returns: `{"id": 1, "username": "admin", "role": "superadmin", "enabled": true, "totp": true, "theme": {"mode": "dark"}}`, h: w.me},
+		{Method: "PUT", Path: "/ui/theme", Group: "Sign in", Title: "Save the theme", Auth: admin, AllowReseller: true, Desc: "Stores the panel's look for this admin (any JSON object; the panel's own editor writes it).",
 			Body: `{"mode": "dark", "accent": "#2f6fe4", "fs": 1.1, "zoom": 1.05}`, Returns: okJSON, h: w.putTheme},
 
 		// ---- overview ----
-		{Method: "GET", Path: "/status", Group: "Overview", Title: "Status", Auth: admin, Desc: "Version, update, whitelist mode, node health and DNS server state, as the top bar shows them.",
+		{Method: "GET", Path: "/status", Group: "Overview", Title: "Status", Auth: admin, AllowReseller: true, Desc: "Version, update, whitelist mode, node health and DNS server state, as the top bar shows them.",
 			Returns: `{"version": "v0.2.0", "latest": "v0.2.1", "update": true, "whitelist": false, "host": "panel", "arch": "amd64",
  "nodes": {"total": 3, "ok": 2, "warn": 0, "down": 1}, "dns": {"running": true, "since": 1796556000}, "time": 1796559600}`, h: w.status},
-		{Method: "GET", Path: "/overview", Group: "Overview", Title: "Overview", Auth: admin,
+		{Method: "GET", Path: "/overview", Group: "Overview", Title: "Overview", Auth: admin, AllowReseller: true,
 			Desc:    "Everything on the Overview page: servers with status and 24 h traffic, the live numbers per server (kpi: dns, px, l7, l4 with sparklines), queries of the last minute (hist), the answer mix with p50/p95 response times, DNS listeners, host load and the top SNI names.",
 			Returns: `{"servers": [...], "kpi": {"dns": {"by": {...}, "spark": {...}}, ...}, "throttled": 0, "hist": [...], "mix": {"l7": 812, "l4": 40, "direct": 2210, "total": 3062, "nx": 31, "p50": 4, "p95": 61}, "dns": {...}, "host": {...}, "top_sni": [...], "local": 1}`,
 			h:       w.overview},
@@ -156,7 +157,7 @@ func (w *webServer) routes() []route {
 				p("action", "body", "string", true, "add or dismiss")}, Body: `{"group_id":1,"domain":"meet.example.com","action":"add"}`, h: w.probesSuggestion},
 
 		// ---- DNS groups ----
-		{Method: "GET", Path: "/groups", Group: "DNS groups", Title: "List DNS groups", Auth: admin, Desc: "In order: the first group that matches a name wins. queries_24h counts the answers of the last 24 hours.", Returns: "[" + groupJSON + "]", h: w.listGroups},
+		{Method: "GET", Path: "/groups", Group: "DNS groups", Title: "List DNS groups", Auth: admin, AllowReseller: true, Desc: "In order: the first group that matches a name wins. queries_24h counts the answers of the last 24 hours.", Returns: "[" + groupJSON + "]", h: w.listGroups},
 		{Method: "GET", Path: "/groups/{id}", Group: "DNS groups", Title: "Get a DNS group", Auth: admin, Params: []param{idParam}, Returns: groupJSON, h: w.getGroup},
 		{Method: "POST", Path: "/groups", Group: "DNS groups", Title: "Add a DNS group", Auth: admin,
 			Desc: "Domain rules: example.com (that name only), *.example.com (its subdomains), domain:example.com (the name and all subdomains), full:, keyword:, regexp:, and geosite:category, which moves to geosite. A Layer 4 group needs ports and gets a free pool IP of the node (pool_auto), or the pool_ip you give; ports that collide with another group are refused.",
@@ -243,6 +244,8 @@ func (w *webServer) routes() []route {
 			Desc: "Called by an Edge DNS node with a timestamped X-Node-Relay request signature to install an L4 mapping on a target forwarding node.", Returns: okJSON, h: w.nodeMapL4Relay},
 		{Method: "POST", Path: "/node/learn", Group: "Nodes", Title: "Relay learned client IP (used by Edge DNS nodes)", Auth: "node",
 			Desc: "Called by an Edge DNS node with a timestamped X-Node-Relay request signature to propagate an auto-learned DoH/DoT client IP.", Returns: okJSON, h: w.nodeLearnRelay},
+		{Method: "POST", Path: "/node/activate", Group: "Nodes", Title: "Relay on_hold client activation (used by Edge DNS nodes)", Auth: "node",
+			Desc: "Called by an Edge DNS node with a timestamped X-Node-Relay request signature when an on_hold client sends its first DNS query.", Returns: okJSON, h: w.nodeActivateRelay},
 
 		// ---- xray tunnel ----
 		{Method: "GET", Path: "/xray", Group: "Xray tunnel", Title: "Xray state and settings", Auth: admin,
@@ -367,17 +370,43 @@ func (w *webServer) routes() []route {
 			Params: []param{p("id", "path", "string", true, "subscription id")}, Returns: `{"id": "sub1", "last_count": 5}`,
 			h: w.xraySyncSub},
 
+		// ---- templates ----
+		{Method: "GET", Path: "/templates", Group: "Templates", Title: "List plan templates", Auth: admin, AllowReseller: true,
+			Desc: "Reusable commercial plan templates (filtered to allowed groups for resellers).", Returns: `[{"id": 1, "name": "Monthly 50GB", "limit_gb": 50, "speed_mbps": 2, "duration_days": 30, "reset": "month", "all_groups": true, "group_ids": [], "max_devices": 3, "on_hold_default": false}]`, h: w.listTemplates},
+		{Method: "GET", Path: "/templates/{id}", Group: "Templates", Title: "Get a plan template", Auth: admin, AllowReseller: true, Params: []param{idParam},
+			Returns: `{"id": 1, "name": "Monthly 50GB", "limit_gb": 50, "speed_mbps": 2, "duration_days": 30}`, h: w.getTemplate},
+		{Method: "POST", Path: "/templates", Group: "Templates", Title: "Create a plan template", Auth: admin,
+			Body: `{"name": "Monthly 50GB", "limit_gb": 50, "speed_mbps": 2, "duration_days": 30, "reset": "month", "all_groups": true, "group_ids": [], "max_devices": 3, "on_hold_default": false}`,
+			Returns: `{"id": 1, "name": "Monthly 50GB"}`, h: w.saveTemplate},
+		{Method: "PUT", Path: "/templates/{id}", Group: "Templates", Title: "Update a plan template", Auth: admin, Params: []param{idParam},
+			Body: `{"name": "Monthly 50GB", "limit_gb": 50, "speed_mbps": 2, "duration_days": 30, "reset": "month", "all_groups": true, "group_ids": [], "max_devices": 3, "on_hold_default": false}`,
+			Returns: `{"id": 1, "name": "Monthly 50GB"}`, h: w.saveTemplate},
+		{Method: "DELETE", Path: "/templates/{id}", Group: "Templates", Title: "Delete a plan template", Auth: admin, Params: []param{idParam}, Returns: okJSON, h: w.deleteTemplate},
+
 		// ---- clients ----
-		{Method: "GET", Path: "/clients", Group: "Clients", Title: "List clients", Auth: admin,
+		{Method: "GET", Path: "/clients", Group: "Clients", Title: "List clients", Auth: admin, AllowReseller: true,
 			Desc: "Returns a page of clients when either page or limit is supplied. Otherwise preserves the array response.",
 			Params: []param{p("page", "query", "integer", false, "first page is 1"), p("limit", "query", "integer", false, "default 50, maximum 200"),
-				p("q", "query", "string", false, "case-insensitive substring in the name or IP/CIDR"), p("status", "query", "string", false, "all, active, disabled, throttled or expired"),
+				p("q", "query", "string", false, "case-insensitive substring in the name or IP/CIDR"), p("status", "query", "string", false, "all, active, on_hold, disabled, limited, throttled or expired"),
 				p("sort", "query", "string", false, "name, name_desc, usage, usage_asc, newest or oldest")},
 			Returns: `{"items":[` + clientJSON + `],"total":1,"page":1,"limit":50}`, h: w.listClients},
-		{Method: "GET", Path: "/clients/{id}", Group: "Clients", Title: "Get a client", Auth: admin, Params: []param{idParam}, Returns: clientJSON, h: w.getClient},
-		{Method: "POST", Path: "/clients", Group: "Clients", Title: "Add a client", Auth: admin,
+		{Method: "GET", Path: "/clients/export", Group: "Clients", Title: "Export clients", Auth: admin, AllowReseller: true,
+			Desc: "Exports owned/filtered clients as CSV or JSON, optionally including portal links.", File: "text/csv or application/json",
+			Params: []param{p("format", "query", "string", false, "csv (default) or json"), p("portal", "query", "boolean", false, "include portal_url column")}, h: w.exportClients},
+		{Method: "POST", Path: "/clients/import", Group: "Clients", Title: "Import clients", Auth: admin, AllowReseller: true,
+			Desc: "Imports clients from CSV or JSON with optional dry-run preview, duplicate IP checks, template application and reseller quota enforcement.",
+			Body: `{"format": "csv", "data": "name,ips,limit_gb\nAlice,198.51.100.10,50", "dry_run": true, "template_id": 0}`,
+			Returns: `{"dry_run": true, "valid": 1, "conflicts": [], "errors": []}`, h: w.importClients},
+		{Method: "POST", Path: "/clients/bulk", Group: "Clients", Title: "Bulk client actions", Auth: admin, AllowReseller: true,
+			Desc: "Applies enable, disable, delete, resetusage, extenddays, setgroups or applytemplate to multiple clients at once.",
+			Body: `{"ids": [1, 2], "action": "extenddays", "days": 30}`, Returns: `{"ok": true, "affected": 2}`, h: w.bulkClients},
+		{Method: "GET", Path: "/clients/{id}", Group: "Clients", Title: "Get a client", Auth: admin, AllowReseller: true, Params: []param{idParam}, Returns: clientJSON, h: w.getClient},
+		{Method: "POST", Path: "/clients", Group: "Clients", Title: "Add a client", Auth: admin, AllowReseller: true,
 			Params: []param{
 				p("name", "body", "string", true, ""), p("enabled", "body", "boolean", false, ""),
+				p("status", "body", "string", false, "active, on_hold or disabled"),
+				p("on_hold_days", "body", "integer", false, "days to activate for on first DNS/portal activity when status is on_hold"),
+				p("template_id", "body", "integer", false, "optional template to apply"),
 				p("ips", "body", "string[]", true, "IP addresses or ranges (198.51.100.0/24); one IP belongs to one client"),
 				p("all_groups", "body", "boolean", false, "use every DNS group (also when groups is empty)"),
 				p("groups", "body", "integer[]", false, "the DNS groups it may use"),
@@ -389,12 +418,12 @@ func (w *webServer) routes() []route {
 			},
 			Body:    `{"name": "Office", "enabled": true, "ips": ["198.51.100.7"], "all_groups": false, "groups": [3, 5], "limit_gb": 50, "speed_mbps": 2, "reset": "month", "expires": "2027-03-01"}`,
 			Returns: clientJSON, h: w.saveClient},
-		{Method: "PUT", Path: "/clients/{id}", Group: "Clients", Title: "Change a client", Auth: admin, Desc: "Replaces the client's settings: send every field, as GET /clients/{id} gives it. Usage is kept.",
+		{Method: "PUT", Path: "/clients/{id}", Group: "Clients", Title: "Change a client", Auth: admin, AllowReseller: true, Desc: "Replaces the client's settings: send every field, as GET /clients/{id} gives it. Usage is kept.",
 			Params: []param{idParam}, Body: `{"name": "Office", "enabled": true, "ips": ["198.51.100.7", "198.51.100.8"], "all_groups": true, "limit_gb": 0, "speed_mbps": 0, "reset": "never", "expires": ""}`, Returns: clientJSON, h: w.saveClient},
-		{Method: "PATCH", Path: "/clients/{id}", Group: "Clients", Title: "Turn a client on or off", Auth: admin, Params: []param{idParam, p("enabled", "body", "boolean", true, "")}, Body: `{"enabled": false}`, Returns: clientJSON, h: w.toggleClient},
-		{Method: "DELETE", Path: "/clients/{id}", Group: "Clients", Title: "Delete a client", Auth: admin, Desc: "Its IPs can no longer use the resolver.", Params: []param{idParam}, Returns: okJSON, h: w.deleteClient},
-		{Method: "POST", Path: "/clients/{id}/reset", Group: "Clients", Title: "Reset usage", Auth: admin, Desc: "Sets the client's used data to zero and starts a new period.", Params: []param{idParam}, Returns: clientJSON, h: w.resetClient},
-		{Method: "POST", Path: "/clients/{id}/key", Group: "Clients", Title: "Client portal registration key", Auth: admin,
+		{Method: "PATCH", Path: "/clients/{id}", Group: "Clients", Title: "Turn a client on or off", Auth: admin, AllowReseller: true, Params: []param{idParam, p("enabled", "body", "boolean", true, "")}, Body: `{"enabled": false}`, Returns: clientJSON, h: w.toggleClient},
+		{Method: "DELETE", Path: "/clients/{id}", Group: "Clients", Title: "Delete a client", Auth: admin, AllowReseller: true, Desc: "Its IPs can no longer use the resolver.", Params: []param{idParam}, Returns: okJSON, h: w.deleteClient},
+		{Method: "POST", Path: "/clients/{id}/reset", Group: "Clients", Title: "Reset usage", Auth: admin, AllowReseller: true, Desc: "Sets the client's used data to zero and starts a new period.", Params: []param{idParam}, Returns: clientJSON, h: w.resetClient},
+		{Method: "POST", Path: "/clients/{id}/key", Group: "Clients", Title: "Client portal registration key", Auth: admin, AllowReseller: true,
 			Desc:   "Returns (or rotates when rotate=true) the client's self-registration key and public PWA link.",
 			Params: []param{idParam, p("rotate", "body", "boolean", false, "generate a new key, revoking the old link")},
 			Body:   `{"rotate": false}`, Returns: `{"auth_key": "…", "portal_url": "https://panel.example.com:2053/connect#…"}`, h: w.clientAuthKey},
@@ -458,12 +487,13 @@ func (w *webServer) routes() []route {
 				p("backup", "body", "boolean", false, "send backups"), p("backup_interval_h", "body", "integer", false, "hours between backups"),
 				p("backup_password", "body", "string", false, "encrypts the backups (secret)"),
 			}, `{"enabled": true, "token": "123456:ABC...", "chat_id": "11223344", "backup": true, "backup_interval_h": 24, "backup_password": "********"}`),
-		section("api", "API and MCP settings", "When API is off every token is refused (sessions still work). MCP exposes tools, resources and prompts over Streamable HTTP at POST /api/v1/mcp and defaults to off + read-only.",
+		section("api", "API, MCP and Prometheus settings", "When API is off every token is refused (sessions still work). MCP exposes tools, resources and prompts over Streamable HTTP at POST /api/v1/mcp and defaults to off + read-only. Prometheus /metrics requires a superadmin Bearer token when enabled.",
 			[]param{
 				p("enabled", "body", "boolean", false, "enable REST API tokens"),
 				p("mcp_enabled", "body", "boolean", false, "enable the MCP server endpoint at POST /api/v1/mcp"),
 				p("mcp_read_only", "body", "boolean", false, "restrict MCP to read-only tools (default true)"),
-			}, `{"enabled": true, "mcp_enabled": true, "mcp_read_only": true}`),
+				p("metrics_enabled", "body", "boolean", false, "enable Prometheus GET /metrics with superadmin Bearer auth"),
+			}, `{"enabled": true, "mcp_enabled": true, "mcp_read_only": true, "metrics_enabled": false}`),
 		section("update", "Update settings", "", []param{p("nodes_too", "body", "boolean", false, "update the nodes after the panel"), p("check_daily", "body", "boolean", false, "look for a new release every day")}, `{"nodes_too": true, "check_daily": true}`),
 
 		// ---- DNS server ----
@@ -502,13 +532,38 @@ func (w *webServer) routes() []route {
 		{Method: "POST", Path: "/telegram/test", Group: "Settings", Title: "Test Telegram", Auth: admin, Desc: "Sends a test message, and a backup when backups are on.", Returns: okJSON, h: w.telegramTest},
 
 		// ---- API tokens ----
-		{Method: "GET", Path: "/tokens", Group: "API tokens", Title: "List tokens", Auth: admin, Desc: "Only the last 4 characters of each token are kept.",
+		{Method: "GET", Path: "/tokens", Group: "API tokens", Title: "List tokens", Auth: admin, AllowReseller: true, Desc: "Only the last 4 characters of each token are kept.",
 			Returns: `[{"id": 1, "name": "billing", "last4": "x9Qa", "created": 1796500000, "last_used": 1796559600, "expires": 0}]`, h: w.listTokens},
-		{Method: "POST", Path: "/tokens", Group: "API tokens", Title: "New token", Auth: admin, Desc: "The secret is shown in this answer only.",
+		{Method: "POST", Path: "/tokens", Group: "API tokens", Title: "New token", Auth: admin, AllowReseller: true, Desc: "The secret is shown in this answer only.",
 			Params:  []param{p("name", "body", "string", true, ""), p("days", "body", "integer", false, "valid for this many days, 0 for no end")},
 			Body:    `{"name": "billing", "days": 365}`,
 			Returns: `{"token": {"id": 2, "name": "billing", "last4": "x9Qa", "created": 1796559600, "last_used": 0, "expires": 1828095600}, "secret": "dns-ui_…"}`, h: w.newToken},
-		{Method: "DELETE", Path: "/tokens/{id}", Group: "API tokens", Title: "Revoke a token", Auth: admin, Params: []param{idParam}, Returns: okJSON, h: w.deleteToken},
+		{Method: "DELETE", Path: "/tokens/{id}", Group: "API tokens", Title: "Revoke a token", Auth: admin, AllowReseller: true, Params: []param{idParam}, Returns: okJSON, h: w.deleteToken},
+
+		// ---- admins & resellers ----
+		{Method: "GET", Path: "/admins", Group: "Admins", Title: "List admins and resellers", Auth: admin,
+			Desc: "Superadmin only. Lists panel logins with quotas and live usage.",
+			Returns: `[{"id": 1, "username": "admin", "role": "superadmin", "enabled": true, "client_count": 5, "allocated_gb": 250}]`, h: w.listAdmins},
+		{Method: "POST", Path: "/admins", Group: "Admins", Title: "Create admin or reseller", Auth: admin,
+			Body: `{"username": "reseller1", "password": "strong password", "role": "reseller", "enabled": true, "max_clients": 50, "max_traffic_gb": 500, "allowed_group_ids": [1]}`,
+			Returns: `{"id": 2, "username": "reseller1", "role": "reseller"}`, h: w.createAdmin},
+		{Method: "PUT", Path: "/admins/{id}", Group: "Admins", Title: "Update admin or reseller", Auth: admin, Params: []param{idParam},
+			Body: `{"enabled": true, "max_clients": 100, "max_traffic_gb": 1000, "allowed_group_ids": [1, 2]}`,
+			Returns: `{"id": 2, "username": "reseller1", "role": "reseller"}`, h: w.updateAdmin},
+		{Method: "DELETE", Path: "/admins/{id}", Group: "Admins", Title: "Delete admin or reseller", Auth: admin, Params: []param{idParam}, Returns: okJSON, h: w.deleteAdmin},
+
+		// ---- webhooks ----
+		{Method: "GET", Path: "/webhooks", Group: "Webhooks", Title: "List webhooks", Auth: admin,
+			Desc: "Superadmin only. Secrets are never returned; has_secret indicates whether HMAC signing is configured.",
+			Returns: `[{"id": 1, "name": "Sales bot", "url": "https://bot.example.com/hook", "has_secret": true, "enabled": true, "events": ["quota_reached", "expired"]}]`, h: w.listWebhooks},
+		{Method: "POST", Path: "/webhooks", Group: "Webhooks", Title: "Create webhook", Auth: admin,
+			Body: `{"name": "Sales bot", "url": "https://bot.example.com/hook", "secret": "my-secret", "enabled": true, "events": ["quota_warning", "quota_reached", "expired", "activated_from_hold", "plan_renewed", "node_down", "xray_failover"]}`,
+			Returns: `{"id": 1, "name": "Sales bot", "has_secret": true}`, h: w.saveWebhook},
+		{Method: "PUT", Path: "/webhooks/{id}", Group: "Webhooks", Title: "Update webhook", Auth: admin, Params: []param{idParam},
+			Body: `{"name": "Sales bot", "url": "https://bot.example.com/hook", "enabled": true, "events": ["quota_reached"]}`,
+			Returns: `{"id": 1, "name": "Sales bot", "has_secret": true}`, h: w.saveWebhook},
+		{Method: "DELETE", Path: "/webhooks/{id}", Group: "Webhooks", Title: "Delete webhook", Auth: admin, Params: []param{idParam}, Returns: okJSON, h: w.deleteWebhook},
+		{Method: "POST", Path: "/webhooks/{id}/test", Group: "Webhooks", Title: "Send test webhook", Auth: admin, Params: []param{idParam}, Returns: `{"ok": true, "status": 200}`, h: w.testWebhook},
 
 		// ---- MCP server ----
 		{Method: "POST", Path: "/mcp", Group: "MCP", Title: "MCP Streamable HTTP endpoint", Auth: public,
@@ -523,7 +578,7 @@ func (w *webServer) routes() []route {
 		{Method: "POST", Path: "/update/apply", Group: "Update", Title: "Update now", Auth: admin, Desc: "Makes a backup, downloads the new release, checks its SHA-256, swaps the binary and restarts (then the nodes, when nodes_too is on). A panel in Docker answers 409: pull the new image instead.", Returns: `{"ok": true, "steps": ["backup", "download", "verify", "restart"]}`, h: w.updateApply},
 
 		// ---- account, panel ----
-		{Method: "PUT", Path: "/account", Group: "Account", Title: "Change the account", Auth: admin,
+		{Method: "PUT", Path: "/account", Group: "Account", Title: "Change the account", Auth: admin, AllowReseller: true,
 			Desc: "Username, password and two-factor sign-in. The current password is always needed. A change signs out every other session.",
 			Params: []param{
 				p("current", "body", "string", true, "the current password"), p("username", "body", "string", false, "new username"),
@@ -532,10 +587,10 @@ func (w *webServer) routes() []route {
 				p("secret", "body", "string", false, "from POST /account/totp"), p("code", "body", "string", false, "a code the authenticator app shows for that secret"),
 			},
 			Body: `{"current": "old password", "password": "new long password"}`, Returns: okJSON, h: w.putAccount},
-		{Method: "POST", Path: "/account/totp", Group: "Account", Title: "New two-factor secret", Auth: admin, Desc: "A secret and its otpauth:// link for an authenticator app; turn it on with PUT /account.",
+		{Method: "POST", Path: "/account/totp", Group: "Account", Title: "New two-factor secret", Auth: admin, AllowReseller: true, Desc: "A secret and its otpauth:// link for an authenticator app; turn it on with PUT /account.",
 			Returns: `{"secret": "JBSWY3DPEHPK3PXP", "url": "otpauth://totp/DNS-UI:admin?secret=JBSWY3DPEHPK3PXP&issuer=DNS-UI"}`, h: w.totpSetup},
 		{Method: "POST", Path: "/panel/restart", Group: "Account", Title: "Restart the panel", Auth: admin, Desc: "Restarts DNS-UI on the panel server (systemd starts it again in a few seconds).", Returns: okJSON, h: w.panelRestart},
-		{Method: "GET", Path: "/docs", Group: "Account", Title: "This documentation", Auth: admin, Desc: "Every API call, as JSON. The API page of the panel is made from it.", Returns: `{"version": "v0.2.0", "base": "https://panel.example.com:2053/secret/api/v1", "enabled": true, "routes": [{"method": "GET", "path": "/groups", ...}]}`, h: w.docs},
+		{Method: "GET", Path: "/docs", Group: "Account", Title: "This documentation", Auth: admin, AllowReseller: true, Desc: "Every API call, as JSON. The API page of the panel is made from it.", Returns: `{"version": "v0.2.0", "base": "https://panel.example.com:2053/secret/api/v1", "enabled": true, "routes": [{"method": "GET", "path": "/groups", ...}]}`, h: w.docs},
 	}
 }
 
@@ -545,6 +600,9 @@ func (w *webServer) api() http.Handler {
 	for _, rt := range w.routes() {
 		h := rt.h
 		if rt.Auth == "admin" {
+			if !rt.AllowReseller {
+				h = w.requireSuperadmin(h)
+			}
 			h = w.authed(h)
 		}
 		m.HandleFunc(rt.Method+" /api/v1"+rt.Path, h)

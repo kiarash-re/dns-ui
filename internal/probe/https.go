@@ -82,6 +82,80 @@ func HTTPSURL(raw string) (*url.URL, error) {
 	return u, nil
 }
 
+// ValidateWebhookURL validates an outbound webhook URL (http or https) and blocks
+// internal/private destinations unless allowLoopback is explicitly true (for tests/local bots).
+func ValidateWebhookURL(raw string, allowLoopback bool) (*url.URL, error) {
+	if len(raw) > 2000 {
+		return nil, errors.New("webhook URL is too long")
+	}
+	u, err := url.Parse(strings.TrimSpace(raw))
+	if err != nil || (u.Scheme != "https" && u.Scheme != "http") || u.User != nil || u.Fragment != "" || u.Opaque != "" || u.Hostname() == "" {
+		return nil, errors.New("use a valid http:// or https:// webhook URL without credentials")
+	}
+	host := strings.ToLower(strings.TrimSuffix(u.Hostname(), "."))
+	if ip, err := netip.ParseAddr(host); err == nil {
+		ip = ip.Unmap()
+		if PublicIP(ip) || (allowLoopback && ip.IsLoopback()) {
+			return u, nil
+		}
+		return nil, errors.New("webhook IP must be a public address")
+	}
+	if host == "localhost" || strings.HasSuffix(host, ".localhost") {
+		if allowLoopback {
+			return u, nil
+		}
+		return nil, errors.New("webhook hostname must be public")
+	}
+	if _, ok := Domain(host); !ok || strings.HasSuffix(host, ".local") || strings.HasSuffix(host, ".internal") || strings.HasSuffix(host, ".onion") || strings.HasSuffix(host, ".home.arpa") {
+		return nil, errors.New("webhook hostname must be a public DNS name")
+	}
+	return u, nil
+}
+
+// PublicDialContext returns a DialContext function that resolves the hostname and verifies
+// every returned IP is public (or loopback when allowLoopback is true) before dialing.
+func PublicDialContext(allowLoopback bool) func(context.Context, string, string) (net.Conn, error) {
+	dialer := &net.Dialer{Timeout: 5 * time.Second}
+	return func(ctx context.Context, network, addr string) (net.Conn, error) {
+		host, port, err := net.SplitHostPort(addr)
+		if err != nil || port == "" {
+			return nil, errors.New("invalid destination address")
+		}
+		if ip, err := netip.ParseAddr(host); err == nil {
+			ip = ip.Unmap()
+			if !PublicIP(ip) && !(allowLoopback && ip.IsLoopback()) {
+				return nil, errors.New("destination resolves to a non-public address")
+			}
+			return dialer.DialContext(ctx, network, net.JoinHostPort(ip.String(), port))
+		}
+		lookupHost := host
+		if !strings.HasSuffix(lookupHost, ".") && lookupHost != "localhost" {
+			lookupHost += "."
+		}
+		ips, err := net.DefaultResolver.LookupNetIP(ctx, "ip", lookupHost)
+		if err != nil || len(ips) == 0 {
+			return nil, errors.New("destination hostname resolution failed")
+		}
+		for _, ip := range ips {
+			uip := ip.Unmap()
+			if !PublicIP(uip) && !(allowLoopback && uip.IsLoopback()) {
+				return nil, errors.New("destination resolves to a non-public address")
+			}
+		}
+		var last error
+		for _, ip := range ips {
+			attempt, cancel := context.WithTimeout(ctx, 3*time.Second)
+			conn, err := dialer.DialContext(attempt, network, net.JoinHostPort(ip.Unmap().String(), port))
+			cancel()
+			if err == nil {
+				return conn, nil
+			}
+			last = err
+		}
+		return nil, last
+	}
+}
+
 type resolveIP func(context.Context, string, string) ([]netip.Addr, error)
 type dialIP func(context.Context, string, string) (net.Conn, error)
 

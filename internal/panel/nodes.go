@@ -13,6 +13,7 @@ import (
 	"github.com/Sir-MmD/dns-ui/internal/logs"
 	"github.com/Sir-MmD/dns-ui/internal/node"
 	"github.com/Sir-MmD/dns-ui/internal/store"
+	"github.com/Sir-MmD/dns-ui/internal/webhook"
 	"github.com/Sir-MmD/dns-ui/internal/xray"
 )
 
@@ -327,6 +328,11 @@ func (m *nodeManager) tick(ctx context.Context, r *remoteNode) {
 		if down {
 			m.p.Log.Warn("node down", "comp", "node:"+name, "err", err)
 			m.p.notify("node_down", "Node "+name+" is not answering: "+err.Error())
+			m.p.emitWebhook(webhook.EventNodeDown, map[string]any{
+				"node_id": r.id,
+				"node":    name,
+				"error":   err.Error(),
+			})
 		}
 	}
 	if cfg.Version != 0 && pushed != cfg.Version {
@@ -372,12 +378,21 @@ func (m *nodeManager) tick(ctx context.Context, r *remoteNode) {
 		r.mu.Unlock()
 		return
 	}
+	prevXrayTag := ""
+	if r.hello.Xray != nil && r.hello.Xray.Running {
+		prevXrayTag = r.hello.Xray.ActiveTag
+	}
 	back := r.wasDown
 	r.wasDown = false
 	recovered := r.unhealthy
 	r.unhealthy = false
 	firstSeen := !r.seenOnce
 	r.observeHello(poll.Hello)
+	newXrayTag := ""
+	if r.hello.Xray != nil && r.hello.Xray.Running {
+		newXrayTag = r.hello.Xray.ActiveTag
+	}
+	xrayFailover := !firstSeen && prevXrayTag != "" && newXrayTag != "" && prevXrayTag != newXrayTag
 	r.seenOnce = true
 	r.failCount = 0
 	r.seq = poll.Seq
@@ -388,6 +403,14 @@ func (m *nodeManager) tick(ctx context.Context, r *remoteNode) {
 	r.spark.add(poll.Stats.L7Up + poll.Stats.L7Down + poll.Stats.L4Up + poll.Stats.L4Down)
 	name := r.name
 	r.mu.Unlock()
+	if xrayFailover {
+		m.p.emitWebhook(webhook.EventXrayFailover, map[string]any{
+			"node_id": r.id,
+			"node":    name,
+			"from":    prevXrayTag,
+			"to":      newXrayTag,
+		})
+	}
 	if recovered || firstSeen {
 		if recovered {
 			m.p.Log.Info("node healthy again", "comp", "node:"+name)

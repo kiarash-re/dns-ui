@@ -119,24 +119,60 @@ type Node struct {
 	Created     int64    `json:"created"`
 }
 
+// NextPlan holds a queued renewal plan applied automatically on quota reach or expiry.
+type NextPlan struct {
+	TemplateID   int64   `json:"template_id,omitempty"`
+	LimitGB      float64 `json:"limit_gb"`
+	SpeedMbps    float64 `json:"speed_mbps"`
+	DurationDays int     `json:"duration_days"`
+	Reset        string  `json:"reset"`
+	AllGroups    bool    `json:"all_groups"`
+	Groups       []int64 `json:"group_ids"`
+	MaxDevices   int     `json:"max_devices"`
+}
+
 // Client is a whitelisted user (used only when the whitelist is on).
 type Client struct {
-	ID          int64    `json:"id"`
-	Name        string   `json:"name"`
-	Enabled     bool     `json:"enabled"`
-	IPs         []string `json:"ips"`
-	AllGroups   bool     `json:"all_groups"`
-	Groups      []int64  `json:"groups"`
-	LimitGB     float64  `json:"limit_gb"`
-	SpeedMbps   float64  `json:"speed_mbps"`
-	Reset       string   `json:"reset"` // never, month, week, day
-	Expires     string   `json:"expires"`
-	UsedBytes   int64    `json:"used_bytes"`
-	PeriodStart int64    `json:"period_start"`
-	AuthKey     string   `json:"auth_key,omitempty"`
-	AuthIP      string   `json:"auth_ip,omitempty"`
-	MaxDevices  int      `json:"max_devices"`
-	Created     int64    `json:"created"`
+	ID          int64     `json:"id"`
+	Name        string    `json:"name"`
+	Enabled     bool      `json:"enabled"`
+	Status      string    `json:"status"` // active, on_hold, disabled, expired, limited
+	OnHoldDays  int       `json:"on_hold_days"`
+	FirstSeenAt int64     `json:"first_seen_at,omitempty"`
+	NextPlan    *NextPlan `json:"next_plan,omitempty"`
+	OwnerID     *int64    `json:"owner_id,omitempty"`
+	IPs         []string  `json:"ips"`
+	AllGroups   bool      `json:"all_groups"`
+	Groups      []int64   `json:"groups"`
+	LimitGB     float64   `json:"limit_gb"`
+	SpeedMbps   float64   `json:"speed_mbps"`
+	Reset       string    `json:"reset"` // never, month, week, day
+	Expires     string    `json:"expires"`
+	UsedBytes   int64     `json:"used_bytes"`
+	PeriodStart int64     `json:"period_start"`
+	AuthKey     string    `json:"auth_key,omitempty"`
+	AuthIP      string    `json:"auth_ip,omitempty"`
+	MaxDevices  int       `json:"max_devices"`
+	Created     int64     `json:"created"`
+}
+
+// EffectiveStatus returns the computed runtime status of the client.
+func (c *Client) EffectiveStatus(now time.Time) string {
+	if !c.Enabled || c.Status == "disabled" {
+		return "disabled"
+	}
+	if c.Status == "on_hold" {
+		return "on_hold"
+	}
+	if c.Expires != "" {
+		if t, err := time.Parse("2006-01-02", c.Expires); err == nil && now.After(t.Add(24*time.Hour)) {
+			return "expired"
+		}
+	}
+	if c.LimitGB > 0 && float64(c.UsedBytes) >= c.LimitGB*1e9 {
+		return "limited"
+	}
+	return "active"
 }
 
 // EffectiveMaxDevices returns the client's max device count, defaulting to 3 when unset.
@@ -449,22 +485,39 @@ func (d *DB) DeleteGroup(id int64) error {
 
 // ---- clients ----
 
-const clientCols = `id,name,enabled,ips,all_groups,group_ids,limit_gb,speed_mbps,reset,expires,used_bytes,period_start,auth_key,auth_ip,max_devices,created`
+const clientCols = `id,name,enabled,status,on_hold_days,first_seen_at,next_plan,owner_id,ips,all_groups,group_ids,limit_gb,speed_mbps,reset,expires,used_bytes,period_start,auth_key,auth_ip,max_devices,created`
 
 func scanClient(sc interface{ Scan(...any) error }) (*Client, error) {
 	var c Client
-	var ips, grp []byte
-	var periodStart *time.Time
+	var ips, grp, nextPlan []byte
+	var firstSeen, periodStart *time.Time
 	var created time.Time
 	if err := sc.Scan(
-		&c.ID, &c.Name, &c.Enabled, &ips, &c.AllGroups, &grp,
+		&c.ID, &c.Name, &c.Enabled, &c.Status, &c.OnHoldDays, &firstSeen, &nextPlan, &c.OwnerID,
+		&ips, &c.AllGroups, &grp,
 		&c.LimitGB, &c.SpeedMbps, &c.Reset, &c.Expires,
 		&c.UsedBytes, &periodStart, &c.AuthKey, &c.AuthIP, &c.MaxDevices, &created,
 	); err != nil {
 		return nil, err
 	}
+	if c.Status == "" {
+		if c.Enabled {
+			c.Status = "active"
+		} else {
+			c.Status = "disabled"
+		}
+	}
+	c.FirstSeenAt = nullTimeToUnix(firstSeen)
 	c.PeriodStart = nullTimeToUnix(periodStart)
 	c.Created = created.Unix()
+	if len(nextPlan) > 0 && string(nextPlan) != "null" {
+		var np NextPlan
+		unmarshalJSON(nextPlan, &np)
+		if np.Groups == nil {
+			np.Groups = []int64{}
+		}
+		c.NextPlan = &np
+	}
 	unmarshalJSON(ips, &c.IPs)
 	unmarshalJSON(grp, &c.Groups)
 	if c.IPs == nil {
@@ -474,6 +527,35 @@ func scanClient(sc interface{ Scan(...any) error }) (*Client, error) {
 		c.Groups = []int64{}
 	}
 	return &c, nil
+}
+
+func marshalNullableNextPlan(np *NextPlan) *string {
+	if np == nil {
+		return nil
+	}
+	cp := *np
+	if cp.Groups == nil {
+		cp.Groups = []int64{}
+	}
+	s := marshalJSON(cp)
+	return &s
+}
+
+func normalizeClientStatus(c *Client) {
+	switch c.Status {
+	case "active", "on_hold", "disabled", "expired", "limited":
+	default:
+		if c.Enabled {
+			c.Status = "active"
+		} else {
+			c.Status = "disabled"
+		}
+	}
+	if !c.Enabled {
+		c.Status = "disabled"
+	} else if c.Status == "disabled" {
+		c.Status = "active"
+	}
 }
 
 func (d *DB) Clients() ([]*Client, error) {
@@ -517,6 +599,7 @@ func (d *DB) SaveClient(c *Client) error {
 	if c.MaxDevices <= 0 {
 		c.MaxDevices = 3
 	}
+	normalizeClientStatus(c)
 
 	ctx, cancel := d.queryCtx()
 	defer cancel()
@@ -527,11 +610,13 @@ func (d *DB) SaveClient(c *Client) error {
 			c.PeriodStart = c.Created
 		}
 		err := d.Pool.QueryRow(ctx, `INSERT INTO clients(
-			name,enabled,ips,all_groups,group_ids,limit_gb,speed_mbps,reset,expires,
+			name,enabled,status,on_hold_days,first_seen_at,next_plan,owner_id,
+			ips,all_groups,group_ids,limit_gb,speed_mbps,reset,expires,
 			used_bytes,period_start,auth_key,auth_ip,max_devices,created
-		) VALUES($1,$2,$3::jsonb,$4,$5::jsonb,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15)
+		) VALUES($1,$2,$3,$4,$5,$6::jsonb,$7,$8::jsonb,$9,$10::jsonb,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20)
 		RETURNING id`,
-			c.Name, c.Enabled, marshalJSON(c.IPs), c.AllGroups, marshalJSON(c.Groups),
+			c.Name, c.Enabled, c.Status, c.OnHoldDays, unixToNullTime(c.FirstSeenAt), marshalNullableNextPlan(c.NextPlan), c.OwnerID,
+			marshalJSON(c.IPs), c.AllGroups, marshalJSON(c.Groups),
 			c.LimitGB, c.SpeedMbps, c.Reset, c.Expires,
 			c.UsedBytes, unixToNullTime(c.PeriodStart), c.AuthKey, c.AuthIP, c.MaxDevices, unixToTime(c.Created),
 		).Scan(&c.ID)
@@ -539,10 +624,12 @@ func (d *DB) SaveClient(c *Client) error {
 	}
 
 	_, err := d.Pool.Exec(ctx, `UPDATE clients SET
-		name=$1,enabled=$2,ips=$3::jsonb,all_groups=$4,group_ids=$5::jsonb,
-		limit_gb=$6,speed_mbps=$7,reset=$8,expires=$9,auth_key=$10,auth_ip=$11,max_devices=$12
-		WHERE id=$13`,
-		c.Name, c.Enabled, marshalJSON(c.IPs), c.AllGroups, marshalJSON(c.Groups),
+		name=$1,enabled=$2,status=$3,on_hold_days=$4,first_seen_at=$5,next_plan=$6::jsonb,owner_id=$7,
+		ips=$8::jsonb,all_groups=$9,group_ids=$10::jsonb,
+		limit_gb=$11,speed_mbps=$12,reset=$13,expires=$14,auth_key=$15,auth_ip=$16,max_devices=$17
+		WHERE id=$18`,
+		c.Name, c.Enabled, c.Status, c.OnHoldDays, unixToNullTime(c.FirstSeenAt), marshalNullableNextPlan(c.NextPlan), c.OwnerID,
+		marshalJSON(c.IPs), c.AllGroups, marshalJSON(c.Groups),
 		c.LimitGB, c.SpeedMbps, c.Reset, c.Expires, c.AuthKey, c.AuthIP, c.MaxDevices, c.ID,
 	)
 	return uniq(err, "a client with this name exists")
@@ -621,8 +708,124 @@ func (d *DB) ResetClientUsage(id int64) error {
 	ctx, cancel := d.queryCtx()
 	defer cancel()
 
-	_, err := d.Pool.Exec(ctx, `UPDATE clients SET used_bytes = 0, period_start = $1 WHERE id = $2`, time.Now().UTC(), id)
+	_, err := d.Pool.Exec(ctx, `UPDATE clients
+		SET used_bytes = 0, period_start = $1,
+			status = CASE WHEN status = 'limited' AND enabled = TRUE THEN 'active' ELSE status END
+		WHERE id = $2`, time.Now().UTC(), id)
 	return err
+}
+
+// ActivateOnHoldClient atomically transitions an on_hold client to active on first activity.
+func (d *DB) ActivateOnHoldClient(ctx context.Context, id int64, at time.Time) (*Client, bool, error) {
+	at = at.UTC()
+	var activated *Client
+	err := d.WithWritePermit(ctx, func(ctx context.Context) error {
+		return RetryTx(ctx, d.Pool, 3, func(tx pgx.Tx) error {
+			c, err := scanClient(tx.QueryRow(ctx, `SELECT `+clientCols+` FROM clients WHERE id = $1 FOR UPDATE`, id))
+			if errors.Is(err, pgx.ErrNoRows) {
+				return nil
+			}
+			if err != nil {
+				return err
+			}
+			if !c.Enabled || c.Status != "on_hold" {
+				return nil
+			}
+			exp := c.Expires
+			if c.OnHoldDays > 0 {
+				exp = at.AddDate(0, 0, c.OnHoldDays).Format("2006-01-02")
+			}
+			row := tx.QueryRow(ctx, `UPDATE clients
+				SET status = 'active',
+					first_seen_at = COALESCE(first_seen_at, $1),
+					period_start = $1,
+					expires = $2
+				WHERE id = $3
+				RETURNING `+clientCols, at, exp, id)
+			updated, err := scanClient(row)
+			if err != nil {
+				return err
+			}
+			activated = updated
+			return nil
+		})
+	})
+	return activated, activated != nil, err
+}
+
+// ApplyNextPlan atomically applies a client's queued next_plan, resetting usage and clearing next_plan.
+func (d *DB) ApplyNextPlan(ctx context.Context, id int64, at time.Time) (*Client, bool, error) {
+	at = at.UTC()
+	var renewed *Client
+	err := d.WithWritePermit(ctx, func(ctx context.Context) error {
+		return RetryTx(ctx, d.Pool, 3, func(tx pgx.Tx) error {
+			c, err := scanClient(tx.QueryRow(ctx, `SELECT `+clientCols+` FROM clients WHERE id = $1 FOR UPDATE`, id))
+			if errors.Is(err, pgx.ErrNoRows) {
+				return nil
+			}
+			if err != nil {
+				return err
+			}
+			if c.NextPlan == nil {
+				return nil
+			}
+			np := c.NextPlan
+			reset := np.Reset
+			switch reset {
+			case "never", "month", "week", "day":
+			default:
+				reset = "month"
+			}
+			maxDev := np.MaxDevices
+			if maxDev <= 0 {
+				maxDev = c.EffectiveMaxDevices()
+			}
+			exp := ""
+			if np.DurationDays > 0 {
+				exp = at.AddDate(0, 0, np.DurationDays).Format("2006-01-02")
+			}
+			groups := np.Groups
+			if groups == nil {
+				groups = []int64{}
+			}
+			row := tx.QueryRow(ctx, `UPDATE clients
+				SET used_bytes = 0,
+					period_start = $1,
+					limit_gb = $2,
+					speed_mbps = $3,
+					reset = $4,
+					all_groups = $5,
+					group_ids = $6::jsonb,
+					max_devices = $7,
+					expires = $8,
+					status = 'active',
+					enabled = TRUE,
+					next_plan = NULL
+				WHERE id = $9
+				RETURNING `+clientCols,
+				at, np.LimitGB, np.SpeedMbps, reset, np.AllGroups, marshalJSON(groups), maxDev, exp, id)
+			updated, err := scanClient(row)
+			if err != nil {
+				return err
+			}
+			renewed = updated
+			return nil
+		})
+	})
+	return renewed, renewed != nil, err
+}
+
+// SetClientStatus updates the persisted status column on a client.
+func (d *DB) SetClientStatus(ctx context.Context, id int64, status string) error {
+	_, err := d.Pool.Exec(ctx, `UPDATE clients SET status = $1 WHERE id = $2`, status, id)
+	return err
+}
+
+// OwnerQuotaUsage returns a reseller's current client count, total allocated limit_gb, and total used_bytes.
+func (d *DB) OwnerQuotaUsage(ctx context.Context, ownerID int64) (clientCount int, allocatedGB float64, usedBytes int64, err error) {
+	err = d.Pool.QueryRow(ctx, `SELECT COUNT(*)::int, COALESCE(SUM(limit_gb), 0)::double precision, COALESCE(SUM(used_bytes), 0)::bigint
+		FROM clients WHERE owner_id = $1`, ownerID).Scan(&clientCount, &allocatedGB, &usedBytes)
+	return clientCount, allocatedGB, usedBytes, err
 }
 
 func (d *DB) DeleteClient(id int64) error {

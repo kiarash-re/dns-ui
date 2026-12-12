@@ -15,15 +15,16 @@ import (
 
 type clientOut struct {
 	*store.Client
-	CCs           []string `json:"ccs"`
-	Blocked       bool     `json:"blocked"`
-	Throttled     bool     `json:"throttled"`
-	ActiveDevices int      `json:"active_devices"`
+	CCs             []string `json:"ccs"`
+	Blocked         bool     `json:"blocked"`
+	Throttled       bool     `json:"throttled"`
+	ActiveDevices   int      `json:"active_devices"`
+	EffectiveStatus string   `json:"effective_status"`
 }
 
 func (w *webServer) clientView(c *store.Client) clientOut {
-	o := clientOut{Client: c, Blocked: clientBlocked(c)}
-	o.Throttled = !o.Blocked && c.LimitGB > 0 && float64(c.UsedBytes) >= c.LimitGB*1e9
+	o := clientOut{Client: c, Blocked: clientBlocked(c), EffectiveStatus: c.EffectiveStatus(time.Now())}
+	o.Throttled = !o.Blocked && c.Status != "on_hold" && c.LimitGB > 0 && float64(c.UsedBytes) >= c.LimitGB*1e9
 	if w.p.DNS != nil {
 		o.ActiveDevices = w.p.DNS.LearnedCount(c.ID)
 	}
@@ -48,6 +49,9 @@ func (w *webServer) listClients(rw http.ResponseWriter, r *http.Request) {
 	q := r.URL.Query()
 	paged := q.Has("page") || q.Has("limit")
 	in := store.ClientSearch{Query: strings.TrimSpace(q.Get("q")), Status: q.Get("status"), Sort: q.Get("sort")}
+	if admin := reqAdmin(r); admin != nil && !isSuperadmin(admin) {
+		in.OwnerID = &admin.ID
+	}
 	if paged {
 		in.Page, in.Limit = 1, 50
 		for _, option := range []struct {
@@ -96,22 +100,75 @@ func (w *webServer) getClient(rw http.ResponseWriter, r *http.Request) {
 		writeErr(rw, 404, "no such client")
 		return
 	}
+	if !canAccessClient(reqAdmin(r), c) {
+		writeErr(rw, 403, "forbidden")
+		return
+	}
 	writeJSON(rw, w.clientView(c))
 }
 
 func (w *webServer) saveClient(rw http.ResponseWriter, r *http.Request) {
-	var in store.Client
+	var in struct {
+		store.Client
+		Enabled    *bool `json:"enabled"`
+		TemplateID int64 `json:"template_id"`
+	}
 	if err := readJSON(r, &in); err != nil {
 		writeErr(rw, 400, err.Error())
 		return
 	}
+	admin := reqAdmin(r)
 	id := pathID(r)
-	c := &store.Client{Reset: "month"}
+	c := &store.Client{Reset: "month", Status: "active", Enabled: true}
+	var existing *store.Client
 	if id != 0 {
 		var err error
 		if c, err = w.p.DB.Client(id); err != nil {
 			writeErr(rw, 404, "no such client")
 			return
+		}
+		if !canAccessClient(admin, c) {
+			writeErr(rw, 403, "forbidden")
+			return
+		}
+		cp := *c
+		existing = &cp
+	}
+	if in.TemplateID > 0 {
+		tpl, err := w.p.DB.Template(in.TemplateID)
+		if err != nil {
+			writeErr(rw, 404, "no such template")
+			return
+		}
+		if !templateAllowedForAdmin(admin, tpl) {
+			writeErr(rw, 403, "template is not allowed for this reseller")
+			return
+		}
+		applyTemplateToClient(c, tpl, time.Now())
+		if in.LimitGB == 0 {
+			in.LimitGB = c.LimitGB
+		}
+		if in.SpeedMbps == 0 {
+			in.SpeedMbps = c.SpeedMbps
+		}
+		if in.Reset == "" {
+			in.Reset = c.Reset
+		}
+		if in.Expires == "" {
+			in.Expires = c.Expires
+		}
+		if in.Status == "" {
+			in.Status = c.Status
+		}
+		if in.OnHoldDays == 0 {
+			in.OnHoldDays = c.OnHoldDays
+		}
+		if in.MaxDevices == 0 {
+			in.MaxDevices = c.MaxDevices
+		}
+		if !in.AllGroups && len(in.Groups) == 0 {
+			in.AllGroups = c.AllGroups
+			in.Groups = c.Groups
 		}
 	}
 	c.Name = strings.TrimSpace(in.Name)
@@ -119,7 +176,9 @@ func (w *webServer) saveClient(rw http.ResponseWriter, r *http.Request) {
 		writeErr(rw, 400, "enter a name")
 		return
 	}
-	c.Enabled = in.Enabled
+	if in.Enabled != nil {
+		c.Enabled = *in.Enabled
+	}
 	c.IPs = nil
 	seen := map[string]bool{}
 	for _, s := range in.IPs {
@@ -177,7 +236,7 @@ func (w *webServer) saveClient(rw http.ResponseWriter, r *http.Request) {
 			}
 		}
 	}
-	c.AllGroups = in.AllGroups || len(in.Groups) == 0
+	c.AllGroups = in.AllGroups || (isSuperadmin(admin) && len(in.Groups) == 0)
 	c.Groups = []int64{}
 	if !c.AllGroups {
 		gs, _ := w.p.DB.Groups()
@@ -218,6 +277,58 @@ func (w *webServer) saveClient(rw http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
+	if in.OnHoldDays < 0 || in.OnHoldDays > 3650 {
+		writeErr(rw, 400, "on_hold_days must be between 0 and 3650")
+		return
+	}
+	c.OnHoldDays = in.OnHoldDays
+	if in.Status != "" {
+		switch in.Status {
+		case "active", "on_hold", "disabled", "expired", "limited":
+			c.Status = in.Status
+		default:
+			writeErr(rw, 400, "invalid client status")
+			return
+		}
+	}
+	if !c.Enabled {
+		c.Status = "disabled"
+	} else if c.Status == "disabled" || c.Status == "" {
+		c.Status = "active"
+	}
+	if in.NextPlan != nil {
+		np := *in.NextPlan
+		if np.LimitGB < 0 || np.SpeedMbps < 0 || np.DurationDays < 0 {
+			writeErr(rw, 400, "next_plan limits and duration cannot be negative")
+			return
+		}
+		if !np.AllGroups {
+			np.Groups = filterValidGroups(w.p.DB, np.Groups)
+		} else {
+			np.Groups = []int64{}
+		}
+		if !isSuperadmin(admin) {
+			if err := validateResellerClient(r.Context(), w.p.DB, admin, np.AllGroups, np.Groups, np.LimitGB, existing, 0, 0); err != nil {
+				writeErr(rw, 403, "next_plan: "+err.Error())
+				return
+			}
+		}
+		c.NextPlan = &np
+	} else {
+		c.NextPlan = nil
+	}
+	if !isSuperadmin(admin) {
+		ownerID := admin.ID
+		c.OwnerID = &ownerID
+		ctx, cancel := context.WithTimeout(r.Context(), 10*time.Second)
+		defer cancel()
+		if err := validateResellerClient(ctx, w.p.DB, admin, c.AllGroups, c.Groups, c.LimitGB, existing, 0, 0); err != nil {
+			writeErr(rw, 403, err.Error())
+			return
+		}
+	} else if in.OwnerID != nil {
+		c.OwnerID = in.OwnerID
+	}
 	if err := w.p.DB.SaveClient(c); err != nil {
 		writeErr(rw, 500, err.Error())
 		return
@@ -244,7 +355,16 @@ func (w *webServer) toggleClient(rw http.ResponseWriter, r *http.Request) {
 		writeErr(rw, 404, "no such client")
 		return
 	}
+	if !canAccessClient(reqAdmin(r), c) {
+		writeErr(rw, 403, "forbidden")
+		return
+	}
 	c.Enabled = in.Enabled
+	if in.Enabled && c.Status == "disabled" {
+		c.Status = "active"
+	} else if !in.Enabled {
+		c.Status = "disabled"
+	}
 	if err := w.p.DB.SaveClient(c); err != nil {
 		writeErr(rw, 500, err.Error())
 		return
@@ -264,6 +384,10 @@ func (w *webServer) deleteClient(rw http.ResponseWriter, r *http.Request) {
 		writeErr(rw, 404, "no such client")
 		return
 	}
+	if !canAccessClient(reqAdmin(r), c) {
+		writeErr(rw, 403, "forbidden")
+		return
+	}
 	if err := w.p.DB.DeleteClient(c.ID); err != nil {
 		writeErr(rw, 500, err.Error())
 		return
@@ -277,6 +401,10 @@ func (w *webServer) resetClient(rw http.ResponseWriter, r *http.Request) {
 	c, err := w.p.DB.Client(pathID(r))
 	if err != nil {
 		writeErr(rw, 404, "no such client")
+		return
+	}
+	if !canAccessClient(reqAdmin(r), c) {
+		writeErr(rw, 403, "forbidden")
 		return
 	}
 	if err := w.p.DB.ResetClientUsage(c.ID); err != nil {

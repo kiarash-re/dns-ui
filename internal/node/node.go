@@ -299,6 +299,7 @@ func Run(ctx context.Context, dir string, log *slog.Logger) error {
 	s.dns = dnssrv.New(log, nil, s.country, nodeMapper{s}, s.dnsCert.Load)
 	s.dns.SetOnQuery(s.addQuery)
 	s.dns.SetOnLearn(s.onDNSLearn)
+	s.dns.SetOnFirstSeen(s.onDNSFirstSeen)
 	if b, err := os.ReadFile(filepath.Join(nd, "config.json")); err == nil {
 		var cfg engine.Config
 		if json.Unmarshal(b, &cfg) == nil {
@@ -793,6 +794,26 @@ func (s *Server) onDNSLearn(clientID int64, ip netip.Addr) {
 	}()
 }
 
+func (s *Server) onDNSFirstSeen(clientID int64) {
+	payload := RelayActivateRequest{
+		NodeID:   s.state.ID,
+		ClientID: clientID,
+	}
+	go func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+		defer cancel()
+		resp, err := s.relayRequest(ctx, RelayActivatePath, payload)
+		if err != nil {
+			if s.log != nil {
+				s.log.Debug("relay activate failed", "err", err)
+			}
+			return
+		}
+		io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
+		resp.Body.Close()
+	}()
+}
+
 type nodeMapper struct{ s *Server }
 
 func (m nodeMapper) MapL4(ctx context.Context, nodeID, groupID int64, pool, client netip.Addr, name string) error {
@@ -981,6 +1002,7 @@ func (s *Server) applyDNS(cfg engine.Config) error {
 			Groups:     map[int64]bool{},
 			Blocked:    c.Blocked,
 		}
+		cr.OnHold.Store(c.OnHold)
 		for _, gid := range c.Groups {
 			cr.Groups[gid] = true
 		}
@@ -1581,6 +1603,7 @@ func (s *Server) patchClients(w http.ResponseWriter, r *http.Request) {
 					Groups:     map[int64]bool{},
 					Blocked:    c.Blocked,
 				}
+				cr.OnHold.Store(c.OnHold)
 				for _, gid := range c.Groups {
 					cr.Groups[gid] = true
 				}

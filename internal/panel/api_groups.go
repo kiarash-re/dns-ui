@@ -29,8 +29,16 @@ func (w *webServer) listGroups(rw http.ResponseWriter, r *http.Request) {
 	if err != nil {
 		counts = map[int64]int64{}
 	}
+	admin := reqAdmin(r)
+	allowed := map[int64]bool{}
+	if !isSuperadmin(admin) && admin != nil {
+		allowed = allowedGroupSet(admin)
+	}
 	out := make([]groupOut, 0, len(gs))
 	for _, g := range gs {
+		if !isSuperadmin(admin) && !allowed[g.ID] {
+			continue
+		}
 		out = append(out, groupOut{g, counts[g.ID]})
 	}
 	writeJSON(rw, out)

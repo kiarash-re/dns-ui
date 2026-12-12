@@ -108,6 +108,21 @@ func (p *Panel) proxiedShare(window time.Duration) float64 {
 }
 
 func (w *webServer) overview(rw http.ResponseWriter, r *http.Request) {
+	if admin := reqAdmin(r); admin != nil && !isSuperadmin(admin) {
+		cnt, alloc, used, _ := w.p.DB.OwnerQuotaUsage(r.Context(), admin.ID)
+		writeJSON(rw, map[string]any{
+			"reseller":          true,
+			"client_count":      cnt,
+			"max_clients":       admin.MaxClients,
+			"allocated_gb":      alloc,
+			"max_traffic_gb":    admin.MaxTrafficGB,
+			"used_bytes":        used,
+			"allowed_group_ids": admin.AllowedGroupIDs,
+			"servers":           []any{},
+			"top_sni":           []any{},
+		})
+		return
+	}
 	p := w.p
 	nodes, _ := p.DB.Nodes()
 	rollups := p.overviewCache.get(w.overviewRollups)

@@ -30,6 +30,7 @@ import (
 	"github.com/Sir-MmD/dns-ui/internal/logs"
 	"github.com/Sir-MmD/dns-ui/internal/pki"
 	"github.com/Sir-MmD/dns-ui/internal/store"
+	"github.com/Sir-MmD/dns-ui/internal/webhook"
 	"github.com/Sir-MmD/dns-ui/internal/xray"
 )
 
@@ -41,10 +42,11 @@ type Panel struct {
 	Geo     *geo.Store
 	Logs    *logs.Logs
 	CA      *pki.CA
-	DNS     *dnssrv.Server
-	Engine  *engine.Engine
-	Xray    *xray.Manager
-	Started time.Time
+	DNS      *dnssrv.Server
+	Engine   *engine.Engine
+	Xray     *xray.Manager
+	Webhooks *webhook.Dispatcher
+	Started  time.Time
 
 	nodes         *nodeManager
 	web           *webServer
@@ -69,6 +71,7 @@ type Panel struct {
 	learnTimer    *time.Timer
 	learnIDs      map[int64]bool
 	monitor       monitorState
+	lifecycle     lifecycleState
 }
 
 // Open prepares the panel from dir (database, geo files, CA). It does not start listeners.
@@ -139,6 +142,11 @@ func (p *Panel) Run(ctx context.Context) error {
 	p.usage = newUsageTracker(p)
 	p.acme = newACME(p)
 	p.loadCert()
+	if p.Webhooks == nil {
+		p.Webhooks = webhook.New(p.DB, p.Log)
+	}
+	p.Webhooks.Start(ctx)
+	defer p.Webhooks.Close()
 
 	workersCtx, workersCancel := context.WithCancel(ctx)
 	var workersWG sync.WaitGroup
@@ -150,6 +158,18 @@ func (p *Panel) Run(ctx context.Context) error {
 	local, _ := p.DB.LocalNode()
 	p.Xray = xray.NewManager(p.Dir, filepath.Join(p.Dir, "geo"), p.Log.With("comp", "xray"), func(s xray.Settings) {
 		p.DB.PutJSON(config.KeyXray, s)
+	})
+	p.Xray.SetOnFailover(func(from, to string, delayMS int) {
+		nodeName := "This server"
+		if local != nil && local.Name != "" {
+			nodeName = local.Name
+		}
+		p.emitWebhook(webhook.EventXrayFailover, map[string]any{
+			"node":     nodeName,
+			"from":     from,
+			"to":       to,
+			"delay_ms": delayMS,
+		})
 	})
 	if local != nil && local.Xray {
 		if err := p.Xray.Apply(config.LoadXray(p.DB)); err != nil {
@@ -181,6 +201,7 @@ func (p *Panel) Run(ctx context.Context) error {
 	p.DNS = dnssrv.New(p.Log.With("comp", "dns"), p.Logs, p.Country, mapper{p}, p.Cert)
 	p.DNS.SetOnLearn(func(id int64, _ netip.Addr) { p.onClientLearn(id) })
 	p.DNS.SetOnLearnReassign(p.onClientLearn)
+	p.DNS.SetOnFirstSeen(p.onClientFirstSeen)
 	defer func() {
 		p.learnMu.Lock()
 		if p.learnTimer != nil {

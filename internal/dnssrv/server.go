@@ -36,28 +36,38 @@ type Mapper interface {
 // Country looks up a client's country.
 type Country func(netip.Addr) string
 
+type QueryCounterKey struct {
+	Layer int
+	Proto string
+	Rcode int
+}
+
 // Server is the DNS server.
 type Server struct {
-	log      *slog.Logger
-	logs     *logs.Logs
-	onQuery  func(logs.Query)
-	country  Country
-	mapper   Mapper
-	policy   atomic.Pointer[Policy]
-	resolver atomic.Pointer[resolver.Resolver]
-	certs    func() *tls.Certificate
-	learned  *LearnStore
-	stopped  atomic.Bool
+	log         *slog.Logger
+	logs        *logs.Logs
+	onQuery     func(logs.Query)
+	onFirstSeen func(int64)
+	country     Country
+	mapper      Mapper
+	policy      atomic.Pointer[Policy]
+	resolver    atomic.Pointer[resolver.Resolver]
+	certs       func() *tls.Certificate
+	learned     *LearnStore
+	stopped     atomic.Bool
 
-	mu      sync.Mutex
-	servers []*dns.Server
-	running bool
-	started time.Time
-	status  []ListenerStatus
-	recent  sync.Map // l4 mapping cache: mapKey -> mapSeen
-	stored  atomic.Int64
-	total   atomic.Int64
-	l4fail  atomic.Int64
+	mu         sync.Mutex
+	servers    []*dns.Server
+	running    bool
+	started    time.Time
+	status     []ListenerStatus
+	recent     sync.Map // l4 mapping cache: mapKey -> mapSeen
+	qCounters  sync.Map // QueryCounterKey -> *atomic.Int64
+	cacheHits  atomic.Int64
+	cacheTotal atomic.Int64
+	stored     atomic.Int64
+	total      atomic.Int64
+	l4fail     atomic.Int64
 
 	inflight chan struct{} // queries being answered, to drop floods instead of piling up
 	mapSem   chan struct{} // Layer 4 mappings being installed
@@ -138,6 +148,48 @@ func (s *Server) ClientForIP(a netip.Addr) (*ClientRule, bool) {
 
 // SetOnQuery registers an optional callback invoked for every answered DNS query (used by DNS Edge nodes).
 func (s *Server) SetOnQuery(fn func(logs.Query)) { s.onQuery = fn }
+
+// SetOnFirstSeen registers an optional callback invoked asynchronously the first time an on_hold client queries DNS.
+func (s *Server) SetOnFirstSeen(fn func(clientID int64)) { s.onFirstSeen = fn }
+
+func (s *Server) recordQueryCounter(layer int, proto string, rcode int, cached bool) {
+	if proto == "" {
+		proto = "udp"
+	}
+	k := QueryCounterKey{Layer: layer, Proto: proto, Rcode: rcode}
+	if v, ok := s.qCounters.Load(k); ok {
+		v.(*atomic.Int64).Add(1)
+	} else {
+		c := &atomic.Int64{}
+		actual, _ := s.qCounters.LoadOrStore(k, c)
+		actual.(*atomic.Int64).Add(1)
+	}
+	if layer == logs.Direct {
+		s.cacheTotal.Add(1)
+		if cached {
+			s.cacheHits.Add(1)
+		}
+	}
+}
+
+// QueryCounters returns a snapshot of query counts by (layer, proto, rcode).
+func (s *Server) QueryCounters() map[QueryCounterKey]int64 {
+	out := map[QueryCounterKey]int64{}
+	s.qCounters.Range(func(k, v any) bool {
+		out[k.(QueryCounterKey)] = v.(*atomic.Int64).Load()
+		return true
+	})
+	return out
+}
+
+// CacheHitRatio returns the upstream cache hit ratio in [0, 1].
+func (s *Server) CacheHitRatio() float64 {
+	tot := s.cacheTotal.Load()
+	if tot <= 0 {
+		return 0
+	}
+	return float64(s.cacheHits.Load()) / float64(tot)
+}
 
 // SetPolicy swaps the policy (groups, targets, clients) live.
 func (s *Server) SetPolicy(p *Policy) {
@@ -477,6 +529,7 @@ func (s *Server) answerWithToken(ctx context.Context, r *dns.Msg, client netip.A
 	if record {
 		defer func() {
 			entry.MS = int(time.Since(start).Milliseconds())
+			s.recordQueryCounter(entry.Layer, entry.Proto, entry.Rcode, entry.Cache)
 			if s.logs != nil {
 				s.logs.AddQuery(entry)
 			}
@@ -504,6 +557,11 @@ func (s *Server) answerWithToken(ctx context.Context, r *dns.Msg, client netip.A
 			m.SetRcode(r, dns.RcodeRefused)
 			entry.Rcode = dns.RcodeRefused
 			return m, nil, 0
+		}
+	}
+	if record && cl != nil && cl.OnHold.CompareAndSwap(true, false) {
+		if fn := s.onFirstSeen; fn != nil {
+			go fn(cl.ID)
 		}
 	}
 

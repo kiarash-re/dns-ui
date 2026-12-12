@@ -46,6 +46,7 @@ type ClientConf struct {
 	All         bool     `json:"all"`
 	Groups      []int64  `json:"groups"`
 	Blocked     bool     `json:"blocked"`
+	OnHold      bool     `json:"on_hold,omitempty"`
 	ThrottleBps int64    `json:"throttle_bps,omitempty"`
 }
 

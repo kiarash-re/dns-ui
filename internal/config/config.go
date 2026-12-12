@@ -85,9 +85,10 @@ type Telegram struct {
 
 // API is Settings > API.
 type API struct {
-	Enabled     bool `json:"enabled"`
-	MCPEnabled  bool `json:"mcp_enabled"`
-	MCPReadOnly bool `json:"mcp_read_only"`
+	Enabled        bool `json:"enabled"`
+	MCPEnabled     bool `json:"mcp_enabled"`
+	MCPReadOnly    bool `json:"mcp_read_only"`
+	MetricsEnabled bool `json:"metrics_enabled"`
 }
 
 // Update is Settings > Update.
@@ -132,7 +133,9 @@ func DefaultTelegram() Telegram {
 	return Telegram{Notify: Notify{Login: true, FailedLogin: true, NodeDown: true, CertExpiry: true}, Backup: true, BackupIntervalH: 24}
 }
 
-func DefaultAPI() API { return API{Enabled: true, MCPEnabled: false, MCPReadOnly: true} }
+func DefaultAPI() API {
+	return API{Enabled: true, MCPEnabled: false, MCPReadOnly: true, MetricsEnabled: false}
+}
 
 func DefaultUpdate() Update { return Update{NodesToo: true, CheckDaily: true} }
 

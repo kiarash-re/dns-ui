@@ -189,11 +189,15 @@ func (m *Manager) RunFailoverLoop(ctx context.Context) {
 				updated := m.cfg
 				updated.Outbounds = append([]Outbound(nil), m.cfg.Outbounds...)
 				updated.Subscriptions = append([]Subscription(nil), m.cfg.Subscriptions...)
+				onFailover := m.onFailover
 				m.mu.Unlock()
 				if shouldSave && m.onSave != nil {
 					m.onSave(updated)
 				}
 				_ = m.Restart()
+				if onFailover != nil {
+					go onFailover(active, b.Tag, br.DelayMS)
+				}
 				fails = 0
 				break
 			}

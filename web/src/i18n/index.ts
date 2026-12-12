@@ -3,13 +3,14 @@ import { en } from './en';
 import { probesEn, probesFa } from './probes';
 import { fa } from './fa';
 import { analyticsEn, analyticsFa } from './analytics';
+import { commercialEn, commercialFa } from './commercial';
 
 export type Lang = 'en' | 'fa';
 
 const STORE_KEY = 'dns-ui-lang';
 const dict: Record<Lang, Record<string, string>> = {
-  en: { ...en, ...analyticsEn, ...probesEn },
-  fa: { ...fa, ...analyticsFa, ...probesFa },
+  en: { ...en, ...analyticsEn, ...probesEn, ...commercialEn },
+  fa: { ...fa, ...analyticsFa, ...probesFa, ...commercialFa },
 };
 
 function readSavedLang(): Lang {

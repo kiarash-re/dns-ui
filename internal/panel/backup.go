@@ -51,7 +51,9 @@ type backupSnapshot struct {
 	APITokens    []snapAPIToken    `json:"api_tokens"`
 	Nodes        []snapNode        `json:"nodes"`
 	Groups       []snapGroup       `json:"groups"`
+	Templates    []snapTemplate    `json:"templates,omitempty"`
 	Clients      []snapClient      `json:"clients"`
+	Webhooks     []snapWebhook     `json:"webhooks,omitempty"`
 	PublicUsage  []snapPublicUsage `json:"public_usage"`
 	Audit        []snapAudit       `json:"audit"`
 	RollDNS      []snapRollDNS     `json:"roll_dns"`
@@ -67,12 +69,17 @@ type snapSetting struct {
 }
 
 type snapAdmin struct {
-	ID         int64     `json:"id"`
-	Username   string    `json:"username"`
-	PassHash   string    `json:"pass_hash"`
-	TOTPSecret string    `json:"totp_secret"`
-	Theme      string    `json:"theme"`
-	Created    time.Time `json:"created"`
+	ID              int64           `json:"id"`
+	Username        string          `json:"username"`
+	PassHash        string          `json:"pass_hash"`
+	TOTPSecret      string          `json:"totp_secret"`
+	Theme           string          `json:"theme"`
+	Role            string          `json:"role,omitempty"`
+	Enabled         *bool           `json:"enabled,omitempty"`
+	MaxClients      int             `json:"max_clients,omitempty"`
+	MaxTrafficGB    float64         `json:"max_traffic_gb,omitempty"`
+	AllowedGroupIDs json.RawMessage `json:"allowed_group_ids,omitempty"`
+	Created         time.Time       `json:"created"`
 }
 
 type snapSession struct {
@@ -85,12 +92,38 @@ type snapSession struct {
 
 type snapAPIToken struct {
 	ID        int64      `json:"id"`
+	AdminID   *int64     `json:"admin_id,omitempty"`
 	Name      string     `json:"name"`
 	TokenHash string     `json:"token_hash"`
 	Last4     string     `json:"last4"`
 	Created   time.Time  `json:"created"`
 	LastUsed  *time.Time `json:"last_used,omitempty"`
 	ExpiresAt *time.Time `json:"expires_at,omitempty"`
+}
+
+type snapTemplate struct {
+	ID            int64           `json:"id"`
+	Name          string          `json:"name"`
+	LimitGB       float64         `json:"limit_gb"`
+	SpeedMbps     float64         `json:"speed_mbps"`
+	DurationDays  int             `json:"duration_days"`
+	Reset         string          `json:"reset"`
+	AllGroups     bool            `json:"all_groups"`
+	GroupIDs      json.RawMessage `json:"group_ids"`
+	MaxDevices    int             `json:"max_devices"`
+	OnHoldDefault bool            `json:"on_hold_default"`
+	Created       time.Time       `json:"created"`
+	Updated       time.Time       `json:"updated"`
+}
+
+type snapWebhook struct {
+	ID      int64           `json:"id"`
+	Name    string          `json:"name"`
+	URL     string          `json:"url"`
+	Secret  string          `json:"secret"`
+	Enabled bool            `json:"enabled"`
+	Events  json.RawMessage `json:"events"`
+	Created time.Time       `json:"created"`
 }
 
 type snapNode struct {
@@ -140,6 +173,11 @@ type snapClient struct {
 	ID          int64           `json:"id"`
 	Name        string          `json:"name"`
 	Enabled     bool            `json:"enabled"`
+	Status      string          `json:"status,omitempty"`
+	OnHoldDays  int             `json:"on_hold_days,omitempty"`
+	FirstSeenAt *time.Time      `json:"first_seen_at,omitempty"`
+	NextPlan    json.RawMessage `json:"next_plan,omitempty"`
+	OwnerID     *int64          `json:"owner_id,omitempty"`
 	IPs         json.RawMessage `json:"ips"`
 	AllGroups   bool            `json:"all_groups"`
 	GroupIDs    json.RawMessage `json:"group_ids"`
@@ -243,16 +281,20 @@ func (p *Panel) exportSnapshot(ctx context.Context) (*backupSnapshot, error) {
 	rows.Close()
 
 	// admins
-	rows, err = tx.Query(ctx, `SELECT id, username, pass_hash, totp_secret, theme, created FROM admins ORDER BY id`)
+	rows, err = tx.Query(ctx, `SELECT id, username, pass_hash, totp_secret, theme, role, enabled, max_clients, max_traffic_gb, allowed_group_ids::text, created FROM admins ORDER BY id`)
 	if err != nil {
 		return nil, fmt.Errorf("admins: %w", err)
 	}
 	for rows.Next() {
 		var r snapAdmin
-		if err := rows.Scan(&r.ID, &r.Username, &r.PassHash, &r.TOTPSecret, &r.Theme, &r.Created); err != nil {
+		var enabled bool
+		var allowed string
+		if err := rows.Scan(&r.ID, &r.Username, &r.PassHash, &r.TOTPSecret, &r.Theme, &r.Role, &enabled, &r.MaxClients, &r.MaxTrafficGB, &allowed, &r.Created); err != nil {
 			rows.Close()
 			return nil, err
 		}
+		r.Enabled = &enabled
+		r.AllowedGroupIDs = json.RawMessage(allowed)
 		snap.Admins = append(snap.Admins, r)
 	}
 	if err := rows.Err(); err != nil {
@@ -281,13 +323,13 @@ func (p *Panel) exportSnapshot(ctx context.Context) (*backupSnapshot, error) {
 	rows.Close()
 
 	// api_tokens
-	rows, err = tx.Query(ctx, `SELECT id, name, token_hash, last4, created, last_used, expires_at FROM api_tokens ORDER BY id`)
+	rows, err = tx.Query(ctx, `SELECT id, admin_id, name, token_hash, last4, created, last_used, expires_at FROM api_tokens ORDER BY id`)
 	if err != nil {
 		return nil, fmt.Errorf("api_tokens: %w", err)
 	}
 	for rows.Next() {
 		var r snapAPIToken
-		if err := rows.Scan(&r.ID, &r.Name, &r.TokenHash, &r.Last4, &r.Created, &r.LastUsed, &r.ExpiresAt); err != nil {
+		if err := rows.Scan(&r.ID, &r.AdminID, &r.Name, &r.TokenHash, &r.Last4, &r.Created, &r.LastUsed, &r.ExpiresAt); err != nil {
 			rows.Close()
 			return nil, err
 		}
@@ -349,17 +391,63 @@ func (p *Panel) exportSnapshot(ctx context.Context) (*backupSnapshot, error) {
 	}
 	rows.Close()
 
+	// templates
+	rows, err = tx.Query(ctx, `SELECT id, name, limit_gb, speed_mbps, duration_days, reset, all_groups, group_ids::text, max_devices, on_hold_default, created, updated FROM templates ORDER BY id`)
+	if err != nil {
+		return nil, fmt.Errorf("templates: %w", err)
+	}
+	for rows.Next() {
+		var r snapTemplate
+		var groupIDs string
+		if err := rows.Scan(&r.ID, &r.Name, &r.LimitGB, &r.SpeedMbps, &r.DurationDays, &r.Reset, &r.AllGroups, &groupIDs, &r.MaxDevices, &r.OnHoldDefault, &r.Created, &r.Updated); err != nil {
+			rows.Close()
+			return nil, err
+		}
+		r.GroupIDs = json.RawMessage(groupIDs)
+		snap.Templates = append(snap.Templates, r)
+	}
+	if err := rows.Err(); err != nil {
+		rows.Close()
+		return nil, err
+	}
+	rows.Close()
+
+	// webhooks
+	rows, err = tx.Query(ctx, `SELECT id, name, url, secret, enabled, events::text, created FROM webhooks ORDER BY id`)
+	if err != nil {
+		return nil, fmt.Errorf("webhooks: %w", err)
+	}
+	for rows.Next() {
+		var r snapWebhook
+		var events string
+		if err := rows.Scan(&r.ID, &r.Name, &r.URL, &r.Secret, &r.Enabled, &events, &r.Created); err != nil {
+			rows.Close()
+			return nil, err
+		}
+		r.Events = json.RawMessage(events)
+		snap.Webhooks = append(snap.Webhooks, r)
+	}
+	if err := rows.Err(); err != nil {
+		rows.Close()
+		return nil, err
+	}
+	rows.Close()
+
 	// clients
-	rows, err = tx.Query(ctx, `SELECT id, name, enabled, ips::text, all_groups, group_ids::text, limit_gb, speed_mbps, reset, expires, used_bytes, period_start, auth_key, auth_ip, max_devices, created FROM clients ORDER BY id`)
+	rows, err = tx.Query(ctx, `SELECT id, name, enabled, status, on_hold_days, first_seen_at, next_plan::text, owner_id, ips::text, all_groups, group_ids::text, limit_gb, speed_mbps, reset, expires, used_bytes, period_start, auth_key, auth_ip, max_devices, created FROM clients ORDER BY id`)
 	if err != nil {
 		return nil, fmt.Errorf("clients: %w", err)
 	}
 	for rows.Next() {
 		var r snapClient
 		var ips, groupIDs string
-		if err := rows.Scan(&r.ID, &r.Name, &r.Enabled, &ips, &r.AllGroups, &groupIDs, &r.LimitGB, &r.SpeedMbps, &r.Reset, &r.Expires, &r.UsedBytes, &r.PeriodStart, &r.AuthKey, &r.AuthIP, &r.MaxDevices, &r.Created); err != nil {
+		var nextPlan *string
+		if err := rows.Scan(&r.ID, &r.Name, &r.Enabled, &r.Status, &r.OnHoldDays, &r.FirstSeenAt, &nextPlan, &r.OwnerID, &ips, &r.AllGroups, &groupIDs, &r.LimitGB, &r.SpeedMbps, &r.Reset, &r.Expires, &r.UsedBytes, &r.PeriodStart, &r.AuthKey, &r.AuthIP, &r.MaxDevices, &r.Created); err != nil {
 			rows.Close()
 			return nil, err
+		}
+		if nextPlan != nil {
+			r.NextPlan = json.RawMessage(*nextPlan)
 		}
 		r.IPs = json.RawMessage(ips)
 		r.GroupIDs = json.RawMessage(groupIDs)
@@ -476,7 +564,7 @@ func (p *Panel) importSnapshot(ctx context.Context, snap *backupSnapshot) error 
 	}
 	defer tx.Rollback(ctx)
 
-	if _, err := tx.Exec(ctx, `TRUNCATE settings, admins, sessions, api_tokens, nodes, groups, clients, public_usage, audit, roll_dns, roll_traffic, roll_outbound_traffic, roll_domain_traffic, node_sys_stats RESTART IDENTITY CASCADE`); err != nil {
+	if _, err := tx.Exec(ctx, `TRUNCATE settings, admins, sessions, api_tokens, nodes, groups, templates, webhooks, clients, public_usage, audit, roll_dns, roll_traffic, roll_outbound_traffic, roll_domain_traffic, node_sys_stats RESTART IDENTITY CASCADE`); err != nil {
 		return fmt.Errorf("truncate: %w", err)
 	}
 
@@ -486,8 +574,16 @@ func (p *Panel) importSnapshot(ctx context.Context, snap *backupSnapshot) error 
 		}
 	}
 	for _, r := range snap.Admins {
-		if _, err := tx.Exec(ctx, `INSERT INTO admins(id, username, pass_hash, totp_secret, theme, created) VALUES($1,$2,$3,$4,$5,$6)`,
-			r.ID, r.Username, r.PassHash, r.TOTPSecret, r.Theme, r.Created); err != nil {
+		role := r.Role
+		if role == "" {
+			role = "superadmin"
+		}
+		enabled := true
+		if r.Enabled != nil {
+			enabled = *r.Enabled
+		}
+		if _, err := tx.Exec(ctx, `INSERT INTO admins(id, username, pass_hash, totp_secret, theme, role, enabled, max_clients, max_traffic_gb, allowed_group_ids, created) VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10::jsonb,$11)`,
+			r.ID, r.Username, r.PassHash, r.TOTPSecret, r.Theme, role, enabled, r.MaxClients, r.MaxTrafficGB, jsonOrDefault(r.AllowedGroupIDs, "[]"), r.Created); err != nil {
 			return fmt.Errorf("admins %d: %w", r.ID, err)
 		}
 	}
@@ -498,8 +594,8 @@ func (p *Panel) importSnapshot(ctx context.Context, snap *backupSnapshot) error 
 		}
 	}
 	for _, r := range snap.APITokens {
-		if _, err := tx.Exec(ctx, `INSERT INTO api_tokens(id, name, token_hash, last4, created, last_used, expires_at) VALUES($1,$2,$3,$4,$5,$6,$7)`,
-			r.ID, r.Name, r.TokenHash, r.Last4, r.Created, r.LastUsed, r.ExpiresAt); err != nil {
+		if _, err := tx.Exec(ctx, `INSERT INTO api_tokens(id, admin_id, name, token_hash, last4, created, last_used, expires_at) VALUES($1,$2,$3,$4,$5,$6,$7,$8)`,
+			r.ID, r.AdminID, r.Name, r.TokenHash, r.Last4, r.Created, r.LastUsed, r.ExpiresAt); err != nil {
 			return fmt.Errorf("api_tokens %d: %w", r.ID, err)
 		}
 	}
@@ -520,13 +616,42 @@ func (p *Panel) importSnapshot(ctx context.Context, snap *backupSnapshot) error 
 			return fmt.Errorf("groups %d: %w", r.ID, err)
 		}
 	}
+	for _, r := range snap.Templates {
+		maxDev := r.MaxDevices
+		if maxDev <= 0 {
+			maxDev = 3
+		}
+		if _, err := tx.Exec(ctx, `INSERT INTO templates(id, name, limit_gb, speed_mbps, duration_days, reset, all_groups, group_ids, max_devices, on_hold_default, created, updated) VALUES($1,$2,$3,$4,$5,$6,$7,$8::jsonb,$9,$10,$11,$12)`,
+			r.ID, r.Name, r.LimitGB, r.SpeedMbps, r.DurationDays, r.Reset, r.AllGroups, jsonOrDefault(r.GroupIDs, "[]"), maxDev, r.OnHoldDefault, r.Created, r.Updated); err != nil {
+			return fmt.Errorf("templates %d: %w", r.ID, err)
+		}
+	}
+	for _, r := range snap.Webhooks {
+		if _, err := tx.Exec(ctx, `INSERT INTO webhooks(id, name, url, secret, enabled, events, created) VALUES($1,$2,$3,$4,$5,$6::jsonb,$7)`,
+			r.ID, r.Name, r.URL, r.Secret, r.Enabled, jsonOrDefault(r.Events, "[]"), r.Created); err != nil {
+			return fmt.Errorf("webhooks %d: %w", r.ID, err)
+		}
+	}
 	for _, r := range snap.Clients {
 		maxDev := r.MaxDevices
 		if maxDev <= 0 {
 			maxDev = 3
 		}
-		if _, err := tx.Exec(ctx, `INSERT INTO clients(id, name, enabled, ips, all_groups, group_ids, limit_gb, speed_mbps, reset, expires, used_bytes, period_start, auth_key, auth_ip, max_devices, created) VALUES($1,$2,$3,$4::jsonb,$5,$6::jsonb,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16)`,
-			r.ID, r.Name, r.Enabled, jsonOrDefault(r.IPs, "[]"), r.AllGroups, jsonOrDefault(r.GroupIDs, "[]"), r.LimitGB, r.SpeedMbps, r.Reset, r.Expires, r.UsedBytes, r.PeriodStart, r.AuthKey, r.AuthIP, maxDev, r.Created); err != nil {
+		status := r.Status
+		if status == "" {
+			if r.Enabled {
+				status = "active"
+			} else {
+				status = "disabled"
+			}
+		}
+		var nextPlan *string
+		if len(r.NextPlan) > 0 && string(r.NextPlan) != "null" {
+			s := string(r.NextPlan)
+			nextPlan = &s
+		}
+		if _, err := tx.Exec(ctx, `INSERT INTO clients(id, name, enabled, status, on_hold_days, first_seen_at, next_plan, owner_id, ips, all_groups, group_ids, limit_gb, speed_mbps, reset, expires, used_bytes, period_start, auth_key, auth_ip, max_devices, created) VALUES($1,$2,$3,$4,$5,$6,$7::jsonb,$8,$9::jsonb,$10,$11::jsonb,$12,$13,$14,$15,$16,$17,$18,$19,$20,$21)`,
+			r.ID, r.Name, r.Enabled, status, r.OnHoldDays, r.FirstSeenAt, nextPlan, r.OwnerID, jsonOrDefault(r.IPs, "[]"), r.AllGroups, jsonOrDefault(r.GroupIDs, "[]"), r.LimitGB, r.SpeedMbps, r.Reset, r.Expires, r.UsedBytes, r.PeriodStart, r.AuthKey, r.AuthIP, maxDev, r.Created); err != nil {
 			return fmt.Errorf("clients %d: %w", r.ID, err)
 		}
 	}
@@ -563,7 +688,7 @@ func (p *Panel) importSnapshot(ctx context.Context, snap *backupSnapshot) error 
 		}
 	}
 
-	for _, tbl := range []string{"admins", "api_tokens", "nodes", "groups", "clients", "audit"} {
+	for _, tbl := range []string{"admins", "api_tokens", "nodes", "groups", "templates", "webhooks", "clients", "audit"} {
 		q := fmt.Sprintf(`SELECT setval(pg_get_serial_sequence('%s', 'id'), COALESCE((SELECT MAX(id) FROM %s), 1), (SELECT COUNT(*) > 0 FROM %s))`, tbl, tbl, tbl)
 		if _, err := tx.Exec(ctx, q); err != nil {
 			return fmt.Errorf("reset sequence %s: %w", tbl, err)

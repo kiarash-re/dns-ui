@@ -112,6 +112,7 @@ type ClientRule struct {
 	All        bool
 	Groups     map[int64]bool
 	Blocked    bool // disabled or expired
+	OnHold     atomic.Bool
 }
 
 type prefixRule struct {

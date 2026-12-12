@@ -17,17 +17,28 @@ import (
 
 // Admin is a panel login.
 type Admin struct {
-	ID         int64  `json:"id"`
-	Username   string `json:"username"`
-	PassHash   string `json:"-"`
-	TOTPSecret string `json:"-"`
-	Theme      string `json:"-"`
-	Created    int64  `json:"created"`
+	ID              int64   `json:"id"`
+	Username        string  `json:"username"`
+	PassHash        string  `json:"-"`
+	TOTPSecret      string  `json:"-"`
+	Theme           string  `json:"-"`
+	Role            string  `json:"role"`
+	Enabled         bool    `json:"enabled"`
+	MaxClients      int     `json:"max_clients"`
+	MaxTrafficGB    float64 `json:"max_traffic_gb"`
+	AllowedGroupIDs []int64 `json:"allowed_group_ids"`
+	Created         int64   `json:"created"`
+}
+
+// IsSuperadmin reports whether this admin has full superadmin privileges.
+func (a *Admin) IsSuperadmin() bool {
+	return a != nil && (a.Role == "" || a.Role == "superadmin")
 }
 
 // Token is an API token (the secret itself is shown once and stored hashed).
 type Token struct {
 	ID       int64  `json:"id"`
+	AdminID  *int64 `json:"admin_id,omitempty"`
 	Name     string `json:"name"`
 	Last4    string `json:"last4"`
 	Created  int64  `json:"created"`
@@ -68,32 +79,65 @@ func (d *DB) AdminCount() int {
 	return n
 }
 
-func scanAdmin(row pgx.Row) (*Admin, error) {
+const adminCols = `id,username,pass_hash,totp_secret,theme,role,enabled,max_clients,max_traffic_gb,allowed_group_ids,created`
+
+func scanAdmin(row interface{ Scan(...any) error }) (*Admin, error) {
 	var a Admin
+	var allowed []byte
 	var created time.Time
-	err := row.Scan(&a.ID, &a.Username, &a.PassHash, &a.TOTPSecret, &a.Theme, &created)
+	err := row.Scan(
+		&a.ID, &a.Username, &a.PassHash, &a.TOTPSecret, &a.Theme,
+		&a.Role, &a.Enabled, &a.MaxClients, &a.MaxTrafficGB, &allowed, &created,
+	)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return nil, ErrNotFound
 	}
 	if err != nil {
 		return nil, err
 	}
+	if a.Role == "" {
+		a.Role = "superadmin"
+	}
+	unmarshalJSON(allowed, &a.AllowedGroupIDs)
+	if a.AllowedGroupIDs == nil {
+		a.AllowedGroupIDs = []int64{}
+	}
 	a.Created = created.Unix()
 	return &a, nil
+}
+
+func (d *DB) Admins() ([]*Admin, error) {
+	ctx, cancel := d.queryCtx()
+	defer cancel()
+
+	rows, err := d.Pool.Query(ctx, `SELECT `+adminCols+` FROM admins ORDER BY id`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := []*Admin{}
+	for rows.Next() {
+		a, err := scanAdmin(rows)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, a)
+	}
+	return out, rows.Err()
 }
 
 func (d *DB) AdminByName(name string) (*Admin, error) {
 	ctx, cancel := d.queryCtx()
 	defer cancel()
 
-	return scanAdmin(d.Pool.QueryRow(ctx, `SELECT id,username,pass_hash,totp_secret,theme,created FROM admins WHERE username = $1`, name))
+	return scanAdmin(d.Pool.QueryRow(ctx, `SELECT `+adminCols+` FROM admins WHERE username = $1`, name))
 }
 
 func (d *DB) Admin(id int64) (*Admin, error) {
 	ctx, cancel := d.queryCtx()
 	defer cancel()
 
-	return scanAdmin(d.Pool.QueryRow(ctx, `SELECT id,username,pass_hash,totp_secret,theme,created FROM admins WHERE id = $1`, id))
+	return scanAdmin(d.Pool.QueryRow(ctx, `SELECT `+adminCols+` FROM admins WHERE id = $1`, id))
 }
 
 // FirstAdmin returns the oldest admin (the single-admin panel uses it from the CLI).
@@ -101,7 +145,51 @@ func (d *DB) FirstAdmin() (*Admin, error) {
 	ctx, cancel := d.queryCtx()
 	defer cancel()
 
-	return scanAdmin(d.Pool.QueryRow(ctx, `SELECT id,username,pass_hash,totp_secret,theme,created FROM admins ORDER BY id LIMIT 1`))
+	return scanAdmin(d.Pool.QueryRow(ctx, `SELECT `+adminCols+` FROM admins ORDER BY id LIMIT 1`))
+}
+
+func (d *DB) EnabledSuperadminCount() (int, error) {
+	ctx, cancel := d.queryCtx()
+	defer cancel()
+
+	var n int
+	err := d.Pool.QueryRow(ctx, `SELECT COUNT(*) FROM admins WHERE enabled = TRUE AND (role = '' OR role = 'superadmin')`).Scan(&n)
+	return n, err
+}
+
+func (d *DB) CreateAdmin(a *Admin) error {
+	if a.Role == "" {
+		a.Role = "reseller"
+	}
+	if a.AllowedGroupIDs == nil {
+		a.AllowedGroupIDs = []int64{}
+	}
+	a.Created = now()
+	ctx, cancel := d.queryCtx()
+	defer cancel()
+
+	err := d.Pool.QueryRow(ctx, `INSERT INTO admins(
+		username,pass_hash,totp_secret,theme,role,enabled,max_clients,max_traffic_gb,allowed_group_ids,created
+	) VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9::jsonb,$10) RETURNING id`,
+		a.Username, a.PassHash, a.TOTPSecret, a.Theme, a.Role, a.Enabled,
+		a.MaxClients, a.MaxTrafficGB, marshalJSON(a.AllowedGroupIDs), unixToTime(a.Created),
+	).Scan(&a.ID)
+	return uniq(err, "this username is taken")
+}
+
+func (d *DB) DeleteAdmin(id int64) error {
+	ctx, cancel := d.queryCtx()
+	defer cancel()
+
+	_, err := d.Pool.Exec(ctx, `DELETE FROM admins WHERE id = $1`, id)
+	return err
+}
+
+func (d *DB) DeleteAdminSessions(adminID int64) {
+	ctx, cancel := d.queryCtx()
+	defer cancel()
+
+	_, _ = d.Pool.Exec(ctx, `DELETE FROM sessions WHERE admin_id = $1`, adminID)
 }
 
 // SetAdmin creates the first admin or changes its username and password.
@@ -133,11 +221,21 @@ func (d *DB) SetAdmin(username, password string) error {
 }
 
 func (d *DB) UpdateAdmin(a *Admin) error {
+	if a.Role == "" {
+		a.Role = "superadmin"
+	}
+	if a.AllowedGroupIDs == nil {
+		a.AllowedGroupIDs = []int64{}
+	}
 	ctx, cancel := d.queryCtx()
 	defer cancel()
 
-	_, err := d.Pool.Exec(ctx, `UPDATE admins SET username = $1, pass_hash = $2, totp_secret = $3, theme = $4 WHERE id = $5`,
-		a.Username, a.PassHash, a.TOTPSecret, a.Theme, a.ID)
+	_, err := d.Pool.Exec(ctx, `UPDATE admins SET
+		username = $1, pass_hash = $2, totp_secret = $3, theme = $4,
+		role = $5, enabled = $6, max_clients = $7, max_traffic_gb = $8, allowed_group_ids = $9::jsonb
+		WHERE id = $10`,
+		a.Username, a.PassHash, a.TOTPSecret, a.Theme,
+		a.Role, a.Enabled, a.MaxClients, a.MaxTrafficGB, marshalJSON(a.AllowedGroupIDs), a.ID)
 	return uniq(err, "this username is taken")
 }
 
@@ -214,42 +312,86 @@ func (d *DB) DeleteSession(tok string) {
 
 const TokenPrefix = "dns-ui_"
 
+func scanToken(sc interface{ Scan(...any) error }) (*Token, error) {
+	var t Token
+	var created time.Time
+	var lastUsed, expiresAt *time.Time
+	if err := sc.Scan(&t.ID, &t.AdminID, &t.Name, &t.Last4, &created, &lastUsed, &expiresAt); err != nil {
+		return nil, err
+	}
+	t.Created = created.Unix()
+	t.LastUsed = nullTimeToUnix(lastUsed)
+	t.Expires = nullTimeToUnix(expiresAt)
+	return &t, nil
+}
+
 func (d *DB) Tokens() ([]*Token, error) {
 	ctx, cancel := d.queryCtx()
 	defer cancel()
 
-	rows, err := d.Pool.Query(ctx, `SELECT id,name,last4,created,last_used,expires_at FROM api_tokens ORDER BY id`)
+	rows, err := d.Pool.Query(ctx, `SELECT id,admin_id,name,last4,created,last_used,expires_at FROM api_tokens ORDER BY id`)
 	if err != nil {
 		return nil, err
 	}
 	defer rows.Close()
 	out := []*Token{}
 	for rows.Next() {
-		var t Token
-		var created time.Time
-		var lastUsed, expiresAt *time.Time
-		if err := rows.Scan(&t.ID, &t.Name, &t.Last4, &created, &lastUsed, &expiresAt); err != nil {
+		t, err := scanToken(rows)
+		if err != nil {
 			return nil, err
 		}
-		t.Created = created.Unix()
-		t.LastUsed = nullTimeToUnix(lastUsed)
-		t.Expires = nullTimeToUnix(expiresAt)
-		out = append(out, &t)
+		out = append(out, t)
 	}
 	return out, rows.Err()
 }
 
-// NewToken creates a token and returns it with its secret (shown once).
+func (d *DB) TokensForAdmin(adminID int64) ([]*Token, error) {
+	ctx, cancel := d.queryCtx()
+	defer cancel()
+
+	rows, err := d.Pool.Query(ctx, `SELECT id,admin_id,name,last4,created,last_used,expires_at FROM api_tokens WHERE admin_id = $1 ORDER BY id`, adminID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := []*Token{}
+	for rows.Next() {
+		t, err := scanToken(rows)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, t)
+	}
+	return out, rows.Err()
+}
+
+func (d *DB) TokenByID(id int64) (*Token, error) {
+	ctx, cancel := d.queryCtx()
+	defer cancel()
+
+	t, err := scanToken(d.Pool.QueryRow(ctx, `SELECT id,admin_id,name,last4,created,last_used,expires_at FROM api_tokens WHERE id = $1`, id))
+	if errors.Is(err, pgx.ErrNoRows) {
+		return nil, ErrNotFound
+	}
+	return t, err
+}
+
+// NewToken creates a superadmin/legacy token and returns it with its secret (shown once).
 func (d *DB) NewToken(name string, expires int64) (*Token, string, error) {
+	return d.NewTokenForAdmin(nil, name, expires)
+}
+
+// NewTokenForAdmin creates an API token scoped to adminID (nil for legacy superadmin token).
+func (d *DB) NewTokenForAdmin(adminID *int64, name string, expires int64) (*Token, string, error) {
 	secret := TokenPrefix + RandomAlnum(32)
-	t := &Token{Name: name, Last4: secret[len(secret)-4:], Created: now(), Expires: expires}
+	t := &Token{AdminID: adminID, Name: name, Last4: secret[len(secret)-4:], Created: now(), Expires: expires}
 
 	ctx, cancel := d.queryCtx()
 	defer cancel()
 
-	err := d.Pool.QueryRow(ctx, `INSERT INTO api_tokens(name,token_hash,last4,created,expires_at)
-		VALUES($1,$2,$3,$4,$5) RETURNING id`,
-		t.Name, Hash(secret), t.Last4, unixToTime(t.Created), unixToNullTime(t.Expires),
+	err := d.Pool.QueryRow(ctx, `INSERT INTO api_tokens(admin_id,name,token_hash,last4,created,expires_at)
+		VALUES($1,$2,$3,$4,$5,$6) RETURNING id`,
+		t.AdminID, t.Name, Hash(secret), t.Last4, unixToTime(t.Created), unixToNullTime(t.Expires),
 	).Scan(&t.ID)
 	if err != nil {
 		return nil, "", err
@@ -257,24 +399,41 @@ func (d *DB) NewToken(name string, expires int64) (*Token, string, error) {
 	return t, secret, nil
 }
 
-// CheckToken validates a bearer token and records its use asynchronously.
-func (d *DB) CheckToken(secret string) bool {
+// ResolveToken validates a bearer token, records its use asynchronously, and returns its owning Admin.
+func (d *DB) ResolveToken(secret string) (*Admin, error) {
 	if !strings.HasPrefix(secret, TokenPrefix) {
-		return false
+		return nil, ErrNotFound
 	}
 	ctx, cancel := d.queryCtx()
 	defer cancel()
 
 	var id int64
+	var adminID *int64
 	var exp *time.Time
-	if err := d.Pool.QueryRow(ctx, `SELECT id, expires_at FROM api_tokens WHERE token_hash = $1`, Hash(secret)).Scan(&id, &exp); err != nil {
-		return false
+	if err := d.Pool.QueryRow(ctx, `SELECT id, admin_id, expires_at FROM api_tokens WHERE token_hash = $1`, Hash(secret)).Scan(&id, &adminID, &exp); err != nil {
+		return nil, ErrNotFound
 	}
 	if exp != nil && exp.Before(time.Now().UTC()) {
-		return false
+		return nil, ErrNotFound
+	}
+	var a *Admin
+	var err error
+	if adminID != nil {
+		a, err = d.Admin(*adminID)
+	} else {
+		a, err = d.FirstAdmin()
+	}
+	if err != nil || !a.Enabled {
+		return nil, ErrNotFound
 	}
 	d.recordTokenUse(id)
-	return true
+	return a, nil
+}
+
+// CheckToken validates a bearer token and records its use asynchronously.
+func (d *DB) CheckToken(secret string) bool {
+	_, err := d.ResolveToken(secret)
+	return err == nil
 }
 
 func (d *DB) recordTokenUse(id int64) {

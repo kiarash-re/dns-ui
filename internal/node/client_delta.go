@@ -36,6 +36,7 @@ func (s *Server) clientDelta(w http.ResponseWriter, r *http.Request) {
 			for _, c := range delta.Upsert {
 				rule := &dnssrv.ClientRule{ID: c.ID, Name: c.Name, AuthKey: c.AuthKey, MaxDevices: c.MaxDevices, All: c.All,
 					Blocked: c.Blocked, Groups: make(map[int64]bool, len(c.Groups))}
+				rule.OnHold.Store(c.OnHold)
 				for _, g := range c.Groups {
 					rule.Groups[g] = true
 				}
