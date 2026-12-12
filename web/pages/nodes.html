@@ -148,6 +148,24 @@
         <div class="picker-box" id="poolbox"><span id="n-pool" style="display:contents"></span><input id="n-pool-q" class="mono" placeholder="203.0.113.20, then space" autocomplete="off" spellcheck="false"></div>
       </div></div>
       <div class="frow" id="n-port-row"><label for="n-port" data-i18n="nodes.node_port">Node port</label><div><input class="input mono" id="n-port" value="2097" style="max-width:120px"><div class="hint">The panel reaches the node here (TCP, mTLS). Open it in the node's firewall.</div></div></div>
+      <div class="frow" id="n-mgmt-mode-row"><label for="n-mgmt-mode" data-i18n="nodes.mgmt_mode">Management path</label><div>
+        <select class="select" id="n-mgmt-mode" style="max-width:240px">
+          <option value="direct" data-i18n="nodes.mgmt_direct">Direct</option>
+          <option value="xray" data-i18n="nodes.mgmt_xray">Via Panel Xray</option>
+        </select>
+        <div class="hint" data-i18n="nodes.mgmt_mode_hint">How the panel connects to this node's mTLS API. DNS answers always return the node's public address.</div>
+      </div></div>
+      <div class="frow" id="n-mgmt-xray-row" hidden><label for="n-mgmt-xray-tag" data-i18n="nodes.mgmt_xray_tag">Xray outbound tag</label><div>
+        <input class="input mono" id="n-mgmt-xray-tag" data-i18n-placeholder="nodes.mgmt_xray_tag_placeholder" placeholder="Leave empty for active outbound" style="max-width:260px">
+        <div class="hint" data-i18n="nodes.mgmt_xray_tag_hint">Optional panel Xray outbound tag. Empty uses the currently active outbound.</div>
+      </div></div>
+      <div class="frow" id="n-mgmt-addr-row"><label for="n-mgmt-addr" data-i18n="nodes.mgmt_endpoint">Management address</label><div>
+        <div style="display:flex;gap:8px;flex-wrap:wrap">
+          <input class="input mono" id="n-mgmt-addr" data-i18n-placeholder="nodes.mgmt_addr_placeholder" placeholder="Optional (defaults to public address)" style="flex:1;min-width:180px">
+          <input class="input mono" id="n-mgmt-port" type="number" min="0" max="65535" data-i18n-placeholder="nodes.mgmt_port_placeholder" placeholder="Port" style="max-width:110px">
+        </div>
+        <div class="hint" data-i18n="nodes.mgmt_endpoint_hint">Optional private tunnel/relay IP and port for panel-to-node mTLS only. Leave empty to use the public address and node port.</div>
+      </div></div>
       <div class="frow" id="n-cmd-row" hidden><label>Install</label><div><div class="code" id="n-cmd"><span id="n-cmd-t"></span><button class="copy" id="n-copy" aria-label="Copy"><svg class="icon icon-14"><use href="#i-copy"></use></svg></button></div><div class="hint" id="n-cmd-h">Run on the node as root. The token is valid for 30 minutes.</div></div></div>
       <div class="frow" id="n-dcmd-row" hidden><label>Or Docker</label><div><div class="code" id="n-dcmd"><span id="n-dcmd-t"></span><button class="copy" id="n-dcopy" aria-label="Copy"><svg class="icon icon-14"><use href="#i-copy"></use></svg></button></div><div class="hint">On a server with Docker instead: it runs the image of the panel's version and joins with the same token.</div></div></div>
     </div>

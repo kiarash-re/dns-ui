@@ -2,7 +2,7 @@
 # iproute2 for Layer 4.
 # It runs with the host's network (see compose.yaml). The workflow in .github/workflows builds
 # it from the release files in dist/:
-#   docker buildx build --platform linux/amd64,linux/arm64 -t ghcr.io/sir-mmd/dns-ui:vX.Y.Z .
+#   docker buildx build --platform linux/amd64,linux/arm64 -t ghcr.io/kiarash-re/dns-ui:vX.Y.Z .
 FROM alpine:3
 RUN apk add --no-cache nftables iproute2 ca-certificates tzdata
 ARG TARGETARCH

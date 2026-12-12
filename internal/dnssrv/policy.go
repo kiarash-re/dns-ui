@@ -53,10 +53,8 @@ func (g *GroupRule) PickTargetFor(targets map[int64]*Target, qtype uint16) *Targ
 	}
 	hasAddr := func(t *Target) bool {
 		switch qtype {
-		case dns.TypeA:
+		case dns.TypeA, dns.TypeAAAA:
 			return t.Addr4.IsValid()
-		case dns.TypeAAAA:
-			return t.Addr6.IsValid()
 		default:
 			return true
 		}

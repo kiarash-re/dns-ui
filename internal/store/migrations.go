@@ -232,11 +232,21 @@ var schemaMigrations = []migration{
 			)`,
 		},
 	},
+	{
+		version: 5,
+		stmts: []string{
+			`ALTER TABLE nodes ADD COLUMN IF NOT EXISTS mgmt_addr TEXT NOT NULL DEFAULT ''`,
+			`ALTER TABLE nodes ADD COLUMN IF NOT EXISTS mgmt_port INTEGER NOT NULL DEFAULT 0`,
+			`ALTER TABLE nodes ADD COLUMN IF NOT EXISTS mgmt_mode TEXT NOT NULL DEFAULT 'direct'`,
+			`ALTER TABLE nodes ADD COLUMN IF NOT EXISTS mgmt_xray_tag TEXT NOT NULL DEFAULT ''`,
+		},
+	},
 }
 
 // Non-blocking indexes on standard relational tables (executed outside any transaction).
 var concurrentRelationalIndexes = []string{
 	`CREATE INDEX CONCURRENTLY IF NOT EXISTS idx_clients_auth_key ON clients (auth_key) WHERE auth_key <> ''`,
+	`CREATE INDEX CONCURRENTLY IF NOT EXISTS idx_clients_auth_ip ON clients (auth_ip) WHERE auth_ip <> ''`,
 	`CREATE INDEX CONCURRENTLY IF NOT EXISTS idx_sessions_expires_at ON sessions (expires_at)`,
 	`CREATE INDEX CONCURRENTLY IF NOT EXISTS idx_groups_position_id ON groups (position, id)`,
 	`CREATE INDEX CONCURRENTLY IF NOT EXISTS idx_groups_node_id ON groups (node_id)`,

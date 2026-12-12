@@ -134,6 +134,10 @@ type snapNode struct {
 	Addr        string          `json:"addr"`
 	Addr6       string          `json:"addr6"`
 	APIPort     int             `json:"api_port"`
+	MgmtAddr    string          `json:"mgmt_addr,omitempty"`
+	MgmtPort    int             `json:"mgmt_port,omitempty"`
+	MgmtMode    string          `json:"mgmt_mode,omitempty"`
+	MgmtXrayTag string          `json:"mgmt_xray_tag,omitempty"`
 	L7          bool            `json:"l7"`
 	L4          bool            `json:"l4"`
 	DNS         bool            `json:"dns"`
@@ -342,14 +346,14 @@ func (p *Panel) exportSnapshot(ctx context.Context) (*backupSnapshot, error) {
 	rows.Close()
 
 	// nodes
-	rows, err = tx.Query(ctx, `SELECT id, name, local, enabled, addr, addr6, api_port, l7, l4, dns, xray, drain, pool::text, cert_serial, cert_expires, join_hash, join_expires, joined, info::text, created FROM nodes ORDER BY id`)
+	rows, err = tx.Query(ctx, `SELECT id, name, local, enabled, addr, addr6, api_port, mgmt_addr, mgmt_port, mgmt_mode, mgmt_xray_tag, l7, l4, dns, xray, drain, pool::text, cert_serial, cert_expires, join_hash, join_expires, joined, info::text, created FROM nodes ORDER BY id`)
 	if err != nil {
 		return nil, fmt.Errorf("nodes: %w", err)
 	}
 	for rows.Next() {
 		var r snapNode
 		var pool, info string
-		if err := rows.Scan(&r.ID, &r.Name, &r.Local, &r.Enabled, &r.Addr, &r.Addr6, &r.APIPort, &r.L7, &r.L4, &r.DNS, &r.Xray, &r.Drain, &pool, &r.CertSerial, &r.CertExpires, &r.JoinHash, &r.JoinExpires, &r.Joined, &info, &r.Created); err != nil {
+		if err := rows.Scan(&r.ID, &r.Name, &r.Local, &r.Enabled, &r.Addr, &r.Addr6, &r.APIPort, &r.MgmtAddr, &r.MgmtPort, &r.MgmtMode, &r.MgmtXrayTag, &r.L7, &r.L4, &r.DNS, &r.Xray, &r.Drain, &pool, &r.CertSerial, &r.CertExpires, &r.JoinHash, &r.JoinExpires, &r.Joined, &info, &r.Created); err != nil {
 			rows.Close()
 			return nil, err
 		}
@@ -600,8 +604,12 @@ func (p *Panel) importSnapshot(ctx context.Context, snap *backupSnapshot) error 
 		}
 	}
 	for _, r := range snap.Nodes {
-		if _, err := tx.Exec(ctx, `INSERT INTO nodes(id, name, local, enabled, addr, addr6, api_port, l7, l4, dns, xray, drain, pool, cert_serial, cert_expires, join_hash, join_expires, joined, info, created) VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13::jsonb,$14,$15,$16,$17,$18,$19::jsonb,$20)`,
-			r.ID, r.Name, r.Local, r.Enabled, r.Addr, r.Addr6, r.APIPort, r.L7, r.L4, r.DNS, r.Xray, r.Drain, jsonOrDefault(r.Pool, "[]"), r.CertSerial, r.CertExpires, r.JoinHash, r.JoinExpires, r.Joined, jsonOrDefault(r.Info, "{}"), r.Created); err != nil {
+		mgmtMode := r.MgmtMode
+		if mgmtMode != "xray" {
+			mgmtMode = "direct"
+		}
+		if _, err := tx.Exec(ctx, `INSERT INTO nodes(id, name, local, enabled, addr, addr6, api_port, mgmt_addr, mgmt_port, mgmt_mode, mgmt_xray_tag, l7, l4, dns, xray, drain, pool, cert_serial, cert_expires, join_hash, join_expires, joined, info, created) VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17::jsonb,$18,$19,$20,$21,$22,$23::jsonb,$24)`,
+			r.ID, r.Name, r.Local, r.Enabled, r.Addr, r.Addr6, r.APIPort, r.MgmtAddr, r.MgmtPort, mgmtMode, r.MgmtXrayTag, r.L7, r.L4, r.DNS, r.Xray, r.Drain, jsonOrDefault(r.Pool, "[]"), r.CertSerial, r.CertExpires, r.JoinHash, r.JoinExpires, r.Joined, jsonOrDefault(r.Info, "{}"), r.Created); err != nil {
 			return fmt.Errorf("nodes %d: %w", r.ID, err)
 		}
 	}
@@ -874,6 +882,7 @@ func (p *Panel) Restore(r io.Reader, password string) error {
 		if err := p.importSnapshot(ctx, &snap); err != nil {
 			return fmt.Errorf("restore database: %w", err)
 		}
+		p.clientIPIdx.Invalidate()
 		os.Remove(filepath.Join(tmp, "backup.json"))
 	} else {
 		sqlitePath := filepath.Join(tmp, "dns-ui.db")
@@ -890,6 +899,7 @@ func (p *Panel) Restore(r io.Reader, password string) error {
 		}); err != nil {
 			return fmt.Errorf("import legacy backup: %w", err)
 		}
+		p.clientIPIdx.Invalidate()
 		os.Remove(sqlitePath)
 		os.Remove(filepath.Join(tmp, "dns-ui.db-wal"))
 		os.Remove(filepath.Join(tmp, "dns-ui.db-shm"))

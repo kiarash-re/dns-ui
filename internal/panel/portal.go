@@ -202,7 +202,6 @@ func ipOverlapsList(ip netip.Addr, list []string) bool {
 type portalDNSServer struct {
 	Label string `json:"label"`
 	IP    string `json:"ip"`
-	IP6   string `json:"ip6,omitempty"`
 }
 
 func (w *webServer) portalDNSServers() []portalDNSServer {
@@ -226,7 +225,6 @@ func (w *webServer) portalDNSServers() []portalDNSServer {
 		out = append(out, portalDNSServer{
 			Label: label,
 			IP:    n.Addr,
-			IP6:   n.Addr6,
 		})
 	}
 	if dcfg.PanelDNS && !dcfg.Stopped {
@@ -370,48 +368,44 @@ func (w *webServer) portalRegister(rw http.ResponseWriter, r *http.Request) {
 		writeErr(rw, http.StatusForbidden, "this account is disabled or over its limit")
 		return
 	}
-	// Ensure no other client owns this IP or a range containing it.
-	others, err := w.p.DB.Clients()
+
+	// O(1) conflict & dynamic auth_ip ownership lookup (no full DB.Clients() scan).
+	if err := w.p.ensureClientIPIndex(); err != nil {
+		writeErr(rw, http.StatusInternalServerError, err.Error())
+		return
+	}
+	staticOwner, dynamicOwner := w.p.clientIPIdx.LookupConflict(ip, c.ID)
+	if staticOwner != 0 {
+		writeErr(rw, http.StatusConflict, "this IP address is already registered to another account")
+		return
+	}
+
+	// Atomically register ipStr on c (and if held as dynamic auth_ip by dynamicOwner,
+	// transfer it via Last-Writer-Wins inside a single PostgreSQL transaction).
+	updated, prevOwner, err := w.p.DB.TransferClientAuthIP(r.Context(), dynamicOwner, c.ID, ipStr)
 	if err != nil {
 		writeErr(rw, http.StatusInternalServerError, err.Error())
 		return
 	}
-	for _, o := range others {
-		if o.ID == c.ID {
-			continue
-		}
-		if ipOverlapsList(ip, o.IPs) {
-			writeErr(rw, http.StatusConflict, "this IP address is already registered to another account")
-			return
-		}
-	}
-
-	// Replace the previous dynamic auth_ip while preserving any static admin IPs/CIDRs.
-	nextIPs := make([]string, 0, len(c.IPs)+1)
-	alreadyPresent := false
-	for _, existing := range c.IPs {
-		if c.AuthIP != "" && existing == c.AuthIP && existing != ipStr {
-			continue // drop previous dynamic IP
-		}
-		if existing == ipStr {
-			alreadyPresent = true
-		}
-		nextIPs = append(nextIPs, existing)
-	}
-	if !alreadyPresent {
-		nextIPs = append(nextIPs, ipStr)
-	}
-	if err := w.p.DB.SetClientAuthIP(c.ID, nextIPs, ipStr); err != nil {
-		writeErr(rw, http.StatusInternalServerError, err.Error())
-		return
+	c = updated
+	w.p.clientIPIdx.Upsert(c)
+	syncIDs := []int64{c.ID}
+	if prevOwner != nil {
+		w.p.clientIPIdx.Upsert(prevOwner)
+		syncIDs = append(syncIDs, prevOwner.ID)
 	}
 	if c.Status == "on_hold" {
 		if activated, ok, _ := w.p.activateOnHold(c.ID, false); ok && activated != nil {
 			c = activated
+			w.p.clientIPIdx.Upsert(c)
 		}
 	}
-	w.p.syncClients(c.ID)
-	w.audit(r, "change", "Client IP self-registered", fmt.Sprintf("%s -> %s", c.Name, ipStr), "saved")
+	w.p.queuePortalClientSync(syncIDs...)
+	details := fmt.Sprintf("%s -> %s", c.Name, ipStr)
+	if prevOwner != nil {
+		details = fmt.Sprintf("%s -> %s (transferred from %s)", c.Name, ipStr, prevOwner.Name)
+	}
+	w.audit(r, "change", "Client IP self-registered", details, "saved")
 	payload := w.portalStatusPayload(c, ipStr, ipStr, true)
 	payload["ok"] = true
 	writeJSON(rw, payload)
@@ -485,9 +479,6 @@ func (w *webServer) portalMobileConfig(rw http.ResponseWriter, r *http.Request) 
 	for _, s := range w.portalDNSServers() {
 		if s.IP != "" {
 			fmt.Fprintf(&addrsBuf, "\t\t\t\t\t<string>%s</string>\n", xmlEsc(s.IP))
-		}
-		if s.IP6 != "" {
-			fmt.Fprintf(&addrsBuf, "\t\t\t\t\t<string>%s</string>\n", xmlEsc(s.IP6))
 		}
 	}
 	var serverAddrsBlock string

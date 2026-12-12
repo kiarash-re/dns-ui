@@ -164,6 +164,29 @@ func (w *webServer) saveNode(rw http.ResponseWriter, r *http.Request) {
 		if in.APIPort > 0 && in.APIPort < 65536 {
 			n.APIPort = in.APIPort
 		}
+		mgmtAddr := strings.TrimSpace(in.MgmtAddr)
+		if mgmtAddr != "" && !config.ValidHost(mgmtAddr) {
+			writeErr(rw, 400, "management address must be a valid IP address or hostname")
+			return
+		}
+		n.MgmtAddr = mgmtAddr
+		if in.MgmtPort < 0 || in.MgmtPort >= 65536 {
+			writeErr(rw, 400, "management port must be between 1 and 65535 (or 0 to use node port)")
+			return
+		}
+		n.MgmtPort = in.MgmtPort
+		mgmtMode := strings.ToLower(strings.TrimSpace(in.MgmtMode))
+		switch mgmtMode {
+		case "", "direct":
+			n.MgmtMode = "direct"
+			n.MgmtXrayTag = ""
+		case "xray":
+			n.MgmtMode = "xray"
+			n.MgmtXrayTag = strings.TrimSpace(in.MgmtXrayTag)
+		default:
+			writeErr(rw, 400, "management mode must be direct or xray")
+			return
+		}
 	}
 	if in.Addr6 != "" {
 		if a, err := netip.ParseAddr(in.Addr6); err == nil && a.Is6() {

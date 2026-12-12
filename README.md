@@ -81,6 +81,7 @@ and `DNS_UI_EMAIL` turn on HTTPS. Layer 4 needs IP forwarding on the host:
 `sysctl -w net.ipv4.ip_forward=1`.
 
 - Menu: `docker exec -it dns-ui dns-ui`
+- Image: `ghcr.io/kiarash-re/dns-ui` (published for `linux/amd64` and `linux/arm64`)
 - Update: `docker compose pull && docker compose up -d`
 - Nodes: the **Add node** dialog also shows a `docker run` command for the node
 

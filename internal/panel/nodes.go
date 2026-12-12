@@ -3,6 +3,7 @@ package panel
 import (
 	"context"
 	"errors"
+	"net"
 	"net/netip"
 	"strings"
 	"sync"
@@ -47,6 +48,9 @@ type remoteNode struct {
 	name          string
 	host          string
 	port          int
+	mgmtMode      string
+	mgmtXrayTag   string
+	xrayGen       int64
 	client        *node.Client
 	cfg           engine.Config
 	pushed        int64
@@ -189,6 +193,7 @@ func (m *nodeManager) hasDNSNode(id int64) (authorized bool, known bool) {
 func (m *nodeManager) sync(nodes []*store.Node) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	curXrayGen := m.p.xrayGen.Load()
 	seen := map[int64]bool{}
 	for _, n := range nodes {
 		if n.Local || !n.Joined || !n.Enabled {
@@ -200,21 +205,67 @@ func (m *nodeManager) sync(nodes []*store.Node) {
 			r = newRemoteNode(n.ID)
 			m.remote[n.ID] = r
 		}
+		host := n.EffectiveMgmtAddr()
+		port := n.EffectiveMgmtPort()
+		mode := n.EffectiveMgmtMode()
+		tag := strings.TrimSpace(n.MgmtXrayTag)
 		r.mu.Lock()
 		r.name = n.Name
-		if r.client == nil || r.host != n.Addr || r.port != n.APIPort {
-			r.host, r.port = n.Addr, n.APIPort
+		needsRebuild := r.client == nil || r.host != host || r.port != port ||
+			r.mgmtMode != mode || r.mgmtXrayTag != tag ||
+			(mode == "xray" && r.xrayGen != curXrayGen)
+		if needsRebuild {
+			if r.client != nil {
+				r.client.CloseIdleConnections()
+			}
+			r.host, r.port = host, port
+			r.mgmtMode, r.mgmtXrayTag = mode, tag
+			r.xrayGen = curXrayGen
 			id := n.ID
-			r.client = node.NewClient(n.ID, n.Addr, n.APIPort, m.p.CA, func(serial string) bool { return m.p.nodeCertOK(id, serial) })
+			var dial node.DialFunc
+			if mode == "xray" {
+				xrayTag := tag
+				dial = func(ctx context.Context, _ string, addr string) (net.Conn, error) {
+					return m.p.dialManagementViaXray(ctx, xrayTag, addr)
+				}
+			}
+			r.client = node.NewClientWithDialer(n.ID, host, port, m.p.CA, func(serial string) bool { return m.p.nodeCertOK(id, serial) }, dial)
 			r.pushed = 0
 		}
 		r.mu.Unlock()
 	}
-	for id := range m.remote {
+	for id, r := range m.remote {
 		if !seen[id] {
+			r.mu.Lock()
+			if r.client != nil {
+				r.client.CloseIdleConnections()
+			}
+			r.mu.Unlock()
 			delete(m.remote, id)
 		}
 	}
+}
+
+func (p *Panel) dialManagementViaXray(ctx context.Context, tag, targetAddr string) (net.Conn, error) {
+	if p.mgmtXrayDial != nil {
+		return p.mgmtXrayDial(ctx, tag, targetAddr)
+	}
+	if p.Xray == nil {
+		return nil, errors.New("panel xray is not available")
+	}
+	return p.Xray.Dial(ctx, tag, targetAddr)
+}
+
+func (p *Panel) notifyXrayChanged() {
+	p.xrayGen.Add(1)
+	if p.nodes == nil || p.DB == nil {
+		return
+	}
+	nodes, err := p.DB.Nodes()
+	if err != nil {
+		return
+	}
+	p.nodes.sync(nodes)
 }
 
 func (m *nodeManager) setConfig(n *store.Node, cfg engine.Config) {

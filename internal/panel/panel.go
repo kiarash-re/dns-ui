@@ -51,6 +51,8 @@ type Panel struct {
 	nodes         *nodeManager
 	web           *webServer
 	cfgVer        atomic.Int64
+	xrayGen       atomic.Int64
+	mgmtXrayDial  func(ctx context.Context, tag, targetAddr string) (net.Conn, error) // optional override for tests
 	localNodeID   atomic.Int64
 	buildMu       sync.Mutex
 	lastDNSKey    string
@@ -67,10 +69,15 @@ type Panel struct {
 	m             *metrics
 	relayOnce     sync.Once
 	relayKey      []byte
-	learnMu       sync.Mutex
-	learnTimer    *time.Timer
-	learnIDs      map[int64]bool
-	monitor       monitorState
+	learnMu          sync.Mutex
+	learnTimer       *time.Timer
+	learnIDs         map[int64]bool
+	clientIPIdx      clientIPIndex
+	portalSyncMu     sync.Mutex
+	portalSyncTimer  *time.Timer
+	portalSyncIDs    map[int64]bool
+	portalSyncClosed bool
+	monitor          monitorState
 	lifecycle     lifecycleState
 	ownerLocks    sync.Map
 }
@@ -161,6 +168,7 @@ func (p *Panel) Run(ctx context.Context) error {
 		p.DB.PutJSON(config.KeyXray, s)
 	})
 	p.Xray.SetOnFailover(func(from, to string, delayMS int) {
+		p.notifyXrayChanged()
 		nodeName := "This server"
 		if local != nil && local.Name != "" {
 			nodeName = local.Name
@@ -262,7 +270,10 @@ func (p *Panel) Run(ctx context.Context) error {
 }
 
 // Close closes the database.
-func (p *Panel) Close() { p.DB.Close() }
+func (p *Panel) Close() {
+	p.stopPortalClientSync()
+	p.DB.Close()
+}
 
 // Country returns the country code of an address from geoip.dat.
 func (p *Panel) Country(a netip.Addr) string {

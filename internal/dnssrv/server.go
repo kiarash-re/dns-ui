@@ -253,6 +253,11 @@ func (s *Server) Start(cfg config.DNS) error {
 			}
 			continue
 		}
+		if ipStr := strings.TrimSpace(l.IP); ipStr != "" {
+			if a, err := netip.ParseAddr(ipStr); err == nil && a.Is6() {
+				continue // IPv4-only DNS: ignore legacy IPv6 listeners
+			}
+		}
 		addr := hostPort(l.IP, l.Port)
 		st := ListenerStatus{Proto: l.Proto, Addr: addr}
 		srvs, err := s.listenAll(l.Proto, l.IP, l.Port)
@@ -280,14 +285,19 @@ func hostPort(ip string, port int) string {
 	return net.JoinHostPort(ip, fmt.Sprint(port))
 }
 
-// listenAll opens a listener on ip:port. When the wildcard address is taken on part of the
-// machine (systemd-resolved keeps 127.0.0.53:53), it listens on every other address instead.
+// listenAll opens an IPv4-only listener on ip:port. When the wildcard address is taken on part of the
+// machine (systemd-resolved keeps 127.0.0.53:53), it listens on every other IPv4 address instead.
 func (s *Server) listenAll(proto, ip string, port int) ([]*dns.Server, error) {
+	if ipStr := strings.TrimSpace(ip); ipStr != "" {
+		if a, err := netip.ParseAddr(ipStr); err == nil && a.Is6() {
+			return nil, errors.New("IPv6 DNS listeners are disabled (IPv4-only)")
+		}
+	}
 	srv, err := s.listen(proto, hostPort(ip, port))
 	if err == nil {
 		return []*dns.Server{srv}, nil
 	}
-	if port != 53 || !(ip == "" || ip == "0.0.0.0" || ip == "::") || !errors.Is(err, syscall.EADDRINUSE) {
+	if port != 53 || !(ip == "" || ip == "0.0.0.0") || !errors.Is(err, syscall.EADDRINUSE) {
 		return nil, err
 	}
 	var out []*dns.Server
@@ -314,7 +324,7 @@ func localAddrs() []netip.Addr {
 			if n, ok := a.(*net.IPNet); ok {
 				if ip, ok := netip.AddrFromSlice(n.IP); ok {
 					ip = ip.Unmap()
-					if ip.IsLinkLocalUnicast() {
+					if !ip.Is4() || ip.IsLinkLocalUnicast() {
 						continue
 					}
 					out = append(out, ip)
@@ -340,13 +350,13 @@ func (s *Server) listen(proto, addr string) (*dns.Server, error) {
 	var srv *dns.Server
 	switch proto {
 	case "udp":
-		pc, err := lc.ListenPacket(context.Background(), "udp", addr)
+		pc, err := lc.ListenPacket(context.Background(), "udp4", addr)
 		if err != nil {
 			return nil, err
 		}
 		srv = &dns.Server{PacketConn: pc, Handler: h, UDPSize: 65535}
 	case "tcp":
-		ln, err := lc.Listen(context.Background(), "tcp", addr)
+		ln, err := lc.Listen(context.Background(), "tcp4", addr)
 		if err != nil {
 			return nil, err
 		}
@@ -355,7 +365,7 @@ func (s *Server) listen(proto, addr string) (*dns.Server, error) {
 		if s.certs == nil || s.certs() == nil {
 			return nil, errors.New("needs a panel certificate (Settings > SSL)")
 		}
-		ln, err := lc.Listen(context.Background(), "tcp", addr)
+		ln, err := lc.Listen(context.Background(), "tcp4", addr)
 		if err != nil {
 			return nil, err
 		}
@@ -658,12 +668,8 @@ func (s *Server) group(ctx context.Context, r *dns.Msg, p *Policy, g *GroupRule,
 			e.Answer = ip.String()
 		}
 	case dns.TypeAAAA:
-		// Layer 4 pools are IPv4; a missing AAAA makes clients use IPv4.
-		if g.Layer == logs.L7 && t.Addr6.IsValid() {
-			hdr.Rrtype = dns.TypeAAAA
-			m.Answer = append(m.Answer, &dns.AAAA{Hdr: hdr, AAAA: t.Addr6.AsSlice()})
-			e.Answer = t.Addr6.String()
-		}
+		// Proxied groups are IPv4-only: return empty NOERROR so clients use IPv4 A records.
+		// DIRECT domains bypass group() and continue receiving normal upstream responses.
 	case dns.TypeHTTPS, dns.TypeSVCB:
 		// HTTPS records carry the real addresses (ipv4hint) and ECH keys: answer with none.
 	default:

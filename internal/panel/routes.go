@@ -237,7 +237,7 @@ func (w *webServer) routes() []route {
 			Returns: `{"lines": [{"ts": 1796559600123, "level": "info", "comp": "node", "msg": "config applied"}]}`, h: w.nodeLogs},
 		{Method: "POST", Path: "/nodes/{id}/token", Group: "Nodes", Title: "New install command", Auth: admin,
 			Desc:   "A fresh install command, valid 30 minutes. Running it on a server makes that server this node; a node joined before is replaced and its old certificate stops working.",
-			Params: []param{idParam}, Returns: `{"install": "f=$(mktemp) && curl … --join …", "install_docker": "docker run -d --name dns-ui … -e DNS_UI_JOIN='…' ghcr.io/sir-mmd/dns-ui:v0.2.0", "expires": 1796558000}`, h: w.nodeToken},
+			Params: []param{idParam}, Returns: `{"install": "f=$(mktemp) && curl … --join …", "install_docker": "docker run -d --name dns-ui … -e DNS_UI_JOIN='…' ghcr.io/kiarash-re/dns-ui:v0.2.0", "expires": 1796558000}`, h: w.nodeToken},
 		{Method: "POST", Path: "/node/join", Group: "Nodes", Title: "Join (used by node.sh)", Auth: "node",
 			Desc: "Called by a new node with its install token, not by API clients. The token's secret never travels: both sides prove they hold it with an HMAC of the request and of the answer.", h: w.nodeJoin},
 		{Method: "POST", Path: "/node/mapl4", Group: "Nodes", Title: "Relay L4 mapping (used by Edge DNS nodes)", Auth: "node",

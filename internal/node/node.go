@@ -368,7 +368,7 @@ func Run(ctx context.Context, dir string, log *slog.Logger) error {
 	mux.HandleFunc("POST /v1/geo/update", s.geoUpdate)
 	mux.HandleFunc("PATCH /v1/clients", s.patchClients)
 	mux.HandleFunc("POST /v1/clients/delta", s.clientDelta)
-	srv := &http.Server{Addr: fmt.Sprintf(":%d", s.state.Port), Handler: mux, TLSConfig: tc, ReadHeaderTimeout: 10 * time.Second}
+	srv := &http.Server{Addr: fmt.Sprintf(":%d", s.state.Port), Handler: gzipMiddleware(mux), TLSConfig: tc, ReadHeaderTimeout: 10 * time.Second}
 	if err := configureEdgeProbe(srv); err != nil {
 		return fmt.Errorf("node probe protocol: %w", err)
 	}
@@ -1145,6 +1145,9 @@ func (s *Server) applyDoH(l7Enabled bool, l *config.Listener) error {
 	ip := strings.TrimSpace(l.IP)
 	if ip == "" {
 		ip = "0.0.0.0"
+	} else if a, err := netip.ParseAddr(ip); err == nil && a.Is6() {
+		s.stopDoH()
+		return nil
 	}
 	dohPath := strings.TrimSpace(l.Path)
 	if dohPath == "" {
@@ -1184,7 +1187,7 @@ func (s *Server) applyDoH(l7Enabled bool, l *config.Listener) error {
 		},
 		MinVersion: tls.VersionTLS12,
 	}
-	ln, err := net.Listen("tcp", addr)
+	ln, err := net.Listen("tcp4", addr)
 	if err != nil {
 		return err
 	}
@@ -1656,18 +1659,29 @@ func writeJSON(w http.ResponseWriter, v any) {
 	json.NewEncoder(w).Encode(v)
 }
 
+// DialFunc dials a TCP connection to a node's management address (e.g. direct or via Xray).
+type DialFunc func(ctx context.Context, network, addr string) (net.Conn, error)
+
 // Client is the panel's connection to one node.
 type Client struct {
-	ID     int64
-	Addr   string // host:port
-	hc     *http.Client
-	serial atomic.Pointer[string] // serial of the node certificate in the last handshake
+	ID       int64
+	Addr     string // host:port
+	hc       *http.Client
+	tr       *http.Transport
+	serial   atomic.Pointer[string] // serial of the node certificate in the last handshake
+	peerGzip atomic.Bool            // set once the node advertises gzip support
 }
 
 // NewClient prepares an mTLS client for a node. accept says whether a certificate serial is
 // one the panel issued to this node and still trusts: a node joined again, or one whose key
 // was lost, has an older certificate that must fail.
 func NewClient(id int64, host string, port int, ca *pki.CA, accept func(serial string) bool) *Client {
+	return NewClientWithDialer(id, host, port, ca, accept, nil)
+}
+
+// NewClientWithDialer prepares an mTLS client for a node using an optional custom DialContext
+// (for example, dialing through the panel's Xray outbound while preserving end-to-end TLS 1.3 mTLS).
+func NewClientWithDialer(id int64, host string, port int, ca *pki.CA, accept func(serial string) bool, dial DialFunc) *Client {
 	c := &Client{ID: id, Addr: net.JoinHostPort(host, fmt.Sprint(port))}
 	pool := ca.Pool()
 	tc := &tls.Config{
@@ -1693,14 +1707,27 @@ func NewClient(id int64, host string, port int, ca *pki.CA, accept func(serial s
 			return nil
 		},
 	}
-	c.hc = &http.Client{Timeout: 15 * time.Second, Transport: &http.Transport{
+	if dial == nil {
+		dial = (&net.Dialer{Timeout: 5 * time.Second, KeepAlive: 30 * time.Second}).DialContext
+	}
+	tr := &http.Transport{
 		TLSClientConfig:     tc,
 		ForceAttemptHTTP2:   true,
+		DisableCompression:  true, // managed explicitly with pooled gzip + 1KB threshold
 		MaxIdleConnsPerHost: 4,
 		IdleConnTimeout:     5 * time.Minute,
-		DialContext:         (&net.Dialer{Timeout: 5 * time.Second, KeepAlive: 30 * time.Second}).DialContext,
-	}}
+		DialContext:         dial,
+	}
+	c.tr = tr
+	c.hc = &http.Client{Timeout: 15 * time.Second, Transport: tr}
 	return c
+}
+
+// CloseIdleConnections closes any idle connections held by this client's transport.
+func (c *Client) CloseIdleConnections() {
+	if c != nil && c.tr != nil {
+		c.tr.CloseIdleConnections()
+	}
 }
 
 // Serial is the serial of the certificate the node showed in the last handshake.
@@ -1717,8 +1744,18 @@ func (c *Client) do(ctx context.Context, method, path string, in, out any) error
 
 func (c *Client) doWith(hc *http.Client, ctx context.Context, method, path string, in, out any) error {
 	var body io.Reader
+	var compressedReq bool
 	if in != nil {
-		b, _ := json.Marshal(in)
+		b, err := json.Marshal(in)
+		if err != nil {
+			return err
+		}
+		if len(b) >= gzipMinBytes && c.peerGzip.Load() && path != "/v1/map" {
+			if gz, err := compressGzip(b); err == nil && len(gz) < len(b) {
+				b = gz
+				compressedReq = true
+			}
+		}
 		body = bytes.NewReader(b)
 	}
 	req, err := http.NewRequestWithContext(ctx, method, "https://"+c.Addr+path, body)
@@ -1726,12 +1763,35 @@ func (c *Client) doWith(hc *http.Client, ctx context.Context, method, path strin
 		return err
 	}
 	req.Header.Set("Content-Type", "application/json")
+	if path != "/v1/map" {
+		req.Header.Set("Accept-Encoding", "gzip")
+	}
+	if compressedReq {
+		req.Header.Set("Content-Encoding", "gzip")
+	}
 	resp, err := hc.Do(req)
 	if err != nil {
 		return err
 	}
 	defer resp.Body.Close()
-	rb, _ := io.ReadAll(io.LimitReader(resp.Body, 64<<20))
+
+	if resp.Header.Get(gzipCapHeader) == "1" || isGzipEncoded(resp.Header) {
+		c.peerGzip.Store(true)
+	}
+
+	var reader io.Reader = resp.Body
+	if isGzipEncoded(resp.Header) {
+		gr, err := newPooledGzipReader(resp.Body)
+		if err != nil {
+			return fmt.Errorf("gzip response: %w", err)
+		}
+		defer gr.Close()
+		reader = gr
+	}
+	rb, err := io.ReadAll(io.LimitReader(reader, 64<<20))
+	if err != nil {
+		return err
+	}
 	if resp.StatusCode == http.StatusNotFound {
 		return ErrUnsupported
 	}

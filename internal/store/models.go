@@ -105,6 +105,10 @@ type Node struct {
 	Addr        string   `json:"addr"`
 	Addr6       string   `json:"addr6"`
 	APIPort     int      `json:"api_port"`
+	MgmtAddr    string   `json:"mgmt_addr,omitempty"`
+	MgmtPort    int      `json:"mgmt_port,omitempty"`
+	MgmtMode    string   `json:"mgmt_mode,omitempty"` // "direct" (default) or "xray"
+	MgmtXrayTag string   `json:"mgmt_xray_tag,omitempty"`
 	L7          bool     `json:"l7"`
 	L4          bool     `json:"l4"`
 	DNS         bool     `json:"dns"`
@@ -118,6 +122,30 @@ type Node struct {
 	Joined      bool     `json:"joined"`
 	Info        NodeInfo `json:"info"`
 	Created     int64    `json:"created"`
+}
+
+// EffectiveMgmtAddr returns the management address used for mTLS (falling back to Addr).
+func (n *Node) EffectiveMgmtAddr() string {
+	if s := strings.TrimSpace(n.MgmtAddr); s != "" {
+		return s
+	}
+	return strings.TrimSpace(n.Addr)
+}
+
+// EffectiveMgmtPort returns the management port used for mTLS (falling back to APIPort).
+func (n *Node) EffectiveMgmtPort() int {
+	if n.MgmtPort > 0 && n.MgmtPort < 65536 {
+		return n.MgmtPort
+	}
+	return n.APIPort
+}
+
+// EffectiveMgmtMode returns the normalized management transport mode ("direct" or "xray").
+func (n *Node) EffectiveMgmtMode() string {
+	if strings.EqualFold(strings.TrimSpace(n.MgmtMode), "xray") {
+		return "xray"
+	}
+	return "direct"
 }
 
 // NextPlan holds a queued renewal plan applied automatically on quota reach or expiry.
@@ -203,7 +231,7 @@ func nonNilStrings(s []string) []string {
 
 // ---- nodes ----
 
-const nodeCols = `id,name,local,enabled,addr,addr6,api_port,l7,l4,dns,xray,drain,pool,cert_serial,cert_expires,join_hash,join_expires,joined,info,created`
+const nodeCols = `id,name,local,enabled,addr,addr6,api_port,mgmt_addr,mgmt_port,mgmt_mode,mgmt_xray_tag,l7,l4,dns,xray,drain,pool,cert_serial,cert_expires,join_hash,join_expires,joined,info,created`
 
 func scanNode(sc interface{ Scan(...any) error }) (*Node, error) {
 	var n Node
@@ -212,10 +240,14 @@ func scanNode(sc interface{ Scan(...any) error }) (*Node, error) {
 	var created time.Time
 	if err := sc.Scan(
 		&n.ID, &n.Name, &n.Local, &n.Enabled, &n.Addr, &n.Addr6, &n.APIPort,
+		&n.MgmtAddr, &n.MgmtPort, &n.MgmtMode, &n.MgmtXrayTag,
 		&n.L7, &n.L4, &n.DNS, &n.Xray, &n.Drain,
 		&pool, &n.CertSerial, &certExp, &n.JoinHash, &joinExp, &n.Joined, &info, &created,
 	); err != nil {
 		return nil, err
+	}
+	if n.MgmtMode == "" {
+		n.MgmtMode = "direct"
 	}
 	n.CertExpires = nullTimeToUnix(certExp)
 	n.JoinExpires = nullTimeToUnix(joinExp)
@@ -274,17 +306,19 @@ func (d *DB) SaveNode(n *Node) error {
 	if n.Pool == nil {
 		n.Pool = []string{}
 	}
+	n.MgmtMode = n.EffectiveMgmtMode()
 	ctx, cancel := d.queryCtx()
 	defer cancel()
 
 	if n.ID == 0 {
 		n.Created = now()
 		err := d.Pool.QueryRow(ctx, `INSERT INTO nodes(
-			name,local,enabled,addr,addr6,api_port,l7,l4,dns,xray,drain,
+			name,local,enabled,addr,addr6,api_port,mgmt_addr,mgmt_port,mgmt_mode,mgmt_xray_tag,l7,l4,dns,xray,drain,
 			pool,cert_serial,cert_expires,join_hash,join_expires,joined,info,created
-		) VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12::jsonb,$13,$14,$15,$16,$17,$18::jsonb,$19)
+		) VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16::jsonb,$17,$18,$19,$20,$21,$22::jsonb,$23)
 		RETURNING id`,
 			n.Name, n.Local, n.Enabled, n.Addr, n.Addr6, n.APIPort,
+			n.MgmtAddr, n.MgmtPort, n.MgmtMode, n.MgmtXrayTag,
 			n.L7, n.L4, n.DNS, n.Xray, n.Drain,
 			marshalJSON(n.Pool), n.CertSerial, unixToNullTime(n.CertExpires),
 			n.JoinHash, unixToNullTime(n.JoinExpires), n.Joined, marshalJSON(n.Info), unixToTime(n.Created),
@@ -293,10 +327,11 @@ func (d *DB) SaveNode(n *Node) error {
 	}
 
 	_, err := d.Pool.Exec(ctx, `UPDATE nodes SET
-		name=$1,enabled=$2,addr=$3,addr6=$4,api_port=$5,l7=$6,l4=$7,dns=$8,xray=$9,drain=$10,
-		pool=$11::jsonb,join_hash=$12,join_expires=$13,joined=$14,info=$15::jsonb
-		WHERE id=$16`,
+		name=$1,enabled=$2,addr=$3,addr6=$4,api_port=$5,mgmt_addr=$6,mgmt_port=$7,mgmt_mode=$8,mgmt_xray_tag=$9,l7=$10,l4=$11,dns=$12,xray=$13,drain=$14,
+		pool=$15::jsonb,join_hash=$16,join_expires=$17,joined=$18,info=$19::jsonb
+		WHERE id=$20`,
 		n.Name, n.Enabled, n.Addr, n.Addr6, n.APIPort,
+		n.MgmtAddr, n.MgmtPort, n.MgmtMode, n.MgmtXrayTag,
 		n.L7, n.L4, n.DNS, n.Xray, n.Drain,
 		marshalJSON(n.Pool), n.JoinHash, unixToNullTime(n.JoinExpires),
 		n.Joined, marshalJSON(n.Info), n.ID,
@@ -681,6 +716,102 @@ func (d *DB) SetClientAuthIP(id int64, ips []string, authIP string) error {
 
 	_, err := d.Pool.Exec(ctx, `UPDATE clients SET ips = $1::jsonb, auth_ip = $2 WHERE id = $3`, marshalJSON(ips), authIP, id)
 	return err
+}
+
+// TransferClientAuthIP atomically registers ipStr as toID's dynamic auth_ip (Last-Writer-Wins).
+// When fromID > 0 and fromID != toID, it removes ipStr from fromID's dynamic auth_ip and IPs
+// inside the same PostgreSQL transaction (locking rows in sorted ID order to prevent deadlocks).
+// No TTL or expiration is applied to auth_ip.
+func (d *DB) TransferClientAuthIP(ctx context.Context, fromID, toID int64, ipStr string) (target *Client, prev *Client, err error) {
+	if toID <= 0 {
+		return nil, nil, ErrNotFound
+	}
+	if ctx == nil {
+		var cancel context.CancelFunc
+		ctx, cancel = d.queryCtx()
+		defer cancel()
+	}
+	ids := []int64{toID}
+	if fromID > 0 && fromID != toID {
+		if fromID < toID {
+			ids = []int64{fromID, toID}
+		} else {
+			ids = []int64{toID, fromID}
+		}
+	}
+	err = RetryTx(ctx, d.Pool, 3, func(tx pgx.Tx) error {
+		target = nil
+		prev = nil
+		rows, err := tx.Query(ctx, `SELECT `+clientCols+` FROM clients WHERE id = ANY($1) ORDER BY id FOR UPDATE`, ids)
+		if err != nil {
+			return err
+		}
+		locked := make(map[int64]*Client, len(ids))
+		for rows.Next() {
+			c, err := scanClient(rows)
+			if err != nil {
+				rows.Close()
+				return err
+			}
+			locked[c.ID] = c
+		}
+		if err := rows.Err(); err != nil {
+			rows.Close()
+			return err
+		}
+		rows.Close()
+
+		dst := locked[toID]
+		if dst == nil {
+			return ErrNotFound
+		}
+
+		// Remove dynamic auth_ip from previous owner if it still holds ipStr as dynamic auth_ip.
+		if fromID > 0 && fromID != toID {
+			if src := locked[fromID]; src != nil && src.AuthIP == ipStr {
+				nextSrcIPs := make([]string, 0, len(src.IPs))
+				for _, existing := range src.IPs {
+					if existing == ipStr {
+						continue
+					}
+					nextSrcIPs = append(nextSrcIPs, existing)
+				}
+				src.IPs = nextSrcIPs
+				src.AuthIP = ""
+				if _, err := tx.Exec(ctx, `UPDATE clients SET ips = $1::jsonb, auth_ip = '' WHERE id = $2`, marshalJSON(src.IPs), src.ID); err != nil {
+					return err
+				}
+				prev = src
+			}
+		}
+
+		// Replace dst's previous dynamic auth_ip while preserving any static admin IPs/CIDRs.
+		nextDstIPs := make([]string, 0, len(dst.IPs)+1)
+		alreadyPresent := false
+		for _, existing := range dst.IPs {
+			if dst.AuthIP != "" && existing == dst.AuthIP && existing != ipStr {
+				continue
+			}
+			if existing == ipStr {
+				alreadyPresent = true
+			}
+			nextDstIPs = append(nextDstIPs, existing)
+		}
+		if !alreadyPresent {
+			nextDstIPs = append(nextDstIPs, ipStr)
+		}
+		dst.IPs = nextDstIPs
+		dst.AuthIP = ipStr
+		if _, err := tx.Exec(ctx, `UPDATE clients SET ips = $1::jsonb, auth_ip = $2 WHERE id = $3`, marshalJSON(dst.IPs), dst.AuthIP, dst.ID); err != nil {
+			return err
+		}
+		target = dst
+		return nil
+	})
+	if err != nil {
+		return nil, nil, err
+	}
+	return target, prev, nil
 }
 
 // AddClientUsage adds bytes to clients' usage counters in a single UNNEST round-trip.

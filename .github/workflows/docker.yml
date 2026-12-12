@@ -1,5 +1,5 @@
 # Builds the Docker image of a release from its own files (checked against sha256sums.txt)
-# and pushes it to ghcr.io/sir-mmd/dns-ui as the release tag and latest.
+# and pushes it to ghcr.io/kiarash-re/dns-ui as the release tag and latest.
 name: Docker image
 
 on:
@@ -25,7 +25,7 @@ jobs:
     env:
       TAG: ${{ github.event.release.tag_name || inputs.tag }}
       LATEST: ${{ github.event_name == 'release' || inputs.latest }}
-      IMAGE: ghcr.io/sir-mmd/dns-ui
+      IMAGE: ghcr.io/kiarash-re/dns-ui
     steps:
       - uses: actions/checkout@v4
         with:

@@ -21,7 +21,19 @@ func dnsClient(c *store.Client) dnssrv.ClientUpdate {
 }
 
 func (p *Panel) syncClients(ids ...int64) {
-	if p.Engine == nil || len(ids) == 0 {
+	if len(ids) == 0 {
+		return
+	}
+	if p.Engine == nil {
+		// Still keep the in-memory /connect IP index fresh when Engine is nil (e.g. unit tests).
+		if p.DB != nil {
+			ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+			rows, err := p.DB.ClientsByID(ctx, ids)
+			cancel()
+			if err == nil {
+				p.syncClientIPIndex(rows, ids)
+			}
+		}
 		return
 	}
 	p.buildMu.Lock()
@@ -33,7 +45,86 @@ func (p *Panel) syncClients(ids ...int64) {
 		p.Log.Warn("read changed client access", "err", err)
 		return
 	}
+	p.syncClientIPIndex(rows, ids)
 	p.applyClientChanges(rows, ids, false)
+}
+
+func (p *Panel) syncClientIPIndex(rows []*store.Client, requestedIDs []int64) {
+	found := make(map[int64]bool, len(rows))
+	for _, c := range rows {
+		found[c.ID] = true
+	}
+	var deleted []int64
+	for _, id := range requestedIDs {
+		if !found[id] {
+			deleted = append(deleted, id)
+		}
+	}
+	if len(deleted) > 0 {
+		p.clientIPIdx.Delete(deleted...)
+	}
+	if len(rows) > 0 {
+		p.clientIPIdx.Upsert(rows...)
+	}
+}
+
+const portalSyncCoalesce = 50 * time.Millisecond
+
+// queuePortalClientSync coalesces /connect client IP syncs within a 50ms window so bursts
+// of concurrent portal registrations batch into a single delta sync across DNS and Edge nodes.
+func (p *Panel) queuePortalClientSync(ids ...int64) {
+	if len(ids) == 0 {
+		return
+	}
+	p.portalSyncMu.Lock()
+	defer p.portalSyncMu.Unlock()
+	if p.portalSyncClosed || (p.ctx != nil && p.ctx.Err() != nil) {
+		return
+	}
+	if p.portalSyncIDs == nil {
+		p.portalSyncIDs = make(map[int64]bool, len(ids))
+	}
+	for _, id := range ids {
+		if id > 0 {
+			p.portalSyncIDs[id] = true
+		}
+	}
+	if p.portalSyncTimer != nil {
+		return
+	}
+	p.portalSyncTimer = time.AfterFunc(portalSyncCoalesce, p.flushPortalClientSync)
+}
+
+func (p *Panel) flushPortalClientSync() {
+	p.portalSyncMu.Lock()
+	if p.portalSyncClosed || len(p.portalSyncIDs) == 0 {
+		p.portalSyncIDs = nil
+		p.portalSyncTimer = nil
+		p.portalSyncMu.Unlock()
+		return
+	}
+	ids := make([]int64, 0, len(p.portalSyncIDs))
+	for id := range p.portalSyncIDs {
+		ids = append(ids, id)
+	}
+	p.portalSyncIDs = nil
+	p.portalSyncTimer = nil
+	p.portalSyncMu.Unlock()
+	if p.ctx != nil && p.ctx.Err() != nil {
+		return
+	}
+	p.syncClients(ids...)
+}
+
+func (p *Panel) stopPortalClientSync() {
+	p.portalSyncMu.Lock()
+	p.portalSyncClosed = true
+	if p.portalSyncTimer != nil {
+		p.portalSyncTimer.Stop()
+		p.portalSyncTimer = nil
+	}
+	p.portalSyncIDs = nil
+	p.portalSyncMu.Unlock()
 }
 
 func (p *Panel) syncUsage() {

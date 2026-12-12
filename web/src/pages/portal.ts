@@ -48,7 +48,6 @@ async function copyText(text: string): Promise<void> {
 interface PortalDNSServer {
   label: string;
   ip: string;
-  ip6?: string;
 }
 
 interface PortalStatus {
@@ -193,9 +192,6 @@ function boot() {
       const wrap = document.createElement('div');
       wrap.className = 'p-dns-item';
       wrap.appendChild(makeRow(srv.label || t('portal.dns_server'), srv.ip));
-      if (srv.ip6) {
-        wrap.appendChild(makeRow((srv.label || 'DNS') + ' (IPv6)', srv.ip6));
-      }
       list.appendChild(wrap);
     }
     return ipsSummary;

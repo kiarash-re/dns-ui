@@ -99,17 +99,40 @@ func TestPortalSecurityRegistrationAndPreservesStaticIPs(t *testing.T) {
 		t.Fatalf("expected static IP preserved and old dynamic IP replaced, got auth_ip=%q ips=%v", got.AuthIP, got.IPs)
 	}
 
-	// 6. Bob trying to claim Alice's IP -> 409 Conflict
-	if r := postPortal("/api/register", "203.0.113.11:5000", c2.AuthKey, true); r.Code != http.StatusConflict {
-		t.Fatalf("expected 409 conflict for duplicate IP, got %d: %s", r.Code, r.Body.String())
+	// 6a. Bob trying to claim Alice's STATIC IP -> 409 Conflict
+	if r := postPortal("/api/register", "198.51.100.1:5000", c2.AuthKey, true); r.Code != http.StatusConflict {
+		t.Fatalf("expected 409 conflict for static IP, got %d: %s", r.Code, r.Body.String())
 	}
 
-	// 7. Status response does not expose Alice's static IPs or auth key
-	r = postPortal("/api/status", "203.0.113.11:5000", c1.AuthKey, true)
+	// 6b. Bob claiming Alice's DYNAMIC auth_ip -> atomic LWW transfer (200 OK)
+	if r := postPortal("/api/register", "203.0.113.11:5000", c2.AuthKey, true); r.Code != http.StatusOK {
+		t.Fatalf("expected 200 LWW transfer for dynamic auth_ip, got %d: %s", r.Code, r.Body.String())
+	}
+	gotAlice, _ := w.p.DB.Client(c1.ID)
+	gotBob, _ := w.p.DB.Client(c2.ID)
+	if gotAlice.AuthIP != "" || len(gotAlice.IPs) != 1 || gotAlice.IPs[0] != "198.51.100.1" {
+		t.Fatalf("expected Alice dynamic IP cleared and static IP preserved, got auth_ip=%q ips=%v", gotAlice.AuthIP, gotAlice.IPs)
+	}
+	if gotBob.AuthIP != "203.0.113.11" || len(gotBob.IPs) != 2 || gotBob.IPs[0] != "198.51.100.2" || gotBob.IPs[1] != "203.0.113.11" {
+		t.Fatalf("expected Bob to receive transferred dynamic IP while keeping static IP, got auth_ip=%q ips=%v", gotBob.AuthIP, gotBob.IPs)
+	}
+
+	// 6c. Static CIDR protection -> 409 Conflict
+	cCIDR := &store.Client{Name: "CIDROwner", Enabled: true, IPs: []string{"192.0.2.0/24"}, AllGroups: true, Reset: "month", AuthKey: "cidr-key-1234567890"}
+	if err := w.p.DB.SaveClient(cCIDR); err != nil {
+		t.Fatal(err)
+	}
+	w.p.clientIPIdx.Upsert(cCIDR)
+	if r := postPortal("/api/register", "192.0.2.42:5000", c1.AuthKey, true); r.Code != http.StatusConflict {
+		t.Fatalf("expected 409 conflict for static CIDR, got %d: %s", r.Code, r.Body.String())
+	}
+
+	// 7. Status response does not expose Bob's static IPs or auth key
+	r = postPortal("/api/status", "203.0.113.11:5000", c2.AuthKey, true)
 	if r.Code != 200 {
 		t.Fatalf("status failed: %d", r.Code)
 	}
-	if strings.Contains(r.Body.String(), "198.51.100.1") || strings.Contains(r.Body.String(), c1.AuthKey) {
+	if strings.Contains(r.Body.String(), "198.51.100.2") || strings.Contains(r.Body.String(), c2.AuthKey) {
 		t.Fatalf("portal status leaked static IP or key: %s", r.Body.String())
 	}
 	var st map[string]any
@@ -154,8 +177,28 @@ func TestPortalConcurrentRegistrationConflict(t *testing.T) {
 		}(k)
 	}
 	wg.Wait()
-	if wins.Load() != 1 || conflicts.Load() != 5 {
-		t.Fatalf("expected 1 winner and 5 conflicts, got wins=%d conflicts=%d", wins.Load(), conflicts.Load())
+	// Under Last-Writer-Wins, all 6 dynamic registrations succeed atomically, and exactly ONE
+	// client ends up owning 203.0.113.99 in the database.
+	if wins.Load() != 6 || conflicts.Load() != 0 {
+		t.Fatalf("expected 6 LWW wins and 0 conflicts, got wins=%d conflicts=%d", wins.Load(), conflicts.Load())
+	}
+	all, err := w.p.DB.Clients()
+	if err != nil {
+		t.Fatal(err)
+	}
+	owners := 0
+	for _, cl := range all {
+		if cl.AuthIP == "203.0.113.99" {
+			owners++
+		}
+		for _, ip := range cl.IPs {
+			if ip == "203.0.113.99" && cl.AuthIP != "203.0.113.99" {
+				t.Fatalf("stale dynamic IP left in client %d IPs: %v", cl.ID, cl.IPs)
+			}
+		}
+	}
+	if owners != 1 {
+		t.Fatalf("expected exactly 1 final owner of 203.0.113.99, got %d", owners)
 	}
 }
 
@@ -230,11 +273,14 @@ func TestPortalDNSServersAndQuota(t *testing.T) {
 	if len(st.DNSServers) != 3 {
 		t.Fatalf("expected 3 dns_servers, got %+v", st.DNSServers)
 	}
-	if st.DNSServers[0].Label != "Primary DNS" || st.DNSServers[0].IP != "198.51.100.10" || st.DNSServers[0].IP6 != "2001:db8::10" {
+	if st.DNSServers[0].Label != "Primary DNS" || st.DNSServers[0].IP != "198.51.100.10" {
 		t.Fatalf("unexpected primary dns: %+v", st.DNSServers[0])
 	}
-	if st.DNSServers[1].Label != "Secondary DNS" || st.DNSServers[1].IP != "198.51.100.20" || st.DNSServers[1].IP6 != "2001:db8::20" {
+	if st.DNSServers[1].Label != "Secondary DNS" || st.DNSServers[1].IP != "198.51.100.20" {
 		t.Fatalf("unexpected secondary dns: %+v", st.DNSServers[1])
+	}
+	if strings.Contains(rec.Body.String(), "2001:db8::") || strings.Contains(rec.Body.String(), `"ip6"`) {
+		t.Fatalf("expected IPv4-only portal DNS servers (no IPv6), got %s", rec.Body.String())
 	}
 	if st.DNSServers[2].Label != "Edge-2" || st.DNSServers[2].IP != "198.51.100.30" {
 		t.Fatalf("unexpected third dns: %+v", st.DNSServers[2])

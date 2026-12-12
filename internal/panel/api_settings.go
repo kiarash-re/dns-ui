@@ -124,8 +124,14 @@ func normalizeBypassDomains(in []string) ([]string, error) {
 func (w *webServer) applyDNSSettings(old, v config.DNS, restartListeners bool) (config.DNS, string, error) {
 	oldDoH := dohListener(old)
 	for i, l := range v.Listeners {
-		if l.IP != "" && net.ParseIP(l.IP) == nil {
-			return config.DNS{}, "", fmt.Errorf("%s: the listen IP is not an IP address", l.Proto)
+		if l.IP != "" {
+			parsed := net.ParseIP(l.IP)
+			if parsed == nil {
+				return config.DNS{}, "", fmt.Errorf("%s: the listen IP is not an IP address", l.Proto)
+			}
+			if parsed.To4() == nil {
+				return config.DNS{}, "", fmt.Errorf("%s: IPv6 DNS listeners are disabled (use an IPv4 address)", l.Proto)
+			}
 		}
 		if l.Port < 0 || l.Port > 65535 || (l.Port == 0 && l.Proto != "doh") {
 			return config.DNS{}, "", fmt.Errorf("%s: enter a port between 1 and 65535", strings.ToUpper(l.Proto))

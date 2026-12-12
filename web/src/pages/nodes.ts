@@ -12,6 +12,7 @@ interface Live {
 }
 interface Node {
   id: number; name: string; local: boolean; enabled: boolean; drain?: boolean; addr: string; addr6: string; api_port: number;
+  mgmt_addr?: string; mgmt_port?: number; mgmt_mode?: string; mgmt_xray_tag?: string;
   l7: boolean; l4: boolean; dns: boolean; xray: boolean; pool: string[];
   cert_expires: number; join_expires: number; joined: boolean; cc: string; live: Live; traffic_24h: number;
   pool_use: Record<string, { group: string; ports: Port[] }[]>; detected: string[]; install?: string; install_docker?: string;
@@ -143,6 +144,8 @@ start(async () => {
       + (n.l4 ? '<span class="tag tag--l4">L4</span>' : '')
       + (n.dns ? '<span class="tag tag--dns">DNS</span>' : '')
       + (n.xray ? '<span class="tag tag--xray">Xray</span>' : '')
+      + (!n.local && n.mgmt_mode === 'xray' ? '<span class="tag tag--xray" title="' + esc(tr('nodes.mgmt_via_xray_tip', 'Managed via panel Xray')) + '">' + esc(tr('nodes.mgmt_xray_badge', 'Mgmt: Xray')) + (n.mgmt_xray_tag ? ' (' + esc(n.mgmt_xray_tag) + ')' : '') + '</span>' : '')
+      + (!n.local && n.mgmt_addr ? '<span class="tag" title="' + esc(tr('nodes.mgmt_custom_addr_tip', 'Custom management endpoint')) + '">Mgmt: ' + esc(n.mgmt_addr) + (n.mgmt_port ? ':' + n.mgmt_port : '') + '</span>' : '')
       + (l.docker ? '<span class="tag">Docker</span>' : '')
       + '</div>'
       + '<div class="n-stats">'
@@ -205,7 +208,7 @@ start(async () => {
   function filteredNodes(): Node[] {
     const q = inp('n-q').value.trim().toLowerCase();
     return nodes.filter(n => {
-      if (q && !n.name.toLowerCase().includes(q) && !n.addr.toLowerCase().includes(q) && !(n.addr6 || '').toLowerCase().includes(q)) return false;
+      if (q && !n.name.toLowerCase().includes(q) && !n.addr.toLowerCase().includes(q) && !(n.mgmt_addr || '').toLowerCase().includes(q)) return false;
       if (roleFilter === 'dns' && !n.dns) return false;
       if (roleFilter === 'edge' && !isEdgeOnly(n)) return false;
       if (statusFilter === 'online' && !isOnline(n)) return false;
@@ -312,6 +315,12 @@ start(async () => {
   // ---- editor (#m-node) ----
   let self: Node | null = null, pool: string[] = [], joinDone = false;
   function poolVis() { $('n-pool-row').hidden = !inp('n-l4').checked; }
+  function mgmtVis() {
+    const isLocal = !!(self && self.local);
+    $('n-mgmt-mode-row').hidden = isLocal;
+    $('n-mgmt-addr-row').hidden = isLocal;
+    $('n-mgmt-xray-row').hidden = isLocal || sel('n-mgmt-mode').value !== 'xray';
+  }
   function drawPool() {
     $('n-pool').innerHTML = pool.filter(p => !self || self.detected.indexOf(p) < 0).map(p => '<span class="dtag" style="background:color-mix(in srgb,var(--s3) 14%,transparent);color:var(--s3)">' + esc(p) + '<button type="button" data-rmp="' + esc(p) + '" aria-label="Remove">' + icon('i-x', 'icon-14') + '</button></span>').join('');
   }
@@ -362,6 +371,10 @@ start(async () => {
     inp('n-drain').checked = n ? !!n.drain : false;
     inp('n-name').value = n ? n.name : ''; inp('n-addr').value = n ? n.addr : '';
     inp('n-port').value = String(n && n.api_port ? n.api_port : 2097);
+    sel('n-mgmt-mode').value = n && n.mgmt_mode === 'xray' ? 'xray' : 'direct';
+    inp('n-mgmt-xray-tag').value = n && n.mgmt_xray_tag ? n.mgmt_xray_tag : '';
+    inp('n-mgmt-addr').value = n && n.mgmt_addr ? n.mgmt_addr : '';
+    inp('n-mgmt-port').value = n && n.mgmt_port ? String(n.mgmt_port) : '';
     inp('n-l7').checked = n ? n.l7 : true; inp('n-l4').checked = n ? n.l4 : false;
     inp('n-dns').checked = n ? !!n.dns : false; inp('n-xray').checked = n ? !!n.xray : false;
     // Always show #n-dns-row (including for n.local) so admins can toggle Pure Control Plane mode.
@@ -376,9 +389,10 @@ start(async () => {
     $('n-token').hidden = !(n && !n.local);
     $('n-save').textContent = n ? tr('common.save', 'Save') : 'Save and show install command';
     showCmd('');
-    drawPool(); drawDetected(); poolVis();
+    drawPool(); drawDetected(); poolVis(); mgmtVis();
   }
   inp('n-l4').addEventListener('change', poolVis);
+  sel('n-mgmt-mode').addEventListener('change', mgmtVis);
   $('n-copy').addEventListener('click', () => {
     copyText($('n-cmd-t').textContent || '').then(() => toast('Install command copied'), () => toast('Select the command and copy it', 'err'));
   });
@@ -389,7 +403,24 @@ start(async () => {
     if (joinDone) { joinDone = false; closeModals(); return; }
     busy(e.currentTarget as HTMLElement, async () => {
       const pending = inp('n-pool-q').value.trim(); if (pending) { commitPool(pending); inp('n-pool-q').value = ''; }
-      const body = { name: inp('n-name').value, addr: inp('n-addr').value, enabled: inp('n-on').checked, drain: inp('n-drain').checked, l7: inp('n-l7').checked, l4: inp('n-l4').checked, dns: inp('n-dns').checked, xray: inp('n-xray').checked, pool, api_port: +inp('n-port').value || 2097 };
+      const mgmtMode = sel('n-mgmt-mode').value === 'xray' ? 'xray' : 'direct';
+      const mgmtPortVal = parseInt(inp('n-mgmt-port').value.trim(), 10);
+      const body = {
+        name: inp('n-name').value,
+        addr: inp('n-addr').value,
+        enabled: inp('n-on').checked,
+        drain: inp('n-drain').checked,
+        l7: inp('n-l7').checked,
+        l4: inp('n-l4').checked,
+        dns: inp('n-dns').checked,
+        xray: inp('n-xray').checked,
+        pool,
+        api_port: +inp('n-port').value || 2097,
+        mgmt_addr: inp('n-mgmt-addr').value.trim(),
+        mgmt_port: Number.isFinite(mgmtPortVal) && mgmtPortVal > 0 ? mgmtPortVal : 0,
+        mgmt_mode: mgmtMode,
+        mgmt_xray_tag: mgmtMode === 'xray' ? inp('n-mgmt-xray-tag').value.trim() : '',
+      };
       if (self) {
         await put('nodes/' + self.id, body);
         closeModals(); toast((body.name || self.name) + ' saved'); await load();

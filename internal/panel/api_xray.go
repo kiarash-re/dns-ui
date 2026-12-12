@@ -177,6 +177,7 @@ func (w *webServer) xrayPutSettings(rw http.ResponseWriter, r *http.Request) {
 	} else if !cur.Enabled {
 		w.p.Xray.Stop()
 	}
+	w.p.xrayGen.Add(1)
 	w.p.Rebuild()
 	w.audit(r, "change", "Xray settings changed", "", "saved")
 	writeJSON(rw, map[string]any{"status": w.p.Xray.Status(), "settings": cur})
@@ -205,6 +206,7 @@ func (w *webServer) xrayAction(rw http.ResponseWriter, r *http.Request) {
 		writeErr(rw, 404, "unknown action")
 		return
 	}
+	w.p.xrayGen.Add(1)
 	w.p.Rebuild()
 	if err != nil {
 		writeErr(rw, 400, err.Error())
@@ -352,6 +354,7 @@ func (w *webServer) xrayAddOutbound(rw http.ResponseWriter, r *http.Request) {
 			if next.Enabled && w.localXrayEnabled() {
 				_ = w.p.Xray.Apply(next)
 			}
+			w.p.xrayGen.Add(1)
 			w.p.Rebuild()
 			w.audit(r, "change", "Xray outbounds imported", fmt.Sprintf("%d added", len(added)), "saved")
 			writeJSON(rw, map[string]any{"ok": true, "added": added, "count": len(added), "errors": parseErrs})
@@ -416,6 +419,7 @@ func (w *webServer) xrayAddOutbound(rw http.ResponseWriter, r *http.Request) {
 	if next.Enabled && w.localXrayEnabled() {
 		_ = w.p.Xray.Apply(next)
 	}
+	w.p.xrayGen.Add(1)
 	w.p.Rebuild()
 	w.audit(r, "change", "Xray outbound added", ob.Tag+" ("+ob.Protocol+")", "saved")
 	writeJSON(rw, ob)
@@ -506,6 +510,7 @@ func (w *webServer) xrayUpdateOutbound(rw http.ResponseWriter, r *http.Request) 
 	if next.Enabled && w.localXrayEnabled() {
 		_ = w.p.Xray.Apply(next)
 	}
+	w.p.xrayGen.Add(1)
 	w.p.Rebuild()
 	w.audit(r, "change", "Xray outbound updated", cur.Tag, "saved")
 	writeJSON(rw, cur)
@@ -539,6 +544,7 @@ func (w *webServer) xrayDeleteOutbound(rw http.ResponseWriter, r *http.Request) 
 	if cfg.Enabled && w.localXrayEnabled() {
 		_ = w.p.Xray.Apply(cfg)
 	}
+	w.p.xrayGen.Add(1)
 	w.p.Rebuild()
 	w.audit(r, "change", "Xray outbound deleted", removed.Tag, "saved")
 	writeJSON(rw, map[string]bool{"ok": true})
@@ -569,6 +575,7 @@ func (w *webServer) xrayActivateOutbound(rw http.ResponseWriter, r *http.Request
 			return
 		}
 	}
+	w.p.xrayGen.Add(1)
 	w.p.Rebuild()
 	w.audit(r, "change", "Xray active outbound changed", tag, "saved")
 	writeJSON(rw, map[string]any{"ok": true, "active_tag": tag, "status": w.p.Xray.Status()})
@@ -790,6 +797,7 @@ func (w *webServer) xrayNodeRestart(rw http.ResponseWriter, r *http.Request) {
 			writeErr(rw, 400, err.Error())
 			return
 		}
+		w.p.notifyXrayChanged()
 		w.audit(r, "system", "Xray restarted", n.Name, "ok")
 		writeJSON(rw, map[string]any{"ok": true, "status": w.p.Xray.Status()})
 		return
@@ -997,6 +1005,7 @@ func (w *webServer) xrayDeleteSub(rw http.ResponseWriter, r *http.Request) {
 	if cfg.Enabled && w.localXrayEnabled() {
 		_ = w.p.Xray.Apply(cfg)
 	}
+	w.p.xrayGen.Add(1)
 	w.p.Rebuild()
 	w.audit(r, "change", "Xray subscription deleted", id, "saved")
 	writeJSON(rw, map[string]bool{"ok": true})

@@ -147,6 +147,7 @@ func (p *Panel) Rebuild() {
 		update := dnsClient(c)
 		pol.AddClient(update.Rule, update.IPs)
 	}
+	p.clientIPIdx.ReplaceAll(s.clients)
 	ccs := p.buildClientConfs(s.clients)
 	p.DNS.SetPolicy(pol)
 	dnsKey := fmt.Sprintf("%t|%s", s.dns.Cache, strings.Join(s.dns.Upstreams, ","))
