@@ -53,7 +53,7 @@ start(async st => {
     const lim = c.limit_gb * 1e9, over = c.limit_gb > 0 && c.used_bytes >= lim;
     const pct = c.limit_gb > 0 ? Math.min(100, c.used_bytes / lim * 100) : 0;
     const exp = c.expires ? c.expires : t('common.never');
-    const expired = c.expires && new Date(c.expires + 'T23:59:59') < new Date();
+    const expired = !!c.expires && c.expires.slice(0, 10) < new Date().toISOString().slice(0, 10);
     const activeDev = c.active_devices ?? 0;
     const maxDev = c.max_devices ?? 0;
     const devBadge = (activeDev > 0 || maxDev > 0)
@@ -256,7 +256,18 @@ start(async st => {
     v('c-limit').value = String(c ? c.limit_gb : 50); v('c-speed').value = String(c ? c.speed_mbps : 2);
     $<HTMLSelectElement>('c-reset').value = c ? c.reset : 'month';
     v('c-exp').value = c ? c.expires : '';
-    $<HTMLSelectElement>('c-next-tpl').value = String(c && c.next_plan && c.next_plan.template_id ? c.next_plan.template_id : 0);
+    const nextSel = $<HTMLSelectElement>('c-next-tpl');
+    const customOpt = nextSel.querySelector<HTMLOptionElement>('option[value="-1"]');
+    if (customOpt) customOpt.remove();
+    if (c && c.next_plan && !c.next_plan.template_id) {
+      const opt = document.createElement('option');
+      opt.value = '-1';
+      opt.textContent = 'Custom queued plan (' + c.next_plan.limit_gb + ' GB / ' + c.next_plan.duration_days + 'd)';
+      nextSel.appendChild(opt);
+      nextSel.value = '-1';
+    } else {
+      nextSel.value = String(c && c.next_plan && c.next_plan.template_id ? c.next_plan.template_id : 0);
+    }
     $('c-reset-use').hidden = !c;
     $('c-rotate-key').hidden = !c;
     syncHoldVisibility(); drawScope(); drawGrp();
@@ -283,9 +294,11 @@ start(async st => {
         body.template_id = +raw;
       } else if (action === 'setgroups') {
         const list = groups.map(g => g.id + ': ' + g.name).join('\n');
-        const raw = window.prompt('Enter comma-separated group IDs (empty = all):\n' + list, '');
+        const hint = isSuperadmin() ? 'Enter comma-separated group IDs (empty = all):\n' : 'Enter comma-separated group IDs:\n';
+        const raw = window.prompt(hint + list, '');
         if (raw === null) return;
         const gids = raw.split(',').map(x => +x.trim()).filter(Boolean);
+        if (!isSuperadmin() && gids.length === 0) { toast('Pick at least one allowed DNS group ID', 'err'); return; }
         body.all_groups = gids.length === 0;
         body.groups = gids;
       }
@@ -351,16 +364,18 @@ start(async st => {
     const stVal = $<HTMLSelectElement>('c-status').value;
     const nextTid = +$<HTMLSelectElement>('c-next-tpl').value;
     const nextTpl = templates.find(x => x.id === nextTid);
-    const nextPlan: NextPlan | null = nextTpl ? {
-      template_id: nextTpl.id,
-      limit_gb: nextTpl.limit_gb,
-      speed_mbps: nextTpl.speed_mbps,
-      duration_days: nextTpl.duration_days,
-      reset: nextTpl.reset,
-      all_groups: nextTpl.all_groups,
-      group_ids: nextTpl.group_ids || [],
-      max_devices: nextTpl.max_devices || 3,
-    } : null;
+    const nextPlan: NextPlan | null = nextTid === -1 && self && self.next_plan
+      ? self.next_plan
+      : nextTpl ? {
+        template_id: nextTpl.id,
+        limit_gb: nextTpl.limit_gb,
+        speed_mbps: nextTpl.speed_mbps,
+        duration_days: nextTpl.duration_days,
+        reset: nextTpl.reset,
+        all_groups: nextTpl.all_groups,
+        group_ids: nextTpl.group_ids || [],
+        max_devices: nextTpl.max_devices || 3,
+      } : null;
     const body = {
       name: v('c-name').value,
       enabled: stVal === 'disabled' ? false : v('c-on').checked,

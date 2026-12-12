@@ -55,54 +55,66 @@ start(async () => {
   window.addEventListener('hashchange', () => go(location.hash.slice(1)));
   go(location.hash.slice(1) || (superAdmin ? 'general' : 'api'));
 
-  if (!superAdmin) {
-    const loadResellerTokens = async () => {
-      const list = await get<{ id: number; name: string; last4: string; created: number; last_used: number; expires: number }[]>('tokens');
-      $('toks').innerHTML = list.length ? list.map(tk => '<tr><td><b>' + esc(tk.name) + '</b></td><td class="mono muted" dir="ltr">…' + esc(tk.last4) + '</td><td class="mono muted" dir="ltr">' + dateOnly(tk.created) + '</td><td class="mono muted">' + (tk.last_used ? ago(tk.last_used) : 'never') + '</td><td class="mono muted" dir="ltr">' + (tk.expires ? dateOnly(tk.expires) : 'never') + '</td><td class="r"><button class="icon-btn danger" data-tok-del="' + tk.id + '" aria-label="Revoke">' + icon('i-trash', 'icon-16') + '</button></td></tr>').join('') : '<tr><td colspan="6" class="empty">No tokens yet.</td></tr>';
+  function bindTokens() {
+    const fillTokens = async () => {
+      const ts = await get<{ id: number; name: string; last4: string; created: number; last_used: number; expires: number }[]>('tokens');
+      $('toks').innerHTML = ts.length ? ts.map(tk => '<tr><td>' + esc(tk.name) + '</td><td class="tok" dir="ltr">dns-ui_••••••' + esc(tk.last4) + '</td><td class="mono muted" dir="ltr">' + dateOnly(tk.created) + '</td><td class="mono muted">' + ago(tk.last_used) + '</td><td class="mono muted" dir="ltr">' + (tk.expires ? dateOnly(tk.expires) : 'never') + '</td>'
+        + '<td class="r"><button class="icon-btn danger" data-revoke="' + tk.id + '" data-name="' + esc(tk.name) + '" aria-label="Revoke">' + icon('i-trash', 'icon-16') + '</button></td></tr>').join('')
+        : '<tr><td colspan="6" class="empty">No tokens yet</td></tr>';
     };
-    loadResellerTokens().catch(fail);
-    $('tok-new').addEventListener('click', () => { inp('t-name').value = ''; sel('t-exp').value = '0'; $('t-out-row').hidden = true; $('t-create').hidden = false; $('t-cancel').textContent = 'Cancel'; openModal('m-token'); });
+    fillTokens().catch(fail);
+    $('tok-new').addEventListener('click', () => {
+      inp('t-name').value = ''; sel('t-exp').value = '0'; $('t-out-row').hidden = true; $('t-create').hidden = false; $('t-cancel').textContent = 'Cancel';
+      openModal('m-token');
+    });
     $('t-create').addEventListener('click', () => busy($('t-create'), async () => {
       try {
         const r = await post<{ secret: string }>('tokens', { name: inp('t-name').value, days: +sel('t-exp').value });
         $('t-out').textContent = r.secret; $('t-out-row').hidden = false; $('t-create').hidden = true; $('t-cancel').textContent = 'Done';
-        loadResellerTokens();
+        fillTokens();
       } catch (e) { fail(e); }
     }));
-    $('t-copy').addEventListener('click', () => copyText($('t-out').textContent || '').then(() => toast('Copied')));
+    $('t-copy').addEventListener('click', () => copyText($('t-out').textContent || '').then(() => toast('Token copied')));
     document.addEventListener('click', async e => {
-      const d = (e.target as HTMLElement).closest('[data-tok-del]'); if (!d) return;
-      if (await confirmBox('Revoke token?', 'Any bot or script using this token will lose access.', 'Revoke', true)) {
-        try { await del('tokens/' + d.getAttribute('data-tok-del')); toast('Revoked'); loadResellerTokens(); } catch (er) { fail(er); }
+      const b = (e.target as HTMLElement).closest('[data-revoke]'); if (!b) return;
+      if (await confirmBox('Revoke ' + b.getAttribute('data-name') + '?', 'Programs using this token lose access at once.', 'Revoke')) {
+        try { await del('tokens/' + b.getAttribute('data-revoke')); toast('Token revoked'); fillTokens(); } catch (er) { fail(er); }
       }
     });
-    if (meObj) {
-      inp('ac-user').value = meObj.username || '';
-      inp('ac-2fa').checked = !!meObj.totp;
-    }
-    let rSecret = '', rTotpUrl = '';
+  }
+
+  function bindAccount(acct: { username: string; totp: boolean }) {
+    let secret = '', totpUrl = '';
+    inp('ac-user').value = acct.username; inp('ac-2fa').checked = acct.totp;
     inp('ac-2fa').addEventListener('change', async () => {
-      if (inp('ac-2fa').checked && !(meObj && meObj.totp)) {
+      if (inp('ac-2fa').checked && !acct.totp) {
         try {
           const r = await post<{ secret: string; url: string }>('account/totp');
-          rSecret = r.secret; rTotpUrl = r.url || '';
-          $('ac-secret').textContent = r.secret; $('ac-uri').textContent = rTotpUrl;
-          $('ac-2fa-setup').hidden = false; inp('ac-code').focus();
+          secret = r.secret; totpUrl = r.url || '';
+          $('ac-secret').textContent = r.secret;
+          $('ac-uri').textContent = totpUrl;
+          $('ac-2fa-setup').hidden = false;
+          inp('ac-code').focus();
         } catch (e) { fail(e); inp('ac-2fa').checked = false; }
       } else $('ac-2fa-setup').hidden = true;
     });
-    $('ac-secret-copy').addEventListener('click', () => copyText(rSecret).then(() => toast('Secret copied')));
-    $('ac-uri-copy').addEventListener('click', () => copyText(rTotpUrl).then(() => toast('otpauth URI copied')));
+    $('ac-secret-copy').addEventListener('click', () => copyText(secret).then(() => toast('Secret copied')));
+    $('ac-uri-copy').addEventListener('click', () => copyText(totpUrl).then(() => toast('otpauth URI copied')));
     $('ac-save').addEventListener('click', () => busy($('ac-save'), async () => {
       const body: Record<string, unknown> = { username: inp('ac-user').value, current: inp('ac-cur').value, password: inp('ac-new').value, totp: inp('ac-2fa').checked };
-      if (inp('ac-2fa').checked && !(meObj && meObj.totp)) { body.secret = rSecret; body.code = inp('ac-code').value; }
+      if (inp('ac-2fa').checked && !acct.totp) { body.secret = secret; body.code = inp('ac-code').value; }
       try {
         await put('account', body);
-        if (meObj) { meObj.totp = inp('ac-2fa').checked; meObj.username = inp('ac-user').value; }
+        acct.totp = inp('ac-2fa').checked; acct.username = inp('ac-user').value;
         inp('ac-cur').value = ''; inp('ac-new').value = ''; $('ac-2fa-setup').hidden = true;
         toast('Account saved');
       } catch (e) { fail(e); }
     }));
+  }
+
+  if (!superAdmin) {
+    bindTokens();
+    bindAccount({ username: meObj?.username || '', totp: !!meObj?.totp });
     return;
   }
 
@@ -385,31 +397,7 @@ start(async () => {
   $('api-copy').addEventListener('click', () => copyText(inp('api-url').value).then(() => toast('Copied')));
   $('mcp-copy').addEventListener('click', () => copyText(mcpUrl).then(() => toast('MCP URL copied')));
   $('mcp-snip-copy').addEventListener('click', () => copyText(mcpSnippet).then(() => toast('MCP config copied')));
-  async function fillTokens() {
-    const ts = await get<{ id: number; name: string; last4: string; created: number; last_used: number; expires: number }[]>('tokens');
-    $('toks').innerHTML = ts.length ? ts.map(t => '<tr><td>' + esc(t.name) + '</td><td class="tok">dns-ui_••••••' + esc(t.last4) + '</td><td class="mono muted">' + dateOnly(t.created) + '</td><td class="mono muted">' + ago(t.last_used) + '</td><td class="mono muted">' + (t.expires ? dateOnly(t.expires) : 'never') + '</td>'
-      + '<td class="r"><button class="icon-btn danger" data-revoke="' + t.id + '" data-name="' + esc(t.name) + '" aria-label="Revoke">' + icon('i-trash', 'icon-16') + '</button></td></tr>').join('')
-      : '<tr><td colspan="6" class="empty">No tokens yet</td></tr>';
-  }
-  fillTokens().catch(fail);
-  $('tok-new').addEventListener('click', () => {
-    inp('t-name').value = ''; sel('t-exp').value = '0'; $('t-out-row').hidden = true; $('t-create').hidden = false; $('t-cancel').textContent = 'Cancel';
-    openModal('m-token');
-  });
-  $('t-create').addEventListener('click', () => busy($('t-create'), async () => {
-    try {
-      const r = await post<{ secret: string }>('tokens', { name: inp('t-name').value, days: +sel('t-exp').value });
-      $('t-out').textContent = r.secret; $('t-out-row').hidden = false; $('t-create').hidden = true; $('t-cancel').textContent = 'Done';
-      fillTokens();
-    } catch (e) { fail(e); }
-  }));
-  $('t-copy').addEventListener('click', () => copyText($('t-out').textContent || '').then(() => toast('Token copied')));
-  document.addEventListener('click', async e => {
-    const b = (e.target as HTMLElement).closest('[data-revoke]'); if (!b) return;
-    if (await confirmBox('Revoke ' + b.getAttribute('data-name') + '?', 'Programs using this token lose access at once.', 'Revoke')) {
-      try { await del('tokens/' + b.getAttribute('data-revoke')); toast('Token revoked'); fillTokens(); } catch (er) { fail(er); }
-    }
-  });
+  bindTokens();
 
   // ---- update ----
   let docker = false;
@@ -451,32 +439,7 @@ start(async () => {
   });
 
   // ---- account ----
-  let secret = '', totpUrl = '';
-  inp('ac-user').value = S.account.username; inp('ac-2fa').checked = S.account.totp;
-  inp('ac-2fa').addEventListener('change', async () => {
-    if (inp('ac-2fa').checked && !S.account.totp) {
-      try {
-        const r = await post<{ secret: string; url: string }>('account/totp');
-        secret = r.secret; totpUrl = r.url || '';
-        $('ac-secret').textContent = r.secret;
-        $('ac-uri').textContent = totpUrl;
-        $('ac-2fa-setup').hidden = false;
-        inp('ac-code').focus();
-      } catch (e) { fail(e); inp('ac-2fa').checked = false; }
-    } else $('ac-2fa-setup').hidden = true;
-  });
-  $('ac-secret-copy').addEventListener('click', () => copyText(secret).then(() => toast('Secret copied')));
-  $('ac-uri-copy').addEventListener('click', () => copyText(totpUrl).then(() => toast('otpauth URI copied')));
-  $('ac-save').addEventListener('click', () => busy($('ac-save'), async () => {
-    const body: Record<string, unknown> = { username: inp('ac-user').value, current: inp('ac-cur').value, password: inp('ac-new').value, totp: inp('ac-2fa').checked };
-    if (inp('ac-2fa').checked && !S.account.totp) { body.secret = secret; body.code = inp('ac-code').value; }
-    try {
-      await put('account', body);
-      S.account.totp = inp('ac-2fa').checked; S.account.username = inp('ac-user').value;
-      inp('ac-cur').value = ''; inp('ac-new').value = ''; $('ac-2fa-setup').hidden = true;
-      toast('Account saved');
-    } catch (e) { fail(e); }
-  }));
+  bindAccount(S.account);
 
   // ---- save buttons ----
   document.addEventListener('click', async e => {

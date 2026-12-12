@@ -244,7 +244,7 @@ var concurrentRelationalIndexes = []string{
 	`CREATE INDEX CONCURRENTLY IF NOT EXISTS idx_audit_ts ON audit (ts DESC)`,
 	`CREATE INDEX CONCURRENTLY IF NOT EXISTS idx_audit_kind_id ON audit (kind, id DESC)`,
 	`CREATE INDEX CONCURRENTLY IF NOT EXISTS idx_clients_owner_id ON clients (owner_id)`,
-	`CREATE INDEX CONCURRENTLY IF NOT EXISTS idx_clients_status ON clients (status)`,
+	`CREATE INDEX CONCURRENTLY IF NOT EXISTS idx_clients_lifecycle_status ON clients (status)`,
 	`CREATE INDEX CONCURRENTLY IF NOT EXISTS idx_api_tokens_admin_id ON api_tokens (admin_id)`,
 }
 

@@ -19,6 +19,7 @@ export const analyticsEn: Record<string, string> = {
   'analytics.active': 'Active', 'analytics.limited': 'Limited', 'analytics.expired': 'Expired', 'analytics.empty': 'No data in this range.',
   'analytics.no_system': 'No current system sample for this server.', 'analytics.error': 'Analytics could not be loaded.',
   'analytics.loading': 'Loading analytics…', 'analytics.dates_invalid': 'Choose an end date after the start date.',
+  'analytics.jalali_format': 'YYYY/MM/DD HH:MM (Jalali)',
   'analytics.selection': '{from} – {to} · {period}', 'analytics.day': 'd', 'analytics.hour': 'h', 'analytics.minute': 'min',
 };
 

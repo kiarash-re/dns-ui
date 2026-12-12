@@ -46,7 +46,7 @@ func (s *Server) clientDelta(w http.ResponseWriter, r *http.Request) {
 			for id := range delta.Remove {
 				removed = append(removed, id)
 			}
-			p.UpdateClients(clients, removed)
+			s.dns.UpdateClients(clients, removed)
 		}
 	}
 	if err := s.saveConfig(cfg); err != nil {

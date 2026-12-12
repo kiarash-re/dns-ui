@@ -658,17 +658,31 @@ func (r *ring[T]) last(n int) []T {
 
 // after returns items with id > after, oldest first, at most n (the newest n when more).
 func (r *ring[T]) after(after int64, n int, id func(T) int64) []T {
-	all := r.last(len(r.buf))
-	var out []T
-	for _, v := range all {
+	if n <= 0 {
+		return nil
+	}
+	r.mu.RLock()
+	size := r.next
+	if r.full {
+		size = len(r.buf)
+	}
+	capOut := n
+	if capOut > size {
+		capOut = size
+	}
+	out := make([]T, 0, capOut)
+	for i := 0; i < size && len(out) < n; i++ {
+		j := r.next - 1 - i
+		if j < 0 {
+			j += len(r.buf)
+		}
+		v := r.buf[j]
 		if id(v) <= after {
 			break
 		}
 		out = append(out, v)
-		if len(out) >= n {
-			break
-		}
 	}
+	r.mu.RUnlock()
 	for i, j := 0, len(out)-1; i < j; i, j = i+1, j-1 {
 		out[i], out[j] = out[j], out[i]
 	}

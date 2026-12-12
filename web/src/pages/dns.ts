@@ -76,10 +76,10 @@ start(async () => {
       + '<td>' + fwdHtml(g) + '</td>'
       + '<td class="r mono">' + short(g.queries_24h) + '</td>'
       + '<td class="r" style="white-space:nowrap">'
-      + '<button class="icon-btn" data-up="' + i + '"' + (i === 0 || q ? ' disabled' : '') + ' title="' + (q ? 'Clear search to reorder' : 'Move up') + '" aria-label="Move up">' + icon('i-up', 'icon-15') + '</button>'
-      + '<button class="icon-btn" data-down="' + i + '"' + (i === groups.length - 1 || q ? ' disabled' : '') + ' title="' + (q ? 'Clear search to reorder' : 'Move down') + '" aria-label="Move down">' + icon('i-down', 'icon-15') + '</button>'
-      + '<button class="icon-btn" data-edit="' + i + '" aria-label="Edit">' + icon('i-edit', 'icon-16') + '</button>'
-      + '<button class="icon-btn danger" data-del="' + i + '" aria-label="Delete">' + icon('i-trash', 'icon-16') + '</button></td></tr>').join('')
+      + '<button class="icon-btn" data-up="' + g.id + '"' + (i === 0 || q ? ' disabled' : '') + ' title="' + (q ? 'Clear search to reorder' : 'Move up') + '" aria-label="Move up">' + icon('i-up', 'icon-15') + '</button>'
+      + '<button class="icon-btn" data-down="' + g.id + '"' + (i === groups.length - 1 || q ? ' disabled' : '') + ' title="' + (q ? 'Clear search to reorder' : 'Move down') + '" aria-label="Move down">' + icon('i-down', 'icon-15') + '</button>'
+      + '<button class="icon-btn" data-edit="' + g.id + '" aria-label="Edit">' + icon('i-edit', 'icon-16') + '</button>'
+      + '<button class="icon-btn danger" data-del="' + g.id + '" aria-label="Delete">' + icon('i-trash', 'icon-16') + '</button></td></tr>').join('')
       : '<tr><td colspan="7" class="empty">' + (groups.length ? 'No group matches' : 'No DNS groups yet. Add one with the domains that need a foreign address.') + '</td></tr>';
   }
   async function load() {
@@ -456,14 +456,18 @@ start(async () => {
     }).catch(fail);
   }
 
+  const groupById = (id: number) => groups.find(g => g.id === id) || null;
+  const groupIdx = (id: number) => groups.findIndex(g => g.id === id);
+
   document.addEventListener('click', async e => {
     const t = e.target as HTMLElement;
-    const up = t.closest<HTMLElement>('[data-up]'); if (up) { moveGroup(+up.getAttribute('data-up')!, -1, up); return; }
-    const dn = t.closest<HTMLElement>('[data-down]'); if (dn) { moveGroup(+dn.getAttribute('data-down')!, 1, dn); return; }
-    const ed = t.closest('[data-edit]'); if (ed) { fill(groups[+ed.getAttribute('data-edit')!]); openModal('m-group'); return; }
+    const up = t.closest<HTMLElement>('[data-up]'); if (up) { const idx = groupIdx(+up.getAttribute('data-up')!); if (idx >= 0) moveGroup(idx, -1, up); return; }
+    const dn = t.closest<HTMLElement>('[data-down]'); if (dn) { const idx = groupIdx(+dn.getAttribute('data-down')!); if (idx >= 0) moveGroup(idx, 1, dn); return; }
+    const ed = t.closest('[data-edit]'); if (ed) { const g = groupById(+ed.getAttribute('data-edit')!); if (g) { fill(g); openModal('m-group'); } return; }
     const dl = t.closest('[data-del]');
     if (dl) {
-      const g = groups[+dl.getAttribute('data-del')!];
+      const g = groupById(+dl.getAttribute('data-del')!);
+      if (!g) return;
       if (await confirmBox('Delete ' + g.name + '?', 'Its domains go back to normal answers from the upstream servers.')) {
         try { await del('groups/' + g.id); toast(g.name + ' deleted'); await load(); } catch (er) { fail(er); }
       }

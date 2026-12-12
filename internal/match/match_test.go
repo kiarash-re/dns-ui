@@ -66,15 +66,15 @@ func TestGlobalBypass(t *testing.T) {
 
 	cases := map[string]int64{
 		// Global bypass beats all rule types and resolves DIRECT (0).
-		"exact.example.com":         0,
-		"EXACT.EXAMPLE.COM.":        0,
-		"cache1.steamcontent.com":   0,
-		"a.b.steamcontent.com":      0,
-		"steamcontent.com":          10, // *.steamcontent.com only bypasses subdomains
-		"bypassed.org":              0,
-		"sub.bypassed.org":          0,
-		"foo-mykey-bar.test":        0,
-		"cdn42.game.net":            0,
+		"exact.example.com":       0,
+		"EXACT.EXAMPLE.COM.":      0,
+		"cache1.steamcontent.com": 0,
+		"a.b.steamcontent.com":    0,
+		"steamcontent.com":        10, // *.steamcontent.com only bypasses subdomains
+		"bypassed.org":            0,
+		"sub.bypassed.org":        0,
+		"foo-mykey-bar.test":      0,
+		"cdn42.game.net":          0,
 		// Non-bypassed domains still match their groups.
 		"other.example.com": 20,
 		"cdnx.game.net":     0,
@@ -129,12 +129,12 @@ func TestGroupExcludeDomains(t *testing.T) {
 
 	cases := map[string]int64{
 		// Excluded entries resolve to 0 (DIRECT).
-		"exact.test":                0,
-		"dl.cdn.example.com":        0,
+		"exact.test":                  0,
+		"dl.cdn.example.com":          0,
 		"track.ads.video.example.com": 0,
-		"local.stream.net":          0,
-		"a.local.stream.net":        0,
-		"edge99.media.org":          0,
+		"local.stream.net":            0,
+		"a.local.stream.net":          0,
+		"edge99.media.org":            0,
 		// Non-excluded entries still match group 1.
 		"img.cdn.example.com":   1,
 		"video.example.com":     1,
@@ -207,5 +207,12 @@ func TestGroupExcludeNoShadowing(t *testing.T) {
 		if got := m.Match(name); got != want {
 			t.Errorf("Match(%q) = %d, want %d", name, got, want)
 		}
+	}
+}
+
+func TestGlobWithTrailingDotStillMatches(t *testing.T) {
+	m := Build([]Group{{ID: 1, Domains: []string{"cdn*.example.com."}}}, nil)
+	if m.Match("cdn1.example.com") != 1 {
+		t.Fatal("a trailing-dot glob must match the normalized name")
 	}
 }

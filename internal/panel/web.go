@@ -41,9 +41,11 @@ type webServer struct {
 	fails       sync.Map // tryKey -> *failCount
 	swept       time.Time
 	totp        sync.Map // admin id -> last two-factor time step used, so a code works once
-	static      fs.FS
-	xrayDelayMu sync.RWMutex
-	xrayDelays  map[int64]map[string]xray.TestResult
+	static             fs.FS
+	xrayDelayMu        sync.RWMutex
+	xrayDelays         map[int64]map[string]xray.TestResult
+	metricsTrafficMu   sync.Mutex
+	metricsTrafficHigh map[string]int64
 }
 
 type failCount struct {
@@ -258,6 +260,26 @@ func (w *webServer) doh(rw http.ResponseWriter, r *http.Request) {
 
 var pages = map[string]string{"/": "index.html", "/analytics": "analytics.html", "/dns": "dns.html", "/nodes": "nodes.html", "/xray": "xray.html", "/clients": "clients.html", "/settings": "settings.html", "/logs": "logs.html", "/api-docs": "api.html"}
 
+var superadminPages = map[string]bool{
+	"/analytics": true,
+	"/dns":       true,
+	"/nodes":     true,
+	"/xray":      true,
+	"/logs":      true,
+}
+
+func (w *webServer) sessionAdmin(r *http.Request) (*store.Admin, bool) {
+	id, ok := w.session(r)
+	if !ok {
+		return nil, false
+	}
+	a, err := w.p.DB.Admin(id)
+	if err != nil || !a.Enabled {
+		return nil, false
+	}
+	return a, true
+}
+
 // app serves everything under the panel path.
 func (w *webServer) app() http.Handler {
 	api := w.api()
@@ -273,7 +295,7 @@ func (w *webServer) app() http.Handler {
 		case strings.HasPrefix(p, "/assets/"):
 			w.asset(rw, r, strings.TrimPrefix(p, "/"))
 		case p == "/login":
-			if _, ok := w.session(r); ok {
+			if _, ok := w.sessionAdmin(r); ok {
 				http.Redirect(rw, r, w.base, http.StatusFound)
 				return
 			}
@@ -288,8 +310,14 @@ func (w *webServer) app() http.Handler {
 				http.NotFound(rw, r)
 				return
 			}
-			if _, ok := w.session(r); !ok {
+			a, ok := w.sessionAdmin(r)
+			if !ok {
+				http.SetCookie(rw, &http.Cookie{Name: sessionCookie, Value: "", Path: w.base, HttpOnly: true, Secure: w.tls, SameSite: http.SameSiteStrictMode, MaxAge: -1})
 				http.Redirect(rw, r, w.base+"login", http.StatusFound)
+				return
+			}
+			if superadminPages[p] && !isSuperadmin(a) {
+				http.Redirect(rw, r, w.base+"clients", http.StatusFound)
 				return
 			}
 			w.page(rw, r, file)

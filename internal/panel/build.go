@@ -49,10 +49,8 @@ func clientBlocked(c *store.Client) bool {
 	if c.Status == "on_hold" {
 		return false
 	}
-	if c.Expires != "" {
-		if t, err := time.ParseInLocation("2006-01-02", c.Expires, time.Local); err == nil && time.Now().After(t.Add(24*time.Hour)) {
-			return true
-		}
+	if store.IsClientExpired(c.Expires, time.Now()) {
+		return true
 	}
 	// over the limit with no speed left: stopped
 	if c.LimitGB > 0 && c.SpeedMbps <= 0 && float64(c.UsedBytes) >= c.LimitGB*1e9 {
@@ -270,8 +268,17 @@ func (p *Panel) Rebuild() {
 			cfg.Groups = append(cfg.Groups, engine.GroupConf{ID: g.ID, Name: g.Name, Layer: g.Layer, Domains: g.Domains, ExcludeDomains: g.ExcludeDomains, Geosite: g.Geosite, Pool: g.PoolIP, Ports: g.Ports, XrayOutbound: g.XrayOutbound})
 		}
 		if n.Local {
-			if !cfg.XrayEnabled && p.Xray != nil {
-				p.Xray.Stop()
+			if p.Xray != nil {
+				if !cfg.XrayEnabled {
+					p.Xray.Stop()
+				} else if xcfg.Enabled && !p.Xray.Status().Running {
+					xcfgCopy := xcfg
+					go func() {
+						if err := p.Xray.Apply(xcfgCopy); err != nil {
+							p.Log.Warn("local xray start", "comp", "xray", "err", err)
+						}
+					}()
+				}
 			}
 			if err := p.Engine.Apply(cfg); err != nil {
 				p.Log.Error("local engine", "comp", "engine", "err", err)

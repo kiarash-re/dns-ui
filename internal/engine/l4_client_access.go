@@ -1,10 +1,8 @@
 package engine
 
 import (
-	"encoding/json"
 	"fmt"
 	"net/netip"
-	"os/exec"
 	"strings"
 	"time"
 )
@@ -42,42 +40,22 @@ func (l *nftL4) updateClientAccess(before, after []Throttle, allowed func(netip.
 	if !l.active {
 		return nil
 	}
-	var script strings.Builder
 	oldRates, newRates := ipv4ThrottleRates(before), ipv4ThrottleRates(after)
-	changed := map[string]bool{}
-	for prefix, rate := range oldRates {
-		if newRates[prefix] != rate {
-			changed[prefix] = true
-		}
-	}
-	if len(changed) != 0 {
-		out, err := exec.Command("nft", "-j", "-a", "list", "chain", "ip", nftTable, l4ThrottleChain).Output()
-		if err != nil {
-			return fmt.Errorf("list Layer 4 rate limit rules: %w", err)
-		}
-		var rules struct {
-			Objects []struct {
-				Rule struct {
-					Handle  uint64 `json:"handle"`
-					Comment string `json:"comment"`
-				} `json:"rule"`
-			} `json:"nftables"`
-		}
-		if err := json.Unmarshal(out, &rules); err != nil {
-			return fmt.Errorf("decode Layer 4 rate limit rules: %w", err)
-		}
-		for _, item := range rules.Objects {
-			if item.Rule.Handle != 0 && changed[item.Rule.Comment] {
-				fmt.Fprintf(&script, "delete rule ip %s %s handle %d\n", nftTable, l4ThrottleChain, item.Rule.Handle)
+	ratesChanged := len(oldRates) != len(newRates)
+	if !ratesChanged {
+		for prefix, rate := range oldRates {
+			if newRates[prefix] != rate {
+				ratesChanged = true
+				break
 			}
 		}
 	}
-	for prefix, rate := range newRates {
-		if oldRates[prefix] != rate {
+	if ratesChanged {
+		var script strings.Builder
+		fmt.Fprintf(&script, "flush chain ip %s %s\n", nftTable, l4ThrottleChain)
+		for prefix, rate := range newRates {
 			l4ThrottleRules(&script, "add rule ip "+nftTable+" "+l4ThrottleChain+" ", prefix, rate)
 		}
-	}
-	if script.Len() != 0 {
 		if err := nft(script.String()); err != nil {
 			return err
 		}
@@ -88,8 +66,11 @@ func (l *nftL4) updateClientAccess(before, after []Throttle, allowed func(netip.
 			if !mapping.expires.After(now) {
 				delete(clients, ip)
 			} else if !allowed(ip, id) {
-				if err := nft(fmt.Sprintf("delete element ip %s g%d { %s }\n", nftTable, id, ip)); err != nil && time.Now().Before(mapping.expires) {
-					return err
+				if err := nft(fmt.Sprintf("delete element ip %s g%d { %s }\n", nftTable, id, ip)); err != nil {
+					msg := err.Error()
+					if !strings.Contains(msg, "No such file or directory") && !strings.Contains(msg, "does not exist") && time.Now().Before(mapping.expires) {
+						return err
+					}
 				}
 				delete(clients, ip)
 			}

@@ -587,3 +587,18 @@ func TestPrunePlainPGFallback(t *testing.T) {
 		}
 	}
 }
+
+func TestRingAfterReturnsNewestInOldestFirstOrder(t *testing.T) {
+	r := newRing[Query](16)
+	for i := int64(1); i <= 25; i++ {
+		r.push(Query{ID: i, Name: "q"})
+	}
+	got := r.after(20, 3, func(q Query) int64 { return q.ID })
+	if len(got) != 3 || got[0].ID != 23 || got[1].ID != 24 || got[2].ID != 25 {
+		t.Fatalf("after(20, 3) = %+v, want IDs [23,24,25]", got)
+	}
+	got2 := r.after(23, 10, func(q Query) int64 { return q.ID })
+	if len(got2) != 2 || got2[0].ID != 24 || got2[1].ID != 25 {
+		t.Fatalf("after(23, 10) = %+v, want IDs [24,25]", got2)
+	}
+}

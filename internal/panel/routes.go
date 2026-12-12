@@ -12,15 +12,15 @@ import (
 // route is one API call. The API is registered from the routes list and the API page in the
 // panel (GET /api/v1/docs) is made from the same list, so the two always match.
 type route struct {
-	Method  string  `json:"method"`
-	Path    string  `json:"path"` // after /api/v1
-	Group   string  `json:"group"`
-	Title   string  `json:"title"`
-	Desc    string  `json:"desc,omitempty"`
-	Auth    string  `json:"auth"`              // admin (session or token), public, node
-	Params  []param `json:"params,omitempty"`  // path, query, body and form fields
-	Body    string  `json:"body,omitempty"`    // example JSON body
-	Returns string  `json:"returns,omitempty"` // example JSON answer
+	Method        string  `json:"method"`
+	Path          string  `json:"path"` // after /api/v1
+	Group         string  `json:"group"`
+	Title         string  `json:"title"`
+	Desc          string  `json:"desc,omitempty"`
+	Auth          string  `json:"auth"`                     // admin (session or token), public, node
+	Params        []param `json:"params,omitempty"`         // path, query, body and form fields
+	Body          string  `json:"body,omitempty"`           // example JSON body
+	Returns       string  `json:"returns,omitempty"`        // example JSON answer
 	File          string  `json:"file,omitempty"`           // the answer is a file of this type
 	Upload        bool    `json:"upload,omitempty"`         // the body is multipart/form-data
 	AllowReseller bool    `json:"allow_reseller,omitempty"` // resellers may call this admin route
@@ -376,10 +376,10 @@ func (w *webServer) routes() []route {
 		{Method: "GET", Path: "/templates/{id}", Group: "Templates", Title: "Get a plan template", Auth: admin, AllowReseller: true, Params: []param{idParam},
 			Returns: `{"id": 1, "name": "Monthly 50GB", "limit_gb": 50, "speed_mbps": 2, "duration_days": 30}`, h: w.getTemplate},
 		{Method: "POST", Path: "/templates", Group: "Templates", Title: "Create a plan template", Auth: admin,
-			Body: `{"name": "Monthly 50GB", "limit_gb": 50, "speed_mbps": 2, "duration_days": 30, "reset": "month", "all_groups": true, "group_ids": [], "max_devices": 3, "on_hold_default": false}`,
+			Body:    `{"name": "Monthly 50GB", "limit_gb": 50, "speed_mbps": 2, "duration_days": 30, "reset": "month", "all_groups": true, "group_ids": [], "max_devices": 3, "on_hold_default": false}`,
 			Returns: `{"id": 1, "name": "Monthly 50GB"}`, h: w.saveTemplate},
 		{Method: "PUT", Path: "/templates/{id}", Group: "Templates", Title: "Update a plan template", Auth: admin, Params: []param{idParam},
-			Body: `{"name": "Monthly 50GB", "limit_gb": 50, "speed_mbps": 2, "duration_days": 30, "reset": "month", "all_groups": true, "group_ids": [], "max_devices": 3, "on_hold_default": false}`,
+			Body:    `{"name": "Monthly 50GB", "limit_gb": 50, "speed_mbps": 2, "duration_days": 30, "reset": "month", "all_groups": true, "group_ids": [], "max_devices": 3, "on_hold_default": false}`,
 			Returns: `{"id": 1, "name": "Monthly 50GB"}`, h: w.saveTemplate},
 		{Method: "DELETE", Path: "/templates/{id}", Group: "Templates", Title: "Delete a plan template", Auth: admin, Params: []param{idParam}, Returns: okJSON, h: w.deleteTemplate},
 
@@ -394,8 +394,8 @@ func (w *webServer) routes() []route {
 			Desc: "Exports owned/filtered clients as CSV or JSON, optionally including portal links.", File: "text/csv or application/json",
 			Params: []param{p("format", "query", "string", false, "csv (default) or json"), p("portal", "query", "boolean", false, "include portal_url column")}, h: w.exportClients},
 		{Method: "POST", Path: "/clients/import", Group: "Clients", Title: "Import clients", Auth: admin, AllowReseller: true,
-			Desc: "Imports clients from CSV or JSON with optional dry-run preview, duplicate IP checks, template application and reseller quota enforcement.",
-			Body: `{"format": "csv", "data": "name,ips,limit_gb\nAlice,198.51.100.10,50", "dry_run": true, "template_id": 0}`,
+			Desc:    "Imports clients from CSV or JSON with optional dry-run preview, duplicate IP checks, template application and reseller quota enforcement.",
+			Body:    `{"format": "csv", "data": "name,ips,limit_gb\nAlice,198.51.100.10,50", "dry_run": true, "template_id": 0}`,
 			Returns: `{"dry_run": true, "valid": 1, "conflicts": [], "errors": []}`, h: w.importClients},
 		{Method: "POST", Path: "/clients/bulk", Group: "Clients", Title: "Bulk client actions", Auth: admin, AllowReseller: true,
 			Desc: "Applies enable, disable, delete, resetusage, extenddays, setgroups or applytemplate to multiple clients at once.",
@@ -542,25 +542,25 @@ func (w *webServer) routes() []route {
 
 		// ---- admins & resellers ----
 		{Method: "GET", Path: "/admins", Group: "Admins", Title: "List admins and resellers", Auth: admin,
-			Desc: "Superadmin only. Lists panel logins with quotas and live usage.",
+			Desc:    "Superadmin only. Lists panel logins with quotas and live usage.",
 			Returns: `[{"id": 1, "username": "admin", "role": "superadmin", "enabled": true, "client_count": 5, "allocated_gb": 250}]`, h: w.listAdmins},
 		{Method: "POST", Path: "/admins", Group: "Admins", Title: "Create admin or reseller", Auth: admin,
-			Body: `{"username": "reseller1", "password": "strong password", "role": "reseller", "enabled": true, "max_clients": 50, "max_traffic_gb": 500, "allowed_group_ids": [1]}`,
+			Body:    `{"username": "reseller1", "password": "strong password", "role": "reseller", "enabled": true, "max_clients": 50, "max_traffic_gb": 500, "allowed_group_ids": [1]}`,
 			Returns: `{"id": 2, "username": "reseller1", "role": "reseller"}`, h: w.createAdmin},
 		{Method: "PUT", Path: "/admins/{id}", Group: "Admins", Title: "Update admin or reseller", Auth: admin, Params: []param{idParam},
-			Body: `{"enabled": true, "max_clients": 100, "max_traffic_gb": 1000, "allowed_group_ids": [1, 2]}`,
+			Body:    `{"enabled": true, "max_clients": 100, "max_traffic_gb": 1000, "allowed_group_ids": [1, 2]}`,
 			Returns: `{"id": 2, "username": "reseller1", "role": "reseller"}`, h: w.updateAdmin},
 		{Method: "DELETE", Path: "/admins/{id}", Group: "Admins", Title: "Delete admin or reseller", Auth: admin, Params: []param{idParam}, Returns: okJSON, h: w.deleteAdmin},
 
 		// ---- webhooks ----
 		{Method: "GET", Path: "/webhooks", Group: "Webhooks", Title: "List webhooks", Auth: admin,
-			Desc: "Superadmin only. Secrets are never returned; has_secret indicates whether HMAC signing is configured.",
+			Desc:    "Superadmin only. Secrets are never returned; has_secret indicates whether HMAC signing is configured.",
 			Returns: `[{"id": 1, "name": "Sales bot", "url": "https://bot.example.com/hook", "has_secret": true, "enabled": true, "events": ["quota_reached", "expired"]}]`, h: w.listWebhooks},
 		{Method: "POST", Path: "/webhooks", Group: "Webhooks", Title: "Create webhook", Auth: admin,
-			Body: `{"name": "Sales bot", "url": "https://bot.example.com/hook", "secret": "my-secret", "enabled": true, "events": ["quota_warning", "quota_reached", "expired", "activated_from_hold", "plan_renewed", "node_down", "xray_failover"]}`,
+			Body:    `{"name": "Sales bot", "url": "https://bot.example.com/hook", "secret": "my-secret", "enabled": true, "events": ["quota_warning", "quota_reached", "expired", "activated_from_hold", "plan_renewed", "node_down", "xray_failover"]}`,
 			Returns: `{"id": 1, "name": "Sales bot", "has_secret": true}`, h: w.saveWebhook},
 		{Method: "PUT", Path: "/webhooks/{id}", Group: "Webhooks", Title: "Update webhook", Auth: admin, Params: []param{idParam},
-			Body: `{"name": "Sales bot", "url": "https://bot.example.com/hook", "enabled": true, "events": ["quota_reached"]}`,
+			Body:    `{"name": "Sales bot", "url": "https://bot.example.com/hook", "enabled": true, "events": ["quota_reached"]}`,
 			Returns: `{"id": 1, "name": "Sales bot", "has_secret": true}`, h: w.saveWebhook},
 		{Method: "DELETE", Path: "/webhooks/{id}", Group: "Webhooks", Title: "Delete webhook", Auth: admin, Params: []param{idParam}, Returns: okJSON, h: w.deleteWebhook},
 		{Method: "POST", Path: "/webhooks/{id}/test", Group: "Webhooks", Title: "Send test webhook", Auth: admin, Params: []param{idParam}, Returns: `{"ok": true, "status": 200}`, h: w.testWebhook},

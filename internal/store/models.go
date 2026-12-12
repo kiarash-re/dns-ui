@@ -3,6 +3,7 @@ package store
 import (
 	"context"
 	"errors"
+	"strings"
 	"time"
 
 	"github.com/jackc/pgx/v5"
@@ -156,6 +157,18 @@ type Client struct {
 	Created     int64     `json:"created"`
 }
 
+// IsClientExpired reports whether a YYYY-MM-DD expiry date is strictly before today (UTC).
+func IsClientExpired(expires string, now time.Time) bool {
+	s := strings.TrimSpace(expires)
+	if s == "" {
+		return false
+	}
+	if len(s) > 10 {
+		s = s[:10]
+	}
+	return s < now.UTC().Format(time.DateOnly)
+}
+
 // EffectiveStatus returns the computed runtime status of the client.
 func (c *Client) EffectiveStatus(now time.Time) string {
 	if !c.Enabled || c.Status == "disabled" {
@@ -164,10 +177,8 @@ func (c *Client) EffectiveStatus(now time.Time) string {
 	if c.Status == "on_hold" {
 		return "on_hold"
 	}
-	if c.Expires != "" {
-		if t, err := time.Parse("2006-01-02", c.Expires); err == nil && now.After(t.Add(24*time.Hour)) {
-			return "expired"
-		}
+	if IsClientExpired(c.Expires, now) {
+		return "expired"
 	}
 	if c.LimitGB > 0 && float64(c.UsedBytes) >= c.LimitGB*1e9 {
 		return "limited"
@@ -314,15 +325,16 @@ func (d *DB) SetNodeInfo(id int64, info NodeInfo) error {
 
 func (d *DB) DeleteNode(id int64) error {
 	groups, err := d.Groups()
-	if err == nil {
-		for _, g := range groups {
-			if g.NodeID == id {
+	if err != nil {
+		return err
+	}
+	for _, g := range groups {
+		if g.NodeID == id {
+			return errors.New("move or delete the DNS groups that forward to this node first")
+		}
+		for _, nid := range g.NodeIDs {
+			if nid == id {
 				return errors.New("move or delete the DNS groups that forward to this node first")
-			}
-			for _, nid := range g.NodeIDs {
-				if nid == id {
-					return errors.New("move or delete the DNS groups that forward to this node first")
-				}
 			}
 		}
 	}
@@ -766,10 +778,33 @@ func (d *DB) ApplyNextPlan(ctx context.Context, id int64, at time.Time) (*Client
 			if err != nil {
 				return err
 			}
-			if c.NextPlan == nil {
+			if c.NextPlan == nil || !c.Enabled || c.Status == "disabled" || c.Status == "on_hold" {
 				return nil
 			}
+			overQuota := c.LimitGB > 0 && float64(c.UsedBytes) >= c.LimitGB*1e9
+			isExpired := IsClientExpired(c.Expires, at)
+			if !overQuota && !isExpired {
+				return nil // an admin extended or reset the client meanwhile
+			}
 			np := c.NextPlan
+			if c.OwnerID != nil {
+				owner, oerr := scanAdmin(tx.QueryRow(ctx, `SELECT `+adminCols+` FROM admins WHERE id = $1 FOR UPDATE`, *c.OwnerID))
+				if oerr == nil && !owner.IsSuperadmin() {
+					allowed := map[int64]bool{}
+					for _, g := range owner.AllowedGroupIDs {
+						allowed[g] = true
+					}
+					ok := owner.Enabled && !np.AllGroups && (owner.MaxTrafficGB <= 0 || np.LimitGB > 0)
+					for _, g := range np.Groups {
+						if !allowed[g] {
+							ok = false
+						}
+					}
+					if !ok {
+						return nil // the owner may no longer hand out this plan: keep the client as it is
+					}
+				}
+			}
 			reset := np.Reset
 			switch reset {
 			case "never", "month", "week", "day":
@@ -823,7 +858,7 @@ func (d *DB) SetClientStatus(ctx context.Context, id int64, status string) error
 
 // OwnerQuotaUsage returns a reseller's current client count, total allocated limit_gb, and total used_bytes.
 func (d *DB) OwnerQuotaUsage(ctx context.Context, ownerID int64) (clientCount int, allocatedGB float64, usedBytes int64, err error) {
-	err = d.Pool.QueryRow(ctx, `SELECT COUNT(*)::int, COALESCE(SUM(limit_gb), 0)::double precision, COALESCE(SUM(used_bytes), 0)::bigint
+	err = d.Pool.QueryRow(ctx, `SELECT COUNT(*)::int, COALESCE(SUM(GREATEST(limit_gb, COALESCE((next_plan->>'limit_gb')::double precision, 0))), 0)::double precision, COALESCE(SUM(used_bytes), 0)::bigint
 		FROM clients WHERE owner_id = $1`, ownerID).Scan(&clientCount, &allocatedGB, &usedBytes)
 	return clientCount, allocatedGB, usedBytes, err
 }
@@ -834,6 +869,127 @@ func (d *DB) DeleteClient(id int64) error {
 
 	_, err := d.Pool.Exec(ctx, `DELETE FROM clients WHERE id = $1`, id)
 	return err
+}
+
+// BulkSaveClients inserts or updates a batch of clients atomically in a single transaction.
+func (d *DB) BulkSaveClients(ctx context.Context, clients []*Client) error {
+	if len(clients) == 0 {
+		return nil
+	}
+	origIDs := make([]int64, len(clients))
+	for i, c := range clients {
+		origIDs[i] = c.ID
+		if c.IPs == nil {
+			c.IPs = []string{}
+		}
+		if c.Groups == nil {
+			c.Groups = []int64{}
+		}
+		if c.MaxDevices <= 0 {
+			c.MaxDevices = 3
+		}
+		normalizeClientStatus(c)
+	}
+	return d.WithWritePermit(ctx, func(ctx context.Context) error {
+		return RetryTx(ctx, d.Pool, 3, func(tx pgx.Tx) error {
+			ts := now()
+			for i, c := range clients {
+				c.ID = origIDs[i]
+				if c.ID == 0 {
+					c.Created = ts
+					if c.PeriodStart == 0 {
+						c.PeriodStart = c.Created
+					}
+					err := tx.QueryRow(ctx, `INSERT INTO clients(
+						name,enabled,status,on_hold_days,first_seen_at,next_plan,owner_id,
+						ips,all_groups,group_ids,limit_gb,speed_mbps,reset,expires,
+						used_bytes,period_start,auth_key,auth_ip,max_devices,created
+					) VALUES($1,$2,$3,$4,$5,$6::jsonb,$7,$8::jsonb,$9,$10::jsonb,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20)
+					RETURNING id`,
+						c.Name, c.Enabled, c.Status, c.OnHoldDays, unixToNullTime(c.FirstSeenAt), marshalNullableNextPlan(c.NextPlan), c.OwnerID,
+						marshalJSON(c.IPs), c.AllGroups, marshalJSON(c.Groups),
+						c.LimitGB, c.SpeedMbps, c.Reset, c.Expires,
+						c.UsedBytes, unixToNullTime(c.PeriodStart), c.AuthKey, c.AuthIP, c.MaxDevices, unixToTime(c.Created),
+					).Scan(&c.ID)
+					if err != nil {
+						return uniq(err, "a client with this name exists")
+					}
+					continue
+				}
+				_, err := tx.Exec(ctx, `UPDATE clients SET
+					name=$1,enabled=$2,status=$3,on_hold_days=$4,first_seen_at=$5,next_plan=$6::jsonb,owner_id=$7,
+					ips=$8::jsonb,all_groups=$9,group_ids=$10::jsonb,
+					limit_gb=$11,speed_mbps=$12,reset=$13,expires=$14,auth_key=$15,auth_ip=$16,max_devices=$17
+					WHERE id=$18`,
+					c.Name, c.Enabled, c.Status, c.OnHoldDays, unixToNullTime(c.FirstSeenAt), marshalNullableNextPlan(c.NextPlan), c.OwnerID,
+					marshalJSON(c.IPs), c.AllGroups, marshalJSON(c.Groups),
+					c.LimitGB, c.SpeedMbps, c.Reset, c.Expires, c.AuthKey, c.AuthIP, c.MaxDevices, c.ID,
+				)
+				if err != nil {
+					return uniq(err, "a client with this name exists")
+				}
+			}
+			return nil
+		})
+	})
+}
+
+// BulkDeleteClients deletes all clients in ids atomically in one transaction.
+func (d *DB) BulkDeleteClients(ctx context.Context, ids []int64) error {
+	if len(ids) == 0 {
+		return nil
+	}
+	return d.WithWritePermit(ctx, func(ctx context.Context) error {
+		return RetryTx(ctx, d.Pool, 3, func(tx pgx.Tx) error {
+			_, err := tx.Exec(ctx, `DELETE FROM clients WHERE id = ANY($1::bigint[])`, ids)
+			return err
+		})
+	})
+}
+
+// BulkResetClientUsage zeroes usage counters for all clients in ids atomically.
+func (d *DB) BulkResetClientUsage(ctx context.Context, ids []int64) error {
+	if len(ids) == 0 {
+		return nil
+	}
+	return d.WithWritePermit(ctx, func(ctx context.Context) error {
+		return RetryTx(ctx, d.Pool, 3, func(tx pgx.Tx) error {
+			_, err := tx.Exec(ctx, `UPDATE clients
+				SET used_bytes = 0, period_start = $1,
+					status = CASE WHEN status = 'limited' AND enabled = TRUE THEN 'active' ELSE status END
+				WHERE id = ANY($2::bigint[])`, time.Now().UTC(), ids)
+			return err
+		})
+	})
+}
+
+// ClientStatusCounts returns the count of clients in each effective lifecycle status using one SQL query.
+func (d *DB) ClientStatusCounts(ctx context.Context, at time.Time) (map[string]int, error) {
+	counts := map[string]int{"active": 0, "on_hold": 0, "disabled": 0, "expired": 0, "limited": 0}
+	today := at.UTC().Format(time.DateOnly)
+	rows, err := d.Pool.Query(ctx, `SELECT
+		CASE
+			WHEN NOT enabled OR status = 'disabled' THEN 'disabled'
+			WHEN status = 'on_hold' THEN 'on_hold'
+			WHEN expires <> '' AND left(expires, 10) < $1 THEN 'expired'
+			WHEN limit_gb > 0 AND used_bytes >= limit_gb * 1000000000 THEN 'limited'
+			ELSE 'active'
+		END AS eff_status,
+		COUNT(*)::int
+		FROM clients GROUP BY 1`, today)
+	if err != nil {
+		return counts, err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var st string
+		var n int
+		if err := rows.Scan(&st, &n); err != nil {
+			return counts, err
+		}
+		counts[st] = n
+	}
+	return counts, rows.Err()
 }
 
 func uniq(err error, msg string) error {

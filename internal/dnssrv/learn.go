@@ -9,9 +9,10 @@ import (
 const defaultLearnTTL = 6 * time.Hour
 
 type learnedEntry struct {
-	ip      netip.Addr
-	seen    time.Time
-	expires time.Time
+	ip        netip.Addr
+	seen      time.Time
+	expires   time.Time
+	relayedAt time.Time
 }
 
 // LearnStore tracks IP addresses automatically learned from token-authenticated
@@ -22,6 +23,7 @@ type LearnStore struct {
 	byIP       map[netip.Addr]int64
 	byClient   map[int64][]learnedEntry
 	onChange   func(clientID int64, ip netip.Addr)
+	onRefresh  func(clientID int64, ip netip.Addr)
 	onReassign func(oldClientID int64)
 }
 
@@ -52,6 +54,14 @@ func (s *LearnStore) SetTTL(ttl time.Duration) {
 func (s *LearnStore) SetOnChange(fn func(clientID int64, ip netip.Addr)) {
 	s.mu.Lock()
 	s.onChange = fn
+	s.mu.Unlock()
+}
+
+// SetOnRefresh registers a callback invoked asynchronously at most once per ttl/3
+// when an already-learned IP is refreshed, so edge nodes keep the panel's TTL alive.
+func (s *LearnStore) SetOnRefresh(fn func(clientID int64, ip netip.Addr)) {
+	s.mu.Lock()
+	s.onRefresh = fn
 	s.mu.Unlock()
 }
 
@@ -96,14 +106,22 @@ func (s *LearnStore) Record(clientID int64, maxDevices int, ip netip.Addr) bool 
 	}
 	list = kept
 
-	// If ip already exists for clientID, refresh timestamps without callback.
+	// If ip already exists for clientID, refresh timestamps and optionally heartbeat-relay.
 	for i := range list {
 		if list[i].ip == ip {
 			list[i].seen = now
 			list[i].expires = now.Add(s.ttl)
+			var refreshCB func(int64, netip.Addr)
+			if s.onRefresh != nil && now.Sub(list[i].relayedAt) >= s.ttl/3 {
+				list[i].relayedAt = now
+				refreshCB = s.onRefresh
+			}
 			s.byClient[clientID] = list
 			s.byIP[ip] = clientID
 			s.mu.Unlock()
+			if refreshCB != nil {
+				go refreshCB(clientID, ip)
+			}
 			return false
 		}
 	}
@@ -127,9 +145,10 @@ func (s *LearnStore) Record(clientID int64, maxDevices int, ip netip.Addr) bool 
 	}
 
 	list = append(list, learnedEntry{
-		ip:      ip,
-		seen:    now,
-		expires: now.Add(s.ttl),
+		ip:        ip,
+		seen:      now,
+		expires:   now.Add(s.ttl),
+		relayedAt: now,
 	})
 	s.byIP[ip] = clientID
 

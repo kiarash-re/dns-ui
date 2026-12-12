@@ -26,13 +26,14 @@ const maxLogLines = 500
 
 // Manager supervises the Xray-core subprocess, TUN policy routing, live logs and auto-failover.
 type Manager struct {
-	dir    string
-	geoDir string
-	log    *slog.Logger
-	onSave     func(Settings)                      // optional callback when failover switches active tag or tests update delays
-	onFailover func(from, to string, delayMS int)  // optional callback when failover switches outbound
-	pass   string         // internal password for local SOCKS5 inbound
+	dir        string
+	geoDir     string
+	log        *slog.Logger
+	onSave     func(Settings)                     // optional callback when failover switches active tag or tests update delays
+	onFailover func(from, to string, delayMS int) // optional callback when failover switches outbound
+	pass       string                             // internal password for local SOCKS5 inbound
 
+	lifecycleMu      sync.Mutex
 	mu               sync.Mutex
 	cfg              Settings
 	cmd              *exec.Cmd
@@ -99,6 +100,8 @@ func EffectiveConfigHash(cfg Settings) string {
 
 // Apply stores new settings and starts, stops or restarts Xray accordingly.
 func (m *Manager) Apply(cfg Settings) error {
+	m.lifecycleMu.Lock()
+	defer m.lifecycleMu.Unlock()
 	cfg.Normalize()
 	cfg.Outbounds = append([]Outbound(nil), cfg.Outbounds...)
 	cfg.Subscriptions = append([]Subscription(nil), cfg.Subscriptions...)
@@ -111,10 +114,12 @@ func (m *Manager) Apply(cfg Settings) error {
 		CleanupTUNRoute(oldTUN)
 	}
 	if !cfg.Enabled {
-		m.Stop()
+		m.stopLocked()
 		return nil
 	}
-	return m.Restart()
+	m.stopLocked()
+	time.Sleep(150 * time.Millisecond)
+	return m.startLocked()
 }
 
 // Settings returns a deep copy of the current settings.
@@ -140,11 +145,23 @@ func (m *Manager) ValidateConfig(cfg Settings) error {
 	if err := os.MkdirAll(m.dir, 0o700); err != nil {
 		return err
 	}
-	tmp := filepath.Join(m.dir, "config.test.json")
-	if err := os.WriteFile(tmp, data, 0o600); err != nil {
+	tf, err := os.CreateTemp(m.dir, "config.test.*.json")
+	if err != nil {
 		return err
 	}
+	tmp := tf.Name()
 	defer os.Remove(tmp)
+	if err := tf.Chmod(0o600); err != nil {
+		_ = tf.Close()
+		return err
+	}
+	if _, err := tf.Write(data); err != nil {
+		_ = tf.Close()
+		return err
+	}
+	if err := tf.Close(); err != nil {
+		return err
+	}
 	cmd := exec.Command(m.BinPath(), "run", "-test", "-c", tmp)
 	cmd.Env = append(os.Environ(), "XRAY_LOCATION_ASSET="+m.geoDir)
 	out, err := cmd.CombinedOutput()
@@ -160,6 +177,12 @@ func (m *Manager) ValidateConfig(cfg Settings) error {
 
 // Start launches the Xray-core subprocess and sets up TUN policy routing.
 func (m *Manager) Start() error {
+	m.lifecycleMu.Lock()
+	defer m.lifecycleMu.Unlock()
+	return m.startLocked()
+}
+
+func (m *Manager) startLocked() error {
 	m.mu.Lock()
 	if m.running {
 		m.mu.Unlock()
@@ -325,6 +348,12 @@ func (m *Manager) supervise(ctx context.Context) {
 
 // Stop shuts down Xray-core and cleans up TUN policy routing.
 func (m *Manager) Stop() {
+	m.lifecycleMu.Lock()
+	defer m.lifecycleMu.Unlock()
+	m.stopLocked()
+}
+
+func (m *Manager) stopLocked() {
 	m.mu.Lock()
 	m.stopping = true
 	cancel := m.cancelRun
@@ -346,9 +375,11 @@ func (m *Manager) Stop() {
 
 // Restart stops and starts Xray-core with the latest settings.
 func (m *Manager) Restart() error {
-	m.Stop()
+	m.lifecycleMu.Lock()
+	defer m.lifecycleMu.Unlock()
+	m.stopLocked()
 	time.Sleep(150 * time.Millisecond)
-	return m.Start()
+	return m.startLocked()
 }
 
 // ActiveTag reports the outbound currently selected for the TUN inbound.

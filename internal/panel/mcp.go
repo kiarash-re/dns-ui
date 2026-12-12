@@ -378,20 +378,20 @@ func (w *webServer) registerMCPTools(s *mcp.Server, admin *store.Admin) {
 		Name: "save_group", Description: "Create a new DNS group (id=0) or update an existing DNS group (id>0) and rebuild forwarding rules. Supports multi-node L7 routing (node_ids, all_nodes) and Xray outbound routing (xray_outbound).",
 		ReadOnly: false, Annotations: wr,
 		InputSchema: schema(map[string]any{
-			"id":            map[string]any{"type": "integer", "description": "0 to create, or existing group ID to update"},
-			"name":          map[string]any{"type": "string"},
-			"enabled":       map[string]any{"type": "boolean"},
-			"layer":         map[string]any{"type": "string", "enum": []string{"L7", "L4"}},
-			"node_id":       map[string]any{"type": "integer", "description": "Single target node ID (required for L4; optional for L7 when node_ids or all_nodes is set)"},
-			"node_ids":      map[string]any{"type": "array", "items": map[string]any{"type": "integer"}, "description": "Multiple target node IDs for L7 multi-node forwarding"},
-			"all_nodes":     map[string]any{"type": "boolean", "description": "Forward L7 group across all enabled L7 nodes"},
+			"id":              map[string]any{"type": "integer", "description": "0 to create, or existing group ID to update"},
+			"name":            map[string]any{"type": "string"},
+			"enabled":         map[string]any{"type": "boolean"},
+			"layer":           map[string]any{"type": "string", "enum": []string{"L7", "L4"}},
+			"node_id":         map[string]any{"type": "integer", "description": "Single target node ID (required for L4; optional for L7 when node_ids or all_nodes is set)"},
+			"node_ids":        map[string]any{"type": "array", "items": map[string]any{"type": "integer"}, "description": "Multiple target node IDs for L7 multi-node forwarding"},
+			"all_nodes":       map[string]any{"type": "boolean", "description": "Forward L7 group across all enabled L7 nodes"},
 			"domains":         map[string]any{"type": "array", "items": map[string]any{"type": "string"}},
 			"exclude_domains": map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "description": "Optional domain rules excluded from this group"},
 			"geosite":         map[string]any{"type": "array", "items": map[string]any{"type": "string"}},
-			"ports":         map[string]any{"type": "array"},
-			"pool_auto":     map[string]any{"type": "boolean"},
-			"pool_ip":       map[string]any{"type": "string"},
-			"xray_outbound": map[string]any{"type": "string", "description": "Optional Xray outbound tag to route this group through"},
+			"ports":           map[string]any{"type": "array"},
+			"pool_auto":       map[string]any{"type": "boolean"},
+			"pool_ip":         map[string]any{"type": "string"},
+			"xray_outbound":   map[string]any{"type": "string", "description": "Optional Xray outbound tag to route this group through"},
 		}, "name", "layer"),
 		Handler: func(ctx context.Context, raw json.RawMessage) (any, error) {
 			var g store.Group
@@ -600,6 +600,12 @@ func (w *webServer) registerMCPTools(s *mcp.Server, admin *store.Admin) {
 				}
 				applyTemplateToClient(c, tpl, time.Now())
 			}
+			if !super {
+				defer w.p.lockOwner(admin.ID)()
+			}
+			if in.ID > 0 && in.IPs == nil {
+				in.IPs = append([]string(nil), c.IPs...)
+			}
 			c.Name = strings.TrimSpace(in.Name)
 			allowEmptyIPs := config.LoadGeneral(w.p.DB).ClientPortal
 			if !allowEmptyIPs {
@@ -641,7 +647,10 @@ func (w *webServer) registerMCPTools(s *mcp.Server, admin *store.Admin) {
 					}
 					for _, mpf := range myPrefixes {
 						if mpf.Overlaps(opf) {
-							return nil, fmt.Errorf("%s already belongs to %s", oip, o.Name)
+							if canAccessClient(admin, o) {
+								return nil, fmt.Errorf("%s already belongs to %s", oip, o.Name)
+							}
+							return nil, errors.New("this IP range conflicts with an existing client")
 						}
 					}
 				}
@@ -657,7 +666,11 @@ func (w *webServer) registerMCPTools(s *mcp.Server, admin *store.Admin) {
 				c.OnHoldDays = *in.OnHoldDays
 			}
 			if in.NextPlan != nil {
-				c.NextPlan = in.NextPlan
+				np, err := normalizeNextPlan(w.p.DB, ctx, admin, in.NextPlan, existing)
+				if err != nil {
+					return nil, fmt.Errorf("next_plan: %w", err)
+				}
+				c.NextPlan = np
 			}
 			if in.AllGroups != nil {
 				c.AllGroups = *in.AllGroups
@@ -671,13 +684,13 @@ func (w *webServer) registerMCPTools(s *mcp.Server, admin *store.Admin) {
 				c.Groups = []int64{}
 			}
 			if in.LimitGB != nil {
-				if *in.LimitGB < 0 {
+				if !finiteNonNeg(*in.LimitGB) {
 					return nil, errors.New("limits cannot be negative")
 				}
 				c.LimitGB = *in.LimitGB
 			}
 			if in.SpeedMbps != nil {
-				if *in.SpeedMbps < 0 {
+				if !finiteNonNeg(*in.SpeedMbps) {
 					return nil, errors.New("limits cannot be negative")
 				}
 				c.SpeedMbps = *in.SpeedMbps
@@ -1018,6 +1031,7 @@ func (w *webServer) registerMCPTools(s *mcp.Server, admin *store.Admin) {
 				return nil, errors.New("action (start, stop, restart) or panel_dns is required")
 			}
 			dcfg := config.LoadDNS(w.p.DB)
+			oldPanelDNS := dcfg.PanelDNS
 			if in.PanelDNS != nil {
 				dcfg.PanelDNS = *in.PanelDNS
 				w.p.DB.PutJSON(config.KeyDNS, dcfg)
@@ -1027,6 +1041,14 @@ func (w *webServer) registerMCPTools(s *mcp.Server, admin *store.Admin) {
 					} else if !dcfg.Stopped && in.Action == "" {
 						if err := w.p.DNS.Start(dcfg); err != nil {
 							return nil, err
+						}
+					}
+				}
+				if oldPanelDNS != dcfg.PanelDNS {
+					for _, l := range dcfg.Listeners {
+						if l.Proto == "doh" && l.Enabled {
+							w.restart()
+							break
 						}
 					}
 				}

@@ -278,13 +278,14 @@ func (d *DB) Analytics(ctx context.Context, f AnalyticsFilter) (AnalyticsReport,
 		SELECT DISTINCT client_id FROM conn_logs WHERE ts >= NOW()-INTERVAL '5 minutes'
 			AND ($1::bigint=0 OR node_id=$1) AND client_id<>0 AND result IN ('closed','traffic')
 	), states AS (
-		SELECT id, enabled, expires<>'' AND left(expires,10)<to_char(CURRENT_DATE,'YYYY-MM-DD') expired,
+		SELECT id, enabled, status,
+			expires<>'' AND left(expires,10)<to_char(NOW() AT TIME ZONE 'UTC','YYYY-MM-DD') expired,
 			limit_gb>0 AND used_bytes>=limit_gb*1000000000 limited FROM clients
 	)
-	SELECT COUNT(*) FILTER (WHERE r.client_id IS NOT NULL AND enabled AND NOT expired),
-		COUNT(*) FILTER (WHERE enabled AND NOT expired AND NOT limited),
-		COUNT(*) FILTER (WHERE enabled AND NOT expired AND limited),
-		COUNT(*) FILTER (WHERE expired)
+	SELECT COUNT(*) FILTER (WHERE r.client_id IS NOT NULL AND enabled AND status<>'disabled' AND status<>'on_hold' AND NOT expired),
+		COUNT(*) FILTER (WHERE enabled AND status<>'disabled' AND status<>'on_hold' AND NOT expired AND NOT limited),
+		COUNT(*) FILTER (WHERE enabled AND status<>'disabled' AND status<>'on_hold' AND NOT expired AND limited),
+		COUNT(*) FILTER (WHERE enabled AND status<>'disabled' AND status<>'on_hold' AND expired)
 	FROM states s LEFT JOIN recent r ON r.client_id=s.id`, f.NodeID)
 
 	queries.Queue(`SELECT `+analyticsBucket("ts", f.Period)+`,node_id,AVG(cpu_pct),AVG(mem_pct),AVG(disk_pct),AVG(load1)

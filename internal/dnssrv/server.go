@@ -21,6 +21,7 @@ import (
 	"time"
 
 	"github.com/miekg/dns"
+	"golang.org/x/sync/singleflight"
 	"golang.org/x/sys/unix"
 
 	"github.com/Sir-MmD/dns-ui/internal/config"
@@ -69,10 +70,11 @@ type Server struct {
 	total      atomic.Int64
 	l4fail     atomic.Int64
 
-	inflight chan struct{} // queries being answered, to drop floods instead of piling up
-	mapSem   chan struct{} // Layer 4 mappings being installed
-	mapRate  rateGate      // new Layer 4 mappings per second
-	rrl      rrl
+	inflight  chan struct{} // queries being answered, to drop floods instead of piling up
+	mapSem    chan struct{} // Layer 4 mappings being installed
+	mapRate   rateGate      // new Layer 4 mappings per second
+	mapFlight singleflight.Group
+	rrl       rrl
 }
 
 type mapKey struct {
@@ -108,6 +110,26 @@ func New(log *slog.Logger, lg *logs.Logs, country Country, mapper Mapper, certs 
 // SetOnLearn registers a callback invoked asynchronously when a client IP is learned.
 func (s *Server) SetOnLearn(fn func(clientID int64, ip netip.Addr)) { s.learned.SetOnChange(fn) }
 
+// SetOnLearnRefresh registers a periodic heartbeat callback when a learned IP is refreshed.
+func (s *Server) SetOnLearnRefresh(fn func(clientID int64, ip netip.Addr)) {
+	s.learned.SetOnRefresh(fn)
+}
+
+// PruneLearned removes expired entries and entries for deleted clients.
+func (s *Server) PruneLearned(validIDs map[int64]bool) { s.learned.Prune(validIDs) }
+
+// UpdateClients updates compiled client rules and clears cached L4 mapping markers so
+// re-enabled or reassigned clients immediately re-install nftables DNAT rules.
+func (s *Server) UpdateClients(upsert []ClientUpdate, remove []int64) {
+	if p := s.policy.Load(); p != nil {
+		p.UpdateClients(upsert, remove)
+	}
+	s.recent.Range(func(k, _ any) bool {
+		s.recent.Delete(k)
+		return true
+	})
+}
+
 // SetOnLearnReassign reports the client that lost an IP when it was assigned to someone else.
 func (s *Server) SetOnLearnReassign(fn func(oldClientID int64)) { s.learned.SetOnReassign(fn) }
 
@@ -135,8 +157,8 @@ func (s *Server) ClientForIP(a netip.Addr) (*ClientRule, bool) {
 	if p == nil {
 		return nil, false
 	}
-	if cl, ok := p.Client(a); ok {
-		return cl, true
+	if cl, ok := p.Client(a); ok || cl != nil {
+		return cl, ok
 	}
 	if p.Whitelist {
 		if cid, has := s.learned.ClientID(a); has {
@@ -265,7 +287,7 @@ func (s *Server) listenAll(proto, ip string, port int) ([]*dns.Server, error) {
 	if err == nil {
 		return []*dns.Server{srv}, nil
 	}
-	if !(ip == "" || ip == "0.0.0.0" || ip == "::") || !errors.Is(err, syscall.EADDRINUSE) {
+	if port != 53 || !(ip == "" || ip == "0.0.0.0" || ip == "::") || !errors.Is(err, syscall.EADDRINUSE) {
 		return nil, err
 	}
 	var out []*dns.Server
@@ -456,18 +478,22 @@ func (s *Server) serve(w dns.ResponseWriter, r *dns.Msg, proto string) {
 // mapL4 installs a Layer 4 mapping, with a limit on how many start each second and run at
 // once, so a flood of spoofed queries cannot queue up without end.
 func (s *Server) mapL4(ctx context.Context, g *GroupRule, client netip.Addr, name string) error {
-	if !s.mapRate.allow() {
-		return errors.New("too many new Layer 4 mappings, try again")
-	}
-	mctx, cancel := context.WithTimeout(ctx, 3*time.Second)
-	defer cancel()
-	select {
-	case s.mapSem <- struct{}{}:
-		defer func() { <-s.mapSem }()
-	case <-mctx.Done():
-		return mctx.Err()
-	}
-	return s.mapper.MapL4(mctx, g.NodeID, g.ID, g.Pool, client, name)
+	key := fmt.Sprintf("%d|%s|%s", g.ID, client, name)
+	_, err, _ := s.mapFlight.Do(key, func() (any, error) {
+		if !s.mapRate.allow() {
+			return nil, errors.New("too many new Layer 4 mappings, try again")
+		}
+		mctx, cancel := context.WithTimeout(ctx, 3*time.Second)
+		defer cancel()
+		select {
+		case s.mapSem <- struct{}{}:
+			defer func() { <-s.mapSem }()
+		case <-mctx.Done():
+			return nil, mctx.Err()
+		}
+		return nil, s.mapper.MapL4(mctx, g.NodeID, g.ID, g.Pool, client, name)
+	})
+	return err
 }
 
 // remember stores a mapping in the cache and now and then drops old ones.

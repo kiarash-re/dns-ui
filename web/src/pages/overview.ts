@@ -1,4 +1,4 @@
-import { $, bytesShort, clock, country, dateTime, esc, fmt, get, pager, short, spark, start } from '../common';
+import { $, bytes, bytesShort, clock, country, dateTime, esc, fmt, get, isSuperadmin, pager, short, spark, start } from '../common';
 import { bindSvc, setDnsStatus } from '../svc';
 
 interface Server { id: number; name: string; cc: string; local: boolean; status: string; late: number; latency_ms: number; traffic_24h: number; spark: number[] }
@@ -16,6 +16,20 @@ const COLORS = ['#f59e0b', '#5b8def', '#c084fc', '#d16ba5', '#34d399', '#f87171'
 const LNAME: Record<string, string> = { udp: 'UDP', tcp: 'TCP', dot: 'DoT', doh: 'DoH', doq: 'DoQ' };
 
 start(async () => {
+  if (!isSuperadmin()) {
+    const scopeEl = $('scope');
+    if (scopeEl) scopeEl.hidden = true;
+    const splitEl = document.querySelector<HTMLElement>('.split');
+    if (splitEl) splitEl.hidden = true;
+    const r = await get<{ reseller?: boolean; client_count: number; max_clients: number; allocated_gb: number; max_traffic_gb: number; used_bytes: number }>('overview');
+    const cLim = r.max_clients > 0 ? fmt(r.client_count) + ' / ' + fmt(r.max_clients) : fmt(r.client_count);
+    const gbLim = r.max_traffic_gb > 0 ? r.allocated_gb.toFixed(1) + ' / ' + r.max_traffic_gb.toFixed(1) + ' GB' : r.allocated_gb.toFixed(1) + ' GB';
+    $('ribbon').innerHTML = ''
+      + '<div class="rb"><div class="kpi-l">Clients</div><div class="kpi-v" dir="ltr">' + esc(cLim) + '</div><div class="rb-sub"><a href="clients">Manage clients</a></div></div>'
+      + '<div class="rb"><div class="kpi-l">Allocated quota</div><div class="kpi-v" dir="ltr">' + esc(gbLim) + '</div><div class="rb-sub">Assigned across your clients</div></div>'
+      + '<div class="rb"><div class="kpi-l">Total traffic used</div><div class="kpi-v" dir="ltr">' + esc(bytes(r.used_bytes || 0)) + '</div><div class="rb-sub"><a href="settings#api">API tokens</a></div></div>';
+    return;
+  }
   bindSvc();
   const [groups, nodes0] = await Promise.all([get<{ id: number; name: string }[]>('groups'), get<{ id: number; name: string; local: boolean }[]>('nodes')]);
   let nodes = nodes0;

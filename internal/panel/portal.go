@@ -260,7 +260,7 @@ func (w *webServer) portalEncryptedDNS() (dohEnabled bool, dohBase string, dotEn
 	gen := config.LoadGeneral(w.p.DB)
 	dcfg := config.LoadDNS(w.p.DB)
 	domain := strings.ToLower(strings.TrimSpace(gen.Domain))
-	if dcfg.Stopped {
+	if dcfg.Stopped || !dcfg.PanelDNS {
 		return false, "", false, ""
 	}
 	for i := range dcfg.Listeners {
@@ -366,6 +366,10 @@ func (w *webServer) portalRegister(rw http.ResponseWriter, r *http.Request) {
 		writeErr(rw, http.StatusNotFound, "account not found")
 		return
 	}
+	if !c.Enabled || clientBlocked(c) {
+		writeErr(rw, http.StatusForbidden, "this account is disabled or over its limit")
+		return
+	}
 	// Ensure no other client owns this IP or a range containing it.
 	others, err := w.p.DB.Clients()
 	if err != nil {
@@ -402,7 +406,7 @@ func (w *webServer) portalRegister(rw http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if c.Status == "on_hold" {
-		if activated, ok := w.p.activateOnHold(c.ID); ok && activated != nil {
+		if activated, ok, _ := w.p.activateOnHold(c.ID, false); ok && activated != nil {
 			c = activated
 		}
 	}

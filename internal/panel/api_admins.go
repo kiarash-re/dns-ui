@@ -166,7 +166,11 @@ func (w *webServer) updateAdmin(rw http.ResponseWriter, r *http.Request) {
 	nowSuperEnabled := a.Enabled && a.IsSuperadmin()
 	if wasSuperEnabled && !nowSuperEnabled {
 		n, err := w.p.DB.EnabledSuperadminCount()
-		if err == nil && n <= 1 {
+		if err != nil {
+			writeErr(rw, 500, err.Error())
+			return
+		}
+		if n <= 1 {
 			writeErr(rw, 400, "cannot disable or demote the last enabled superadmin")
 			return
 		}
@@ -211,7 +215,11 @@ func (w *webServer) deleteAdmin(rw http.ResponseWriter, r *http.Request) {
 	}
 	if a.Enabled && a.IsSuperadmin() {
 		n, err := w.p.DB.EnabledSuperadminCount()
-		if err == nil && n <= 1 {
+		if err != nil {
+			writeErr(rw, 500, err.Error())
+			return
+		}
+		if n <= 1 {
 			writeErr(rw, 400, "cannot delete the last enabled superadmin")
 			return
 		}

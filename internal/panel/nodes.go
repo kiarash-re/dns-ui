@@ -163,6 +163,28 @@ func newNodeManager(p *Panel) *nodeManager {
 	return &nodeManager{p: p, remote: map[int64]*remoteNode{}}
 }
 
+// hasDNSNode checks whether a remote node is authorized for DNS relay from in-memory state.
+// Returns known=false if the node manager has not built config for this node yet.
+func (m *nodeManager) hasDNSNode(id int64) (authorized bool, known bool) {
+	if m == nil {
+		return false, false
+	}
+	m.mu.Lock()
+	r := m.remote[id]
+	m.mu.Unlock()
+	if r == nil {
+		return false, false
+	}
+	r.mu.Lock()
+	ver := r.cfg.Version
+	dnsOn := r.cfg.DNS != nil
+	r.mu.Unlock()
+	if ver == 0 {
+		return false, false
+	}
+	return dnsOn, true
+}
+
 // sync creates or drops connections to match the node list.
 func (m *nodeManager) sync(nodes []*store.Node) {
 	m.mu.Lock()
@@ -342,7 +364,7 @@ func (m *nodeManager) tick(ctx context.Context, r *remoteNode) {
 				// the node took the config but reported problems applying it
 				r.mu.Lock()
 				if r.client == c {
-					r.pushed = cfg.Version
+					r.pushed, r.pushedClients = cfg.Version, cfg.ClientRevision
 				}
 				r.mu.Unlock()
 			}

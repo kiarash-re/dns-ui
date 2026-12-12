@@ -36,12 +36,12 @@ import (
 
 // Panel is the running panel.
 type Panel struct {
-	Dir     string
-	DB      *store.DB
-	Log     *slog.Logger
-	Geo     *geo.Store
-	Logs    *logs.Logs
-	CA      *pki.CA
+	Dir      string
+	DB       *store.DB
+	Log      *slog.Logger
+	Geo      *geo.Store
+	Logs     *logs.Logs
+	CA       *pki.CA
 	DNS      *dnssrv.Server
 	Engine   *engine.Engine
 	Xray     *xray.Manager
@@ -72,6 +72,7 @@ type Panel struct {
 	learnIDs      map[int64]bool
 	monitor       monitorState
 	lifecycle     lifecycleState
+	ownerLocks    sync.Map
 }
 
 // Open prepares the panel from dir (database, geo files, CA). It does not start listeners.
@@ -403,16 +404,18 @@ func (p *Panel) relayToken(nodeID int64) string {
 	return hex.EncodeToString(mac.Sum(nil))
 }
 
-// onClientLearn coalesces auto-learned IP updates and pushes merged client configs to local and remote engines.
+// onClientLearn coalesces auto-learned IP updates (leading-edge 150ms) and pushes merged client configs.
 func (p *Panel) onClientLearn(clientID int64) {
 	p.learnMu.Lock()
 	defer p.learnMu.Unlock()
+	if p.ctx != nil && p.ctx.Err() != nil {
+		return
+	}
 	if p.learnIDs == nil {
 		p.learnIDs = map[int64]bool{}
 	}
 	p.learnIDs[clientID] = true
 	if p.learnTimer != nil {
-		p.learnTimer.Reset(150 * time.Millisecond)
 		return
 	}
 	p.learnTimer = time.AfterFunc(150*time.Millisecond, func() {
@@ -424,6 +427,9 @@ func (p *Panel) onClientLearn(clientID int64) {
 		p.learnIDs = nil
 		p.learnTimer = nil
 		p.learnMu.Unlock()
+		if p.ctx != nil && p.ctx.Err() != nil {
+			return
+		}
 		p.syncClients(ids...)
 	})
 }

@@ -94,6 +94,9 @@ func (u *usageTracker) resets(clients []*store.Client) {
 				continue
 			}
 			c.UsedBytes, c.PeriodStart = 0, now.Unix()
+			if c.Status == "limited" && c.Enabled {
+				c.Status = "active"
+			}
 			u.p.Log.Info("usage period reset", "comp", "clients", "client", c.Name)
 		}
 	}

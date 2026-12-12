@@ -52,7 +52,7 @@ func (d *DB) SearchClients(ctx context.Context, in ClientSearch) ([]*Client, int
 		q := bind("%" + strings.ToLower(escaped) + "%")
 		conditions = append(conditions, "(lower(name) LIKE "+q+" OR lower(ips::text) LIKE "+q+")")
 	}
-	today := time.Now().Format(time.DateOnly)
+	today := time.Now().UTC().Format(time.DateOnly)
 	switch in.Status {
 	case "", "all":
 	case "disabled":
@@ -60,11 +60,11 @@ func (d *DB) SearchClients(ctx context.Context, in ClientSearch) ([]*Client, int
 	case "on_hold":
 		conditions = append(conditions, "enabled", "status = 'on_hold'")
 	case "expired":
-		conditions = append(conditions, "enabled", "status <> 'on_hold'", "expires <> ''", "expires < "+bind(today))
+		conditions = append(conditions, "enabled", "status <> 'on_hold'", "expires <> ''", "left(expires,10) < "+bind(today))
 	case "limited":
-		conditions = append(conditions, "enabled", "status <> 'on_hold'", "(expires = '' OR expires >= "+bind(today)+")", "limit_gb > 0", "used_bytes >= limit_gb * 1e9")
+		conditions = append(conditions, "enabled", "status <> 'on_hold'", "(expires = '' OR left(expires,10) >= "+bind(today)+")", "limit_gb > 0", "used_bytes >= limit_gb * 1e9")
 	case "active", "throttled":
-		conditions = append(conditions, "enabled", "status <> 'on_hold'", "(expires = '' OR expires >= "+bind(today)+")")
+		conditions = append(conditions, "enabled", "status <> 'on_hold'", "(expires = '' OR left(expires,10) >= "+bind(today)+")")
 		if in.Status == "throttled" {
 			conditions = append(conditions, "speed_mbps > 0", "limit_gb > 0", "used_bytes >= limit_gb * 1e9")
 		} else {

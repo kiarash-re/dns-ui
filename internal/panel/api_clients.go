@@ -118,6 +118,9 @@ func (w *webServer) saveClient(rw http.ResponseWriter, r *http.Request) {
 		return
 	}
 	admin := reqAdmin(r)
+	if !isSuperadmin(admin) {
+		defer w.p.lockOwner(admin.ID)()
+	}
 	id := pathID(r)
 	c := &store.Client{Reset: "month", Status: "active", Enabled: true}
 	var existing *store.Client
@@ -230,27 +233,27 @@ func (w *webServer) saveClient(rw http.ResponseWriter, r *http.Request) {
 			}
 			for _, mpf := range myPrefixes {
 				if mpf.Overlaps(opf) {
-					writeErr(rw, 400, ip+" already belongs to "+o.Name)
+					if canAccessClient(admin, o) {
+						writeErr(rw, 400, ip+" already belongs to "+o.Name)
+					} else {
+						writeErr(rw, 400, "this IP range conflicts with an existing client")
+					}
 					return
 				}
 			}
 		}
 	}
+	validIn := filterValidGroups(w.p.DB, in.Groups)
+	if !in.AllGroups && len(in.Groups) > 0 && len(validIn) == 0 {
+		writeErr(rw, 400, "none of the selected DNS groups exist")
+		return
+	}
 	c.AllGroups = in.AllGroups || (isSuperadmin(admin) && len(in.Groups) == 0)
 	c.Groups = []int64{}
 	if !c.AllGroups {
-		gs, _ := w.p.DB.Groups()
-		ok := map[int64]bool{}
-		for _, g := range gs {
-			ok[g.ID] = true
-		}
-		for _, g := range in.Groups {
-			if ok[g] {
-				c.Groups = append(c.Groups, g)
-			}
-		}
+		c.Groups = validIn
 	}
-	if in.LimitGB < 0 || in.SpeedMbps < 0 {
+	if !finiteNonNeg(in.LimitGB) || !finiteNonNeg(in.SpeedMbps) {
 		writeErr(rw, 400, "limits cannot be negative")
 		return
 	}
@@ -297,23 +300,12 @@ func (w *webServer) saveClient(rw http.ResponseWriter, r *http.Request) {
 		c.Status = "active"
 	}
 	if in.NextPlan != nil {
-		np := *in.NextPlan
-		if np.LimitGB < 0 || np.SpeedMbps < 0 || np.DurationDays < 0 {
-			writeErr(rw, 400, "next_plan limits and duration cannot be negative")
+		np, err := normalizeNextPlan(w.p.DB, r.Context(), admin, in.NextPlan, existing)
+		if err != nil {
+			writeErr(rw, 400, "next_plan: "+err.Error())
 			return
 		}
-		if !np.AllGroups {
-			np.Groups = filterValidGroups(w.p.DB, np.Groups)
-		} else {
-			np.Groups = []int64{}
-		}
-		if !isSuperadmin(admin) {
-			if err := validateResellerClient(r.Context(), w.p.DB, admin, np.AllGroups, np.Groups, np.LimitGB, existing, 0, 0); err != nil {
-				writeErr(rw, 403, "next_plan: "+err.Error())
-				return
-			}
-		}
-		c.NextPlan = &np
+		c.NextPlan = np
 	} else {
 		c.NextPlan = nil
 	}
@@ -413,7 +405,11 @@ func (w *webServer) resetClient(rw http.ResponseWriter, r *http.Request) {
 	}
 	w.p.syncClients(c.ID)
 	w.audit(r, "change", "Client changed", c.Name+": usage reset", "saved")
-	c, _ = w.p.DB.Client(c.ID)
+	c, err = w.p.DB.Client(c.ID)
+	if err != nil {
+		writeErr(rw, 500, err.Error())
+		return
+	}
 	writeJSON(rw, w.clientView(c))
 }
 

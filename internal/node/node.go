@@ -266,6 +266,7 @@ type Server struct {
 	queries     []logs.Query
 	dnsOn       bool
 	dnsSig      string
+	dnsResKey   string
 	dohSrv      *http.Server
 	dohSig      string
 	seq         int64
@@ -299,6 +300,7 @@ func Run(ctx context.Context, dir string, log *slog.Logger) error {
 	s.dns = dnssrv.New(log, nil, s.country, nodeMapper{s}, s.dnsCert.Load)
 	s.dns.SetOnQuery(s.addQuery)
 	s.dns.SetOnLearn(s.onDNSLearn)
+	s.dns.SetOnLearnRefresh(s.onDNSLearn)
 	s.dns.SetOnFirstSeen(s.onDNSFirstSeen)
 	if b, err := os.ReadFile(filepath.Join(nd, "config.json")); err == nil {
 		var cfg engine.Config
@@ -799,6 +801,18 @@ func (s *Server) onDNSFirstSeen(clientID int64) {
 		NodeID:   s.state.ID,
 		ClientID: clientID,
 	}
+	rearm := func() {
+		time.AfterFunc(5*time.Second, func() {
+			if s.dns == nil {
+				return
+			}
+			if pol := s.dns.Policy(); pol != nil {
+				if cl, ok := pol.ClientByID(clientID); ok && cl != nil {
+					cl.OnHold.Store(true)
+				}
+			}
+		})
+	}
 	go func() {
 		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 		defer cancel()
@@ -807,10 +821,17 @@ func (s *Server) onDNSFirstSeen(clientID int64) {
 			if s.log != nil {
 				s.log.Debug("relay activate failed", "err", err)
 			}
+			rearm()
 			return
 		}
 		io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
 		resp.Body.Close()
+		if resp.StatusCode >= 300 {
+			if s.log != nil {
+				s.log.Debug("relay activate rejected", "status", resp.StatusCode)
+			}
+			rearm()
+		}
 	}()
 }
 
@@ -1034,8 +1055,17 @@ func (s *Server) applyDNS(cfg engine.Config) error {
 	if dc.Cache {
 		cache = 50000
 	}
-	if r, err := resolver.New(dc.Upstreams, cache); err == nil {
-		s.dns.SetResolver(r)
+	resKey := fmt.Sprintf("%d|%s", cache, strings.Join(dc.Upstreams, ","))
+	s.mu.Lock()
+	resChanged := s.dnsResKey != resKey
+	s.mu.Unlock()
+	if resChanged {
+		if r, err := resolver.New(dc.Upstreams, cache); err == nil {
+			s.dns.SetResolver(r)
+			s.mu.Lock()
+			s.dnsResKey = resKey
+			s.mu.Unlock()
+		}
 	}
 
 	listeners := dc.Listeners
@@ -1053,6 +1083,12 @@ func (s *Server) applyDNS(cfg engine.Config) error {
 			if l.Enabled && dohListener == nil {
 				cp := l
 				dohListener = &cp
+			}
+			continue
+		}
+		if cfg.L7 && l.Enabled && (l.Proto == "dot" || l.Proto == "tcp") && (l.Port == 80 || l.Port == 443) {
+			if s.log != nil {
+				s.log.Warn("skipping DNS listener conflicting with L7 proxy port", "proto", l.Proto, "port", l.Port)
 			}
 			continue
 		}
@@ -1487,7 +1523,7 @@ func (s *Server) dnsLookup(w http.ResponseWriter, r *http.Request) {
 	msg.RecursionDesired = true
 
 	start := time.Now()
-	resp := s.dns.Answer(r.Context(), msg, clientIP, "diag")
+	resp, _, _, _ := s.dns.Lookup(r.Context(), name, qtype, clientIP)
 	ms := time.Since(start).Milliseconds()
 
 	out := DNSLookupResult{

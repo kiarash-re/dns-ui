@@ -5,6 +5,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -95,4 +96,21 @@ func TestSendTestAndRetryWithSignature(t *testing.T) {
 	if !Verify("s1", gotTS, gotBody, gotSig) {
 		t.Fatalf("received webhook signature did not verify: ts=%q sig=%q", gotTS, gotSig)
 	}
+}
+
+func TestEmitRacesCloseWithoutPanic(t *testing.T) {
+	d := New(nil, nil)
+	d.db = &store.DB{} // Emit only needs a non-nil handle; the queue is never drained here
+	var wg sync.WaitGroup
+	for i := 0; i < 8; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for j := 0; j < 500; j++ {
+				d.Emit(EventTest, map[string]any{"n": j})
+			}
+		}()
+	}
+	d.Close()
+	wg.Wait()
 }

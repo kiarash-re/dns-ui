@@ -336,3 +336,66 @@ func TestServerServeDoHWithToken(t *testing.T) {
 		t.Fatalf("stopped server HTTP status = %d, want 503", rec3.Code)
 	}
 }
+
+func TestLearnStoreRefreshHeartbeatAndPrune(t *testing.T) {
+	ls := NewLearnStore(90 * time.Millisecond)
+	refreshed := make(chan netip.Addr, 4)
+	ls.SetOnRefresh(func(_ int64, ip netip.Addr) { refreshed <- ip })
+	ip := netip.MustParseAddr("198.51.100.77")
+	if !ls.Record(1, 3, ip) {
+		t.Fatal("first Record should return true")
+	}
+	// Immediately refreshing within ttl/3 should NOT trigger onRefresh
+	ls.Record(1, 3, ip)
+	select {
+	case <-refreshed:
+		t.Fatal("onRefresh fired too early")
+	case <-time.After(15 * time.Millisecond):
+	}
+	// Simulate elapsed time past 5m fast-path and ttl/3 by backdating entry timestamps
+	ls.mu.Lock()
+	ls.byClient[1][0].seen = time.Now().Add(-10 * time.Minute)
+	ls.byClient[1][0].relayedAt = time.Now().Add(-60 * time.Millisecond)
+	ls.mu.Unlock()
+	ls.Record(1, 3, ip)
+	select {
+	case got := <-refreshed:
+		if got != ip {
+			t.Fatalf("onRefresh ip = %s, want %s", got, ip)
+		}
+	case <-time.After(500 * time.Millisecond):
+		t.Fatal("expected onRefresh heartbeat after ttl/3")
+	}
+	// Prune removes clients not in validIDs
+	ls.Prune(map[int64]bool{2: true})
+	if ls.Count(1) != 0 {
+		t.Fatalf("expected pruned client 1 count = 0, got %d", ls.Count(1))
+	}
+}
+
+func TestServerUpdateClientsClearsRecentAndPreservesBlockedClientForIP(t *testing.T) {
+	srv := New(slog.New(slog.NewTextHandler(io.Discard, nil)), nil, nil, nil, nil)
+	pol := NewPolicy()
+	pol.Whitelist = true
+	pol.AddClient(&ClientRule{ID: 7, Name: "blocked-user", All: true, Blocked: true}, []string{"198.51.100.70"})
+	srv.SetPolicy(pol)
+
+	ip := netip.MustParseAddr("198.51.100.70")
+	cl, ok := srv.ClientForIP(ip)
+	if ok || cl == nil || cl.ID != 7 {
+		t.Fatalf("ClientForIP(blocked) = (%v, %v), want (id=7, false)", cl, ok)
+	}
+
+	key := mapKey{group: 1, client: ip}
+	srv.remember(key, "game.example.com")
+	if _, found := srv.recent.Load(key); !found {
+		t.Fatal("expected recent entry to be stored")
+	}
+	srv.UpdateClients([]ClientUpdate{{Rule: &ClientRule{ID: 7, Name: "unblocked", All: true, Blocked: false}, IPs: []string{"198.51.100.70"}}}, nil)
+	if _, found := srv.recent.Load(key); found {
+		t.Fatal("UpdateClients must clear recent L4 mapping cache")
+	}
+	if cl2, ok2 := srv.ClientForIP(ip); !ok2 || cl2 == nil || cl2.ID != 7 {
+		t.Fatalf("ClientForIP(unblocked) = (%v, %v), want (id=7, true)", cl2, ok2)
+	}
+}

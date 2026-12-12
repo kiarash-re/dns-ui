@@ -4,7 +4,9 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"math"
 	"net/http"
+	"sync"
 
 	"github.com/Sir-MmD/dns-ui/internal/store"
 )
@@ -16,6 +18,18 @@ func reqAdmin(r *http.Request) *store.Admin {
 		return a
 	}
 	return nil
+}
+
+// finiteNonNeg reports whether v is a usable limit (not NaN, Inf or negative).
+func finiteNonNeg(v float64) bool { return !math.IsNaN(v) && !math.IsInf(v, 0) && v >= 0 }
+
+// lockOwner serializes quota checks and writes for one reseller, so parallel requests
+// cannot all pass the same quota check.
+func (p *Panel) lockOwner(id int64) func() {
+	v, _ := p.ownerLocks.LoadOrStore(id, &sync.Mutex{})
+	m := v.(*sync.Mutex)
+	m.Lock()
+	return m.Unlock
 }
 
 func isSuperadmin(a *store.Admin) bool {
@@ -55,6 +69,9 @@ func validateResellerClient(ctx context.Context, db *store.DB, a *store.Admin, a
 	}
 	if a == nil {
 		return errors.New("unauthorized")
+	}
+	if !finiteNonNeg(newLimitGB) || !finiteNonNeg(extraLimitGB) {
+		return errors.New("invalid traffic limit")
 	}
 	allowed := allowedGroupSet(a)
 	if len(allowed) == 0 {
@@ -118,4 +135,54 @@ func templateAllowedForAdmin(a *store.Admin, t *store.Template) bool {
 		return false
 	}
 	return true
+}
+
+// resellerGroupsAllowed checks only which DNS groups a reseller may hand out (no quota maths).
+func resellerGroupsAllowed(a *store.Admin, allGroups bool, groups []int64) error {
+	if isSuperadmin(a) {
+		return nil
+	}
+	if a == nil {
+		return errors.New("unauthorized")
+	}
+	allowed := allowedGroupSet(a)
+	if allGroups || len(groups) == 0 {
+		return errors.New("select at least one allowed DNS group")
+	}
+	for _, gid := range groups {
+		if !allowed[gid] {
+			return fmt.Errorf("DNS group %d is not allowed for this reseller", gid)
+		}
+	}
+	return nil
+}
+
+// normalizeNextPlan validates a queued renewal plan the same way for the REST API and MCP.
+func normalizeNextPlan(db *store.DB, ctx context.Context, a *store.Admin, in *store.NextPlan, existing *store.Client) (*store.NextPlan, error) {
+	np := *in
+	if !finiteNonNeg(np.LimitGB) || !finiteNonNeg(np.SpeedMbps) || np.DurationDays < 0 || np.DurationDays > 3650 {
+		return nil, errors.New("limits and duration cannot be negative")
+	}
+	if np.MaxDevices < 0 || np.MaxDevices > 100 {
+		return nil, errors.New("max devices must be between 1 and 100")
+	}
+	switch np.Reset {
+	case "never", "month", "week", "day":
+	default:
+		np.Reset = "month"
+	}
+	if np.AllGroups {
+		np.Groups = []int64{}
+	} else {
+		np.Groups = filterValidGroups(db, np.Groups)
+		if len(np.Groups) == 0 {
+			return nil, errors.New("select at least one existing DNS group or use all groups")
+		}
+	}
+	if !isSuperadmin(a) {
+		if err := validateResellerClient(ctx, db, a, np.AllGroups, np.Groups, np.LimitGB, existing, 0, 0); err != nil {
+			return nil, err
+		}
+	}
+	return &np, nil
 }

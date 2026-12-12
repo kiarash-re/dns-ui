@@ -60,8 +60,16 @@ func TestAnalyticsReportsAndBypass(t *testing.T) {
 				}
 				for _, source := range []string{"roll_traffic", "roll_dns", "roll_outbound_traffic", "roll_domain_traffic"} {
 					for _, suffix := range []string{"_hour", "_day"} {
-						if _, err := p.DB.Pool.Exec(ctx, `CALL refresh_continuous_aggregate('`+source+suffix+`', NULL, NULL)`); err != nil {
-							t.Fatal(err)
+						var rerr error
+						for attempt := 0; attempt < 10; attempt++ {
+							_, rerr = p.DB.Pool.Exec(ctx, `CALL refresh_continuous_aggregate('`+source+suffix+`', NULL, NULL)`)
+							if rerr == nil || !strings.Contains(rerr.Error(), "55P03") {
+								break
+							}
+							time.Sleep(200 * time.Millisecond)
+						}
+						if rerr != nil {
+							t.Fatal(rerr)
 						}
 					}
 				}

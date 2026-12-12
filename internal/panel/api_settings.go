@@ -506,7 +506,7 @@ func (w *webServer) dnsLookup(rw http.ResponseWriter, r *http.Request) {
 	ctx, cancel := context.WithTimeout(r.Context(), 10*time.Second)
 	defer cancel()
 	start := time.Now()
-	resp := w.p.DNS.Answer(ctx, req, cip, "diag")
+	resp, _, _, _ := w.p.DNS.Lookup(ctx, name, qtype, cip)
 	ms := time.Since(start).Milliseconds()
 
 	res := node.DNSLookupResult{

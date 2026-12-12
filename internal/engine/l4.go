@@ -352,6 +352,7 @@ func (l *nftL4) usage() map[string]int64 {
 			}
 			json.Unmarshal(sraw, &s)
 			l.mu.Lock()
+			nextAcc := make(map[string]int64, len(s.Elem))
 			for _, e := range s.Elem {
 				key := set + "|" + e.Elem.Val
 				prev := l.lastAcc[key]
@@ -359,11 +360,19 @@ func (l *nftL4) usage() map[string]int64 {
 				if d < 0 {
 					d = e.Elem.Counter.Bytes
 				}
-				l.lastAcc[key] = e.Elem.Counter.Bytes
+				nextAcc[key] = e.Elem.Counter.Bytes
 				if d > 0 {
 					out[e.Elem.Val] += d
 				}
 			}
+			// Keep keys from other sets while pruning stale entries from this set.
+			prefix := set + "|"
+			for k, v := range l.lastAcc {
+				if !strings.HasPrefix(k, prefix) {
+					nextAcc[k] = v
+				}
+			}
+			l.lastAcc = nextAcc
 			l.mu.Unlock()
 		}
 	}

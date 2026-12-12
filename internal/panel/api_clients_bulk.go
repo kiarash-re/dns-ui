@@ -63,6 +63,9 @@ func (w *webServer) bulkClients(rw http.ResponseWriter, r *http.Request) {
 		return
 	}
 	admin := reqAdmin(r)
+	if !isSuperadmin(admin) {
+		defer w.p.lockOwner(admin.ID)()
+	}
 	for _, c := range clients {
 		if !canAccessClient(admin, c) {
 			writeErr(rw, 403, "forbidden: one or more selected clients belong to another admin")
@@ -94,7 +97,15 @@ func (w *webServer) bulkClients(rw http.ResponseWriter, r *http.Request) {
 			}
 			deltaGB := 0.0
 			for _, c := range clients {
-				deltaGB += tpl.LimitGB - c.LimitGB
+				oldEff := c.LimitGB
+				if c.NextPlan != nil && c.NextPlan.LimitGB > oldEff {
+					oldEff = c.NextPlan.LimitGB
+				}
+				newEff := tpl.LimitGB
+				if c.NextPlan != nil && c.NextPlan.LimitGB > newEff {
+					newEff = c.NextPlan.LimitGB
+				}
+				deltaGB += newEff - oldEff
 			}
 			if curAlloc+deltaGB > admin.MaxTrafficGB+1e-9 {
 				writeErr(rw, 400, fmt.Sprintf("reseller traffic quota exceeded (%.1f / %.1f GB)", curAlloc+deltaGB, admin.MaxTrafficGB))
@@ -106,11 +117,13 @@ func (w *webServer) bulkClients(rw http.ResponseWriter, r *http.Request) {
 	var validGroups []int64
 	if action == "setgroups" || action == "set_groups" {
 		validGroups = filterValidGroups(w.p.DB, in.Groups)
-		if !isSuperadmin(admin) {
-			if err := validateResellerClient(ctx, w.p.DB, admin, in.AllGroups, validGroups, clients[0].LimitGB, clients[0], 0, 0); err != nil {
-				writeErr(rw, 403, err.Error())
-				return
-			}
+		if !in.AllGroups && len(in.Groups) > 0 && len(validGroups) == 0 {
+			writeErr(rw, 400, "none of the selected DNS groups exist")
+			return
+		}
+		if err := resellerGroupsAllowed(admin, in.AllGroups, validGroups); err != nil {
+			writeErr(rw, 403, err.Error())
+			return
 		}
 	}
 
@@ -119,37 +132,40 @@ func (w *webServer) bulkClients(rw http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	now := time.Now()
-	affected := 0
-	for _, c := range clients {
-		switch action {
-		case "enable":
+	now := time.Now().UTC()
+	switch action {
+	case "enable":
+		for _, c := range clients {
 			c.Enabled = true
 			if c.Status == "disabled" {
 				c.Status = "active"
 			}
-			if err := w.p.DB.SaveClient(c); err != nil {
-				writeErr(rw, 500, err.Error())
-				return
-			}
-		case "disable":
+		}
+		if err := w.p.DB.BulkSaveClients(ctx, clients); err != nil {
+			writeErr(rw, 500, err.Error())
+			return
+		}
+	case "disable":
+		for _, c := range clients {
 			c.Enabled = false
 			c.Status = "disabled"
-			if err := w.p.DB.SaveClient(c); err != nil {
-				writeErr(rw, 500, err.Error())
-				return
-			}
-		case "delete":
-			if err := w.p.DB.DeleteClient(c.ID); err != nil {
-				writeErr(rw, 500, err.Error())
-				return
-			}
-		case "resetusage", "reset_usage":
-			if err := w.p.DB.ResetClientUsage(c.ID); err != nil {
-				writeErr(rw, 500, err.Error())
-				return
-			}
-		case "extenddays", "extend_days":
+		}
+		if err := w.p.DB.BulkSaveClients(ctx, clients); err != nil {
+			writeErr(rw, 500, err.Error())
+			return
+		}
+	case "delete":
+		if err := w.p.DB.BulkDeleteClients(ctx, ids); err != nil {
+			writeErr(rw, 500, err.Error())
+			return
+		}
+	case "resetusage", "reset_usage":
+		if err := w.p.DB.BulkResetClientUsage(ctx, ids); err != nil {
+			writeErr(rw, 500, err.Error())
+			return
+		}
+	case "extenddays", "extend_days":
+		for _, c := range clients {
 			base := now
 			if c.Expires != "" {
 				if parsed, err := time.Parse("2006-01-02", c.Expires); err == nil && parsed.After(now) {
@@ -160,34 +176,38 @@ func (w *webServer) bulkClients(rw http.ResponseWriter, r *http.Request) {
 			if c.Status == "expired" && c.Enabled {
 				c.Status = "active"
 			}
-			if err := w.p.DB.SaveClient(c); err != nil {
-				writeErr(rw, 500, err.Error())
-				return
-			}
-		case "setgroups", "set_groups":
+		}
+		if err := w.p.DB.BulkSaveClients(ctx, clients); err != nil {
+			writeErr(rw, 500, err.Error())
+			return
+		}
+	case "setgroups", "set_groups":
+		for _, c := range clients {
 			c.AllGroups = in.AllGroups || (isSuperadmin(admin) && len(validGroups) == 0)
 			if c.AllGroups {
 				c.Groups = []int64{}
 			} else {
 				c.Groups = validGroups
 			}
-			if err := w.p.DB.SaveClient(c); err != nil {
-				writeErr(rw, 500, err.Error())
-				return
-			}
-		case "applytemplate", "apply_template":
-			applyTemplateToClient(c, tpl, now)
-			if err := w.p.DB.SaveClient(c); err != nil {
-				writeErr(rw, 500, err.Error())
-				return
-			}
-		default:
-			writeErr(rw, 400, "unknown bulk action: "+action)
+		}
+		if err := w.p.DB.BulkSaveClients(ctx, clients); err != nil {
+			writeErr(rw, 500, err.Error())
 			return
 		}
-		affected++
+	case "applytemplate", "apply_template":
+		for _, c := range clients {
+			applyTemplateToClient(c, tpl, now)
+		}
+		if err := w.p.DB.BulkSaveClients(ctx, clients); err != nil {
+			writeErr(rw, 500, err.Error())
+			return
+		}
+	default:
+		writeErr(rw, 400, "unknown bulk action: "+action)
+		return
 	}
 
+	affected := len(clients)
 	w.p.syncClients(ids...)
 	w.audit(r, "change", "Clients bulk "+action, fmt.Sprintf("%d client(s)", affected), "saved")
 	writeJSON(rw, map[string]any{"ok": true, "affected": affected})
@@ -369,6 +389,7 @@ type importClientRow struct {
 	Reset      string   `json:"reset"`
 	Expires    string   `json:"expires"`
 	MaxDevices int      `json:"max_devices"`
+	Invalid    string   `json:"-"`
 }
 
 func parseImportCSV(data string) ([]importClientRow, error) {
@@ -430,13 +451,17 @@ func parseImportCSV(data string) ([]importClientRow, error) {
 			}
 		}
 		if v := get(rec, "limit_gb"); v != "" {
-			if f, err := strconv.ParseFloat(v, 64); err == nil {
+			if f, err := strconv.ParseFloat(v, 64); err == nil && finiteNonNeg(f) {
 				row.LimitGB = &f
+			} else {
+				row.Invalid = "invalid limit_gb"
 			}
 		}
 		if v := get(rec, "speed_mbps"); v != "" {
-			if f, err := strconv.ParseFloat(v, 64); err == nil {
+			if f, err := strconv.ParseFloat(v, 64); err == nil && finiteNonNeg(f) {
 				row.SpeedMbps = &f
+			} else {
+				row.Invalid = "invalid speed_mbps"
 			}
 		}
 		if v := get(rec, "max_devices"); v != "" {
@@ -497,6 +522,9 @@ func (w *webServer) importClients(rw http.ResponseWriter, r *http.Request) {
 	}
 
 	admin := reqAdmin(r)
+	if !isSuperadmin(admin) {
+		defer w.p.lockOwner(admin.ID)()
+	}
 	var tpl *store.Template
 	if in.TemplateID > 0 {
 		var err error
@@ -535,10 +563,14 @@ func (w *webServer) importClients(rw http.ResponseWriter, r *http.Request) {
 		existingNames[strings.ToLower(o.Name)] = true
 		for _, ip := range o.IPs {
 			if pf, ok := parseAsPrefix(ip); ok {
+				shown := o.Name
+				if !canAccessClient(admin, o) {
+					shown = ""
+				}
 				existingPrefixes = append(existingPrefixes, struct {
 					pf   netip.Prefix
 					name string
-				}{pf, o.Name})
+				}{pf, shown})
 			}
 		}
 	}
@@ -556,10 +588,20 @@ func (w *webServer) importClients(rw http.ResponseWriter, r *http.Request) {
 		pf   netip.Prefix
 		name string
 	}
-	now := time.Now()
+	now := time.Now().UTC()
 	extraGB := 0.0
 	ctx, cancel := context.WithTimeout(r.Context(), 20*time.Second)
 	defer cancel()
+	var ownerCount int
+	var ownerAllocGB float64
+	if !isSuperadmin(admin) {
+		var qerr error
+		ownerCount, ownerAllocGB, _, qerr = w.p.DB.OwnerQuotaUsage(ctx, admin.ID)
+		if qerr != nil {
+			writeErr(rw, 500, qerr.Error())
+			return
+		}
+	}
 
 	for idx, row := range rows {
 		rowNum := idx + 1
@@ -571,6 +613,27 @@ func (w *webServer) importClients(rw http.ResponseWriter, r *http.Request) {
 		low := strings.ToLower(name)
 		if existingNames[low] || batchNames[low] {
 			conflicts = append(conflicts, importIssue{Row: rowNum, Name: name, Error: "duplicate client name"})
+			continue
+		}
+		if row.Invalid != "" {
+			issues = append(issues, importIssue{Row: rowNum, Name: name, Error: row.Invalid})
+			continue
+		}
+		if (row.LimitGB != nil && !finiteNonNeg(*row.LimitGB)) || (row.SpeedMbps != nil && !finiteNonNeg(*row.SpeedMbps)) ||
+			row.MaxDevices < 0 || row.MaxDevices > 100 || row.OnHoldDays < 0 || row.OnHoldDays > 3650 {
+			issues = append(issues, importIssue{Row: rowNum, Name: name, Error: "limits, devices or on-hold days out of range"})
+			continue
+		}
+		switch row.Reset {
+		case "", "never", "month", "week", "day":
+		default:
+			issues = append(issues, importIssue{Row: rowNum, Name: name, Error: "invalid reset"})
+			continue
+		}
+		switch row.Status {
+		case "", "active", "on_hold", "disabled":
+		default:
+			issues = append(issues, importIssue{Row: rowNum, Name: name, Error: "invalid status"})
 			continue
 		}
 		c := &store.Client{
@@ -655,7 +718,10 @@ func (w *webServer) importClients(rw http.ResponseWriter, r *http.Request) {
 		for _, rpf := range rowPrefixes {
 			for _, ep := range existingPrefixes {
 				if rpf.Overlaps(ep.pf) {
-					conflictErr = "IP overlaps existing client " + ep.name
+					conflictErr = "IP overlaps an existing client"
+					if ep.name != "" {
+						conflictErr += " " + ep.name
+					}
 					break
 				}
 			}
@@ -679,9 +745,23 @@ func (w *webServer) importClients(rw http.ResponseWriter, r *http.Request) {
 		if !isSuperadmin(admin) {
 			ownerID := admin.ID
 			c.OwnerID = &ownerID
-			if err := validateResellerClient(ctx, w.p.DB, admin, c.AllGroups, c.Groups, c.LimitGB, nil, len(toCreate), extraGB); err != nil {
+			if err := resellerGroupsAllowed(admin, c.AllGroups, c.Groups); err != nil {
 				issues = append(issues, importIssue{Row: rowNum, Name: name, Error: err.Error()})
 				continue
+			}
+			if admin.MaxClients > 0 && ownerCount+len(toCreate)+1 > admin.MaxClients {
+				issues = append(issues, importIssue{Row: rowNum, Name: name, Error: fmt.Sprintf("reseller client quota exceeded (%d / %d)", ownerCount+len(toCreate)+1, admin.MaxClients)})
+				continue
+			}
+			if admin.MaxTrafficGB > 0 {
+				if c.LimitGB <= 0 {
+					issues = append(issues, importIssue{Row: rowNum, Name: name, Error: "resellers with a traffic quota cannot create unlimited clients"})
+					continue
+				}
+				if ownerAllocGB+extraGB+c.LimitGB > admin.MaxTrafficGB+1e-9 {
+					issues = append(issues, importIssue{Row: rowNum, Name: name, Error: fmt.Sprintf("reseller traffic quota exceeded (%.1f / %.1f GB)", ownerAllocGB+extraGB+c.LimitGB, admin.MaxTrafficGB)})
+					continue
+				}
 			}
 			extraGB += c.LimitGB
 		}
@@ -715,12 +795,12 @@ func (w *webServer) importClients(rw http.ResponseWriter, r *http.Request) {
 		writeErr(rw, 400, "no valid clients to import")
 		return
 	}
+	if err := w.p.DB.BulkSaveClients(ctx, toCreate); err != nil {
+		writeErr(rw, 500, err.Error())
+		return
+	}
 	newIDs := make([]int64, 0, len(toCreate))
 	for _, c := range toCreate {
-		if err := w.p.DB.SaveClient(c); err != nil {
-			issues = append(issues, importIssue{Name: c.Name, Error: err.Error()})
-			continue
-		}
 		newIDs = append(newIDs, c.ID)
 	}
 	if len(newIDs) > 0 {

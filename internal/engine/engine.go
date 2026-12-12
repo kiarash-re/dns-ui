@@ -10,6 +10,7 @@ import (
 	"log/slog"
 	"net"
 	"net/netip"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -155,6 +156,7 @@ type Engine struct {
 	applyMu  sync.Mutex // one Apply at a time, so an older config never lands after a newer one
 	cfg      atomic.Pointer[compiled]
 	res      atomic.Pointer[resolver.Resolver]
+	resKey   string
 	l4       *nftL4
 	mu       sync.Mutex
 	l7ln     []net.Listener
@@ -255,8 +257,12 @@ func (e *Engine) apply(cfg Config) error {
 	}
 	c.matcher = match.BuildWithGlobalBypass(mg, cfg.GlobalBypassDomains, site)
 	c.buildClientAccess(cfg)
-	if r, err := resolver.New(cfg.Upstreams, 20000); err == nil {
-		e.res.Store(r)
+	resKey := strings.Join(cfg.Upstreams, ",")
+	if e.res.Load() == nil || e.resKey != resKey {
+		if r, err := resolver.New(cfg.Upstreams, 20000); err == nil {
+			e.res.Store(r)
+			e.resKey = resKey
+		}
 	}
 	e.cfg.Store(c)
 	e.buckets.Clear()

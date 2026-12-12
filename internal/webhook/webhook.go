@@ -205,15 +205,15 @@ func (d *Dispatcher) Emit(event string, data map[string]any) {
 		return
 	}
 	d.mu.Lock()
-	closed := d.closed
-	d.mu.Unlock()
-	if closed {
+	defer d.mu.Unlock()
+	if d.closed {
 		return
 	}
 	cp := make(map[string]any, len(data))
 	for k, v := range data {
 		cp[k] = v
 	}
+	// the send is non-blocking, so holding the lock keeps it from racing with Close
 	select {
 	case d.queue <- job{event: event, data: cp}:
 	default:

@@ -47,19 +47,30 @@ func (w *webServer) prometheusMetrics(rw http.ResponseWriter, r *http.Request) {
 	}
 	apiCfg := config.LoadAPI(w.p.DB)
 	if !apiCfg.Enabled || !apiCfg.MetricsEnabled {
-		writeErr(rw, http.StatusForbidden, "Prometheus metrics are turned off in Settings > API")
+		writeErr(rw, http.StatusNotFound, "not found")
+		return
+	}
+	tkey := "metrics:" + tryKey(clientIP(r))
+	attempt, ok := w.try(tkey)
+	if !ok {
+		writeErr(rw, http.StatusTooManyRequests, "too many failed attempts, try again later")
 		return
 	}
 	auth := r.Header.Get("Authorization")
 	if !strings.HasPrefix(auth, "Bearer ") {
+		w.tryFailed(tkey, attempt)
+		w.audit(r, "auth", "Metrics scrape failed", "missing bearer token", "fail")
 		writeErr(rw, http.StatusUnauthorized, "Authorization: Bearer <API token> required")
 		return
 	}
 	admin, err := w.p.DB.ResolveToken(strings.TrimSpace(strings.TrimPrefix(auth, "Bearer ")))
 	if err != nil {
+		w.tryFailed(tkey, attempt)
+		w.audit(r, "auth", "Metrics scrape failed", "invalid token", "fail")
 		writeErr(rw, http.StatusUnauthorized, "invalid token")
 		return
 	}
+	w.tryOK(tkey)
 	if !isSuperadmin(admin) {
 		writeErr(rw, http.StatusForbidden, "superadmin token required for /metrics")
 		return
@@ -186,6 +197,7 @@ func (w *webServer) prometheusMetrics(rw http.ResponseWriter, r *http.Request) {
 			delayByTag[o.Tag] = o.DelayMS
 		}
 	}
+	nodeDelays := w.snapshotXrayDelays()
 	for _, n := range nodes {
 		if !n.Enabled {
 			continue
@@ -222,7 +234,13 @@ func (w *webServer) prometheusMetrics(rw http.ResponseWriter, r *http.Request) {
 			}
 			xrayUpLines = append(xrayUpLines, fmt.Sprintf(`dnsui_xray_up{node="%s"} %d`, nm, xup))
 			if activeTag != "" {
-				xrayDelayLines = append(xrayDelayLines, fmt.Sprintf(`dnsui_xray_active_outbound_delay_ms{node="%s",tag="%s"} %d`, nm, promEsc(activeTag), delayByTag[activeTag]))
+				delay := delayByTag[activeTag]
+				if perNode, ok := nodeDelays[n.ID]; ok {
+					if res, ok := perNode[activeTag]; ok && res.DelayMS > 0 {
+						delay = res.DelayMS
+					}
+				}
+				xrayDelayLines = append(xrayDelayLines, fmt.Sprintf(`dnsui_xray_active_outbound_delay_ms{node="%s",tag="%s"} %d`, nm, promEsc(activeTag), delay))
 			}
 		}
 	}
@@ -252,13 +270,18 @@ func (w *webServer) prometheusMetrics(rw http.ResponseWriter, r *http.Request) {
 		line("%s", s)
 	}
 
-	// 6. Node traffic bytes (direct vs xray) from roll_outbound_traffic
+	// 6. Node traffic bytes (direct vs xray) from roll_outbound_traffic (monotonic high-water mark)
 	line("# HELP dnsui_node_traffic_bytes_total Cumulative traffic bytes by node, direction, and route_type (direct vs xray).")
 	line("# TYPE dnsui_node_traffic_bytes_total counter")
 	if w.p.DB != nil && w.p.DB.Pool != nil {
 		rows, err := w.p.DB.Pool.Query(ctx, `SELECT node_id, via_xray, COALESCE(SUM(up),0)::bigint, COALESCE(SUM(down),0)::bigint
 			FROM roll_outbound_traffic GROUP BY node_id, via_xray ORDER BY node_id, via_xray`)
 		if err == nil {
+			type trafficRow struct {
+				nm, rt    string
+				upB, dnB  int64
+			}
+			var trows []trafficRow
 			for rows.Next() {
 				var nid, upB, downB int64
 				var viaXray bool
@@ -271,20 +294,41 @@ func (w *webServer) prometheusMetrics(rw http.ResponseWriter, r *http.Request) {
 					if viaXray {
 						rt = "xray"
 					}
-					line(`dnsui_node_traffic_bytes_total{node="%s",direction="up",route_type="%s"} %d`, promEsc(nm), rt, upB)
-					line(`dnsui_node_traffic_bytes_total{node="%s",direction="down",route_type="%s"} %d`, promEsc(nm), rt, downB)
+					trows = append(trows, trafficRow{nm: nm, rt: rt, upB: upB, dnB: downB})
 				}
+			}
+			if rows.Err() == nil {
+				w.metricsTrafficMu.Lock()
+				if w.metricsTrafficHigh == nil {
+					w.metricsTrafficHigh = map[string]int64{}
+				}
+				for _, tr := range trows {
+					ku := tr.nm + "|up|" + tr.rt
+					if tr.upB < w.metricsTrafficHigh[ku] {
+						tr.upB = w.metricsTrafficHigh[ku]
+					} else {
+						w.metricsTrafficHigh[ku] = tr.upB
+					}
+					kd := tr.nm + "|down|" + tr.rt
+					if tr.dnB < w.metricsTrafficHigh[kd] {
+						tr.dnB = w.metricsTrafficHigh[kd]
+					} else {
+						w.metricsTrafficHigh[kd] = tr.dnB
+					}
+					line(`dnsui_node_traffic_bytes_total{node="%s",direction="up",route_type="%s"} %d`, promEsc(tr.nm), tr.rt, tr.upB)
+					line(`dnsui_node_traffic_bytes_total{node="%s",direction="down",route_type="%s"} %d`, promEsc(tr.nm), tr.rt, tr.dnB)
+				}
+				w.metricsTrafficMu.Unlock()
 			}
 			rows.Close()
 		}
 	}
 
-	// 7. Client lifecycle status counts
+	// 7. Client lifecycle status counts (single SQL GROUP BY query)
 	counts := map[string]int{"active": 0, "on_hold": 0, "disabled": 0, "expired": 0, "limited": 0}
-	if cs, err := w.p.DB.Clients(); err == nil {
-		now := time.Now()
-		for _, c := range cs {
-			counts[c.EffectiveStatus(now)]++
+	if w.p.DB != nil && w.p.DB.Pool != nil {
+		if c, err := w.p.DB.ClientStatusCounts(ctx, time.Now()); err == nil {
+			counts = c
 		}
 	}
 	line("# HELP dnsui_clients_total Number of clients by lifecycle status.")

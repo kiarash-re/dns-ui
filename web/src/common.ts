@@ -601,9 +601,9 @@ export function start(page: (s: Status | null) => void | Promise<void>, opts: { 
       // own requests do not wait for a fresh one (that wait was a full round trip per page)
       status = cachedStatus();
       renderRail(); renderTopbar();
-      loadTheme();
+      const themeReady = loadTheme();
       const fresh = refreshStatus();
-      if (!status) await fresh;
+      await Promise.all([themeReady, status ? Promise.resolve() : fresh]);
       setInterval(refreshStatus, 15000);
     }
     applyI18n();

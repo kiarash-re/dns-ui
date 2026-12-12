@@ -26,25 +26,40 @@ func (p *Panel) emitWebhook(event string, data map[string]any) {
 }
 
 func (p *Panel) onClientFirstSeen(id int64) {
-	p.activateOnHold(id)
+	if _, _, err := p.activateOnHold(id, true); err == nil {
+		return
+	}
+	// the database may have failed for a moment: re-arm the in-memory flag so a later query retries
+	time.AfterFunc(5*time.Second, func() {
+		if p.DNS == nil || p.ctx == nil || p.ctx.Err() != nil {
+			return
+		}
+		if pol := p.DNS.Policy(); pol != nil {
+			if cl, ok := pol.ClientByID(id); ok && cl != nil {
+				cl.OnHold.Store(true)
+			}
+		}
+	})
 }
 
 // activateOnHold atomically transitions an on_hold client to active on first DNS/portal activity.
-func (p *Panel) activateOnHold(id int64) (*store.Client, bool) {
+func (p *Panel) activateOnHold(id int64, syncNow bool) (*store.Client, bool, error) {
 	if p.DB == nil || id <= 0 {
-		return nil, false
+		return nil, false, nil
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
-	c, activated, err := p.DB.ActivateOnHoldClient(ctx, id, time.Now())
+	c, activated, err := p.DB.ActivateOnHoldClient(ctx, id, time.Now().UTC())
 	if err != nil {
 		p.Log.Warn("activate on_hold client failed", "comp", "clients", "id", id, "err", err)
-		return nil, false
+		return nil, false, err
 	}
 	if !activated || c == nil {
-		return nil, false
+		return nil, false, nil
 	}
-	p.syncClients(c.ID)
+	if syncNow {
+		p.syncClients(c.ID)
+	}
 	p.DB.Audit(store.AuditEntry{
 		Kind:    "change",
 		Event:   "Client activated from hold",
@@ -59,7 +74,27 @@ func (p *Panel) activateOnHold(id int64) (*store.Client, bool) {
 		"first_seen_at": c.FirstSeenAt,
 		"on_hold_days":  c.OnHoldDays,
 	})
-	return c, true
+	return c, true, nil
+}
+
+func (p *Panel) pruneLifecycle(validIDs map[int64]bool) {
+	p.lifecycle.mu.Lock()
+	defer p.lifecycle.mu.Unlock()
+	for id := range p.lifecycle.quotaWarned {
+		if !validIDs[id] {
+			delete(p.lifecycle.quotaWarned, id)
+		}
+	}
+	for id := range p.lifecycle.quotaReached {
+		if !validIDs[id] {
+			delete(p.lifecycle.quotaReached, id)
+		}
+	}
+	for id := range p.lifecycle.expiredSent {
+		if !validIDs[id] {
+			delete(p.lifecycle.expiredSent, id)
+		}
+	}
 }
 
 // processClientLifecycle handles next_plan auto-renewal and deduplicated quota/expiry webhook events.
@@ -68,8 +103,7 @@ func (p *Panel) processClientLifecycle(rows []*store.Client) {
 	if p.DB == nil || len(rows) == 0 {
 		return
 	}
-	now := time.Now()
-	today := now.Format("2006-01-02")
+	now := time.Now().UTC()
 
 	p.lifecycle.mu.Lock()
 	if p.lifecycle.quotaWarned == nil {
@@ -89,7 +123,7 @@ func (p *Panel) processClientLifecycle(rows []*store.Client) {
 			} else if c.LimitGB > 0 && float64(c.UsedBytes) >= 0.80*c.LimitGB*1e9 {
 				p.lifecycle.quotaWarned[c.ID] = c.PeriodStart
 			}
-			if c.Expires != "" && today > c.Expires && c.NextPlan == nil {
+			if store.IsClientExpired(c.Expires, now) && c.NextPlan == nil {
 				p.lifecycle.expiredSent[c.ID] = c.Expires
 			}
 		}
@@ -104,7 +138,7 @@ func (p *Panel) processClientLifecycle(rows []*store.Client) {
 			continue
 		}
 		overQuota := c.LimitGB > 0 && float64(c.UsedBytes) >= c.LimitGB*1e9
-		isExpired := c.Expires != "" && today > c.Expires
+		isExpired := store.IsClientExpired(c.Expires, now)
 
 		if (overQuota || isExpired) && c.NextPlan != nil {
 			reason := "quota_reached"
@@ -144,12 +178,15 @@ func (p *Panel) processClientLifecycle(rows []*store.Client) {
 
 		if overQuota {
 			if c.Status == "active" {
-				if err := p.DB.SetClientStatus(ctx, c.ID, "limited"); err == nil {
+				if err := p.DB.SetClientStatus(ctx, c.ID, "limited"); err != nil {
+					p.Log.Warn("set client status", "comp", "clients", "id", c.ID, "err", err)
+				} else {
 					c.Status = "limited"
 				}
 			}
 			p.lifecycle.mu.Lock()
-			already := p.lifecycle.quotaReached[c.ID] == c.PeriodStart
+			last, seen := p.lifecycle.quotaReached[c.ID]
+			already := seen && last == c.PeriodStart
 			if !already {
 				p.lifecycle.quotaReached[c.ID] = c.PeriodStart
 			}
@@ -166,7 +203,8 @@ func (p *Panel) processClientLifecycle(rows []*store.Client) {
 			}
 		} else if c.LimitGB > 0 && float64(c.UsedBytes) >= 0.80*c.LimitGB*1e9 {
 			p.lifecycle.mu.Lock()
-			already := p.lifecycle.quotaWarned[c.ID] == c.PeriodStart
+			last, seen := p.lifecycle.quotaWarned[c.ID]
+			already := seen && last == c.PeriodStart
 			if !already {
 				p.lifecycle.quotaWarned[c.ID] = c.PeriodStart
 			}
@@ -185,12 +223,15 @@ func (p *Panel) processClientLifecycle(rows []*store.Client) {
 
 		if isExpired {
 			if c.Status == "active" || c.Status == "limited" {
-				if err := p.DB.SetClientStatus(ctx, c.ID, "expired"); err == nil {
+				if err := p.DB.SetClientStatus(ctx, c.ID, "expired"); err != nil {
+					p.Log.Warn("set client status", "comp", "clients", "id", c.ID, "err", err)
+				} else {
 					c.Status = "expired"
 				}
 			}
 			p.lifecycle.mu.Lock()
-			already := p.lifecycle.expiredSent[c.ID] == c.Expires
+			last, seen := p.lifecycle.expiredSent[c.ID]
+			already := seen && last == c.Expires
 			if !already {
 				p.lifecycle.expiredSent[c.ID] = c.Expires
 			}

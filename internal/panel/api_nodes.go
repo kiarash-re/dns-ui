@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/Sir-MmD/dns-ui/internal/config"
+	"github.com/Sir-MmD/dns-ui/internal/logs"
 	"github.com/Sir-MmD/dns-ui/internal/node"
 	"github.com/Sir-MmD/dns-ui/internal/store"
 )
@@ -572,15 +573,35 @@ func (w *webServer) nodeMapL4Relay(rw http.ResponseWriter, r *http.Request) {
 		writeErr(rw, 403, "unauthorized relay")
 		return
 	}
-	n, err := w.p.DB.Node(req.NodeID)
-	if err != nil || !n.Enabled || !n.Joined || !n.DNS {
-		writeErr(rw, 403, "node is not authorized for DNS relay")
-		return
+	if auth, known := w.p.nodes.hasDNSNode(req.NodeID); known {
+		if !auth {
+			writeErr(rw, 403, "node is not authorized for DNS relay")
+			return
+		}
+	} else {
+		n, err := w.p.DB.Node(req.NodeID)
+		if err != nil || !n.Enabled || !n.Joined || !n.DNS {
+			writeErr(rw, 403, "node is not authorized for DNS relay")
+			return
+		}
 	}
-	g, err := w.p.DB.Group(req.GroupID)
-	if err != nil || !g.Enabled || g.Layer != "L4" || g.NodeID != req.TargetNodeID {
-		writeErr(rw, 400, "invalid L4 group or target node")
-		return
+	groupOK := false
+	if w.p.DNS != nil {
+		if pol := w.p.DNS.Policy(); pol != nil && len(pol.Groups) > 0 {
+			if g, ok := pol.Groups[req.GroupID]; ok && g.Layer == logs.L4 && g.NodeID == req.TargetNodeID {
+				groupOK = true
+			} else {
+				writeErr(rw, 400, "invalid L4 group or target node")
+				return
+			}
+		}
+	}
+	if !groupOK {
+		g, err := w.p.DB.Group(req.GroupID)
+		if err != nil || !g.Enabled || g.Layer != "L4" || g.NodeID != req.TargetNodeID {
+			writeErr(rw, 400, "invalid L4 group or target node")
+			return
+		}
 	}
 	var poolAddr netip.Addr
 	if strings.TrimSpace(req.Pool) != "" {
@@ -625,8 +646,13 @@ func (w *webServer) nodeLearnRelay(rw http.ResponseWriter, r *http.Request) {
 		writeErr(rw, 400, "invalid IP address")
 		return
 	}
+	cl, cerr := w.p.DB.Client(req.ClientID)
+	if cerr != nil || !cl.Enabled || clientBlocked(cl) {
+		writeErr(rw, 403, "unknown or blocked client")
+		return
+	}
 	if w.p.DNS != nil {
-		w.p.DNS.RecordLearned(req.ClientID, req.MaxDevices, ip.Unmap())
+		w.p.DNS.RecordLearned(cl.ID, cl.EffectiveMaxDevices(), ip.Unmap())
 	}
 	writeJSON(rw, map[string]bool{"ok": true})
 }
@@ -647,6 +673,9 @@ func (w *webServer) nodeActivateRelay(rw http.ResponseWriter, r *http.Request) {
 		writeErr(rw, 403, "node is not authorized for DNS relay")
 		return
 	}
-	w.p.activateOnHold(req.ClientID)
+	if _, _, err := w.p.activateOnHold(req.ClientID, true); err != nil {
+		writeErr(rw, 502, err.Error())
+		return
+	}
 	writeJSON(rw, map[string]bool{"ok": true})
 }

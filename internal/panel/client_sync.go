@@ -49,6 +49,14 @@ func (p *Panel) syncUsage() {
 	}
 	p.usage.resets(rows)
 	p.processClientLifecycle(rows)
+	validIDs := make(map[int64]bool, len(rows))
+	for _, c := range rows {
+		validIDs[c.ID] = true
+	}
+	if p.DNS != nil {
+		p.DNS.PruneLearned(validIDs)
+	}
+	p.pruneLifecycle(validIDs)
 	p.applyClientChanges(rows, nil, true)
 }
 
@@ -129,7 +137,7 @@ func (p *Panel) applyClientChanges(rows []*store.Client, ids []int64, full bool)
 		return
 	}
 	if p.DNS != nil {
-		p.DNS.Policy().UpdateClients(dnsUpdates, removed)
+		p.DNS.UpdateClients(dnsUpdates, removed)
 	}
 	if p.nodes != nil {
 		p.nodes.queueClientDelta(delta)

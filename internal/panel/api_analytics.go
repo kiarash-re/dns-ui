@@ -270,7 +270,7 @@ func (w *webServer) analytics(rw http.ResponseWriter, r *http.Request) {
 	}
 	cfg := config.LoadDNS(w.p.DB)
 	if len(out.Domains) != 0 && len(cfg.GlobalBypassDomains) != 0 {
-		bypass := match.Build([]match.Group{{ID: 1, Domains: cfg.GlobalBypassDomains}}, nil)
+		bypass := match.Build([]match.Group{{ID: 1, Domains: cfg.GlobalBypassDomains}}, w.p.geoSite())
 		for i := range out.Domains {
 			out.Domains[i].Bypassed = bypass.Match(out.Domains[i].Dest) != 0
 		}

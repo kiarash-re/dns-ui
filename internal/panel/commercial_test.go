@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -100,13 +101,13 @@ func TestCommercialLifecycleBulkImportAndMetrics(t *testing.T) {
 		t.Fatal("on_hold enabled client must not be blocked before first DNS query")
 	}
 	// Verify atomic CompareAndSwap activation via activateOnHold
-	activated, ok := w.p.activateOnHold(holdClient.ID)
-	if !ok || activated == nil || activated.Status != "active" || activated.FirstSeenAt == 0 || activated.Expires == "" {
-		t.Fatalf("activateOnHold failed: ok=%v client=%+v", ok, activated)
+	activated, ok, err := w.p.activateOnHold(holdClient.ID, true)
+	if err != nil || !ok || activated == nil || activated.Status != "active" || activated.FirstSeenAt == 0 || activated.Expires == "" {
+		t.Fatalf("activateOnHold failed: err=%v ok=%v client=%+v", err, ok, activated)
 	}
 	// Second activation must be a no-op
-	if _, ok2 := w.p.activateOnHold(holdClient.ID); ok2 {
-		t.Fatal("second activateOnHold should be a no-op")
+	if _, ok2, err2 := w.p.activateOnHold(holdClient.ID, true); err2 != nil || ok2 {
+		t.Fatalf("second activateOnHold should be a no-op, got ok=%v err=%v", ok2, err2)
 	}
 
 	// 3. Test next_plan auto-renewal on quota reached
@@ -187,8 +188,8 @@ func TestCommercialLifecycleBulkImportAndMetrics(t *testing.T) {
 	// 6. Prometheus /metrics auth & exposition
 	mRec := httptest.NewRecorder()
 	w.prometheusMetrics(mRec, httptest.NewRequest(http.MethodGet, "/metrics", nil))
-	if mRec.Code != http.StatusForbidden {
-		t.Fatalf("expected 403 when metrics_enabled=false, got %d", mRec.Code)
+	if mRec.Code != http.StatusNotFound {
+		t.Fatalf("expected 404 when metrics_enabled=false, got %d", mRec.Code)
 	}
 	apiCfg.MetricsEnabled = true
 	_ = w.p.DB.PutJSON(config.KeyAPI, apiCfg)
@@ -388,5 +389,163 @@ func TestResellerRBACIsolationAcrossAPIAndMCP(t *testing.T) {
 	lc, err := w.p.DB.Client(1)
 	if err != nil || lc.Status != "active" {
 		t.Fatalf("legacy client restore defaults wrong: %+v err=%v", lc, err)
+	}
+}
+
+func TestResellerNextPlanAndNonFiniteLimitsAreRejected(t *testing.T) {
+	w, _, _ := newPortalTestWeb(t)
+	if err := w.p.DB.SetAdmin("superadmin", "superpassword123"); err != nil {
+		t.Fatal(err)
+	}
+	superAdmin, _ := w.p.DB.FirstAdmin()
+	_, superTok, _ := w.p.DB.NewTokenForAdmin(&superAdmin.ID, "super", 0)
+	cfg := config.DefaultAPI()
+	cfg.Enabled, cfg.MCPEnabled, cfg.MCPReadOnly = true, true, false
+	_ = w.p.DB.PutJSON(config.KeyAPI, cfg)
+	node := &store.Node{Name: "n1", Local: true, Enabled: true, Addr: "198.51.100.1", L7: true, Joined: true}
+	if err := w.p.DB.SaveNode(node); err != nil {
+		t.Fatal(err)
+	}
+	g1 := &store.Group{Name: "G1", Enabled: true, Layer: "L7", NodeID: node.ID, Domains: []string{"a.example"}}
+	g2 := &store.Group{Name: "G2", Enabled: true, Layer: "L7", NodeID: node.ID, Domains: []string{"b.example"}}
+	_ = w.p.DB.SaveGroup(g1)
+	_ = w.p.DB.SaveGroup(g2)
+	mux := w.api()
+	rec := doAPI(t, mux, http.MethodPost, "/api/v1/admins", superTok, map[string]any{
+		"username": "res2", "password": "resellerpass123", "role": "reseller", "enabled": true,
+		"max_clients": 5, "max_traffic_gb": 50, "allowed_group_ids": []int64{g1.ID},
+	})
+	var res store.Admin
+	_ = json.Unmarshal(rec.Body.Bytes(), &res)
+	_, resTok, _ := w.p.DB.NewTokenForAdmin(&res.ID, "bot", 0)
+
+	// REST: next_plan with a forbidden group or all_groups is refused
+	for _, np := range []map[string]any{
+		{"limit_gb": 10, "all_groups": true},
+		{"limit_gb": 10, "all_groups": false, "group_ids": []int64{g2.ID}},
+	} {
+		r := doAPI(t, mux, http.MethodPost, "/api/v1/clients", resTok, map[string]any{
+			"name": "np-rest", "ips": []string{"198.51.100.201"}, "groups": []int64{g1.ID}, "limit_gb": 5, "next_plan": np,
+		})
+		if r.Code == http.StatusOK {
+			t.Fatalf("REST next_plan %v must be refused", np)
+		}
+	}
+	// MCP: the same plan is refused as well
+	r := doAPI(t, mux, http.MethodPost, "/api/v1/mcp", resTok, map[string]any{
+		"jsonrpc": "2.0", "id": 1, "method": "tools/call",
+		"params": map[string]any{"name": "save_client", "arguments": map[string]any{
+			"name": "np-mcp", "ips": []string{"198.51.100.202"}, "groups": []int64{g1.ID}, "limit_gb": 5,
+			"next_plan": map[string]any{"limit_gb": 10, "all_groups": true},
+		}},
+	})
+	if !strings.Contains(r.Body.String(), "isError") {
+		t.Fatalf("MCP next_plan all_groups must be refused: %s", r.Body)
+	}
+	if cs, _ := w.p.DB.Clients(); len(cs) != 0 {
+		for _, c := range cs {
+			if c.Name == "np-mcp" || c.Name == "np-rest" {
+				t.Fatalf("client %q must not exist", c.Name)
+			}
+		}
+	}
+	// CSV import: NaN / Inf limits are row errors
+	csv := "name,ips,limit_gb,groups\nnanrow,198.51.100.210,NaN,%d\ninfrow,198.51.100.211,+Inf,%d\n"
+	body := strings.NewReplacer("%d", strconv.FormatInt(g1.ID, 10)).Replace(csv)
+	r = doAPI(t, mux, http.MethodPost, "/api/v1/clients/import", resTok, map[string]any{"format": "csv", "data": body, "dry_run": true})
+	var dry struct {
+		Valid  int   `json:"valid"`
+		Errors []any `json:"errors"`
+	}
+	_ = json.Unmarshal(r.Body.Bytes(), &dry)
+	if dry.Valid != 0 || len(dry.Errors) != 2 {
+		t.Fatalf("NaN/Inf rows must be errors: %s", r.Body)
+	}
+}
+
+func TestAuditHardeningMetricsRBACPagesAndUTCExpiry(t *testing.T) {
+	w, _, _ := newPortalTestWeb(t)
+	if err := w.p.DB.SetAdmin("superadmin", "superpassword123"); err != nil {
+		t.Fatal(err)
+	}
+	superAdmin, _ := w.p.DB.FirstAdmin()
+	_, superTok, _ := w.p.DB.NewTokenForAdmin(&superAdmin.ID, "super", 0)
+
+	// 1. /metrics returns 404 when disabled
+	mReq := httptest.NewRequest(http.MethodGet, "/metrics", nil)
+	mReq.Header.Set("Authorization", "Bearer "+superTok)
+	mRec := httptest.NewRecorder()
+	w.prometheusMetrics(mRec, mReq)
+	if mRec.Code != http.StatusNotFound {
+		t.Fatalf("disabled /metrics: got %d, want 404", mRec.Code)
+	}
+
+	// Enable API + metrics; repeated bad tokens trigger 429 rate limit
+	apiCfg := config.DefaultAPI()
+	apiCfg.Enabled, apiCfg.MetricsEnabled = true, true
+	_ = w.p.DB.PutJSON(config.KeyAPI, apiCfg)
+	got429 := false
+	for i := 0; i < 8; i++ {
+		req := httptest.NewRequest(http.MethodGet, "/metrics", nil)
+		req.RemoteAddr = "198.51.100.55:12345"
+		req.Header.Set("Authorization", "Bearer invalid-token")
+		rec := httptest.NewRecorder()
+		w.prometheusMetrics(rec, req)
+		if rec.Code == http.StatusTooManyRequests {
+			got429 = true
+			break
+		}
+	}
+	if !got429 {
+		t.Fatal("expected /metrics rate limit (429) after repeated invalid bearer tokens")
+	}
+
+	// 2. Reseller HTML page guard redirects away from /nodes; disabled admin redirects to /login
+	reseller := &store.Admin{Username: "reshtml", PassHash: "x", Role: "reseller", Enabled: true}
+	if err := w.p.DB.CreateAdmin(reseller); err != nil {
+		t.Fatal(err)
+	}
+	resSess, err := w.p.DB.NewSession(reseller.ID, "127.0.0.1", 3600)
+	if err != nil {
+		t.Fatal(err)
+	}
+	w.base = "/"
+	app := w.app()
+	reqNodes := httptest.NewRequest(http.MethodGet, "/nodes", nil)
+	reqNodes.AddCookie(&http.Cookie{Name: sessionCookie, Value: resSess})
+	recNodes := httptest.NewRecorder()
+	app.ServeHTTP(recNodes, reqNodes)
+	if recNodes.Code != http.StatusFound || recNodes.Header().Get("Location") != "/clients" {
+		t.Fatalf("reseller /nodes: got %d loc=%q, want 302 /clients", recNodes.Code, recNodes.Header().Get("Location"))
+	}
+
+	// Disable reseller -> /login should render login page (not redirect loop) and /clients should redirect to /login
+	reseller.Enabled = false
+	if err := w.p.DB.UpdateAdmin(reseller); err != nil {
+		t.Fatal(err)
+	}
+	reqClients := httptest.NewRequest(http.MethodGet, "/clients", nil)
+	reqClients.AddCookie(&http.Cookie{Name: sessionCookie, Value: resSess})
+	recClients := httptest.NewRecorder()
+	app.ServeHTTP(recClients, reqClients)
+	if recClients.Code != http.StatusFound || recClients.Header().Get("Location") != "/login" {
+		t.Fatalf("disabled admin /clients: got %d loc=%q, want 302 /login", recClients.Code, recClients.Header().Get("Location"))
+	}
+
+	// 3. UTC expiry consistency + ClientStatusCounts
+	yesterday := time.Now().UTC().AddDate(0, 0, -1).Format(time.DateOnly)
+	today := time.Now().UTC().Format(time.DateOnly)
+	if !store.IsClientExpired(yesterday, time.Now()) {
+		t.Fatalf("yesterday (%s) should be expired", yesterday)
+	}
+	if store.IsClientExpired(today, time.Now()) {
+		t.Fatalf("today (%s) should NOT be expired", today)
+	}
+	counts, err := w.p.DB.ClientStatusCounts(context.Background(), time.Now())
+	if err != nil {
+		t.Fatalf("ClientStatusCounts: %v", err)
+	}
+	if counts["active"] < 1 {
+		t.Fatalf("expected at least 1 active client in counts, got %+v", counts)
 	}
 }

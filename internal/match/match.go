@@ -174,7 +174,7 @@ func (m *Matcher) add(d string, prio int, site *geo.Site) {
 	case strings.HasPrefix(lower, "*.") && !strings.Contains(lower[2:], "*"):
 		addPrio(m.sub, &m.multiSub, Normalize(lower[2:]), prio)
 	case strings.Contains(lower, "*"):
-		if x, err := regexp.Compile(GlobRegexp(lower)); err == nil {
+		if x, err := regexp.Compile(GlobRegexp(Normalize(lower))); err == nil {
 			m.regexes = append(m.regexes, re{x, prio})
 		}
 	default:
