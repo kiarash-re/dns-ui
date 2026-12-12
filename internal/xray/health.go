@@ -90,6 +90,9 @@ func (m *Manager) TestAll(ctx context.Context) []TestResult {
 	}
 	wg.Wait()
 
+	if len(results) == 0 {
+		return results
+	}
 	byID := map[string]TestResult{}
 	for _, r := range results {
 		byID[r.ID] = r

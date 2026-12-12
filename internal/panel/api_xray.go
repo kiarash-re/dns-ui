@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net/http"
 	"net/netip"
 	"strconv"
@@ -241,12 +242,52 @@ func (w *webServer) xrayVersions(rw http.ResponseWriter, r *http.Request) {
 	writeJSON(rw, map[string]any{"installed": installed, "current": cur, "releases": rels})
 }
 
+func (w *webServer) resolveXrayTargetNode(raw string) (*store.Node, error) {
+	raw = strings.TrimSpace(strings.ToLower(raw))
+	if raw == "" || raw == "local" {
+		return nil, nil // panel / local server
+	}
+	nid, err := strconv.ParseInt(raw, 10, 64)
+	if err != nil || nid <= 0 {
+		return nil, errors.New("invalid node_id")
+	}
+	n, err := w.p.DB.Node(nid)
+	if err != nil {
+		return nil, errors.New("no such node")
+	}
+	if n.Local {
+		return nil, nil
+	}
+	return n, nil
+}
+
 func (w *webServer) xrayInstallVersion(rw http.ResponseWriter, r *http.Request) {
 	var in struct {
-		Version string `json:"version"`
-		Mirror  string `json:"mirror"`
+		Version string          `json:"version"`
+		Mirror  string          `json:"mirror"`
+		NodeID  json.RawMessage `json:"node_id"`
 	}
 	if err := readJSON(r, &in); err != nil {
+		writeErr(rw, 400, err.Error())
+		return
+	}
+	var rawNodeID string
+	if len(in.NodeID) > 0 {
+		var s string
+		if json.Unmarshal(in.NodeID, &s) == nil {
+			rawNodeID = s
+		} else {
+			var n int64
+			if json.Unmarshal(in.NodeID, &n) == nil && n > 0 {
+				rawNodeID = strconv.FormatInt(n, 10)
+			}
+		}
+	}
+	if rawNodeID == "" {
+		rawNodeID = r.URL.Query().Get("node_id")
+	}
+	targetNode, err := w.resolveXrayTargetNode(rawNodeID)
+	if err != nil {
 		writeErr(rw, 400, err.Error())
 		return
 	}
@@ -255,10 +296,28 @@ func (w *webServer) xrayInstallVersion(rw http.ResponseWriter, r *http.Request) 
 	if mirror == "" {
 		mirror = cfg.MirrorURL
 	}
-	ver, err := w.p.Xray.InstallVersion(r.Context(), in.Version, mirror)
+	ver := strings.TrimSpace(in.Version)
+	if targetNode != nil {
+		ctx, cancel := context.WithTimeout(r.Context(), 5*time.Minute)
+		defer cancel()
+		if err := w.p.nodes.xrayUpdate(ctx, targetNode.ID, ver, mirror); err != nil {
+			writeErr(rw, 502, err.Error())
+			return
+		}
+		w.audit(r, "system", "Xray-core installed", targetNode.Name+": "+ver, "ok")
+		writeJSON(rw, map[string]any{"ok": true, "version": ver, "node": targetNode.Name})
+		return
+	}
+	ver, err = w.p.Xray.InstallVersion(r.Context(), ver, mirror)
 	if err != nil {
 		writeErr(rw, 502, err.Error())
 		return
+	}
+	if w.localXrayEnabled() && cfg.Enabled {
+		if err := w.p.Xray.Apply(cfg); err != nil {
+			w.p.Log.Warn("xray apply after install", "comp", "xray", "err", err)
+		}
+		w.p.xrayGen.Add(1)
 	}
 	w.p.Rebuild()
 	w.audit(r, "system", "Xray-core installed", ver, "ok")
@@ -270,16 +329,49 @@ func (w *webServer) xrayUploadBinary(rw http.ResponseWriter, r *http.Request) {
 		writeErr(rw, 400, "invalid upload: "+err.Error())
 		return
 	}
+	rawNodeID := r.FormValue("node_id")
+	if rawNodeID == "" {
+		rawNodeID = r.URL.Query().Get("node_id")
+	}
+	targetNode, err := w.resolveXrayTargetNode(rawNodeID)
+	if err != nil {
+		writeErr(rw, 400, err.Error())
+		return
+	}
 	f, hdr, err := r.FormFile("file")
 	if err != nil {
 		writeErr(rw, 400, "file field is required")
 		return
 	}
 	defer f.Close()
+	if targetNode != nil {
+		data, err := io.ReadAll(io.LimitReader(f, 128<<20))
+		if err != nil {
+			writeErr(rw, 400, "read upload: "+err.Error())
+			return
+		}
+		ctx, cancel := context.WithTimeout(r.Context(), 6*time.Minute)
+		defer cancel()
+		ver, err := w.p.nodes.xrayUpload(ctx, targetNode.ID, hdr.Filename, data)
+		if err != nil {
+			writeErr(rw, 502, err.Error())
+			return
+		}
+		w.audit(r, "system", "Xray-core uploaded", targetNode.Name+": "+ver+" ("+hdr.Filename+")", "ok")
+		writeJSON(rw, map[string]any{"ok": true, "version": ver, "node": targetNode.Name})
+		return
+	}
 	ver, err := w.p.Xray.InstallUploaded(f, hdr.Filename)
 	if err != nil {
 		writeErr(rw, 400, err.Error())
 		return
+	}
+	cfg := config.LoadXray(w.p.DB)
+	if w.localXrayEnabled() && cfg.Enabled {
+		if err := w.p.Xray.Apply(cfg); err != nil {
+			w.p.Log.Warn("xray apply after upload", "comp", "xray", "err", err)
+		}
+		w.p.xrayGen.Add(1)
 	}
 	w.p.Rebuild()
 	w.audit(r, "system", "Xray-core uploaded", ver+" ("+hdr.Filename+")", "ok")
@@ -626,6 +718,11 @@ func (w *webServer) runXrayTest(ctx context.Context, target, tag string, cfg xra
 	}
 
 	runLocal := func() []xray.TestResult {
+		if local != nil && local.Xray && cfg.Enabled && !w.p.Xray.Status().Running {
+			if err := w.p.Xray.Apply(cfg); err == nil {
+				time.Sleep(300 * time.Millisecond)
+			}
+		}
 		var res []xray.TestResult
 		if tag != "" {
 			res = []xray.TestResult{w.p.Xray.TestOutbound(ctx, tag)}
@@ -870,6 +967,12 @@ func (w *webServer) xrayNodeUpdate(rw http.ResponseWriter, r *http.Request) {
 		if err != nil {
 			writeErr(rw, 502, err.Error())
 			return
+		}
+		if n.Xray && cfg.Enabled {
+			if err := w.p.Xray.Apply(cfg); err != nil {
+				w.p.Log.Warn("xray apply after update", "comp", "xray", "err", err)
+			}
+			w.p.xrayGen.Add(1)
 		}
 		w.p.Rebuild()
 		w.audit(r, "system", "Xray-core updated", n.Name+": "+installed, "ok")

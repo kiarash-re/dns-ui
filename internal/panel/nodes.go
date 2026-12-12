@@ -758,6 +758,14 @@ func (m *nodeManager) xrayUpdate(ctx context.Context, id int64, version, mirror 
 	return c.XrayInstall(ctx, node.XrayInstallRequest{Version: version, Mirror: mirror})
 }
 
+func (m *nodeManager) xrayUpload(ctx context.Context, id int64, filename string, data []byte) (string, error) {
+	c, err := m.clientFor(id)
+	if err != nil {
+		return "", err
+	}
+	return c.XrayUpload(ctx, filename, data)
+}
+
 func (m *nodeManager) queueClientDelta(delta engine.ClientDelta) {
 	m.mu.Lock()
 	defer m.mu.Unlock()

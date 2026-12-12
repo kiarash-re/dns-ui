@@ -77,12 +77,13 @@ textarea.x-ta{ width:100%; min-height:150px; font-family:var(--font-mono); font-
         </div>
         <div class="x-body">
           <div class="x-row">
+            <select class="select" id="v-node" aria-label="Target server" style="min-width:170px"><option value="local">This server</option></select>
             <select class="select mono" id="v-select" style="min-width:220px"><option value="latest">latest (click Fetch Releases to choose)</option></select>
-            <input class="input mono" id="v-mirror" placeholder="Mirror or proxy URL (optional, e.g. https://ghfast.top/)" style="flex:1;min-width:240px">
+            <input class="input mono" id="v-mirror" placeholder="Mirror or proxy URL (optional, e.g. https://ghfast.top/)" style="flex:1;min-width:220px">
             <button class="btn btn--primary" id="v-install"><svg class="icon icon-14"><use href="#i-download"></use></svg><span data-i18n="xray.install_version">Install Version</span></button>
             <label class="btn" style="cursor:pointer;margin:0"><svg class="icon icon-14"><use href="#i-upload"></use></svg><span data-i18n="xray.upload_binary">Upload .zip / binary</span><input type="file" id="v-upload" hidden></label>
           </div>
-          <div class="hint" style="margin-top:8px">Downloads the matching Xray-core binary for this server's CPU architecture, verifies it with <span class="mono">xray version</span>, and swaps it safely. Use a mirror or manual upload on servers without direct GitHub access.</div>
+          <div class="hint" style="margin-top:8px">Choose the target server (panel or any Xray node), then download from GitHub/mirror or upload a <span class="mono">.zip</span> / binary directly — uploaded files are pushed over mTLS even to nodes without GitHub access.</div>
         </div>
       </section>
 

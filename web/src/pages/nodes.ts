@@ -79,10 +79,12 @@ start(async () => {
   }
 
   function isControlPlane(n: Node): boolean {
+    if (n.local) return !n.dns && !n.l7 && !n.l4;
     return !n.dns && !n.l7 && !n.l4 && !n.xray;
   }
 
   function isEdgeOnly(n: Node): boolean {
+    if (n.local) return !n.dns && (n.l7 || n.l4);
     return !n.dns && (n.l7 || n.l4 || n.xray);
   }
 

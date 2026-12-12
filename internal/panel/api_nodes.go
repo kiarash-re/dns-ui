@@ -269,6 +269,19 @@ func (w *webServer) saveNode(rw http.ResponseWriter, r *http.Request) {
 				w.restart()
 			}
 		}
+		if w.p.Xray != nil {
+			xcfg := config.LoadXray(w.p.DB)
+			if n.Xray && xcfg.Enabled {
+				if !w.p.Xray.Status().Running {
+					if err := w.p.Xray.Apply(xcfg); err != nil {
+						w.p.Log.Warn("xray start", "comp", "xray", "err", err)
+					}
+				}
+			} else if !n.Xray {
+				w.p.Xray.Stop()
+			}
+			w.p.xrayGen.Add(1)
+		}
 	}
 	out := w.nodeView(n, groups, w.traffic24h())
 	if isNew {

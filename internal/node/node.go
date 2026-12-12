@@ -360,6 +360,7 @@ func Run(ctx context.Context, dir string, log *slog.Logger) error {
 	mux.HandleFunc("POST /v1/xray/restart", s.xrayRestart)
 	mux.HandleFunc("GET /v1/xray/logs", s.xrayLogs)
 	mux.HandleFunc("POST /v1/xray/install", s.xrayInstall)
+	mux.HandleFunc("POST /v1/xray/upload", s.xrayUpload)
 	mux.HandleFunc("POST /v1/dns/lookup", s.dnsLookup)
 	mux.HandleFunc("POST /v1/dns/flush", s.dnsFlush)
 	mux.HandleFunc("GET /v1/logs", s.nodeLogs)
@@ -1483,7 +1484,50 @@ func (s *Server) xrayInstall(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, map[string]string{"error": err.Error()})
 		return
 	}
+	s.applyPendingXray()
 	writeJSON(w, map[string]any{"ok": true, "version": ver})
+}
+
+func (s *Server) xrayUpload(w http.ResponseWriter, r *http.Request) {
+	if s.xray == nil {
+		http.Error(w, "xray manager not available", 503)
+		return
+	}
+	filename := strings.TrimSpace(r.URL.Query().Get("filename"))
+	if filename == "" {
+		filename = "xray"
+	}
+	ver, err := s.xray.InstallUploaded(io.LimitReader(r.Body, 128<<20), filename)
+	if err != nil {
+		w.WriteHeader(400)
+		writeJSON(w, map[string]string{"error": err.Error()})
+		return
+	}
+	s.applyPendingXray()
+	writeJSON(w, map[string]any{"ok": true, "version": ver})
+}
+
+func (s *Server) applyPendingXray() {
+	s.mu.Lock()
+	p := s.xrayPending
+	s.mu.Unlock()
+	if p == nil || !p.Enabled {
+		return
+	}
+	if err := s.xray.Apply(*p); err != nil {
+		s.log.Warn("xray apply after install failed", "err", err)
+		s.mu.Lock()
+		s.cfgErr = "xray: " + err.Error()
+		s.mu.Unlock()
+		return
+	}
+	hash := xray.EffectiveConfigHash(*p)
+	s.mu.Lock()
+	s.xrayCfgJSON = hash
+	if strings.HasPrefix(s.cfgErr, "xray") {
+		s.cfgErr = ""
+	}
+	s.mu.Unlock()
 }
 
 func (s *Server) dnsLookup(w http.ResponseWriter, r *http.Request) {
@@ -1896,6 +1940,53 @@ func (c *Client) XrayInstall(ctx context.Context, req XrayInstallRequest) error 
 	long := *c.hc
 	long.Timeout = 6 * time.Minute
 	return c.doWith(&long, ctx, "POST", "/v1/xray/install", req, nil)
+}
+
+// XrayUpload pushes a raw Xray-core binary or .zip archive over mTLS directly to the remote node.
+func (c *Client) XrayUpload(ctx context.Context, filename string, data []byte) (string, error) {
+	long := *c.hc
+	long.Timeout = 6 * time.Minute
+	q := url.Values{}
+	if filename != "" {
+		q.Set("filename", filename)
+	}
+	endpoint := "https://" + c.Addr + "/v1/xray/upload"
+	if enc := q.Encode(); enc != "" {
+		endpoint += "?" + enc
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, bytes.NewReader(data))
+	if err != nil {
+		return "", err
+	}
+	req.Header.Set("Content-Type", "application/octet-stream")
+	resp, err := long.Do(req)
+	if err != nil {
+		return "", err
+	}
+	defer resp.Body.Close()
+	rb, err := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
+	if err != nil {
+		return "", err
+	}
+	if resp.StatusCode == http.StatusNotFound {
+		return "", ErrUnsupported
+	}
+	if resp.StatusCode != http.StatusOK {
+		var e struct {
+			Error string `json:"error"`
+		}
+		_ = json.Unmarshal(rb, &e)
+		if e.Error == "" {
+			e.Error = strings.TrimSpace(string(rb))
+		}
+		return "", errors.New(e.Error)
+	}
+	var out struct {
+		OK      bool   `json:"ok"`
+		Version string `json:"version"`
+	}
+	_ = json.Unmarshal(rb, &out)
+	return out.Version, nil
 }
 
 // DNSLookup runs a diagnostic DNS lookup through the remote node's Edge DNS server.

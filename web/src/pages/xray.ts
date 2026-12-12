@@ -128,6 +128,22 @@ start(async () => {
     if (Array.from(testSel.options).some(o => o.value === prevTest)) testSel.value = prevTest;
     else testSel.value = 'all';
 
+    const verNodeSel = $<HTMLSelectElement>('v-node');
+    const prevVerNode = verNodeSel.value;
+    const verOpts: string[] = [];
+    if (!nodes.some(n => n.local)) {
+      verOpts.push('<option value="local">This server</option>');
+    }
+    for (const n of nodes) {
+      verOpts.push('<option value="' + (n.local ? 'local' : String(n.id)) + '">' + esc(nodeLabel(n)) + (!n.online && !n.local ? ' (offline)' : '') + '</option>');
+    }
+    verNodeSel.innerHTML = verOpts.join('');
+    if (prevVerNode && Array.from(verNodeSel.options).some(o => o.value === prevVerNode)) {
+      verNodeSel.value = prevVerNode;
+    } else {
+      verNodeSel.value = verNodeSel.options[0]?.value || 'local';
+    }
+
     const logSel = $<HTMLSelectElement>('l-node');
     const prevLog = logSel.value;
     if (nodes.length > 0) {
@@ -263,8 +279,9 @@ start(async () => {
   $('v-install').addEventListener('click', e => busy(e.currentTarget as HTMLElement, async () => {
     const version = $<HTMLSelectElement>('v-select').value || 'latest';
     const mirror = $<HTMLInputElement>('v-mirror').value.trim();
-    const r = await post<{ version: string }>('xray/versions/install', { version, mirror });
-    toast('Installed Xray-core ' + r.version);
+    const node_id = $<HTMLSelectElement>('v-node').value || 'local';
+    const r = await post<{ version: string; node?: string }>('xray/versions/install', { version, mirror, node_id });
+    toast('Installed Xray-core ' + r.version + (r.node ? ' on ' + r.node : ''));
     await load();
   }).catch(fail));
 
@@ -272,11 +289,13 @@ start(async () => {
     const inp = e.currentTarget as HTMLInputElement;
     const f = inp.files && inp.files[0];
     if (!f) return;
+    const node_id = $<HTMLSelectElement>('v-node').value || 'local';
     const fd = new FormData();
     fd.append('file', f);
+    fd.append('node_id', node_id);
     try {
-      const r = await post<{ version: string }>('xray/versions/upload', fd);
-      toast('Uploaded Xray-core ' + r.version);
+      const r = await post<{ version: string; node?: string }>('xray/versions/upload', fd);
+      toast('Uploaded Xray-core ' + r.version + (r.node ? ' to ' + r.node : ''));
       await load();
     } catch (er) { fail(er); }
     inp.value = '';
