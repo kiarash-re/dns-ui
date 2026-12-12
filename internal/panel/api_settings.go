@@ -94,6 +94,98 @@ func dohListener(d config.DNS) config.Listener {
 	return config.Listener{}
 }
 
+func normalizeBypassRule(d string) string {
+	d = strings.TrimSpace(d)
+	if !strings.HasPrefix(d, "regexp:") {
+		d = strings.ToLower(d)
+	}
+	return d
+}
+
+func normalizeBypassDomains(in []string) ([]string, error) {
+	seen := make(map[string]bool, len(in))
+	out := make([]string, 0, len(in))
+	for _, raw := range in {
+		d := normalizeBypassRule(raw)
+		if d == "" || seen[d] {
+			continue
+		}
+		if ok, why := match.Valid(d); !ok {
+			return nil, fmt.Errorf("bypass %s: %s", d, why)
+		}
+		seen[d] = true
+		out = append(out, d)
+	}
+	return out, nil
+}
+
+// applyDNSSettings validates, persists, and activates DNS server settings.
+// When restartListeners is false, listeners are only touched if PanelDNS or DoH changed.
+func (w *webServer) applyDNSSettings(old, v config.DNS, restartListeners bool) (config.DNS, string, error) {
+	oldDoH := dohListener(old)
+	for i, l := range v.Listeners {
+		if l.IP != "" && net.ParseIP(l.IP) == nil {
+			return config.DNS{}, "", fmt.Errorf("%s: the listen IP is not an IP address", l.Proto)
+		}
+		if l.Port < 0 || l.Port > 65535 || (l.Port == 0 && l.Proto != "doh") {
+			return config.DNS{}, "", fmt.Errorf("%s: enter a port between 1 and 65535", strings.ToUpper(l.Proto))
+		}
+		if l.Proto == "doh" {
+			if l.Path == "" {
+				v.Listeners[i].Path = "/dns-query"
+			}
+			p := dohPath(&v.Listeners[i])
+			gen := config.LoadGeneral(w.p.DB)
+			if !config.ValidPath(p) || p == "/" || ((l.Port == 0 || l.Port == gen.Port) && p == gen.Path) {
+				return config.DNS{}, "", fmt.Errorf("DoH: use a path like /dns-query (letters, digits and . _ ~ - /), not / or the panel path")
+			}
+		}
+	}
+	var ups []string
+	for _, u := range v.Upstreams {
+		if u = strings.TrimSpace(u); u == "" {
+			continue
+		}
+		if _, err := resolver.ParseUpstream(u); err != nil {
+			return config.DNS{}, "", err
+		}
+		ups = append(ups, u)
+	}
+	if len(ups) == 0 {
+		return config.DNS{}, "", fmt.Errorf("enter at least one upstream server")
+	}
+	v.Upstreams = ups
+	if v.TTL < 1 || v.TTL > 86400 {
+		v.TTL = 60
+	}
+	bypass, err := normalizeBypassDomains(v.GlobalBypassDomains)
+	if err != nil {
+		return config.DNS{}, "", err
+	}
+	v.GlobalBypassDomains = bypass
+	if v.AutoLearnTTLH < 1 || v.AutoLearnTTLH > 168 {
+		v.AutoLearnTTLH = 6
+	}
+	v.Stopped = old.Stopped
+	w.p.DB.PutJSON(config.KeyDNS, v)
+	w.p.Rebuild()
+	var warn string
+	if w.p.DNS != nil && (restartListeners || old.PanelDNS != v.PanelDNS) {
+		if !v.PanelDNS || v.Stopped {
+			w.p.DNS.Stop()
+		} else {
+			if err := w.p.DNS.Start(v); err != nil {
+				warn = err.Error()
+			}
+		}
+	}
+	newDoH := dohListener(v)
+	if oldDoH != newDoH || (old.PanelDNS != v.PanelDNS && (oldDoH.Enabled || newDoH.Enabled)) {
+		w.restart() // DoH lives on the web server
+	}
+	return v, warn, nil
+}
+
 func (w *webServer) putSettings(rw http.ResponseWriter, r *http.Request) {
 	sec := r.PathValue("section")
 	body, err := io.ReadAll(io.LimitReader(r.Body, 1<<20))
@@ -223,89 +315,19 @@ func (w *webServer) putSettings(rw http.ResponseWriter, r *http.Request) {
 		}
 	case config.KeyDNS:
 		old := config.LoadDNS(w.p.DB)
-		oldDoH := dohListener(old) // before decoding: v shares old's listener slice
 		v := old
+		v.Listeners = append([]config.Listener(nil), old.Listeners...)
 		if err := json.Unmarshal(body, &v); err != nil {
 			fail(err.Error())
 			return
 		}
-		for i, l := range v.Listeners {
-			if l.IP != "" && net.ParseIP(l.IP) == nil {
-				fail(l.Proto + ": the listen IP is not an IP address")
-				return
-			}
-			if l.Port < 0 || l.Port > 65535 || (l.Port == 0 && l.Proto != "doh") {
-				fail(strings.ToUpper(l.Proto) + ": enter a port between 1 and 65535")
-				return
-			}
-			if l.Proto == "doh" {
-				if l.Path == "" {
-					v.Listeners[i].Path = "/dns-query"
-				}
-				p := dohPath(&v.Listeners[i])
-				gen := config.LoadGeneral(w.p.DB)
-				if !config.ValidPath(p) || p == "/" || ((l.Port == 0 || l.Port == gen.Port) && p == gen.Path) {
-					fail("DoH: use a path like /dns-query (letters, digits and . _ ~ - /), not / or the panel path")
-					return
-				}
-			}
-		}
-		var ups []string
-		for _, u := range v.Upstreams {
-			if u = strings.TrimSpace(u); u == "" {
-				continue
-			}
-			if _, err := resolver.ParseUpstream(u); err != nil {
-				fail(err.Error())
-				return
-			}
-			ups = append(ups, u)
-		}
-		if len(ups) == 0 {
-			fail("enter at least one upstream server")
+		_, warn, err := w.applyDNSSettings(old, v, true)
+		if err != nil {
+			fail(err.Error())
 			return
 		}
-		v.Upstreams = ups
-		if v.TTL < 1 || v.TTL > 86400 {
-			v.TTL = 60
-		}
-		bypassSeen := map[string]bool{}
-		var bypass []string
-		for _, d := range v.GlobalBypassDomains {
-			d = strings.TrimSpace(d)
-			if !strings.HasPrefix(d, "regexp:") {
-				d = strings.ToLower(d)
-			}
-			if d == "" || bypassSeen[d] {
-				continue
-			}
-			if ok, why := match.Valid(d); !ok {
-				fail(fmt.Sprintf("bypass %s: %s", d, why))
-				return
-			}
-			bypassSeen[d] = true
-			bypass = append(bypass, d)
-		}
-		if bypass == nil {
-			bypass = []string{}
-		}
-		v.GlobalBypassDomains = bypass
-		if v.AutoLearnTTLH < 1 || v.AutoLearnTTLH > 168 {
-			v.AutoLearnTTLH = 6
-		}
-		v.Stopped = old.Stopped
-		w.p.DB.PutJSON(config.KeyDNS, v)
-		w.p.Rebuild()
-		if !v.PanelDNS || v.Stopped {
-			w.p.DNS.Stop()
-		} else {
-			if err := w.p.DNS.Start(v); err != nil {
-				out["warning"] = err.Error()
-			}
-		}
-		newDoH := dohListener(v)
-		if oldDoH != newDoH || (old.PanelDNS != v.PanelDNS && (oldDoH.Enabled || newDoH.Enabled)) {
-			w.restart() // DoH lives on the web server
+		if warn != "" {
+			out["warning"] = warn
 		}
 		w.audit(r, "change", "Settings changed", "DNS server", "saved")
 	case config.KeyGeo:

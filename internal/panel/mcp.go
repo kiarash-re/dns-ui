@@ -372,7 +372,7 @@ func (w *webServer) registerMCPTools(s *mcp.Server, admin *store.Admin) {
 		},
 	})
 
-	// ---- Write tools (9, disabled when MCPReadOnly is true) ----
+	// ---- Write tools (disabled when MCPReadOnly is true) ----
 
 	regSuper(mcp.Tool{
 		Name: "save_group", Description: "Create a new DNS group (id=0) or update an existing DNS group (id>0) and rebuild forwarding rules. Supports multi-node L7 routing (node_ids, all_nodes) and Xray outbound routing (xray_outbound).",
@@ -1091,6 +1091,108 @@ func (w *webServer) registerMCPTools(s *mcp.Server, admin *store.Admin) {
 				running, since, _ = w.p.DNS.Running()
 			}
 			return map[string]any{"running": running, "since": since.Unix(), "stopped": dcfg.Stopped, "panel_dns": dcfg.PanelDNS}, nil
+		},
+	})
+
+	regSuper(mcp.Tool{
+		Name:        "save_dns_settings",
+		Description: "Update DNS server settings (including global_bypass_domains, add_bypass_domains, remove_bypass_domains, upstreams, cache, ttl, auto_learn_ttl_h, panel_dns) and optionally flush DNS cache. Omitted fields remain unchanged.",
+		ReadOnly:    false,
+		Annotations: wr,
+		InputSchema: schema(map[string]any{
+			"global_bypass_domains": map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "description": "Replace the full global bypass domain list (cannot be combined with add/remove_bypass_domains)"},
+			"add_bypass_domains":    map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "description": "Append domain rules to global_bypass_domains"},
+			"remove_bypass_domains": map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "description": "Remove domain rules from global_bypass_domains"},
+			"upstreams":             map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "description": "Replace upstream DNS servers (e.g. https://1.1.1.1/dns-query, tls://8.8.8.8, 9.9.9.9)"},
+			"cache":                 map[string]any{"type": "boolean", "description": "Enable or disable DNS cache"},
+			"ttl":                   map[string]any{"type": "integer", "description": "TTL of proxied DNS answers in seconds (1-86400)"},
+			"auto_learn_ttl_h":      map[string]any{"type": "integer", "description": "Auto-learned client IP TTL in hours (1-168)"},
+			"panel_dns":             map[string]any{"type": "boolean", "description": "Run DNS listeners on the panel server itself (false = Panel-Only Mode)"},
+			"flush_cache":           map[string]any{"type": "boolean", "description": "Flush DNS cache on the panel and edge DNS nodes after saving"},
+		}),
+		Handler: func(ctx context.Context, raw json.RawMessage) (any, error) {
+			var in struct {
+				GlobalBypassDomains *[]string `json:"global_bypass_domains"`
+				AddBypassDomains    []string  `json:"add_bypass_domains"`
+				RemoveBypassDomains []string  `json:"remove_bypass_domains"`
+				Upstreams           *[]string `json:"upstreams"`
+				Cache               *bool     `json:"cache"`
+				TTL                 *int      `json:"ttl"`
+				AutoLearnTTLH       *int      `json:"auto_learn_ttl_h"`
+				PanelDNS            *bool     `json:"panel_dns"`
+				FlushCache          bool      `json:"flush_cache"`
+			}
+			if err := json.Unmarshal(raw, &in); err != nil {
+				return nil, err
+			}
+			if in.GlobalBypassDomains != nil && (len(in.AddBypassDomains) > 0 || len(in.RemoveBypassDomains) > 0) {
+				return nil, errors.New("cannot combine global_bypass_domains with add_bypass_domains or remove_bypass_domains")
+			}
+			if in.TTL != nil && (*in.TTL < 1 || *in.TTL > 86400) {
+				return nil, errors.New("ttl must be between 1 and 86400")
+			}
+			if in.AutoLearnTTLH != nil && (*in.AutoLearnTTLH < 1 || *in.AutoLearnTTLH > 168) {
+				return nil, errors.New("auto_learn_ttl_h must be between 1 and 168")
+			}
+			old := config.LoadDNS(w.p.DB)
+			v := old
+			v.Listeners = append([]config.Listener(nil), old.Listeners...)
+			v.Upstreams = append([]string(nil), old.Upstreams...)
+			v.GlobalBypassDomains = append([]string(nil), old.GlobalBypassDomains...)
+
+			if in.GlobalBypassDomains != nil {
+				v.GlobalBypassDomains = append([]string(nil), (*in.GlobalBypassDomains)...)
+			} else {
+				if len(in.RemoveBypassDomains) > 0 {
+					rm := make(map[string]bool, len(in.RemoveBypassDomains))
+					for _, d := range in.RemoveBypassDomains {
+						if nd := normalizeBypassRule(d); nd != "" {
+							rm[nd] = true
+						}
+					}
+					kept := make([]string, 0, len(v.GlobalBypassDomains))
+					for _, d := range v.GlobalBypassDomains {
+						if !rm[normalizeBypassRule(d)] {
+							kept = append(kept, d)
+						}
+					}
+					v.GlobalBypassDomains = kept
+				}
+				if len(in.AddBypassDomains) > 0 {
+					v.GlobalBypassDomains = append(v.GlobalBypassDomains, in.AddBypassDomains...)
+				}
+			}
+			if in.Upstreams != nil {
+				v.Upstreams = append([]string(nil), (*in.Upstreams)...)
+			}
+			if in.Cache != nil {
+				v.Cache = *in.Cache
+			}
+			if in.TTL != nil {
+				v.TTL = *in.TTL
+			}
+			if in.AutoLearnTTLH != nil {
+				v.AutoLearnTTLH = *in.AutoLearnTTLH
+			}
+			if in.PanelDNS != nil {
+				v.PanelDNS = *in.PanelDNS
+			}
+
+			saved, warn, err := w.applyDNSSettings(old, v, false)
+			if err != nil {
+				return nil, err
+			}
+			if in.FlushCache {
+				w.p.FlushDNSCache(ctx)
+			}
+			out := map[string]any{
+				"dns":           saved,
+				"cache_flushed": in.FlushCache,
+			}
+			if warn != "" {
+				out["warning"] = warn
+			}
+			return out, nil
 		},
 	})
 }

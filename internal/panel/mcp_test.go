@@ -407,3 +407,99 @@ func TestMCPSaveClientPreservesAuthKeyAndAuthIP(t *testing.T) {
 		t.Fatalf("auth_ip was wiped on save_client edit: got %q", after.AuthIP)
 	}
 }
+
+func TestMCPSaveDNSSettings(t *testing.T) {
+	w, tok := newMCPTestWeb(t)
+	h := w.api()
+
+	apiCfg := config.LoadAPI(w.p.DB)
+	apiCfg.MCPEnabled = true
+	apiCfg.MCPReadOnly = true
+	w.p.DB.PutJSON(config.KeyAPI, apiCfg)
+
+	// 1. Blocked in read-only mode
+	_, isErr, rpcErr := mcpCallTool(t, h, tok, "save_dns_settings", map[string]any{
+		"global_bypass_domains": []string{"*.steamcontent.com"},
+	})
+	if !isErr || !strings.Contains(rpcErr, "read-only") {
+		t.Fatalf("expected read-only rejection for save_dns_settings, got isErr=%v rpcErr=%q", isErr, rpcErr)
+	}
+
+	apiCfg.MCPReadOnly = false
+	w.p.DB.PutJSON(config.KeyAPI, apiCfg)
+
+	// 2. Replace global_bypass_domains with normalization and dedup, preserving other DNS settings
+	txt, isErr, rpcErr := mcpCallTool(t, h, tok, "save_dns_settings", map[string]any{
+		"global_bypass_domains": []string{" *.SteamContent.com ", "*.akamai.steamstatic.com", "*.steamcontent.com"},
+		"ttl":                   120,
+		"flush_cache":           true,
+	})
+	if isErr || rpcErr != "" {
+		t.Fatalf("save_dns_settings replace failed: %s %s", txt, rpcErr)
+	}
+	var resp struct {
+		DNS          config.DNS `json:"dns"`
+		CacheFlushed bool       `json:"cache_flushed"`
+	}
+	if err := json.Unmarshal([]byte(txt), &resp); err != nil {
+		t.Fatalf("unmarshal response: %v (%s)", err, txt)
+	}
+	if !resp.CacheFlushed || resp.DNS.TTL != 120 || len(resp.DNS.Upstreams) == 0 {
+		t.Fatalf("unexpected saved DNS settings: %+v", resp)
+	}
+	if len(resp.DNS.GlobalBypassDomains) != 2 || resp.DNS.GlobalBypassDomains[0] != "*.steamcontent.com" || resp.DNS.GlobalBypassDomains[1] != "*.akamai.steamstatic.com" {
+		t.Fatalf("unexpected bypass list: %+v", resp.DNS.GlobalBypassDomains)
+	}
+
+	// 3. Remove one bypass domain and add another without touching ttl/upstreams
+	txt, isErr, rpcErr = mcpCallTool(t, h, tok, "save_dns_settings", map[string]any{
+		"remove_bypass_domains": []string{"*.AKAMAI.steamstatic.com"},
+		"add_bypass_domains":    []string{"*.dl.playstation.net"},
+	})
+	if isErr || rpcErr != "" {
+		t.Fatalf("save_dns_settings add/remove failed: %s %s", txt, rpcErr)
+	}
+	stored := config.LoadDNS(w.p.DB)
+	if stored.TTL != 120 {
+		t.Fatalf("expected ttl=120 preserved, got %d", stored.TTL)
+	}
+	if len(stored.GlobalBypassDomains) != 2 || stored.GlobalBypassDomains[0] != "*.steamcontent.com" || stored.GlobalBypassDomains[1] != "*.dl.playstation.net" {
+		t.Fatalf("unexpected bypass list after add/remove: %+v", stored.GlobalBypassDomains)
+	}
+
+	// 4. Reject conflicting replace + add/remove
+	txt, isErr, rpcErr = mcpCallTool(t, h, tok, "save_dns_settings", map[string]any{
+		"global_bypass_domains": []string{"*.steamcontent.com"},
+		"remove_bypass_domains": []string{"*.akamai.steamstatic.com"},
+	})
+	if !isErr || rpcErr != "" || !strings.Contains(txt, "cannot combine") {
+		t.Fatalf("expected conflict error, got isErr=%v rpcErr=%q txt=%q", isErr, rpcErr, txt)
+	}
+
+	// 5. Reject invalid domain rule and out-of-range TTL
+	txt, isErr, _ = mcpCallTool(t, h, tok, "save_dns_settings", map[string]any{
+		"add_bypass_domains": []string{"regexp:[unclosed"},
+	})
+	if !isErr || !strings.Contains(txt, "bypass") {
+		t.Fatalf("expected invalid bypass rule error, got isErr=%v txt=%q", isErr, txt)
+	}
+	txt, isErr, _ = mcpCallTool(t, h, tok, "save_dns_settings", map[string]any{
+		"ttl": 999999,
+	})
+	if !isErr || !strings.Contains(txt, "ttl") {
+		t.Fatalf("expected invalid ttl error, got isErr=%v txt=%q", isErr, txt)
+	}
+}
+
+func TestNormalizeBypassDomains(t *testing.T) {
+	got, err := normalizeBypassDomains([]string{" *.SteamContent.com ", "", "*.steamcontent.com", "regexp:^CDN\\.[0-9]+\\.example\\.com$"})
+	if err != nil {
+		t.Fatalf("unexpected err: %v", err)
+	}
+	if len(got) != 2 || got[0] != "*.steamcontent.com" || got[1] != "regexp:^CDN\\.[0-9]+\\.example\\.com$" {
+		t.Fatalf("unexpected normalized bypass domains: %#v", got)
+	}
+	if _, err := normalizeBypassDomains([]string{"regexp:[invalid"}); err == nil {
+		t.Fatal("expected error for invalid regexp rule")
+	}
+}

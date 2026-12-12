@@ -59,9 +59,10 @@ Copy the snippet from **Settings > API > Client config**:
 
 ### Write Tools (when Read-Only mode is off)
 - `save_group`, `toggle_group`, `delete_group`
-- `save_client`, `delete_client`, `reset_client_usage`
-- `toggle_node`
-- `dns_action` (`start`, `stop`, `restart`)
+- `save_client`, `apply_template`, `delete_client`, `reset_client_usage`
+- `save_node`, `toggle_node`
+- `dns_action` (`start`, `stop`, `restart`, `panel_dns`)
+- `save_dns_settings` (`global_bypass_domains`, `add_bypass_domains`, `remove_bypass_domains`, `upstreams`, `cache`, `ttl`, `auto_learn_ttl_h`, `panel_dns`, `flush_cache`)
 
 ### Resources
 - `dns-ui://status`, `dns-ui://groups`, `dns-ui://nodes`, `dns-ui://clients`
