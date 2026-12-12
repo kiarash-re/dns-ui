@@ -235,6 +235,30 @@ func (w *webServer) overview(rw http.ResponseWriter, r *http.Request) {
 		listeners = append(listeners, x)
 	}
 
+	type dnsNode struct {
+		ID         int64  `json:"id"`
+		Name       string `json:"name"`
+		Addr       string `json:"addr"`
+		Online     bool   `json:"online"`
+		DNSRunning bool   `json:"dns_running"`
+		DNSTotal   int64  `json:"dns_total"`
+	}
+	dnsNodes := make([]dnsNode, 0)
+	for _, n := range nodes {
+		if n.Local || !n.Enabled || !n.Joined || !n.DNS {
+			continue
+		}
+		lv := p.nodes.live(n)
+		dnsNodes = append(dnsNodes, dnsNode{
+			ID:         n.ID,
+			Name:       n.Name,
+			Addr:       n.Addr,
+			Online:     lv.Status == "ok",
+			DNSRunning: lv.DNSRunning,
+			DNSTotal:   lv.DNSTotal,
+		})
+	}
+
 	used, totalMem := memInfo()
 	free, disk := diskFree(p.Dir)
 	host, _ := os.Hostname()
@@ -250,7 +274,7 @@ func (w *webServer) overview(rw http.ResponseWriter, r *http.Request) {
 		"throttled": rollups.throttled,
 		"hist":      hist,
 		"mix":       map[string]any{"l7": mix[logs.L7], "l4": mix[logs.L4], "direct": mix[logs.Direct], "total": total, "nx": nx, "p50": pct(.5), "p95": pct(.95)},
-		"dns":       map[string]any{"running": running, "since": since.Unix(), "stopped": dcfg.Stopped, "panel_dns": dcfg.PanelDNS, "listeners": listeners},
+		"dns":       map[string]any{"running": running, "since": since.Unix(), "stopped": dcfg.Stopped, "panel_dns": dcfg.PanelDNS, "listeners": listeners, "dns_nodes": dnsNodes},
 		"host":      map[string]any{"name": host, "os": osName(), "arch": runtime.GOARCH, "cpu": cpu, "cpus": runtime.NumCPU(), "ram_used": used, "ram_total": totalMem, "disk_used": disk - free, "disk_total": disk, "net_bps": netBps},
 		"top_sni":   rollups.top,
 		"local":     localID,

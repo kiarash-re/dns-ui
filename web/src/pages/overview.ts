@@ -6,7 +6,11 @@ interface Kpi { by: Record<string, number>; spark: Record<string, number[]> }
 interface Overview {
   servers: Server[]; kpi: Record<string, Kpi>; throttled: number; hist: [number, number, number][];
   mix: { l7: number; l4: number; direct: number; total: number; nx: number; p50: number; p95: number };
-  dns: { running: boolean; since: number; listeners: { proto: string; ip: string; port: number; path?: string; enabled: boolean; up: boolean; error?: string }[] };
+  dns: {
+    running: boolean; since: number; panel_dns?: boolean;
+    dns_nodes?: { id: number; name: string; addr: string; online: boolean; dns_running: boolean; dns_total: number }[];
+    listeners: { proto: string; ip: string; port: number; path?: string; enabled: boolean; up: boolean; error?: string }[];
+  };
   host: { name: string; os: string; arch: string; cpu: number; cpus: number; ram_used: number; ram_total: number; disk_used: number; disk_total: number; net_bps: number };
   top_sni: { v: string; n: number }[]; local: number;
 }
@@ -87,12 +91,28 @@ start(async () => {
   // ---------- right column ----------
   function drawRight() {
     if (!ov) return;
-    setDnsStatus({ running: ov.dns.running, since: ov.dns.since, stopped: !ov.dns.running, listeners: ov.dns.listeners });
-    $('lsn').innerHTML = ov.dns.listeners.map(l => {
-      if (!l.enabled) return '<div class="ls off"><span class="dot"></span><b>' + LNAME[l.proto] + '</b><span>off</span></div>';
-      const dot = !ov!.dns.running ? 'dot--error' : l.up ? 'dot--ok' : 'dot--warn';
-      return '<div class="ls"' + (l.error ? ' title="' + esc(l.error) + '"' : '') + '><span class="dot ' + dot + '"></span><b>' + LNAME[l.proto] + '</b><span class="mono">' + esc(l.ip || '0.0.0.0') + '</span><span class="mono port">' + l.port + '</span>' + (l.proto === 'doh' ? '<span class="mono path">' + esc(l.path || '/dns-query') + '</span>' : '') + '</div>';
-    }).join('');
+    const panelDnsOn = ov.dns.panel_dns !== false;
+    const dnsNodes = ov.dns.dns_nodes || [];
+    setDnsStatus({ running: ov.dns.running, since: ov.dns.since, stopped: !ov.dns.running, panel_dns: panelDnsOn, dns_nodes: dnsNodes, listeners: ov.dns.listeners });
+    const rows: string[] = [];
+    if (panelDnsOn) {
+      for (const l of ov.dns.listeners) {
+        if (!l.enabled) {
+          rows.push('<div class="ls off"><span class="dot"></span><b>' + LNAME[l.proto] + '</b><span>off</span></div>');
+        } else {
+          const dot = !ov!.dns.running ? 'dot--error' : l.up ? 'dot--ok' : 'dot--warn';
+          rows.push('<div class="ls"' + (l.error ? ' title="' + esc(l.error) + '"' : '') + '><span class="dot ' + dot + '"></span><b>' + LNAME[l.proto] + '</b><span class="mono">' + esc(l.ip || '0.0.0.0') + '</span><span class="mono port">' + l.port + '</span>' + (l.proto === 'doh' ? '<span class="mono path">' + esc(l.path || '/dns-query') + '</span>' : '') + '</div>');
+        }
+      }
+    } else {
+      rows.push('<div class="ls off"><span class="dot"></span><b>Panel</b><span>off (Control Plane)</span></div>');
+    }
+    for (const dn of dnsNodes) {
+      const dot = dn.online && dn.dns_running ? 'dot--ok dot--live' : dn.online ? 'dot--warn' : 'dot--error';
+      const tip = dn.online ? (dn.dns_running ? 'DNS running on ' + dn.name : 'Node online, DNS stopped') : 'Node offline';
+      rows.push('<div class="ls" title="' + esc(tip) + '"><span class="dot ' + dot + '"></span><b>' + esc(dn.name) + '</b><span class="mono">' + esc(dn.addr) + '</span><span class="mono port">53</span></div>');
+    }
+    $('lsn').innerHTML = rows.join('');
     const h = ov.host;
     $('host-t').innerHTML = 'Host · ' + esc(h.name) + ' <span>' + esc(h.os) + ' · ' + esc(h.arch) + '</span>';
     const row = (label: string, pct: number, val: string, cls = '') => '<div class="m-row"><b>' + label + '</b><div class="meter ' + cls + (pct > 85 ? ' meter--warn' : '') + '"><i style="width:' + Math.min(100, Math.max(0, pct)).toFixed(0) + '%"></i></div><span>' + val + '</span></div>';
