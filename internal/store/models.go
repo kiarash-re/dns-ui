@@ -98,30 +98,31 @@ type NodeInfo struct {
 
 // Node is a forwarding server. The panel server itself is the node with Local=true.
 type Node struct {
-	ID          int64    `json:"id"`
-	Name        string   `json:"name"`
-	Local       bool     `json:"local"`
-	Enabled     bool     `json:"enabled"`
-	Addr        string   `json:"addr"`
-	Addr6       string   `json:"addr6"`
-	APIPort     int      `json:"api_port"`
-	MgmtAddr    string   `json:"mgmt_addr,omitempty"`
-	MgmtPort    int      `json:"mgmt_port,omitempty"`
-	MgmtMode    string   `json:"mgmt_mode,omitempty"` // "direct" (default) or "xray"
-	MgmtXrayTag string   `json:"mgmt_xray_tag,omitempty"`
-	L7          bool     `json:"l7"`
-	L4          bool     `json:"l4"`
-	DNS         bool     `json:"dns"`
-	Xray        bool     `json:"xray"`
-	Drain       bool     `json:"drain"`
-	Pool        []string `json:"pool"`
-	CertSerial  string   `json:"-"`
-	CertExpires int64    `json:"cert_expires"`
-	JoinHash    string   `json:"-"`
-	JoinExpires int64    `json:"join_expires"`
-	Joined      bool     `json:"joined"`
-	Info        NodeInfo `json:"info"`
-	Created     int64    `json:"created"`
+	ID           int64            `json:"id"`
+	Name         string           `json:"name"`
+	Local        bool             `json:"local"`
+	Enabled      bool             `json:"enabled"`
+	Addr         string           `json:"addr"`
+	Addr6        string           `json:"addr6"`
+	APIPort      int              `json:"api_port"`
+	MgmtSettings NodeMgmtSettings `json:"mgmt_settings,omitempty"`
+	MgmtAddr     string           `json:"mgmt_addr,omitempty"`
+	MgmtPort     int              `json:"mgmt_port,omitempty"`
+	MgmtMode     string           `json:"mgmt_mode,omitempty"` // "direct" (default) or "xray"
+	MgmtXrayTag  string           `json:"mgmt_xray_tag,omitempty"`
+	L7           bool             `json:"l7"`
+	L4           bool             `json:"l4"`
+	DNS          bool             `json:"dns"`
+	Xray         bool             `json:"xray"`
+	Drain        bool             `json:"drain"`
+	Pool         []string         `json:"pool"`
+	CertSerial   string           `json:"-"`
+	CertExpires  int64            `json:"cert_expires"`
+	JoinHash     string           `json:"-"`
+	JoinExpires  int64            `json:"join_expires"`
+	Joined       bool             `json:"joined"`
+	Info         NodeInfo         `json:"info"`
+	Created      int64            `json:"created"`
 }
 
 // EffectiveMgmtAddr returns the management address used for mTLS (falling back to Addr).
@@ -231,7 +232,7 @@ func nonNilStrings(s []string) []string {
 
 // ---- nodes ----
 
-const nodeCols = `id,name,local,enabled,addr,addr6,api_port,mgmt_addr,mgmt_port,mgmt_mode,mgmt_xray_tag,l7,l4,dns,xray,drain,pool,cert_serial,cert_expires,join_hash,join_expires,joined,info,created`
+const nodeCols = `id,name,local,enabled,addr,addr6,api_port,mgmt_addr,mgmt_port,mgmt_mode,mgmt_xray_tag,l7,l4,dns,xray,drain,pool,cert_serial,cert_expires,join_hash,join_expires,joined,info,created,mgmt_settings`
 
 func scanNode(sc interface{ Scan(...any) error }) (*Node, error) {
 	var n Node
@@ -242,7 +243,7 @@ func scanNode(sc interface{ Scan(...any) error }) (*Node, error) {
 		&n.ID, &n.Name, &n.Local, &n.Enabled, &n.Addr, &n.Addr6, &n.APIPort,
 		&n.MgmtAddr, &n.MgmtPort, &n.MgmtMode, &n.MgmtXrayTag,
 		&n.L7, &n.L4, &n.DNS, &n.Xray, &n.Drain,
-		&pool, &n.CertSerial, &certExp, &n.JoinHash, &joinExp, &n.Joined, &info, &created,
+		&pool, &n.CertSerial, &certExp, &n.JoinHash, &joinExp, &n.Joined, &info, &created, &n.MgmtSettings,
 	); err != nil {
 		return nil, err
 	}
@@ -303,6 +304,9 @@ func (d *DB) LocalNode() (*Node, error) {
 }
 
 func (d *DB) SaveNode(n *Node) error {
+	if err := n.ValidateMgmtSettings(); err != nil {
+		return err
+	}
 	if n.Pool == nil {
 		n.Pool = []string{}
 	}
@@ -314,27 +318,27 @@ func (d *DB) SaveNode(n *Node) error {
 		n.Created = now()
 		err := d.Pool.QueryRow(ctx, `INSERT INTO nodes(
 			name,local,enabled,addr,addr6,api_port,mgmt_addr,mgmt_port,mgmt_mode,mgmt_xray_tag,l7,l4,dns,xray,drain,
-			pool,cert_serial,cert_expires,join_hash,join_expires,joined,info,created
-		) VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16::jsonb,$17,$18,$19,$20,$21,$22::jsonb,$23)
+			pool,cert_serial,cert_expires,join_hash,join_expires,joined,info,created,mgmt_settings
+		) VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16::jsonb,$17,$18,$19,$20,$21,$22::jsonb,$23,$24::jsonb)
 		RETURNING id`,
 			n.Name, n.Local, n.Enabled, n.Addr, n.Addr6, n.APIPort,
 			n.MgmtAddr, n.MgmtPort, n.MgmtMode, n.MgmtXrayTag,
 			n.L7, n.L4, n.DNS, n.Xray, n.Drain,
 			marshalJSON(n.Pool), n.CertSerial, unixToNullTime(n.CertExpires),
-			n.JoinHash, unixToNullTime(n.JoinExpires), n.Joined, marshalJSON(n.Info), unixToTime(n.Created),
+			n.JoinHash, unixToNullTime(n.JoinExpires), n.Joined, marshalJSON(n.Info), unixToTime(n.Created), marshalJSON(n.MgmtSettings),
 		).Scan(&n.ID)
 		return uniq(err, "a node with this name exists")
 	}
 
 	_, err := d.Pool.Exec(ctx, `UPDATE nodes SET
 		name=$1,enabled=$2,addr=$3,addr6=$4,api_port=$5,mgmt_addr=$6,mgmt_port=$7,mgmt_mode=$8,mgmt_xray_tag=$9,l7=$10,l4=$11,dns=$12,xray=$13,drain=$14,
-		pool=$15::jsonb,join_hash=$16,join_expires=$17,joined=$18,info=$19::jsonb
+		pool=$15::jsonb,join_hash=$16,join_expires=$17,joined=$18,info=$19::jsonb,mgmt_settings=$21::jsonb
 		WHERE id=$20`,
 		n.Name, n.Enabled, n.Addr, n.Addr6, n.APIPort,
 		n.MgmtAddr, n.MgmtPort, n.MgmtMode, n.MgmtXrayTag,
 		n.L7, n.L4, n.DNS, n.Xray, n.Drain,
 		marshalJSON(n.Pool), n.JoinHash, unixToNullTime(n.JoinExpires),
-		n.Joined, marshalJSON(n.Info), n.ID,
+		n.Joined, marshalJSON(n.Info), n.ID, marshalJSON(n.MgmtSettings),
 	)
 	return uniq(err, "a node with this name exists")
 }

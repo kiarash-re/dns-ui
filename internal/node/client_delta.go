@@ -91,6 +91,10 @@ func (c *Client) ApplyClientDelta(ctx context.Context, delta engine.ClientDelta)
 // SyncClientDelta uses the newest supported client API and falls back to full
 // configuration for rate changes that the old PATCH cannot apply.
 func (c *Client) SyncClientDelta(ctx context.Context, cfg engine.Config, delta engine.ClientDelta) error {
+	opts := c.opts
+	opts.defaults()
+	ctx, cancel := context.WithTimeout(ctx, opts.ConfigSyncTimeout)
+	defer cancel()
 	err := c.ApplyClientDelta(ctx, delta)
 	if errors.Is(err, ErrUnsupported) {
 		err = c.PatchClients(ctx, cfg.Clients)

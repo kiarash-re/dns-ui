@@ -1,123 +1,200 @@
 package node
 
 import (
+	"bytes"
 	"context"
-	"crypto/tls"
+	"crypto/sha256"
 	"encoding/json"
+	"errors"
 	"fmt"
-	"io"
 	"net/http"
-	"net/http/httptrace"
-	"sync"
-	"time"
+	"strconv"
+
+	"github.com/Sir-MmD/dns-ui/internal/engine"
 )
 
-// ConnectionDiagnostics reports the last stage reached by a fresh GET /v1/hello.
-// Missing timings mean the corresponding milestone was never reached.
 type ConnectionDiagnostics struct {
-	OK         bool     `json:"ok"`
-	Address    string   `json:"address"`
-	Stage      string   `json:"stage"`
-	Error      string   `json:"error,omitempty"`
-	ConnectMS  *float64 `json:"connect_ms,omitempty"`
-	TLSMS      *float64 `json:"tls_ms,omitempty"`
-	TTFBMS     *float64 `json:"ttfb_ms,omitempty"`
-	TotalMS    float64  `json:"total_ms"`
-	TLSVersion string   `json:"tls_version,omitempty"`
-	Protocol   string   `json:"protocol,omitempty"`
-	MTLS       bool     `json:"mtls"`
-	StatusCode int      `json:"status_code,omitempty"`
+	RequestTrace
+	Address string `json:"address"`
+	Stage   string `json:"stage"`
+	MTLS    bool   `json:"mtls"`
 }
 
-// Diagnose must be called on a dedicated client, never the polling client.
+// Diagnose retains the original error for local callers. Reports expose categories only.
 func (c *Client) Diagnose(ctx context.Context) ConnectionDiagnostics {
-	defer c.CloseIdleConnections()
-	result := ConnectionDiagnostics{Address: c.Addr, Stage: "connect"}
-	// Trace callbacks can race with a timeout or run after Do returns.
-	var mu sync.Mutex
-	var tlsStart time.Time
-	var clientCert bool
-	getCert := c.tr.TLSClientConfig.GetClientCertificate
-	c.tr.TLSClientConfig.GetClientCertificate = func(info *tls.CertificateRequestInfo) (*tls.Certificate, error) {
-		cert, err := getCert(info)
-		mu.Lock()
-		clientCert = err == nil && cert != nil && len(cert.Certificate) > 0
-		mu.Unlock()
-		return cert, err
+	defer c.ResetConnections()
+	return c.probe(ctx, true)
+}
+
+func (c *Client) probe(ctx context.Context, detail bool) ConnectionDiagnostics {
+	h, err := c.Hello(ctx)
+	d := ConnectionDiagnostics{RequestTrace: *c.LastTrace(), Address: c.Addr}
+	d.Stage = d.FailureStage
+	if err != nil {
+		if detail {
+			d.Error = err.Error()
+		}
+	} else if h.Version == "" {
+		d.OK = false
+		d.Stage = "response"
+		d.FailureStage = d.Stage
+		d.Error = "missing node version"
+	} else if !c.certSent.Load() {
+		d.OK = false
+		d.Stage = "tls"
+		d.FailureStage = d.Stage
+		d.Error = "client certificate not requested"
+	} else {
+		d.MTLS = true
+		d.Stage = "done"
 	}
-	start := time.Now()
-	ms := func(d time.Duration) *float64 {
-		v := float64(d) / float64(time.Millisecond)
-		return &v
+	return d
+}
+
+func (c *Client) DiagnoseSingle(ctx context.Context) ConnectionDiagnostics {
+	client := c.fresh(c.opts.Protocol)
+	defer client.Close()
+	return client.probe(ctx, false)
+}
+
+type DiagnosticSeries struct {
+	Attempts     []ConnectionDiagnostics `json:"attempts"`
+	SuccessCount int                     `json:"success_count"`
+	FailureCount int                     `json:"failure_count"`
+	SuccessRate  float64                 `json:"success_rate"`
+	ReusedCount  int                     `json:"reused_count"`
+	MinMS        float64                 `json:"min_ms"`
+	AvgMS        float64                 `json:"avg_ms"`
+	MaxMS        float64                 `json:"max_ms"`
+}
+
+func (c *Client) series(ctx context.Context, n int, persistent bool) DiagnosticSeries {
+	var s DiagnosticSeries
+	if n == 0 {
+		n = 5
 	}
-	trace := &httptrace.ClientTrace{
-		TLSHandshakeStart: func() {
-			mu.Lock()
-			defer mu.Unlock()
-			tlsStart = time.Now()
-			// Includes resolving and dialing the configured proxy, if any.
-			result.ConnectMS = ms(tlsStart.Sub(start))
-			result.Stage = "tls"
-		},
-		TLSHandshakeDone: func(cs tls.ConnectionState, err error) {
-			mu.Lock()
-			defer mu.Unlock()
-			result.TLSMS = ms(time.Since(tlsStart))
-			if err == nil {
-				result.TLSVersion = tls.VersionName(cs.Version)
-				result.Protocol = cs.NegotiatedProtocol
-				result.Stage = "write"
-			}
-		},
-		WroteRequest: func(info httptrace.WroteRequestInfo) {
-			mu.Lock()
-			defer mu.Unlock()
-			if info.Err == nil && result.Stage == "write" {
-				result.Stage = "wait"
-			}
-		},
-		GotFirstResponseByte: func() {
-			mu.Lock()
-			defer mu.Unlock()
-			result.TTFBMS = ms(time.Since(start))
-			result.Stage = "response"
-		},
+	client := c.fresh(c.opts.Protocol)
+	defer func() { client.Close() }()
+	for i := 0; i < min(10, max(2, n)) && ctx.Err() == nil; i++ {
+		if i > 0 && !persistent {
+			client.Close()
+			client = c.fresh(c.opts.Protocol)
+		}
+		d := client.probe(ctx, false)
+		s.Attempts = append(s.Attempts, d)
+		if d.ConnReused {
+			s.ReusedCount++
+		}
+		if !d.OK {
+			s.FailureCount++
+			continue
+		}
+		if s.SuccessCount == 0 || d.TotalMS < s.MinMS {
+			s.MinMS = d.TotalMS
+		}
+		s.SuccessCount++
+		s.MaxMS = max(s.MaxMS, d.TotalMS)
+		s.AvgMS += d.TotalMS
 	}
-	req, err := http.NewRequestWithContext(httptrace.WithClientTrace(ctx, trace), http.MethodGet, "https://"+c.Addr+"/v1/hello", nil)
-	var resp *http.Response
-	if err == nil {
-		hc := *c.hc
-		hc.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
-		resp, err = hc.Do(req)
+	s.SuccessRate = 100 * float64(s.SuccessCount) / float64(max(1, len(s.Attempts)))
+	s.AvgMS /= float64(max(1, s.SuccessCount))
+	return s
+}
+
+func (c *Client) DiagnoseRepeated(ctx context.Context, n int) DiagnosticSeries {
+	return c.series(ctx, n, false)
+}
+
+func (c *Client) DiagnosePersistent(ctx context.Context, n int) DiagnosticSeries {
+	return c.series(ctx, n, true)
+}
+
+func (c *Client) DiagnoseProtocolCompare(ctx context.Context, n int) map[string]map[string]DiagnosticSeries {
+	out := map[string]map[string]DiagnosticSeries{}
+	for _, p := range []string{"http1", "h2"} {
+		cl := c.fresh(p)
+		out[p] = map[string]DiagnosticSeries{"repeated": cl.DiagnoseRepeated(ctx, n), "persistent": cl.DiagnosePersistent(ctx, n)}
+		cl.Close()
 	}
-	if err == nil {
-		defer resp.Body.Close()
-		if resp.StatusCode != http.StatusOK {
-			err = fmt.Errorf("unexpected HTTP status %d", resp.StatusCode)
-		} else {
-			var hello Hello
-			err = json.NewDecoder(io.LimitReader(resp.Body, 1<<20)).Decode(&hello)
-			if err == nil && hello.Version == "" {
-				err = fmt.Errorf("missing version in node hello")
+	return out
+}
+
+type Transfer struct {
+	RequestTrace
+	Direction  string `json:"direction"`
+	Size       int    `json:"size"`
+	Compressed bool   `json:"compressed"`
+}
+type Transfers struct {
+	Unsupported bool       `json:"unsupported"`
+	Attempts    []Transfer `json:"attempts"`
+}
+
+func (c *Client) DiagnosePayloads(ctx context.Context) Transfers {
+	var result Transfers
+	for _, size := range []int{1024, 10240, 102400, 1048576} {
+		for _, direction := range []string{"upload", "download"} {
+			for compress := range 2 {
+				if ctx.Err() != nil {
+					return result
+				}
+				var data []byte
+				download := 0
+				if direction == "upload" {
+					data = bytes.Repeat([]byte("dns-ui!!"), size/8)
+				} else {
+					download = size
+				}
+				path := fmt.Sprintf("/v1/diag/echo?resp_bytes=%d&compress=%d", download, compress)
+				check := func(h http.Header, b []byte) error {
+					if len(b) != download || h.Get("X-DNS-UI-Diag-Bytes") != strconv.Itoa(len(data)) || h.Get("X-DNS-UI-Diag-SHA256") != fmt.Sprintf("%x", sha256.Sum256(data)) || (download > 0 && isGzipEncoded(h) != (compress == 1)) {
+						return errors.New("payload mismatch")
+					}
+					return nil
+				}
+				err := c.do(ctx, "POST", path, rawBody{data, compress == 1 && download == 0}, check)
+				if errors.Is(err, ErrUnsupported) {
+					result.Unsupported = true
+					return result
+				}
+				result.Attempts = append(result.Attempts, Transfer{*c.LastTrace(), direction, size, compress == 1})
 			}
 		}
 	}
-	mu.Lock()
-	defer mu.Unlock()
-	result.TotalMS = *ms(time.Since(start))
-	if resp != nil {
-		result.StatusCode = resp.StatusCode
-		result.Protocol = resp.Proto
-		result.Stage = "response"
+	return result
+}
+
+// The API accepts counts only, so no production configuration can be serialized.
+func (c *Client) DiagnoseConfigDryRun(ctx context.Context, groups, clients int) Transfers {
+	var result Transfers
+	cfg := engine.Config{Version: 1, NodeID: c.ID}
+	for i := range min(groups, 50000) {
+		cfg.Groups = append(cfg.Groups, engine.GroupConf{ID: int64(i + 1), Name: "diagnostic", Layer: "L7", Domains: []string{"example.invalid"}})
 	}
-	if err == nil && !clientCert {
-		err = fmt.Errorf("node did not request a client certificate")
-		result.Stage = "tls"
+	for i := range min(clients, 100000) {
+		cfg.Clients = append(cfg.Clients, engine.ClientConf{ID: int64(i + 1), Name: "diagnostic", IPs: []string{"192.0.2.1"}})
 	}
-	if err != nil {
-		result.Error = err.Error()
-	} else {
-		result.OK, result.MTLS, result.Stage = true, true, "done"
+	b, _ := json.Marshal(cfg)
+	for _, compressed := range []bool{false, true} {
+		if ctx.Err() != nil {
+			return result
+		}
+		check := func(_ http.Header, data []byte) error {
+			var reply struct {
+				OK                     bool
+				Bytes, Groups, Clients int
+			}
+			if json.Unmarshal(data, &reply) != nil || !reply.OK || reply.Bytes != len(b) || reply.Groups != len(cfg.Groups) || reply.Clients != len(cfg.Clients) {
+				return errors.New("dry run response mismatch")
+			}
+			return nil
+		}
+		err := c.do(ctx, "POST", "/v1/diag/config-dryrun", rawBody{b, compressed}, check)
+		if errors.Is(err, ErrUnsupported) {
+			result.Unsupported = true
+			return result
+		}
+		result.Attempts = append(result.Attempts, Transfer{*c.LastTrace(), "config_dryrun", len(b), compressed})
 	}
 	return result
 }

@@ -241,6 +241,7 @@ var schemaMigrations = []migration{
 			`ALTER TABLE nodes ADD COLUMN IF NOT EXISTS mgmt_xray_tag TEXT NOT NULL DEFAULT ''`,
 		},
 	},
+	{version: 6, stmts: []string{`ALTER TABLE nodes ADD COLUMN IF NOT EXISTS mgmt_settings JSONB NOT NULL DEFAULT '{}'::jsonb`}},
 }
 
 // Non-blocking indexes on standard relational tables (executed outside any transaction).

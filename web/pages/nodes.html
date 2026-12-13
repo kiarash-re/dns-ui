@@ -75,6 +75,13 @@
 .nl-auto{ display:inline-flex; align-items:center; gap:7px; font-size:calc(12px*var(--fs)); color:var(--text-2); margin-left:auto; cursor:pointer; }
 .x-log{ background:var(--bg); border:1px solid var(--border); border-radius:10px; padding:10px 12px; font-family:var(--font-mono); font-size:calc(11.5px*var(--fs)); line-height:1.55; max-height:420px; min-height:200px; overflow:auto; white-space:pre-wrap; word-break:break-all; color:var(--text-2); margin:0 0 12px; direction:ltr; text-align:left; }
 
+#m-node-diag .dialog{width:min(780px,100%);max-width:780px}
+#m-node-diag .dialog-foot{flex-wrap:wrap}
+#nd-tabs{display:flex;flex-wrap:wrap;gap:6px;margin-block:14px}
+#nd-tabs button[aria-pressed=true]{color:var(--text);border-color:currentColor}
+#n-advanced summary,.nd-results summary{cursor:pointer;padding-block:10px;font-weight:600}
+.nd-results details{border-block-end:1px solid var(--border);padding-block:6px}
+.nd-results summary bdi{font-variant-numeric:tabular-nums}
 .nd-results{ overflow-wrap:anywhere; }
 .nd-results dl{ display:grid; grid-template-columns:1fr minmax(0,1fr); gap:8px; margin:4px 0; }
 .nd-results dd{ margin:0; text-align:end; }
@@ -171,6 +178,17 @@
         </div>
         <div class="hint" data-i18n="nodes.mgmt_endpoint_hint">Optional private tunnel/relay IP and port for panel-to-node mTLS only. Leave empty to use the public address and node port.</div>
       </div></div>
+      <details id="n-advanced"><summary data-i18n="nodes.management.advanced">Advanced Management Settings</summary>
+        <div class="frow"><label for="n-protocol" data-i18n="nodes.diag_protocol">Protocol</label><select class="select" id="n-protocol"><option value="auto" data-i18n="nodes.management.auto">Auto</option><option value="h2">HTTP/2</option><option value="http1">HTTP/1.1</option></select></div>
+        <div class="frow"><label for="n-connect_timeout_ms" data-i18n="nodes.management.connect_timeout_ms">Connect timeout (ms)</label><input id="n-connect_timeout_ms" class="input" type="number" dir="ltr" min="1000" max="30000" value="5000" required></div>
+        <div class="frow"><label for="n-request_timeout_ms" data-i18n="nodes.management.request_timeout_ms">Request timeout (ms)</label><input id="n-request_timeout_ms" class="input" type="number" dir="ltr" min="3000" max="120000" value="15000" required></div>
+        <div class="frow"><label for="n-config_sync_timeout_ms" data-i18n="nodes.management.config_sync_timeout_ms">Config sync timeout (ms)</label><input id="n-config_sync_timeout_ms" class="input" type="number" dir="ltr" min="5000" max="180000" value="30000" required></div>
+        <div class="frow"><label for="n-health_interval_sec" data-i18n="nodes.management.health_interval_sec">Health interval (s)</label><input id="n-health_interval_sec" class="input" type="number" dir="ltr" min="2" max="60" value="3" required></div>
+        <p class="hint" data-i18n="nodes.management.health_hint">Nodes serving traffic get an extra health check before the 12-second routing deadline.</p>
+        <div class="frow"><label for="n-poll_interval_sec" data-i18n="nodes.management.poll_interval_sec">Telemetry interval (s)</label><input id="n-poll_interval_sec" class="input" type="number" dir="ltr" min="2" max="60" value="3" required></div>
+        <div class="frow"><label for="n-keep_alive_sec" data-i18n="nodes.management.keep_alive_sec">TCP keep-alive (s)</label><input id="n-keep_alive_sec" class="input" type="number" dir="ltr" min="5" max="120" value="30" required></div>
+        <div class="frow"><label for="n-idle_conn_timeout_sec" data-i18n="nodes.management.idle_conn_timeout_sec">Idle connection timeout (s)</label><input id="n-idle_conn_timeout_sec" class="input" type="number" dir="ltr" min="10" max="600" value="90" required></div>
+      </details>
       <div class="frow" id="n-cmd-row" hidden><label>Install</label><div><div class="code" id="n-cmd"><span id="n-cmd-t"></span><button class="copy" id="n-copy" aria-label="Copy"><svg class="icon icon-14"><use href="#i-copy"></use></svg></button></div><div class="hint" id="n-cmd-h">Run on the node as root. The token is valid for 30 minutes.</div></div></div>
       <div class="frow" id="n-dcmd-row" hidden><label>Or Docker</label><div><div class="code" id="n-dcmd"><span id="n-dcmd-t"></span><button class="copy" id="n-dcopy" aria-label="Copy"><svg class="icon icon-14"><use href="#i-copy"></use></svg></button></div><div class="hint">On a server with Docker instead: it runs the image of the panel's version and joins with the same token.</div></div></div>
     </div>
@@ -220,7 +238,10 @@
     <div class="dialog-head"><h2 id="nd-title" data-i18n="nodes.diag">Connection diagnostics</h2><button class="icon-btn" data-close aria-label="Close"><svg class="icon icon-16"><use href="#i-x"></use></svg></button></div>
     <div class="dialog-body">
       <strong id="nd-name" dir="auto"></strong>
-      <p class="hint" data-i18n="nodes.diag_hint">Only GET /v1/hello is tested. No configuration is sent or saved.</p>
+      <p class="hint" data-i18n="nodes.management.hint">Tests use isolated connections and synthetic data. No changes are applied.</p>
+      <div id="nd-tabs"></div>
+      <div id="nd-summary" class="nd-results"></div>
+      <div id="nd-settings">
       <div class="frow">
         <label for="nd-mode" data-i18n="nodes.mgmt_mode">Management path</label>
         <select id="nd-mode" class="select">
@@ -228,10 +249,14 @@
           <option value="direct" data-i18n="nodes.mgmt_direct">Direct</option>
         </select>
       </div>
+      <div class="frow"><label for="nd-protocol" data-i18n="nodes.diag_protocol">Protocol</label><select class="select" id="nd-protocol"><option value="auto" data-i18n="nodes.management.auto">Auto</option><option value="h2">HTTP/2</option><option value="http1">HTTP/1.1</option></select></div>
+      <div class="frow" id="nd-test-row"><label for="nd-test" data-i18n="nodes.management.test">Test</label><select class="select" id="nd-test"></select></div>
+      </div>
       <div class="nd-results" id="nd-result" role="status" aria-live="polite"></div>
     </div>
     <div class="dialog-foot">
       <button class="btn" data-close data-i18n="common.close">Close</button>
+      <button type="button" class="btn" id="nd-copy" data-i18n="nodes.management.copy">Copy report</button>
       <button type="button" class="btn btn--primary" id="nd-run" data-i18n="nodes.diag_run">Run test</button>
     </div>
   </div>

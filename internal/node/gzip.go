@@ -124,7 +124,7 @@ func gzipMiddleware(next http.Handler) http.Handler {
 			r.ContentLength = -1
 		}
 
-		if !acceptsGzip(r) || r.URL.Path == "/v1/map" {
+		if !acceptsGzip(r) || r.URL.Path == "/v1/map" || (r.URL.Path == "/v1/diag/echo" && r.URL.Query().Get("compress") == "0") {
 			next.ServeHTTP(w, r)
 			return
 		}

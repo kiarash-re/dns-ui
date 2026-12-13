@@ -1,8 +1,10 @@
 package panel
 
 import (
+	"cmp"
 	"context"
 	"errors"
+	"math/rand/v2"
 	"net"
 	"net/netip"
 	"strings"
@@ -20,64 +22,95 @@ import (
 
 // Live is what the panel knows about a node right now (not stored).
 type Live struct {
-	Status     string         `json:"status"` // ok, warn, down, pending (not joined), off
-	LastSeen   int64          `json:"last_seen"`
-	Latency    float64        `json:"latency_ms"`
-	Error      string         `json:"error,omitempty"`
-	Version    string         `json:"version,omitempty"`
-	Started    int64          `json:"started,omitempty"`
-	Addrs      []string       `json:"addrs,omitempty"`
-	Open       int64          `json:"open"`
-	L4Maps     int            `json:"l4_maps"`
-	Spark      []int64        `json:"spark"` // bytes per 30 s, oldest first
-	Synced     bool           `json:"synced"`
-	Updating   bool           `json:"updating,omitempty"`     // moving to the panel's version right now
-	UpdErr     string         `json:"update_error,omitempty"` // the last update attempt failed with this
-	Docker     bool           `json:"docker,omitempty"`       // runs in the Docker image: updated by pulling it
-	Xray       *xray.Status   `json:"xray,omitempty"`
-	Sys        *node.SysStats `json:"sys,omitempty"`
-	GeoVersion string         `json:"geo_version,omitempty"`
-	DNSRunning bool           `json:"dns_running,omitempty"`
-	DNSTotal   int64          `json:"dns_total,omitempty"`
+	HealthState     string         `json:"health_state"`
+	Reachable       bool           `json:"reachable"`
+	APIResponsive   bool           `json:"api_responsive"`
+	AuthOK          bool           `json:"auth_ok"`
+	TrafficEligible bool           `json:"traffic_eligible"`
+	LastHealthOK    int64          `json:"last_health_ok,omitempty"`
+	LastSyncOK      int64          `json:"last_sync_ok,omitempty"`
+	LastPollOK      int64          `json:"last_poll_ok,omitempty"`
+	SyncError       string         `json:"sync_error,omitempty"`
+	SyncRetryCount  int            `json:"sync_retry_count,omitempty"`
+	NextSyncRetryAt int64          `json:"next_sync_retry_at,omitempty"`
+	HealthError     string         `json:"health_error,omitempty"`
+	PollError       string         `json:"poll_error,omitempty"`
+	Status          string         `json:"status"` // ok, warn, down, pending (not joined), off
+	LastSeen        int64          `json:"last_seen"`
+	Latency         float64        `json:"latency_ms"`
+	Error           string         `json:"error,omitempty"`
+	Version         string         `json:"version,omitempty"`
+	Started         int64          `json:"started,omitempty"`
+	Addrs           []string       `json:"addrs,omitempty"`
+	Open            int64          `json:"open"`
+	L4Maps          int            `json:"l4_maps"`
+	Spark           []int64        `json:"spark"` // bytes per 30 s, oldest first
+	Synced          bool           `json:"synced"`
+	Updating        bool           `json:"updating,omitempty"`     // moving to the panel's version right now
+	UpdErr          string         `json:"update_error,omitempty"` // the last update attempt failed with this
+	Docker          bool           `json:"docker,omitempty"`       // runs in the Docker image: updated by pulling it
+	Xray            *xray.Status   `json:"xray,omitempty"`
+	Sys             *node.SysStats `json:"sys,omitempty"`
+	GeoVersion      string         `json:"geo_version,omitempty"`
+	DNSRunning      bool           `json:"dns_running,omitempty"`
+	DNSTotal        int64          `json:"dns_total,omitempty"`
 }
 
 type remoteNode struct {
-	syncGate      chan struct{} // serializes config writes and their confirmation polls
-	mu            sync.Mutex
-	id            int64
-	name          string
-	host          string
-	port          int
-	mgmtMode      string
-	mgmtXrayTag   string
-	xrayGen       int64
-	client        *node.Client
-	cfg           engine.Config
-	pushed        int64
-	pushedClients int64
-	clientDelta   engine.ClientDelta
-	seq           int64
-	lastSeen      time.Time
-	since         time.Time // when the panel started watching it: a node down from the start counts from here
-	latency       time.Duration
-	hello         node.Hello
-	err           string
-	busy          bool
-	open          int64
-	maps          int
-	spark         sparkline
-	wasDown       bool
-	unhealthy     bool
-	seenOnce      bool
-	failCount     int
-	renewTry      time.Time // last certificate renewal attempt
-	updTry        time.Time // last update to the panel's version (see nodeupdate.go)
-	updating      bool
-	updErr        string
+	syncGate        chan struct{} // serializes scheduled and manual configuration writes
+	mu              sync.Mutex
+	id              int64
+	name            string
+	host            string
+	port            int
+	mgmtMode        string
+	mgmtXrayTag     string
+	xrayGen         int64
+	client          *node.Client
+	cfg             engine.Config
+	pushed          int64
+	pushedClients   int64
+	clientDelta     engine.ClientDelta
+	seq             int64
+	lastSeen        time.Time
+	since           time.Time // when the panel started watching it: a node down from the start counts from here
+	latency         time.Duration
+	hello           node.Hello
+	err             string
+	settings        store.NodeMgmtSettings
+	healthBusy      bool
+	pollBusy        bool
+	syncBusy        bool
+	nextHealth      time.Time
+	nextPoll        time.Time
+	lastSyncOK      time.Time
+	lastPollOK      time.Time
+	nextSyncRetryAt time.Time
+	reachable       bool
+	apiResponsive   bool
+	authOK          bool
+	authFailed      bool
+	trafficEligible bool
+	drain           bool
+	syncErr         string
+	healthErr       string
+	pollErr         string
+	syncRetryCount  int
+	open            int64
+	maps            int
+	spark           sparkline
+	wasDown         bool
+	unhealthy       bool
+	seenOnce        bool
+
+	renewTry time.Time // last certificate renewal attempt
+	updTry   time.Time // last update to the panel's version (see nodeupdate.go)
+	updating bool
+	updErr   string
 }
 
 func newRemoteNode(id int64) *remoteNode {
-	return &remoteNode{id: id, since: time.Now(), syncGate: make(chan struct{}, 1)}
+	return &remoteNode{id: id, since: time.Now(), settings: store.Node{}.EffectiveMgmtSettings(), syncGate: make(chan struct{}, 1)}
 }
 
 func (r *remoteNode) lockSync(ctx context.Context) error {
@@ -94,7 +127,7 @@ func (r *remoteNode) unlockSync() { <-r.syncGate }
 // synced is called with r.mu held. The node must confirm the same config we sent.
 func (r *remoteNode) synced() bool {
 	return r.cfg.Version != 0 && r.pushed == r.cfg.Version && r.hello.Config == r.cfg.Version &&
-		r.pushedClients == r.cfg.ClientRevision && (!r.hello.ClientDeltas || r.hello.ClientRevision == r.cfg.ClientRevision) && r.err == ""
+		r.pushedClients == r.cfg.ClientRevision && (!r.hello.ClientDeltas || r.hello.ClientRevision == r.cfg.ClientRevision) && r.err == "" && r.syncErr == ""
 }
 
 // configApplied runs with r.mu held. Changes queued while the request was in flight remain pending.
@@ -108,6 +141,7 @@ func (r *remoteNode) configApplied(cfg engine.Config) {
 func (r *remoteNode) observeHello(hello node.Hello) {
 	if r.seenOnce && (r.hello.Started != hello.Started || r.hello.Version != hello.Version) {
 		// An older binary may have persisted the same config version without the new fields.
+		r.lastSyncOK = time.Time{}
 		r.pushed = 0
 	} else if hello.Errors == "" && (hello.Config != r.pushed || (hello.ClientDeltas && hello.ClientRevision != r.pushedClients)) {
 		r.pushed = 0
@@ -211,26 +245,37 @@ func (m *nodeManager) sync(nodes []*store.Node) {
 		tag := strings.TrimSpace(n.MgmtXrayTag)
 		r.mu.Lock()
 		r.name = n.Name
-		needsRebuild := r.client == nil || r.host != host || r.port != port ||
+		r.drain = n.Drain
+		settings := n.EffectiveMgmtSettings()
+		needsRebuild := r.settings != settings || r.client == nil || r.host != host || r.port != port ||
 			r.mgmtMode != mode || r.mgmtXrayTag != tag ||
 			(mode == "xray" && r.xrayGen != curXrayGen)
 		if needsRebuild {
 			if r.client != nil {
-				r.client.CloseIdleConnections()
+				r.client.Close()
 			}
 			r.host, r.port = host, port
 			r.mgmtMode, r.mgmtXrayTag = mode, tag
 			r.xrayGen = curXrayGen
 			r.client = m.p.managementClient(n, mode)
+			r.settings = settings
+			r.since = time.Now()
+			r.nextHealth, r.nextPoll, r.lastSeen, r.lastSyncOK, r.lastPollOK = time.Time{}, time.Time{}, time.Time{}, time.Time{}, time.Time{}
+			r.reachable, r.apiResponsive, r.authOK, r.authFailed, r.seenOnce = false, false, false, false, false
+			r.hello = node.Hello{}
+			r.healthErr, r.syncErr, r.pollErr, r.err = "", "", "", ""
+			r.resetRetry()
 			r.pushed = 0
 		}
+		m.transition(r)
 		r.mu.Unlock()
 	}
 	for id, r := range m.remote {
 		if !seen[id] {
 			r.mu.Lock()
 			if r.client != nil {
-				r.client.CloseIdleConnections()
+				r.client.Close()
+				r.client = nil
 			}
 			r.mu.Unlock()
 			delete(m.remote, id)
@@ -247,9 +292,17 @@ func (p *Panel) managementClient(n *store.Node, mode string) *node.Client {
 			return p.dialManagementViaXray(ctx, tag, addr)
 		}
 	}
-	return node.NewClientWithDialer(id, n.EffectiveMgmtAddr(), n.EffectiveMgmtPort(), p.CA, func(serial string) bool {
+	o := n.EffectiveMgmtSettings()
+	return node.NewClientWithOptions(id, n.EffectiveMgmtAddr(), n.EffectiveMgmtPort(), p.CA, func(serial string) bool {
 		return p.nodeCertOK(id, serial)
-	}, dial)
+	}, dial, node.ClientOptions{
+		Protocol:          o.Protocol,
+		ConnectTimeout:    time.Duration(o.ConnectTimeoutMS) * time.Millisecond,
+		RequestTimeout:    time.Duration(o.RequestTimeoutMS) * time.Millisecond,
+		ConfigSyncTimeout: time.Duration(o.ConfigSyncTimeoutMS) * time.Millisecond,
+		KeepAlive:         time.Duration(o.KeepAliveSec) * time.Second,
+		IdleConnTimeout:   time.Duration(o.IdleConnTimeoutSec) * time.Second,
+	})
 }
 
 func (p *Panel) dialManagementViaXray(ctx context.Context, tag, targetAddr string) (net.Conn, error) {
@@ -283,6 +336,9 @@ func (m *nodeManager) setConfig(n *store.Node, cfg engine.Config) {
 	}
 	m.mu.Unlock()
 	r.mu.Lock()
+	if r.cfg.Version != cfg.Version {
+		r.resetRetry()
+	}
 	r.cfg = cfg
 	r.clientDelta = engine.ClientDelta{}
 	r.mu.Unlock()
@@ -310,41 +366,51 @@ func (m *nodeManager) isUp(n *store.Node) bool {
 	}
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	if r.unhealthy {
+	return r.eligible()
+}
+
+func (r *remoteNode) eligible() bool {
+	if r.drain || !r.reachable || !r.authOK || r.unhealthy || r.hello.Config == 0 || r.syncErr != "" || r.hello.Errors != "" {
 		return false
 	}
-	if r.lastSeen.IsZero() && time.Since(r.since) > 15*time.Second {
-		return false
+	if r.lastSeen.IsZero() {
+		return time.Since(r.since) < 15*time.Second && r.synced()
 	}
-	return true
+	return time.Since(r.lastSeen) < nodeHealthyAge && (r.synced() || (!r.lastSyncOK.IsZero() && r.syncRetryCount == 0))
+}
+
+// transition runs under r.mu, including on timer expiry without a response.
+func (m *nodeManager) transition(r *remoteNode) {
+	if up := r.eligible(); up != r.trafficEligible {
+		r.trafficEligible = up
+		go m.p.Rebuild()
+	}
 }
 
 func (m *nodeManager) run(ctx context.Context) {
-	t := time.NewTicker(3 * time.Second)
+	defer m.sync(nil)
+	t := time.NewTicker(time.Second)
+	local := time.NewTicker(3 * time.Second)
+	defer local.Stop()
 	defer t.Stop()
 	for {
 		select {
 		case <-ctx.Done():
 			return
-		case <-t.C:
-		}
-		m.collectLocal()
-		m.p.m.sample(m.p.DNS.Total()+m.edgeQueries.Load(), m.p.proxiedShare(30*time.Second))
-		m.mu.Lock()
-		list := make([]*remoteNode, 0, len(m.remote))
-		for _, r := range m.remote {
-			list = append(list, r)
-		}
-		m.mu.Unlock()
-		for _, r := range list {
-			r.mu.Lock()
-			if r.busy || r.client == nil {
-				r.mu.Unlock()
-				continue
+		case <-local.C:
+			m.collectLocal()
+			m.p.m.sample(m.p.DNS.Total()+m.edgeQueries.Load(), m.p.proxiedShare(30*time.Second))
+			continue
+		case now := <-t.C:
+			m.mu.Lock()
+			list := make([]*remoteNode, 0, len(m.remote))
+			for _, r := range m.remote {
+				list = append(list, r)
 			}
-			r.busy = true
-			r.mu.Unlock()
-			go m.tick(ctx, r)
+			m.mu.Unlock()
+			for _, r := range list {
+				m.tick(ctx, r, now)
+			}
 		}
 	}
 }
@@ -363,145 +429,156 @@ func (m *nodeManager) collectLocal() {
 	m.p.ingestStats(local.ID, st)
 }
 
-func (m *nodeManager) tick(ctx context.Context, r *remoteNode) {
-	defer func() {
-		r.mu.Lock()
-		r.busy = false
-		r.mu.Unlock()
-	}()
-	if err := r.lockSync(ctx); err != nil {
+func (m *nodeManager) tick(ctx context.Context, r *remoteNode, now time.Time) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	c := r.client
+	if c == nil || ctx.Err() != nil {
 		return
 	}
-	defer r.unlockSync()
-	r.mu.Lock()
-	c, cfg, pushed, seq, delta := r.client, r.cfg, r.pushed, r.seq, r.clientDelta
-	r.mu.Unlock()
-	cctx, cancel := context.WithTimeout(ctx, 20*time.Second)
-	defer cancel()
-	fail := func(err error) {
-		r.mu.Lock()
-		if r.client != c {
-			r.mu.Unlock()
-			return
-		}
-		r.err = err.Error()
-		r.failCount++
-		ref := r.lastSeen
-		if ref.IsZero() {
-			ref = r.since
-		}
-		down := time.Since(ref) > 60*time.Second && !r.wasDown
-		if down {
-			r.wasDown = true
-		}
-		becameUnhealthy := !r.unhealthy && (r.failCount >= 2 || (!r.lastSeen.IsZero() && time.Since(r.lastSeen) > 10*time.Second))
-		if becameUnhealthy {
-			r.unhealthy = true
-		}
-		name := r.name
-		r.mu.Unlock()
-		if becameUnhealthy {
-			m.p.Log.Warn("node unhealthy, failing over", "comp", "node:"+name, "err", err)
-			go m.p.Rebuild()
-		}
-		if down {
-			m.p.Log.Warn("node down", "comp", "node:"+name, "err", err)
-			m.p.notify("node_down", "Node "+name+" is not answering: "+err.Error())
-			m.p.emitWebhook(webhook.EventNodeDown, map[string]any{
-				"node_id": r.id,
-				"node":    name,
-				"error":   err.Error(),
-			})
+	ref := r.lastSeen
+	if ref.IsZero() {
+		ref = r.since
+	}
+	if now.Sub(ref) > 60*time.Second && !r.wasDown && (r.healthErr != "" || r.healthBusy) {
+		r.wasDown = true
+		go m.down(r.id, r.name, cmp.Or(r.healthErr, "health check timed out"))
+	}
+	m.transition(r)
+	// A long monitoring interval must not make a serving node oscillate in
+	// and out of routing. Confirm it before the 12-second traffic lease expires.
+	refresh := r.trafficEligible && now.Sub(r.lastSeen) >= nodeHealthyAge-3*time.Second
+	if !r.healthBusy && (refresh || !now.Before(r.nextHealth)) {
+		r.healthBusy = true
+		r.nextHealth = now.Add(time.Duration(r.settings.HealthIntervalSec) * time.Second)
+		go m.health(ctx, r, c)
+	}
+	if !r.reachable || !r.authOK || r.lastSeen.IsZero() {
+		return
+	}
+	if !r.pollBusy && !now.Before(r.nextPoll) {
+		r.pollBusy = true
+		r.nextPoll = now.Add(time.Duration(r.settings.PollIntervalSec) * time.Second)
+		go m.poll(ctx, r, c, r.seq)
+	}
+	if !r.syncBusy && r.needsSync() && !now.Before(r.nextSyncRetryAt) {
+		r.syncBusy = true
+		go func() {
+			defer func() { r.mu.Lock(); r.syncBusy = false; r.mu.Unlock() }()
+			_ = m.sendConfig(ctx, r, false)
+		}()
+	}
+}
+
+func (m *nodeManager) down(id int64, name, msg string) {
+	m.p.notify("node_down", "Node "+name+" is not answering: "+msg)
+	m.p.emitWebhook(webhook.EventNodeDown, map[string]any{"node_id": id, "node": name, "error": msg})
+}
+
+func authError(err error) bool {
+	if errors.Is(err, context.DeadlineExceeded) {
+		return false
+	}
+	msg := strings.ToLower(err.Error())
+	if strings.Contains(msg, "handshake timeout") {
+		return false
+	}
+	for _, key := range []string{"tls:", "x509", "certificate", "revoked", "not the panel", "http 401", "http 403"} {
+		if strings.Contains(msg, key) {
+			return true
 		}
 	}
-	if cfg.Version != 0 && pushed != cfg.Version {
-		if err := c.PutConfig(cctx, cfg); err != nil {
-			fail(err)
-			if !isConnErr(err) {
-				// the node took the config but reported problems applying it
-				r.mu.Lock()
-				if r.client == c {
-					r.pushed, r.pushedClients = cfg.Version, cfg.ClientRevision
-				}
-				r.mu.Unlock()
-			}
-			return
-		}
-		r.mu.Lock()
-		if r.client == c {
-			r.configApplied(cfg)
-		}
-		name := r.name
-		r.mu.Unlock()
-		m.p.Log.Info("config applied", "comp", "node:"+name, "version", cfg.Version)
-	} else if delta.Revision != 0 {
-		if err := c.SyncClientDelta(cctx, cfg, delta); err != nil {
-			fail(err)
-			return // the pending delta stays queued for the next poll
-		}
-		r.mu.Lock()
-		if r.client == c {
-			r.configApplied(cfg)
-		}
-		r.mu.Unlock()
+	return false
+}
+
+// Only expose fixed error categories in diagnostics and notifications.
+func failure(err error) string {
+	switch {
+	case err == nil:
+		return ""
+	case authError(err):
+		return "authentication failed"
+	case errors.Is(err, context.DeadlineExceeded):
+		return "request timed out"
+	case node.IsConnErr(err):
+		return "connection failed"
+	default:
+		return "node request failed"
 	}
+}
+
+func (m *nodeManager) health(ctx context.Context, r *remoteNode, c *node.Client) {
 	start := time.Now()
-	poll, err := c.Poll(cctx, seq)
-	if err != nil {
-		fail(err)
-		return
-	}
-	lat := time.Since(start)
+	h, err := c.Hello(ctx)
 	r.mu.Lock()
-	if r.client != c {
+	r.healthBusy = false
+	if r.client != c || ctx.Err() != nil {
 		r.mu.Unlock()
 		return
 	}
-	prevXrayTag := ""
-	if r.hello.Xray != nil && r.hello.Xray.Running {
-		prevXrayTag = r.hello.Xray.ActiveTag
+	r.healthErr = failure(err)
+	if err != nil {
+		r.authFailed = authError(err)
+		r.authOK = r.authOK && !r.authFailed
+		r.reachable = r.authFailed || !node.IsConnErr(err)
+		r.apiResponsive = false
+		r.unhealthy = true
+		m.transition(r)
+		r.mu.Unlock()
+		return
 	}
-	back := r.wasDown
-	r.wasDown = false
-	recovered := r.unhealthy
-	r.unhealthy = false
-	firstSeen := !r.seenOnce
-	r.observeHello(poll.Hello)
-	newXrayTag := ""
-	if r.hello.Xray != nil && r.hello.Xray.Running {
-		newXrayTag = r.hello.Xray.ActiveTag
-	}
-	xrayFailover := !firstSeen && prevXrayTag != "" && newXrayTag != "" && prevXrayTag != newXrayTag
-	r.seenOnce = true
-	r.failCount = 0
-	r.seq = poll.Seq
+	previous := r.hello.Xray
+	back, name := r.wasDown, r.name
+	r.wasDown, r.unhealthy, r.authFailed = false, false, false
+	r.reachable, r.apiResponsive, r.authOK = true, true, true
 	r.lastSeen = time.Now()
-	r.latency = lat
+	r.latency = time.Since(start)
+	// A hello started before a successful write can report the previous revision.
+	if !start.Before(r.lastSyncOK) {
+		r.observeHello(h)
+	}
+	r.seenOnce = true
+	m.transition(r)
+	r.mu.Unlock()
+	m.tick(ctx, r, time.Now())
+	if back {
+		m.p.notify("node_back_online", "Node "+name+" is back online")
+		m.p.emitWebhook(webhook.EventNodeBackOnline, map[string]any{"node_id": r.id, "node": name})
+	}
+	if previous != nil && previous.Running && previous.ActiveTag != "" && h.Xray != nil && h.Xray.Running && h.Xray.ActiveTag != "" && previous.ActiveTag != h.Xray.ActiveTag {
+		m.p.emitWebhook(webhook.EventXrayFailover, map[string]any{"node_id": r.id, "node": name, "from": previous.ActiveTag, "to": h.Xray.ActiveTag})
+	}
+}
+
+func (m *nodeManager) poll(ctx context.Context, r *remoteNode, c *node.Client, seq int64) {
+	defer func() { r.mu.Lock(); r.pollBusy = false; r.mu.Unlock() }()
+	poll, err := c.Poll(ctx, seq)
+	r.mu.Lock()
+	if r.client != c || ctx.Err() != nil {
+		r.mu.Unlock()
+		return
+	}
+	r.pollErr = failure(err)
+	if err != nil {
+		if authError(err) {
+			r.authOK = false
+			r.authFailed = true
+			m.transition(r)
+		}
+		r.mu.Unlock()
+		return
+	}
+	r.seq = poll.Seq
+	r.lastPollOK = time.Now()
 	r.open = poll.Stats.Open
 	r.maps = poll.Stats.L4Maps
 	r.spark.add(poll.Stats.L7Up + poll.Stats.L7Down + poll.Stats.L4Up + poll.Stats.L4Down)
-	name := r.name
 	r.mu.Unlock()
-	if xrayFailover {
-		m.p.emitWebhook(webhook.EventXrayFailover, map[string]any{
-			"node_id": r.id,
-			"node":    name,
-			"from":    prevXrayTag,
-			"to":      newXrayTag,
-		})
-	}
-	if recovered || firstSeen {
-		if recovered {
-			m.p.Log.Info("node healthy again", "comp", "node:"+name)
-		}
-		go m.p.Rebuild()
-	}
-	if back {
-		m.p.Log.Info("node back online", "comp", "node:"+name)
-		m.p.notify("node_down", "Node "+name+" is back online")
+	if m.p.DB == nil {
+		return
 	}
 	m.p.ingestStats(r.id, poll.Stats)
-	m.renewCert(cctx, r, c)
+	m.renewCert(ctx, r, c)
 	m.syncVersion(r, poll.Hello.Version, poll.Hello.Arch, poll.Hello.Docker)
 	for _, e := range poll.Events {
 		if a, err := netip.ParseAddr(e.Client); err == nil {
@@ -529,20 +606,6 @@ func (m *nodeManager) tick(ctx context.Context, r *remoteNode) {
 		n.Info.Error = poll.Hello.Errors
 		m.p.DB.SetNodeInfo(r.id, n.Info)
 	}
-}
-
-func isConnErr(err error) bool {
-	var ne interface{ Timeout() bool }
-	if errors.As(err, &ne) {
-		return true
-	}
-	s := err.Error()
-	for _, k := range []string{"connection refused", "no route", "i/o timeout", "tls:", "x509", "EOF", "connection reset", "dial tcp", "certificate"} {
-		if strings.Contains(s, k) {
-			return true
-		}
-	}
-	return false
 }
 
 func (m *nodeManager) mapL4(ctx context.Context, nodeID, groupID int64, client netip.Addr, name string) error {
@@ -585,19 +648,19 @@ func (m *nodeManager) live(n *store.Node) Live {
 			dnsRunning, _, _ = m.p.DNS.Running()
 			dnsTotal = m.p.DNS.Total()
 		}
-		return Live{Status: "ok", LastSeen: time.Now().Unix(), Version: versionString(), Started: m.p.Started.Unix(), Addrs: addrs,
+		return Live{Status: "ok", HealthState: "online", Reachable: true, APIResponsive: true, AuthOK: true, TrafficEligible: n.Enabled && !n.Drain, LastSeen: time.Now().Unix(), Version: versionString(), Started: m.p.Started.Unix(), Addrs: addrs,
 			Open: m.local.open, L4Maps: m.local.maps, Spark: m.local.spark.get(), Synced: true, Docker: dockerImage(),
 			Xray: xst, Sys: node.ReadSysStats(), GeoVersion: geoVer, DNSRunning: dnsRunning, DNSTotal: dnsTotal}
 	}
 	if !n.Enabled {
-		return Live{Status: "off", Spark: []int64{}}
+		return Live{Status: "off", HealthState: "off", Spark: []int64{}}
 	}
 	if !n.Joined {
-		return Live{Status: "pending", Spark: []int64{}}
+		return Live{Status: "pending", HealthState: "pending", Spark: []int64{}}
 	}
 	r := m.get(n.ID)
 	if r == nil {
-		return Live{Status: "down", Spark: []int64{}, Addrs: n.Info.Addrs, Version: n.Info.Version, LastSeen: n.Info.LastSeen, Docker: n.Info.Docker}
+		return Live{Status: "down", HealthState: "unreachable", Spark: []int64{}, Addrs: n.Info.Addrs, Version: n.Info.Version, LastSeen: n.Info.LastSeen, Docker: n.Info.Docker}
 	}
 	r.mu.Lock()
 	defer r.mu.Unlock()
@@ -614,14 +677,37 @@ func (m *nodeManager) live(n *store.Node) Live {
 	} else {
 		l.LastSeen = n.Info.LastSeen
 	}
-	since := time.Since(time.Unix(l.LastSeen, 0))
+	l.Reachable, l.APIResponsive, l.AuthOK, l.TrafficEligible = r.reachable, r.apiResponsive, r.authOK, !n.Drain && r.eligible()
+	l.LastHealthOK, l.LastPollOK, l.LastSyncOK = unixTime(r.lastSeen), unixTime(r.lastPollOK), unixTime(r.lastSyncOK)
+	l.SyncError, l.HealthError, l.PollError = r.syncErr, r.healthErr, r.pollErr
+	l.SyncRetryCount, l.NextSyncRetryAt = r.syncRetryCount, unixTime(r.nextSyncRetryAt)
+	if l.Error == "" {
+		l.Error = cmp.Or(l.HealthError, l.SyncError, l.PollError)
+	}
+	healthStale := max(nodeHealthyAge, time.Duration(r.settings.HealthIntervalSec)*time.Second+3*time.Second)
+	l.Status = "warn"
 	switch {
-	case l.LastSeen > 0 && since < nodeHealthyAge:
-		l.Status = "ok"
-	case l.LastSeen > 0 && since < 60*time.Second:
-		l.Status = "warn"
-	default:
+	case r.authFailed:
+		l.HealthState = "auth_failed"
 		l.Status = "down"
+	case !r.seenOnce && time.Since(r.since) < 15*time.Second:
+		l.HealthState = "connecting"
+	case r.lastSeen.IsZero() || time.Since(r.lastSeen) >= healthStale:
+		l.HealthState = "unreachable"
+		l.Status = "down"
+		l.Reachable = false
+		l.APIResponsive = false
+	case !r.reachable || !r.apiResponsive || !r.authOK:
+		l.HealthState = "degraded"
+	case r.hello.Errors != "":
+		l.HealthState = "config_error"
+	case r.syncErr != "":
+		l.HealthState = "online_sync_failed"
+	case !l.Synced || r.pollErr != "" || time.Since(cmp.Or(r.lastPollOK, r.since)) > max(nodeHealthyAge, 2*time.Duration(r.settings.PollIntervalSec)*time.Second):
+		l.HealthState = "degraded"
+	default:
+		l.HealthState = "online"
+		l.Status = "ok"
 	}
 	return l
 }
@@ -707,17 +793,41 @@ func (m *nodeManager) dnsFlushAll(ctx context.Context) {
 	wg.Wait()
 }
 
+func unixTime(t time.Time) int64 {
+	if t.IsZero() {
+		return 0
+	}
+	return t.Unix()
+}
+
+func (r *remoteNode) resetRetry() { r.syncRetryCount = 0; r.nextSyncRetryAt = time.Time{} }
+
+func (r *remoteNode) needsSync() bool {
+	return r.cfg.Version != 0 && (r.pushed != r.cfg.Version || r.clientDelta.Revision != 0)
+}
+
 func (m *nodeManager) forceSync(ctx context.Context, id int64) error {
 	r := m.get(id)
 	if r == nil {
 		return errors.New("node is not connected")
 	}
+	return m.sendConfig(ctx, r, true)
+}
+
+func (m *nodeManager) sendConfig(ctx context.Context, r *remoteNode, force bool) error {
 	if err := r.lockSync(ctx); err != nil {
 		return err
 	}
 	defer r.unlockSync()
 	r.mu.Lock()
-	c, cfg := r.client, r.cfg
+	if force {
+		r.resetRetry()
+		r.pushed = 0
+	} else if !r.needsSync() || time.Now().Before(r.nextSyncRetryAt) || !r.reachable || !r.authOK {
+		r.mu.Unlock()
+		return nil
+	}
+	c, cfg, delta, full, initial := r.client, r.cfg, r.clientDelta, force || r.pushed != r.cfg.Version, r.lastSeen.IsZero()
 	r.mu.Unlock()
 	if c == nil {
 		return errors.New("node is not connected")
@@ -725,19 +835,42 @@ func (m *nodeManager) forceSync(ctx context.Context, id int64) error {
 	if cfg.Version == 0 {
 		return errors.New("node configuration is not ready")
 	}
-	err := c.PutConfig(ctx, cfg)
+	var err error
+	if initial {
+		_, err = c.Hello(ctx)
+	}
+	if err == nil {
+		if full {
+			err = c.PutConfig(ctx, cfg)
+		} else {
+			err = c.SyncClientDelta(ctx, cfg, delta)
+		}
+	}
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	if r.client != c {
 		return errors.New("node connection changed during sync")
 	}
 	if err != nil {
-		r.err = err.Error()
-		return err
+		r.syncErr = failure(err)
+		if authError(err) {
+			r.authOK = false
+			r.authFailed = true
+		}
+		if r.cfg.Version == cfg.Version {
+			delay := time.Second << min(5, r.syncRetryCount+1)
+			r.syncRetryCount++
+			r.nextSyncRetryAt = time.Now().Add(min(30*time.Second, delay+rand.N(delay/5)))
+		}
+	} else {
+		r.configApplied(cfg)
+		r.resetRetry()
+		r.syncErr = ""
+		r.lastSyncOK = time.Now()
+		r.nextHealth = time.Time{}
 	}
-	// The scheduled poll confirms the config and ingests all of its telemetry.
-	r.configApplied(cfg)
-	return nil
+	m.transition(r)
+	return err
 }
 
 func (m *nodeManager) nodeLogs(ctx context.Context, id int64, lines int, level string, since int64) ([]node.NodeLogLine, error) {

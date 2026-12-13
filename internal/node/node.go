@@ -347,6 +347,8 @@ func Run(ctx context.Context, dir string, log *slog.Logger) error {
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /v1/hello", func(w http.ResponseWriter, r *http.Request) { writeJSON(w, s.hello()) })
 	mux.HandleFunc("PUT /v1/config", s.putConfig)
+	mux.HandleFunc("POST /v1/diag/echo", diagEcho)
+	mux.HandleFunc("POST /v1/diag/config-dryrun", diagConfig)
 	mux.HandleFunc("POST /v1/map", s.mapL4)
 	mux.HandleFunc("GET /v1/poll", s.poll)
 	mux.HandleFunc("POST /v1/restart", func(w http.ResponseWriter, r *http.Request) {
@@ -369,7 +371,11 @@ func Run(ctx context.Context, dir string, log *slog.Logger) error {
 	mux.HandleFunc("POST /v1/geo/update", s.geoUpdate)
 	mux.HandleFunc("PATCH /v1/clients", s.patchClients)
 	mux.HandleFunc("POST /v1/clients/delta", s.clientDelta)
-	srv := &http.Server{Addr: fmt.Sprintf(":%d", s.state.Port), Handler: gzipMiddleware(mux), TLSConfig: tc, ReadHeaderTimeout: 10 * time.Second}
+	srv := &http.Server{
+		Addr: fmt.Sprintf(":%d", s.state.Port), Handler: gzipMiddleware(mux), TLSConfig: tc,
+		IdleTimeout: 2 * time.Minute, ReadHeaderTimeout: 10 * time.Second,
+		HTTP2: &http.HTTP2Config{SendPingTimeout: 30 * time.Second, PingTimeout: 10 * time.Second},
+	}
 	if err := configureEdgeProbe(srv); err != nil {
 		return fmt.Errorf("node probe protocol: %w", err)
 	}
@@ -874,16 +880,25 @@ func (m nodeMapper) MapL4(ctx context.Context, nodeID, groupID int64, pool, clie
 }
 
 func (s *Server) applyAll(cfg engine.Config) error {
+	return s.applyTimed(cfg, &ServerTimings{})
+}
+func (s *Server) applyTimed(cfg engine.Config, t *ServerTimings) error {
+	start := time.Now()
 	var errs []error
 	if err := s.applyXray(cfg); err != nil {
 		errs = append(errs, fmt.Errorf("xray: %w", err))
 	}
+	t.XrayMS = elapsed(start)
+	start = time.Now()
 	if err := s.eng.Apply(cfg); err != nil {
 		errs = append(errs, err)
 	}
+	t.EngineMS = elapsed(start)
+	start = time.Now()
 	if err := s.applyDNS(cfg); err != nil {
 		errs = append(errs, fmt.Errorf("dns edge: %w", err))
 	}
+	t.DNSMS = elapsed(start)
 	return errors.Join(errs...)
 }
 
@@ -1235,34 +1250,55 @@ func remoteIPFromReq(r *http.Request) netip.Addr {
 }
 
 func (s *Server) putConfig(w http.ResponseWriter, r *http.Request) {
+	var t ServerTimings
+	defer func() {
+		if s.log != nil {
+			s.log.Info("config request", "req_id", safeRequestID(r), "timings", t)
+		}
+	}()
+	cfg, _, err := readConfig(r, &t)
+	if err != nil {
+		t.respond(w, r, 400, map[string]string{"error": "invalid config"})
+		return
+	}
+	start := time.Now()
 	s.configMu.Lock()
-	defer s.configMu.Unlock()
-	var cfg engine.Config
-	if err := json.NewDecoder(io.LimitReader(r.Body, 32<<20)).Decode(&cfg); err != nil {
-		http.Error(w, err.Error(), 400)
+	t.LockWaitMS = elapsed(start)
+	start = time.Now()
+	valid := validConfig(cfg)
+	t.ValidateMS = elapsed(start)
+	if !valid {
+		s.configMu.Unlock()
+		t.respond(w, r, 400, map[string]string{"error": "invalid config structure"})
 		return
 	}
 	current := s.eng.Config()
-	if cfg.Version == current.Version && cfg.ClientRevision < current.ClientRevision {
-		writeJSON(w, map[string]bool{"ok": true})
+	if cfg.Version < current.Version || (cfg.Version == current.Version && cfg.ClientRevision < current.ClientRevision) {
+		s.configMu.Unlock()
+		t.respond(w, r, 200, map[string]bool{"ok": true})
 		return
 	}
-	err := s.applyAll(cfg)
+	err = s.applyTimed(cfg, &t)
+	start = time.Now()
 	s.catchUpGeo(cfg.Geo)
+	t.GeoMS = elapsed(start)
 	s.mu.Lock()
 	s.cfgErr = ""
 	if err != nil {
 		s.cfgErr = err.Error()
 	}
 	s.mu.Unlock()
+	start = time.Now()
 	if e := s.saveConfig(cfg); e != nil {
 		err = errors.Join(err, e)
 	}
+	t.SaveMS = elapsed(start)
+	s.configMu.Unlock()
 	out := map[string]any{"ok": err == nil}
 	if err != nil {
 		out["error"] = err.Error()
 	}
-	writeJSON(w, out)
+	t.respond(w, r, 200, out)
 }
 
 func (s *Server) mapL4(w http.ResponseWriter, r *http.Request) {
@@ -1708,6 +1744,13 @@ type DialFunc func(ctx context.Context, network, addr string) (net.Conn, error)
 
 // Client is the panel's connection to one node.
 type Client struct {
+	lifetime context.Context
+	stop     context.CancelFunc
+	opts     ClientOptions
+	mode     string
+	certSent atomic.Bool
+	traces   traceHistory
+	fresh    func(string) *Client
 	ID       int64
 	Addr     string // host:port
 	hc       *http.Client
@@ -1726,12 +1769,27 @@ func NewClient(id int64, host string, port int, ca *pki.CA, accept func(serial s
 // NewClientWithDialer prepares an mTLS client for a node using an optional custom DialContext
 // (for example, dialing through the panel's Xray outbound while preserving end-to-end TLS 1.3 mTLS).
 func NewClientWithDialer(id int64, host string, port int, ca *pki.CA, accept func(serial string) bool, dial DialFunc) *Client {
-	c := &Client{ID: id, Addr: net.JoinHostPort(host, fmt.Sprint(port))}
+	return NewClientWithOptions(id, host, port, ca, accept, dial, ClientOptions{})
+}
+func NewClientWithOptions(id int64, host string, port int, ca *pki.CA, accept func(string) bool, dial DialFunc, opts ClientOptions) *Client {
+	opts.defaults()
+	c := &Client{ID: id, Addr: net.JoinHostPort(host, fmt.Sprint(port)), opts: opts, mode: "direct"}
+	c.lifetime, c.stop = context.WithCancel(context.Background())
+	original := dial
+	c.fresh = func(protocol string) *Client {
+		o := opts
+		o.Protocol = protocol
+		return NewClientWithOptions(id, host, port, ca, accept, original, o)
+	}
 	pool := ca.Pool()
 	tc := &tls.Config{
-		GetClientCertificate: func(*tls.CertificateRequestInfo) (*tls.Certificate, error) { return ca.ClientCertificate() },
-		ServerName:           pki.NodeName(id),
-		MinVersion:           tls.VersionTLS13,
+		GetClientCertificate: func(*tls.CertificateRequestInfo) (*tls.Certificate, error) {
+			cert, err := ca.ClientCertificate()
+			c.certSent.Store(err == nil && cert != nil && len(cert.Certificate) > 0)
+			return cert, err
+		},
+		ServerName: pki.NodeName(id),
+		MinVersion: tls.VersionTLS13,
 		// checked in VerifyConnection instead, which still lets an expired certificate in so
 		// that it can be renewed
 		InsecureSkipVerify: true,
@@ -1747,24 +1805,51 @@ func NewClientWithDialer(id int64, host string, port int, ca *pki.CA, accept fun
 			if accept != nil && !accept(sn) {
 				return errors.New("the node certificate was replaced or revoked: join the node again")
 			}
+			if opts.Protocol == "h2" && cs.NegotiatedProtocol != "h2" {
+				return errors.New("HTTP/2 negotiation failed")
+			}
 			c.serial.Store(&sn)
 			return nil
 		},
 	}
 	if dial == nil {
-		dial = (&net.Dialer{Timeout: 5 * time.Second, KeepAlive: 30 * time.Second}).DialContext
+		dial = (&net.Dialer{Timeout: opts.ConnectTimeout, KeepAlive: opts.KeepAlive}).DialContext
+	} else {
+		c.mode = "xray"
 	}
 	tr := &http.Transport{
 		TLSClientConfig:     tc,
-		ForceAttemptHTTP2:   true,
-		DisableCompression:  true, // managed explicitly with pooled gzip + 1KB threshold
+		ForceAttemptHTTP2:   opts.Protocol != "http1",
+		DisableCompression:  true,
 		MaxIdleConnsPerHost: 4,
-		IdleConnTimeout:     5 * time.Minute,
-		DialContext:         dial,
+		IdleConnTimeout:     opts.IdleConnTimeout,
+		TLSHandshakeTimeout: min(max(opts.ConnectTimeout, 5*time.Second), 15*time.Second), ExpectContinueTimeout: time.Second,
+		DialContext: func(ctx context.Context, network, addr string) (net.Conn, error) {
+			ctx, cancel := context.WithTimeout(ctx, opts.ConnectTimeout)
+			defer cancel()
+			return dial(ctx, network, addr)
+		}}
+	if opts.Protocol == "http1" {
+		tr.TLSNextProto = map[string]func(string, *tls.Conn) http.RoundTripper{}
+	} else {
+		tr.HTTP2 = &http.HTTP2Config{SendPingTimeout: 15 * time.Second, PingTimeout: 5 * time.Second}
+		if opts.Protocol == "h2" {
+			tc.NextProtos = []string{"h2"}
+			tr.Protocols = new(http.Protocols)
+			tr.Protocols.SetHTTP2(true)
+		}
 	}
 	c.tr = tr
-	c.hc = &http.Client{Timeout: 15 * time.Second, Transport: tr}
+	c.hc = &http.Client{Transport: tr, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
 	return c
+}
+
+// Close cancels outstanding requests when the manager replaces this client.
+func (c *Client) Close() {
+	if c.stop != nil {
+		c.stop()
+	}
+	c.ResetConnections()
 }
 
 // CloseIdleConnections closes any idle connections held by this client's transport.
@@ -1786,75 +1871,6 @@ func (c *Client) do(ctx context.Context, method, path string, in, out any) error
 	return c.doWith(c.hc, ctx, method, path, in, out)
 }
 
-func (c *Client) doWith(hc *http.Client, ctx context.Context, method, path string, in, out any) error {
-	var body io.Reader
-	var compressedReq bool
-	if in != nil {
-		b, err := json.Marshal(in)
-		if err != nil {
-			return err
-		}
-		if len(b) >= gzipMinBytes && c.peerGzip.Load() && path != "/v1/map" {
-			if gz, err := compressGzip(b); err == nil && len(gz) < len(b) {
-				b = gz
-				compressedReq = true
-			}
-		}
-		body = bytes.NewReader(b)
-	}
-	req, err := http.NewRequestWithContext(ctx, method, "https://"+c.Addr+path, body)
-	if err != nil {
-		return err
-	}
-	req.Header.Set("Content-Type", "application/json")
-	if path != "/v1/map" {
-		req.Header.Set("Accept-Encoding", "gzip")
-	}
-	if compressedReq {
-		req.Header.Set("Content-Encoding", "gzip")
-	}
-	resp, err := hc.Do(req)
-	if err != nil {
-		return err
-	}
-	defer resp.Body.Close()
-
-	if resp.Header.Get(gzipCapHeader) == "1" || isGzipEncoded(resp.Header) {
-		c.peerGzip.Store(true)
-	}
-
-	var reader io.Reader = resp.Body
-	if isGzipEncoded(resp.Header) {
-		gr, err := newPooledGzipReader(resp.Body)
-		if err != nil {
-			return fmt.Errorf("gzip response: %w", err)
-		}
-		defer gr.Close()
-		reader = gr
-	}
-	rb, err := io.ReadAll(io.LimitReader(reader, 64<<20))
-	if err != nil {
-		return err
-	}
-	if resp.StatusCode == http.StatusNotFound {
-		return ErrUnsupported
-	}
-	if resp.StatusCode != 200 {
-		var e struct {
-			Error string `json:"error"`
-		}
-		json.Unmarshal(rb, &e)
-		if e.Error == "" {
-			e.Error = strings.TrimSpace(string(rb))
-		}
-		return fmt.Errorf("%s", e.Error)
-	}
-	if out != nil {
-		return json.Unmarshal(rb, out)
-	}
-	return nil
-}
-
 func (c *Client) Hello(ctx context.Context) (Hello, error) {
 	var h Hello
 	err := c.do(ctx, "GET", "/v1/hello", nil, &h)
@@ -1862,17 +1878,7 @@ func (c *Client) Hello(ctx context.Context) (Hello, error) {
 }
 
 func (c *Client) PutConfig(ctx context.Context, cfg engine.Config) error {
-	var out struct {
-		OK    bool   `json:"ok"`
-		Error string `json:"error"`
-	}
-	if err := c.do(ctx, "PUT", "/v1/config", cfg, &out); err != nil {
-		return err
-	}
-	if !out.OK {
-		return errors.New(out.Error)
-	}
-	return nil
+	return c.do(ctx, "PUT", "/v1/config", cfg, &configResult{})
 }
 
 func (c *Client) Map(ctx context.Context, m MapRequest) error {
@@ -1950,43 +1956,11 @@ func (c *Client) XrayUpload(ctx context.Context, filename string, data []byte) (
 	if filename != "" {
 		q.Set("filename", filename)
 	}
-	endpoint := "https://" + c.Addr + "/v1/xray/upload"
-	if enc := q.Encode(); enc != "" {
-		endpoint += "?" + enc
-	}
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, bytes.NewReader(data))
-	if err != nil {
-		return "", err
-	}
-	req.Header.Set("Content-Type", "application/octet-stream")
-	resp, err := long.Do(req)
-	if err != nil {
-		return "", err
-	}
-	defer resp.Body.Close()
-	rb, err := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
-	if err != nil {
-		return "", err
-	}
-	if resp.StatusCode == http.StatusNotFound {
-		return "", ErrUnsupported
-	}
-	if resp.StatusCode != http.StatusOK {
-		var e struct {
-			Error string `json:"error"`
-		}
-		_ = json.Unmarshal(rb, &e)
-		if e.Error == "" {
-			e.Error = strings.TrimSpace(string(rb))
-		}
-		return "", errors.New(e.Error)
-	}
 	var out struct {
-		OK      bool   `json:"ok"`
 		Version string `json:"version"`
 	}
-	_ = json.Unmarshal(rb, &out)
-	return out.Version, nil
+	err := c.doWith(&long, ctx, http.MethodPost, "/v1/xray/upload?"+q.Encode(), rawBody{data: data}, &out)
+	return out.Version, err
 }
 
 // DNSLookup runs a diagnostic DNS lookup through the remote node's Edge DNS server.

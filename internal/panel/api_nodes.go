@@ -133,7 +133,10 @@ func (w *webServer) getNode(rw http.ResponseWriter, r *http.Request) {
 }
 
 func (w *webServer) saveNode(rw http.ResponseWriter, r *http.Request) {
-	var in store.Node
+	var in struct {
+		store.Node
+		Settings *store.NodeMgmtSettings `json:"mgmt_settings"`
+	}
 	if err := readJSON(r, &in); err != nil {
 		writeErr(rw, 400, err.Error())
 		return
@@ -163,6 +166,13 @@ func (w *webServer) saveNode(rw http.ResponseWriter, r *http.Request) {
 		n.Addr = a.String()
 		if in.APIPort > 0 && in.APIPort < 65536 {
 			n.APIPort = in.APIPort
+		}
+		if in.Settings != nil {
+			n.MgmtSettings = *in.Settings
+			if err := n.ValidateMgmtSettings(); err != nil {
+				writeErr(rw, 400, err.Error())
+				return
+			}
 		}
 		mgmtAddr := strings.TrimSpace(in.MgmtAddr)
 		if mgmtAddr != "" && !config.ValidHost(mgmtAddr) {
@@ -496,11 +506,13 @@ func (w *webServer) updateAllNodes(rw http.ResponseWriter, r *http.Request) {
 }
 
 func (w *webServer) nodeDiagnostics(rw http.ResponseWriter, r *http.Request) {
-	var in struct {
-		Mode string `json:"mode"`
+	var in diagnosticInput
+	if err := readJSON(r, &in); err != nil {
+		writeErr(rw, 400, err.Error())
+		return
 	}
-	if err := readJSON(r, &in); err != nil || (in.Mode != "direct" && in.Mode != "current") {
-		writeErr(rw, 400, "mode must be direct or current")
+	if err := in.validate(true); err != nil {
+		writeErr(rw, 400, err.Error())
 		return
 	}
 	n, err := w.p.DB.Node(pathID(r))
@@ -508,19 +520,18 @@ func (w *webServer) nodeDiagnostics(rw http.ResponseWriter, r *http.Request) {
 		writeErr(rw, 404, "no such node")
 		return
 	}
-	if n.Local || !n.Joined {
-		writeErr(rw, 400, "diagnostics require a joined remote node")
+	result, err := w.runDiagnostics(r.Context(), n, in)
+	if err != nil {
+		code := 400
+		if err == errDiagnosticBusy {
+			code = 429
+		} else if err == context.DeadlineExceeded {
+			code = 504
+		}
+		writeErr(rw, code, err.Error())
 		return
 	}
-	mode := in.Mode
-	if mode == "current" {
-		mode = n.EffectiveMgmtMode()
-	}
-	c := w.p.managementClient(n, mode)
-	writeJSON(rw, struct {
-		Mode string `json:"mode"`
-		node.ConnectionDiagnostics
-	}{mode, c.Diagnose(r.Context())})
+	writeJSON(rw, result)
 }
 
 func (w *webServer) syncNode(rw http.ResponseWriter, r *http.Request) {
@@ -534,9 +545,7 @@ func (w *webServer) syncNode(rw http.ResponseWriter, r *http.Request) {
 		writeJSON(rw, map[string]bool{"ok": true})
 		return
 	}
-	ctx, cancel := context.WithTimeout(r.Context(), 15*time.Second)
-	defer cancel()
-	if err := w.p.nodes.forceSync(ctx, n.ID); err != nil {
+	if err := w.p.nodes.forceSync(r.Context(), n.ID); err != nil {
 		writeErr(rw, 502, err.Error())
 		return
 	}

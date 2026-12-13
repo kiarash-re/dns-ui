@@ -4,7 +4,18 @@ import { t } from '../i18n';
 interface Port { proto: string; from: number; to?: number }
 interface SysStats { cpu_pct: number; mem_used: number; mem_total: number; disk_used: number; disk_total: number; load1: number }
 interface XrayLive { installed: boolean; version: string; running: boolean; active_tag: string; error?: string; tun_up?: boolean }
+const mg = (key: string) => t('nodes.management.' + key);
+function managementError(error: string): string {
+  const keys: Record<string, string> = {
+    'timeout': 'timeout', 'request timed out': 'timeout', 'context deadline exceeded': 'timeout',
+    'authentication failed': 'auth_failed', 'connection failed': 'connection_failed', 'node request failed': 'failed',
+    'client certificate not requested': 'unverified', 'missing node version': 'missing_version',
+    'diagnostics already running or capacity reached': 'busy',
+  };
+  return Object.prototype.hasOwnProperty.call(keys, error) ? mg(keys[error]) : error;
+}
 interface Live {
+  health_state: string; reachable: boolean; traffic_eligible: boolean;
   status: string; last_seen: number; latency_ms: number; error?: string; version?: string; started?: number;
   addrs?: string[]; open: number; l4_maps: number; spark: number[]; synced: boolean;
   updating?: boolean; update_error?: string; docker?: boolean; sys?: SysStats; xray?: XrayLive;
@@ -12,6 +23,7 @@ interface Live {
 }
 interface Node {
   id: number; name: string; local: boolean; enabled: boolean; drain?: boolean; addr: string; addr6: string; api_port: number;
+  mgmt_settings?: { protocol?: string; [key: string]: string | number | undefined };
   mgmt_addr?: string; mgmt_port?: number; mgmt_mode?: string; mgmt_xray_tag?: string;
   l7: boolean; l4: boolean; dns: boolean; xray: boolean; pool: string[];
   cert_expires: number; join_expires: number; joined: boolean; cc: string; live: Live; traffic_24h: number;
@@ -19,10 +31,25 @@ interface Node {
 }
 interface Diagnostics {
   ok: boolean; mode: 'direct' | 'xray'; address: string;
-  stage: 'connect' | 'tls' | 'write' | 'wait' | 'response' | 'done'; error?: string;
+  stage: string; error?: string;
   connect_ms?: number; tls_ms?: number; ttfb_ms?: number; total_ms: number;
   tls_version?: string; protocol?: string; mtls: boolean; status_code?: number;
 }
+interface Trace extends Pick<Diagnostics, 'protocol' | 'tls_version' | 'connect_ms' | 'tls_ms' | 'ttfb_ms' | 'total_ms' | 'status_code'> {
+  timestamp: string; method: string; path: string; conn_reused: boolean; correlation_id: string; failure_stage: string;
+  server_timings?: Record<string, number>; req_wire_bytes: number; resp_wire_bytes: number;
+  direction?: string; size: number; compressed?: boolean;
+}
+interface HistoryReport {
+  health_state: string; traffic_eligible: boolean; last_health_ok: number; last_sync_ok: number; last_poll_ok: number;
+  sync_retry_count: number; next_sync_retry_at: number; recent_traces: Trace[];
+}
+interface Series {
+  success_rate: number; reused_count: number; min_ms: number; avg_ms: number; max_ms: number;
+  attempts: (Diagnostics & {conn_reused: boolean})[];
+}
+type TestResult = Diagnostics | Series | Record<'http1' | 'h2', Record<'repeated' | 'persistent', Series>>
+  | {unsupported: boolean; attempts: Trace[]};
 interface NodeLogLine { ts: number; level: string; comp: string; msg: string }
 interface Release { tag: string; name: string; published_at: string; prerelease: boolean }
 
@@ -98,10 +125,9 @@ start(async () => {
     const l = n.live;
     if (!n.enabled) return '<span class="st" style="color:var(--text-3)"><span class="dot"></span>' + esc(tr('common.disabled', 'Off')) + '</span>';
     if (!n.local && !n.joined) return '<span class="st" style="color:var(--warn)"><span class="dot dot--warn dot--live"></span>' + esc(tr('nodes.waiting_join', 'Waiting to join')) + '</span>';
-    if (l.status === 'ok') return '<span class="st" style="color:var(--text-2)"><span class="dot dot--ok dot--live"></span>' + esc(tr('common.online', 'Online')) + '</span>';
-    const late = l.last_seen ? Math.round(Date.now() / 1000 - l.last_seen) : 0;
-    if (l.status === 'warn') return '<span class="st" style="color:var(--warn)"><span class="dot dot--warn dot--live"></span>No contact ' + late + ' s</span>';
-    return '<span class="st" style="color:var(--error)"><span class="dot dot--error dot--live"></span>' + (l.last_seen ? 'Down ' + duration(late) : 'Not reachable') + '</span>';
+    const tone = l.status === 'ok' ? 'ok' : l.status === 'warn' ? 'warn' : 'error';
+    return '<span class="st" style="color:var(--' + tone + ')"><span class="dot dot--' + tone + ' dot--live"></span>'
+      + esc(mg(l.health_state)) + '</span>';
   }
 
   function roleBadges(n: Node): string {
@@ -128,7 +154,7 @@ start(async () => {
       ? tr('nodes.runs_local', 'Runs on the panel server')
       : !n.joined
         ? tr('nodes.run_install', 'Run the install command on the server')
-        : 'mTLS · cert valid ' + certDays + ' d' + (l.error ? ' · ' + esc(l.error) : '');
+        : 'mTLS · cert valid ' + certDays + ' d' + (l.error ? ' · ' + esc(managementError(l.error)) : '');
     if (l.updating) foot = '<span style="color:var(--info)">Updating to ' + esc(status ? status.version : '') + '…</span>';
     else if (l.update_error) foot += ' · <span style="color:var(--warn)" title="' + esc(l.update_error) + '">update failed</span>';
     else if (outdated && l.docker && !n.local) foot += ' · <span style="color:var(--warn)" title="docker compose pull &amp;&amp; docker compose up -d">pull the new image</span>';
@@ -154,6 +180,7 @@ start(async () => {
       + (n.xray ? '<span class="tag tag--xray">Xray</span>' : '')
       + (!n.local && n.mgmt_mode === 'xray' ? '<span class="tag tag--xray" title="' + esc(tr('nodes.mgmt_via_xray_tip', 'Managed via panel Xray')) + '">' + esc(tr('nodes.mgmt_xray_badge', 'Mgmt: Xray')) + (n.mgmt_xray_tag ? ' (' + esc(n.mgmt_xray_tag) + ')' : '') + '</span>' : '')
       + (!n.local && n.mgmt_addr ? '<span class="tag" title="' + esc(tr('nodes.mgmt_custom_addr_tip', 'Custom management endpoint')) + '">Mgmt: ' + esc(n.mgmt_addr) + (n.mgmt_port ? ':' + n.mgmt_port : '') + '</span>' : '')
+      + (l.reachable && !l.traffic_eligible && !n.local ? '<span class="badge warn">' + esc(mg('excluded')) + '</span>' : '')
       + (l.docker ? '<span class="tag">Docker</span>' : '')
       + '</div>'
       + '<div class="n-stats">'
@@ -326,6 +353,7 @@ start(async () => {
   function poolVis() { $('n-pool-row').hidden = !inp('n-l4').checked; }
   function mgmtVis() {
     const isLocal = !!(self && self.local);
+    $('n-advanced').hidden = isLocal;
     $('n-mgmt-mode-row').hidden = isLocal;
     $('n-mgmt-addr-row').hidden = isLocal;
     $('n-mgmt-xray-row').hidden = isLocal || sel('n-mgmt-mode').value !== 'xray';
@@ -372,7 +400,12 @@ start(async () => {
     $('n-cmd-h').textContent = hint || 'Run on the node as root. The token is valid for 30 minutes.';
     $('n-dcmd-t').textContent = docker || ''; $('n-dcmd-row').hidden = !docker;
   }
+  const advanced = $<HTMLDetailsElement>('n-advanced');
+  const settings = Array.from(advanced.querySelectorAll('input'));
   function fill(n: Node | null) {
+    advanced.open = false;
+    sel('n-protocol').value = n?.mgmt_settings?.protocol || 'auto';
+    settings.forEach(el => { el.value = String(n?.mgmt_settings?.[el.id.slice(2)] || el.defaultValue); });
     self = n;
     joinDone = false;
     $('n-title').textContent = n ? 'Edit ' + n.name : tr('nodes.add_node', 'Add node');
@@ -412,6 +445,8 @@ start(async () => {
     if (joinDone) { joinDone = false; closeModals(); return; }
     busy(e.currentTarget as HTMLElement, async () => {
       const pending = inp('n-pool-q').value.trim(); if (pending) { commitPool(pending); inp('n-pool-q').value = ''; }
+      const invalid = settings.find(el => !el.validity.valid);
+      if (invalid && !self?.local) { advanced.open = true; invalid.reportValidity(); return; }
       const mgmtMode = sel('n-mgmt-mode').value === 'xray' ? 'xray' : 'direct';
       const mgmtPortVal = parseInt(inp('n-mgmt-port').value.trim(), 10);
       const body = {
@@ -427,6 +462,7 @@ start(async () => {
         api_port: +inp('n-port').value || 2097,
         mgmt_addr: inp('n-mgmt-addr').value.trim(),
         mgmt_port: Number.isFinite(mgmtPortVal) && mgmtPortVal > 0 ? mgmtPortVal : 0,
+        mgmt_settings: { protocol: sel('n-protocol').value, ...Object.fromEntries(settings.map(el => [el.id.slice(2), el.valueAsNumber])) },
         mgmt_mode: mgmtMode,
         mgmt_xray_tag: mgmtMode === 'xray' ? inp('n-mgmt-xray-tag').value.trim() : '',
       };
@@ -695,7 +731,7 @@ start(async () => {
     return '<div class="ns-xray"><strong style="color:var(' + (d.ok ? '--ok' : '--error') + ')">'
       + esc(d.ok ? t('nodes.diag_done') : t('nodes.diag_failed') + ' ' + stage) + '</strong>'
       + '<bdi dir="ltr" class="mono">' + esc(d.address) + '</bdi>'
-      + (d.error ? '<div class="ns-err" dir="ltr">' + esc(d.error) + '</div>' : '')
+      + (d.error && d.error !== d.stage + ' failed' ? '<div class="ns-err" dir="auto">' + esc(managementError(d.error)) + '</div>' : '')
       + '<dl>' + row(t('nodes.mgmt_mode'), t(viaXray ? 'nodes.mgmt_xray' : 'nodes.mgmt_direct'))
       + row(connect, ms(d.connect_ms)) + row(t('nodes.diag_tls'), ms(d.tls_ms))
       + row('mTLS', t(d.mtls ? 'nodes.diag_verified' : 'nodes.diag_unknown'))
@@ -705,37 +741,119 @@ start(async () => {
       + '</dl></div>';
   }
 
+  const detail = (label: string, value: string) => '<dt>' + esc(label) + '</dt><dd><bdi>' + esc(value) + '</bdi></dd>';
+  const durationMS = (ms?: number) => ms == null ? '—' : ms.toFixed(1) + ' ms';
+
+  function traceHtml(d: Trace): string {
+    const title = d.direction
+      ? [mg(d.direction), bytes(d.size), mg(d.compressed ? 'compressed' : 'plain')].join(' · ')
+      : dateTime(Date.parse(d.timestamp)) + ' · ' + d.method + ' ' + d.path;
+    const stage = d.failure_stage ? t('nodes.diag_' + d.failure_stage) : '';
+    const timings = Object.entries(d.server_timings || {}).map(([key, ms]) => detail(mg(key), ms.toFixed(2))).join('');
+    return '<details><summary><bdi>' + esc(title) + '</bdi> · ' + esc(d.protocol || '—') + ' · '
+      + (d.status_code || '—') + ' · ' + durationMS(d.total_ms)
+      + (stage ? ' · <span style="color:var(--error)">' + esc(stage) + '</span>' : '')
+      + (d.direction ? ' · ' + esc(mg('wire')) + ' ' + bytes(d.direction === 'download' ? d.resp_wire_bytes : d.req_wire_bytes) : '')
+      + '</summary><dl>' + detail(mg('id'), d.correlation_id)
+      + detail(t('nodes.diag_protocol'), [d.protocol, d.tls_version, mg(d.conn_reused ? 'reused' : 'fresh')].join(' · '))
+      + detail(t('nodes.diag_connect'), durationMS(d.connect_ms)) + detail(t('nodes.diag_tls'), durationMS(d.tls_ms))
+      + detail(t('nodes.diag_ttfb'), durationMS(d.ttfb_ms)) + detail(mg('upload'), bytes(d.req_wire_bytes))
+      + detail(mg('download'), bytes(d.resp_wire_bytes)) + '</dl>'
+      + (timings ? '<strong>' + esc(mg('server')) + '</strong><dl>' + timings + '</dl>' : '') + '</details>';
+  }
+
+  function seriesHtml(s: Series): string {
+    return '<dl>' + detail(mg('success'), s.success_rate.toFixed(1) + '%')
+      + detail(mg('latency'), [s.min_ms, s.avg_ms, s.max_ms].map(v => v.toFixed(1)).join(' / '))
+      + detail(mg('reused'), s.reused_count + ' / ' + s.attempts.length) + '</dl>'
+      + s.attempts.map((d, i) => '<details><summary>' + (i + 1) + ' · ' + esc(mg(d.conn_reused ? 'reused' : 'fresh'))
+        + ' · ' + esc(d.protocol || '—') + ' · ' + durationMS(d.total_ms)
+        + ' · ' + esc(t('nodes.diag_' + d.stage)) + '</summary>' + diagnosticsHtml(d) + '</details>').join('');
+  }
+
+  function testHtml(result: TestResult): string {
+    if ('address' in result) return diagnosticsHtml(result);
+    if ('unsupported' in result) return result.unsupported ? esc(mg('unsupported')) : result.attempts.map(traceHtml).join('');
+    if ('success_rate' in result) return seriesHtml(result);
+    return (['http1', 'h2'] as const).map(p => (['repeated', 'persistent'] as const).map(k =>
+      '<h3><bdi>' + (p === 'http1' ? 'HTTP/1.1' : 'HTTP/2') + '</bdi> · ' + esc(mg(k)) + '</h3>' + seriesHtml(result[p][k])).join('')).join('');
+  }
+
+  function overviewHtml(l: HistoryReport): string {
+    const stamp = (s: number) => s ? dateTime(s * 1000) : '—';
+    return '<dl>' + detail(mg('state'), mg(l.health_state)) + detail(mg('traffic'), mg(l.traffic_eligible ? 'eligible' : 'excluded'))
+      + detail(mg('last_health_ok'), stamp(l.last_health_ok)) + detail(mg('last_sync_ok'), stamp(l.last_sync_ok))
+      + detail(mg('last_poll_ok'), stamp(l.last_poll_ok)) + detail(mg('retry'), String(l.sync_retry_count))
+      + detail(mg('next'), stamp(l.next_sync_retry_at)) + '</dl>';
+  }
+
   let diagSession = 0;
   function openDiagnostics(n: Node) {
     const session = ++diagSession;
     const run = $<HTMLButtonElement>('nd-run');
-    const mode = sel('nd-mode');
-    const out = $('nd-result');
+    const mode = sel('nd-mode'), protocol = sel('nd-protocol'), test = sel('nd-test');
+    const out = $('nd-result'), summary = $('nd-summary'), tabs = $('nd-tabs');
+    const path = 'nodes/' + n.id + '/diagnostics';
     const xray = n.mgmt_mode === 'xray';
+    const report: Record<string, HistoryReport | TestResult> = {};
+    const choices: Record<string, string[]> = {
+      overview: ['single'], connection: ['single', 'repeated', 'protocol_compare'],
+      payloads: ['payload', 'config_dryrun'], persistent: ['persistent'], recent: [],
+    };
+    let tab = 'overview';
     $('nd-name').textContent = n.name;
     $('nd-current').textContent = t('nodes.diag_current') + ' · ' + t(xray ? 'nodes.mgmt_xray' : 'nodes.mgmt_direct');
     mode.value = 'current';
     mode.options[1].hidden = !xray;
-    mode.disabled = !xray;
-    run.disabled = false;
-    out.textContent = '';
-    mode.onchange = () => { out.textContent = ''; };
-    run.onclick = async () => {
-      if (run.disabled) return;
-      run.disabled = mode.disabled = true;
+    protocol.value = n.mgmt_settings?.protocol || 'auto';
+    tabs.innerHTML = Object.keys(choices).map(k => '<button type="button" class="btn" data-tab="' + k + '">' + esc(mg(k)) + '</button>').join('');
+    function lock(pending: boolean) {
+      run.disabled = test.disabled = pending;
+      mode.disabled = pending || !xray;
+      protocol.disabled = pending || test.value === 'protocol_compare';
+      tabs.querySelectorAll('button').forEach(button => { button.disabled = pending; });
+    }
+    async function execute(history: boolean) {
+      lock(true);
       out.textContent = t('nodes.diag_running');
       try {
-        const d = await post<Diagnostics>('nodes/' + n.id + '/diagnostics', { mode: mode.value });
-        if (session === diagSession) out.innerHTML = diagnosticsHtml(d);
-      } catch (e) {
-        if (session === diagSession) out.textContent = e instanceof Error ? e.message : String(e);
-      } finally {
-        if (session === diagSession) {
-          run.disabled = false;
-          mode.disabled = !xray;
+        if (history) {
+          const h = await get<HistoryReport>(path + '/history');
+          if (session !== diagSession) return;
+          report.history = h;
+          if (tab === 'overview') summary.innerHTML = overviewHtml(h);
+          out.innerHTML = tab === 'recent' ? h.recent_traces.slice().reverse().map(traceHtml).join('') || esc(mg('empty')) : '';
+        } else {
+          const d = await post<TestResult>(path, { mode: mode.value, protocol: protocol.value, test: test.value });
+          if (session !== diagSession) return;
+          report[[mode.value, protocol.value, test.value].join('/')] = d;
+          out.innerHTML = testHtml(d);
         }
+      } catch (e) {
+        if (session === diagSession) out.textContent = managementError(e instanceof Error ? e.message : String(e));
+      } finally {
+        if (session === diagSession) lock(false);
       }
+    }
+    function selectTab(key: string) {
+      tab = key;
+      tabs.querySelectorAll('button').forEach(button => button.setAttribute('aria-pressed', String(button.dataset.tab === tab)));
+      out.textContent = summary.textContent = '';
+      $('nd-settings').hidden = tab === 'recent';
+      $('nd-test-row').hidden = choices[tab].length < 2;
+      test.replaceChildren(...choices[tab].map(k => new Option(mg(k), k)));
+      run.textContent = tab === 'recent' ? mg('refresh') : t('nodes.diag_run');
+      lock(false);
+      if (tab === 'overview' || tab === 'recent') void execute(true);
+    }
+    tabs.onclick = e => {
+      const key = (e.target as HTMLElement).closest('button')?.dataset.tab;
+      if (key) selectTab(key);
     };
+    mode.onchange = protocol.onchange = test.onchange = () => { out.textContent = ''; lock(false); };
+    run.onclick = () => execute(tab === 'recent');
+    $('nd-copy').onclick = () => copyText(JSON.stringify(report, null, 2)).then(() => toast(mg('copied')), fail);
+    selectTab('overview');
     openModal('m-node-diag');
   }
 

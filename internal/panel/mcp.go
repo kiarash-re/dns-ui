@@ -132,6 +132,64 @@ func (w *webServer) registerMCPTools(s *mcp.Server, admin *store.Admin) {
 	})
 
 	regSuper(mcp.Tool{
+		Name: "get_node_diagnostics", Description: "Read management health and sanitized production traces for one or all remote nodes.", ReadOnly: true, Annotations: ro,
+		InputSchema: schema(map[string]any{"node_id": map[string]any{"type": "integer", "minimum": 0}}),
+		Handler: func(ctx context.Context, raw json.RawMessage) (any, error) {
+			var in struct {
+				ID int64 `json:"node_id"`
+			}
+			if len(raw) > 0 {
+				if err := json.Unmarshal(raw, &in); err != nil {
+					return nil, err
+				}
+			}
+			if in.ID < 0 {
+				return nil, errors.New("invalid node ID")
+			}
+			nodes, err := w.p.DB.Nodes()
+			if err != nil {
+				return nil, err
+			}
+			out := []map[string]any{}
+			for _, n := range nodes {
+				if !n.Local && (in.ID == 0 || in.ID == n.ID) {
+					out = append(out, w.diagnosticHistory(n))
+				}
+			}
+			return out, nil
+		},
+	})
+	regSuper(mcp.Tool{
+		Name: "run_node_diagnostics", Description: "Run bounded non-destructive tests against a saved, joined remote node.", ReadOnly: true, Annotations: ro,
+		InputSchema: schema(map[string]any{
+			"node_id":  map[string]any{"type": "integer", "minimum": 1},
+			"mode":     map[string]any{"type": "string", "enum": []string{"direct", "current"}},
+			"test":     map[string]any{"type": "string", "enum": []string{"single", "repeated", "persistent", "protocol_compare", "payload", "config_dryrun"}},
+			"protocol": map[string]any{"type": "string", "enum": []string{"auto", "h2", "http1"}},
+		}, "node_id", "mode"),
+		Handler: func(ctx context.Context, raw json.RawMessage) (any, error) {
+			var in struct {
+				ID int64 `json:"node_id"`
+				diagnosticInput
+			}
+			if err := json.Unmarshal(raw, &in); err != nil {
+				return nil, err
+			}
+			if err := in.validate(false); err != nil {
+				return nil, err
+			}
+			if in.ID <= 0 {
+				return nil, errors.New("invalid node ID")
+			}
+			n, err := w.p.DB.Node(in.ID)
+			if err != nil {
+				return nil, errors.New("no such node")
+			}
+			return w.runDiagnostics(ctx, n, in.diagnosticInput)
+		},
+	})
+
+	regSuper(mcp.Tool{
 		Name: "list_nodes", Description: "List all forwarding servers (including the local panel server) with live status, roles (L7/L4/DNS/Xray), pool IPs and 24h traffic.",
 		ReadOnly: true, Annotations: ro,
 		Handler: func(ctx context.Context, _ json.RawMessage) (any, error) { return w.mcpNodes() },

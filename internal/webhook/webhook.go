@@ -31,6 +31,7 @@ const (
 	EventActivatedFromHold = "activated_from_hold"
 	EventPlanRenewed       = "plan_renewed"
 	EventNodeDown          = "node_down"
+	EventNodeBackOnline    = "node_back_online"
 	EventXrayFailover      = "xray_failover"
 	EventTest              = "test"
 )
@@ -43,6 +44,7 @@ var AllEvents = []string{
 	EventActivatedFromHold,
 	EventPlanRenewed,
 	EventNodeDown,
+	EventNodeBackOnline,
 	EventXrayFailover,
 }
 

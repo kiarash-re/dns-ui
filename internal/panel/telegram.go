@@ -132,7 +132,7 @@ func (p *Panel) notify(kind, text string) {
 	if !t.Enabled {
 		return
 	}
-	on := map[string]bool{"login": t.Notify.Login, "failed_login": t.Notify.FailedLogin, "node_down": t.Notify.NodeDown, "cert_expiry": t.Notify.CertExpiry}[kind]
+	on := map[string]bool{"login": t.Notify.Login, "failed_login": t.Notify.FailedLogin, "node_down": t.Notify.NodeDown, "node_back_online": t.Notify.NodeDown, "cert_expiry": t.Notify.CertExpiry}[kind]
 	if !on {
 		return
 	}
