@@ -137,6 +137,18 @@ In the panel, open **Nodes > Add node** and run the command it shows as root on
 the new server. The command is valid for 30 minutes. The panel server itself can
 forward too, as "This server".
 
+### Checking a node connection
+
+Open **Connection diagnostics** on a joined remote node's card. Compare the
+current management path with a direct connection from the panel. Each test
+opens a fresh connection and calls `GET /v1/hello` with the panel's usual mTLS
+credentials. It leaves the saved path and the node's live status unchanged.
+
+Connection time includes proxy setup when using Xray. Time to first byte
+starts when the request begins, so it already includes connection and TLS
+setup. If the test succeeds but `PUT /v1/config` times out, check the node
+logs for that request. The test does not upload or apply a configuration.
+
 ## How it works
 
 Clients use DNS-UI as their DNS server. Names in your DNS groups are answered

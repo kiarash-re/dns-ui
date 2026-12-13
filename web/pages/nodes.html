@@ -75,6 +75,11 @@
 .nl-auto{ display:inline-flex; align-items:center; gap:7px; font-size:calc(12px*var(--fs)); color:var(--text-2); margin-left:auto; cursor:pointer; }
 .x-log{ background:var(--bg); border:1px solid var(--border); border-radius:10px; padding:10px 12px; font-family:var(--font-mono); font-size:calc(11.5px*var(--fs)); line-height:1.55; max-height:420px; min-height:200px; overflow:auto; white-space:pre-wrap; word-break:break-all; color:var(--text-2); margin:0 0 12px; direction:ltr; text-align:left; }
 
+.nd-results{ overflow-wrap:anywhere; }
+.nd-results dl{ display:grid; grid-template-columns:1fr minmax(0,1fr); gap:8px; margin:4px 0; }
+.nd-results dd{ margin:0; text-align:end; }
+.nd-results dt{ color:var(--text-2); }
+
 /* Node stats modal */
 .ns-meters{ background:var(--surface-2); border-radius:10px; padding:10px 14px; margin-bottom:12px; }
 .ns-meters .m-row{ grid-template-columns:56px 1fr 110px; }
@@ -207,6 +212,28 @@
       <pre class="x-log mono" id="nl-out" dir="ltr">Loading…</pre>
     </div>
     <div class="dialog-foot"><button class="btn" data-close data-i18n="common.close">Close</button></div>
+  </div>
+</div>
+
+<div class="modal" id="m-node-diag" hidden>
+  <div class="dialog" role="dialog" aria-modal="true" aria-labelledby="nd-title">
+    <div class="dialog-head"><h2 id="nd-title" data-i18n="nodes.diag">Connection diagnostics</h2><button class="icon-btn" data-close aria-label="Close"><svg class="icon icon-16"><use href="#i-x"></use></svg></button></div>
+    <div class="dialog-body">
+      <strong id="nd-name" dir="auto"></strong>
+      <p class="hint" data-i18n="nodes.diag_hint">Only GET /v1/hello is tested. No configuration is sent or saved.</p>
+      <div class="frow">
+        <label for="nd-mode" data-i18n="nodes.mgmt_mode">Management path</label>
+        <select id="nd-mode" class="select">
+          <option value="current" id="nd-current"></option>
+          <option value="direct" data-i18n="nodes.mgmt_direct">Direct</option>
+        </select>
+      </div>
+      <div class="nd-results" id="nd-result" role="status" aria-live="polite"></div>
+    </div>
+    <div class="dialog-foot">
+      <button class="btn" data-close data-i18n="common.close">Close</button>
+      <button type="button" class="btn btn--primary" id="nd-run" data-i18n="nodes.diag_run">Run test</button>
+    </div>
   </div>
 </div>
 

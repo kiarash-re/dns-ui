@@ -221,15 +221,7 @@ func (m *nodeManager) sync(nodes []*store.Node) {
 			r.host, r.port = host, port
 			r.mgmtMode, r.mgmtXrayTag = mode, tag
 			r.xrayGen = curXrayGen
-			id := n.ID
-			var dial node.DialFunc
-			if mode == "xray" {
-				xrayTag := tag
-				dial = func(ctx context.Context, _ string, addr string) (net.Conn, error) {
-					return m.p.dialManagementViaXray(ctx, xrayTag, addr)
-				}
-			}
-			r.client = node.NewClientWithDialer(n.ID, host, port, m.p.CA, func(serial string) bool { return m.p.nodeCertOK(id, serial) }, dial)
+			r.client = m.p.managementClient(n, mode)
 			r.pushed = 0
 		}
 		r.mu.Unlock()
@@ -244,6 +236,20 @@ func (m *nodeManager) sync(nodes []*store.Node) {
 			delete(m.remote, id)
 		}
 	}
+}
+
+func (p *Panel) managementClient(n *store.Node, mode string) *node.Client {
+	id := n.ID
+	var dial node.DialFunc
+	if mode == "xray" {
+		tag := strings.TrimSpace(n.MgmtXrayTag)
+		dial = func(ctx context.Context, _ string, addr string) (net.Conn, error) {
+			return p.dialManagementViaXray(ctx, tag, addr)
+		}
+	}
+	return node.NewClientWithDialer(id, n.EffectiveMgmtAddr(), n.EffectiveMgmtPort(), p.CA, func(serial string) bool {
+		return p.nodeCertOK(id, serial)
+	}, dial)
 }
 
 func (p *Panel) dialManagementViaXray(ctx context.Context, tag, targetAddr string) (net.Conn, error) {

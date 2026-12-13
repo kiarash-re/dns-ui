@@ -495,6 +495,34 @@ func (w *webServer) updateAllNodes(rw http.ResponseWriter, r *http.Request) {
 	writeJSON(rw, map[string]any{"ok": true, "queued": queued})
 }
 
+func (w *webServer) nodeDiagnostics(rw http.ResponseWriter, r *http.Request) {
+	var in struct {
+		Mode string `json:"mode"`
+	}
+	if err := readJSON(r, &in); err != nil || (in.Mode != "direct" && in.Mode != "current") {
+		writeErr(rw, 400, "mode must be direct or current")
+		return
+	}
+	n, err := w.p.DB.Node(pathID(r))
+	if err != nil {
+		writeErr(rw, 404, "no such node")
+		return
+	}
+	if n.Local || !n.Joined {
+		writeErr(rw, 400, "diagnostics require a joined remote node")
+		return
+	}
+	mode := in.Mode
+	if mode == "current" {
+		mode = n.EffectiveMgmtMode()
+	}
+	c := w.p.managementClient(n, mode)
+	writeJSON(rw, struct {
+		Mode string `json:"mode"`
+		node.ConnectionDiagnostics
+	}{mode, c.Diagnose(r.Context())})
+}
+
 func (w *webServer) syncNode(rw http.ResponseWriter, r *http.Request) {
 	n, err := w.p.DB.Node(pathID(r))
 	if err != nil {

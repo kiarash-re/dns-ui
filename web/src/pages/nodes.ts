@@ -17,6 +17,12 @@ interface Node {
   cert_expires: number; join_expires: number; joined: boolean; cc: string; live: Live; traffic_24h: number;
   pool_use: Record<string, { group: string; ports: Port[] }[]>; detected: string[]; install?: string; install_docker?: string;
 }
+interface Diagnostics {
+  ok: boolean; mode: 'direct' | 'xray'; address: string;
+  stage: 'connect' | 'tls' | 'write' | 'wait' | 'response' | 'done'; error?: string;
+  connect_ms?: number; tls_ms?: number; ttfb_ms?: number; total_ms: number;
+  tls_version?: string; protocol?: string; mtls: boolean; status_code?: number;
+}
 interface NodeLogLine { ts: number; level: string; comp: string; msg: string }
 interface Release { tag: string; name: string; published_at: string; prerelease: boolean }
 
@@ -161,6 +167,7 @@ start(async () => {
       + '<div class="n-pool">Pool IPs: ' + (n.pool.length ? '<span>' + n.pool.map(esc).join(', ') + '</span>' : 'none') + (l.l4_maps ? ' · ' + l.l4_maps + ' client mappings' : '') + '</div>'
       + '<div class="n-actions">'
       + '<button type="button" class="icon-btn" data-stats="' + n.id + '" data-id="' + n.id + '" aria-label="Stats" title="' + esc(tr('nodes.stats', 'Stats')) + '">' + icon('i-gauge', 'icon-16') + '</button>'
+      + (!n.local && n.joined ? '<button type="button" class="icon-btn" data-diag="' + n.id + '" aria-label="' + esc(t('nodes.diag')) + '" title="' + esc(t('nodes.diag')) + '">' + icon('i-activity', 'icon-16') + '</button>' : '')
       + (canOperate ? '<button type="button" class="icon-btn" data-logs="' + n.id + '" data-id="' + n.id + '" aria-label="Logs" title="' + esc(tr('nodes.live_logs', 'Live logs')) + '">' + icon('i-terminal', 'icon-16') + '</button>' : '')
       + (canOperate ? '<button type="button" class="icon-btn" data-sync="' + n.id + '" data-id="' + n.id + '" aria-label="Force sync" title="' + esc(tr('nodes.sync', 'Force sync')) + '">' + icon('i-route', 'icon-16') + '</button>' : '')
       + (canOperate ? '<button type="button" class="icon-btn" data-geo="' + n.id + '" data-id="' + n.id + '" aria-label="Update geofiles" title="' + esc(tr('nodes.geo_update', 'Update geofiles')) + '">' + icon('i-map', 'icon-16') + '</button>' : '')
@@ -679,12 +686,71 @@ start(async () => {
     }).catch(fail);
   });
 
+  function diagnosticsHtml(d: Diagnostics): string {
+    const viaXray = d.mode === 'xray';
+    const connect = t(viaXray ? 'nodes.diag_proxy' : 'nodes.diag_connect');
+    const stage = d.stage === 'connect' ? connect : t('nodes.diag_' + d.stage);
+    const ms = (n?: number) => n == null ? '—' : n.toFixed(1) + ' ms';
+    const row = (key: string, value: string) => '<dt>' + esc(key) + '</dt><dd><bdi>' + esc(value) + '</bdi></dd>';
+    return '<div class="ns-xray"><strong style="color:var(' + (d.ok ? '--ok' : '--error') + ')">'
+      + esc(d.ok ? t('nodes.diag_done') : t('nodes.diag_failed') + ' ' + stage) + '</strong>'
+      + '<bdi dir="ltr" class="mono">' + esc(d.address) + '</bdi>'
+      + (d.error ? '<div class="ns-err" dir="ltr">' + esc(d.error) + '</div>' : '')
+      + '<dl>' + row(t('nodes.mgmt_mode'), t(viaXray ? 'nodes.mgmt_xray' : 'nodes.mgmt_direct'))
+      + row(connect, ms(d.connect_ms)) + row(t('nodes.diag_tls'), ms(d.tls_ms))
+      + row('mTLS', t(d.mtls ? 'nodes.diag_verified' : 'nodes.diag_unknown'))
+      + row(t('nodes.diag_protocol'), [d.tls_version, d.protocol].filter(Boolean).join(' · ') || '—')
+      + row('HTTP', d.status_code ? String(d.status_code) : '—')
+      + row(t('nodes.diag_ttfb'), ms(d.ttfb_ms)) + row(t('nodes.diag_total'), ms(d.total_ms))
+      + '</dl></div>';
+  }
+
+  let diagSession = 0;
+  function openDiagnostics(n: Node) {
+    const session = ++diagSession;
+    const run = $<HTMLButtonElement>('nd-run');
+    const mode = sel('nd-mode');
+    const out = $('nd-result');
+    const xray = n.mgmt_mode === 'xray';
+    $('nd-name').textContent = n.name;
+    $('nd-current').textContent = t('nodes.diag_current') + ' · ' + t(xray ? 'nodes.mgmt_xray' : 'nodes.mgmt_direct');
+    mode.value = 'current';
+    mode.options[1].hidden = !xray;
+    mode.disabled = !xray;
+    run.disabled = false;
+    out.textContent = '';
+    mode.onchange = () => { out.textContent = ''; };
+    run.onclick = async () => {
+      if (run.disabled) return;
+      run.disabled = mode.disabled = true;
+      out.textContent = t('nodes.diag_running');
+      try {
+        const d = await post<Diagnostics>('nodes/' + n.id + '/diagnostics', { mode: mode.value });
+        if (session === diagSession) out.innerHTML = diagnosticsHtml(d);
+      } catch (e) {
+        if (session === diagSession) out.textContent = e instanceof Error ? e.message : String(e);
+      } finally {
+        if (session === diagSession) {
+          run.disabled = false;
+          mode.disabled = !xray;
+        }
+      }
+    };
+    openModal('m-node-diag');
+  }
+
   // ---- Global Click Actions (all indexed by data-id) ----
   document.addEventListener('click', async e => {
     const el = e.target as HTMLElement;
     if (el.closest('[data-new]')) { fill(null); openModal('m-node'); return; }
     const rp = el.closest('[data-rmp]'); if (rp) { pool.splice(pool.indexOf(rp.getAttribute('data-rmp')!), 1); drawPool(); return; }
 
+    const diagBtn = el.closest<HTMLElement>('[data-diag]');
+    if (diagBtn) {
+      const n = nodeById(Number(diagBtn.dataset.diag));
+      if (n) openDiagnostics(n);
+      return;
+    }
     const statsBtn = el.closest<HTMLElement>('[data-stats]');
     if (statsBtn) {
       const n = nodeById(+(statsBtn.getAttribute('data-id') || statsBtn.getAttribute('data-stats')!));
