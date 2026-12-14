@@ -12,6 +12,16 @@ import (
 	"github.com/Sir-MmD/dns-ui/internal/engine"
 )
 
+func (s *Server) runApplyClientDelta(delta engine.ClientDelta) (engine.Config, error) {
+	if s.applyDeltaFn != nil {
+		return s.applyDeltaFn(delta)
+	}
+	if s.eng == nil {
+		return engine.Config{}, engine.ErrClientGeneration
+	}
+	return s.eng.ApplyClientDelta(delta)
+}
+
 func (s *Server) clientDelta(w http.ResponseWriter, r *http.Request) {
 	var delta engine.ClientDelta
 	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 16<<20)).Decode(&delta); err != nil {
@@ -20,13 +30,36 @@ func (s *Server) clientDelta(w http.ResponseWriter, r *http.Request) {
 	}
 	s.configMu.Lock()
 	defer s.configMu.Unlock()
-	before := s.eng.Config()
-	cfg, err := s.eng.ApplyClientDelta(delta)
+	s.mu.Lock()
+	degraded := s.degraded
+	s.mu.Unlock()
+	if degraded {
+		writeJSON(w, map[string]bool{"ok": false})
+		return
+	}
+	var before engine.Config
+	if s.eng != nil {
+		before = s.eng.Config()
+	}
+	applied := s.effectiveAppliedRev()
+	if applied.Version != before.Version || applied.ClientRevision != before.ClientRevision {
+		writeJSON(w, map[string]bool{"ok": false})
+		return
+	}
+	cfg, err := s.runApplyClientDelta(delta)
 	if errors.Is(err, engine.ErrClientGeneration) {
 		writeJSON(w, map[string]bool{"ok": false})
 		return
 	}
 	if err != nil {
+		s.mu.Lock()
+		if delta.Version > 0 && delta.Version == before.Version && delta.Revision > before.ClientRevision {
+			if delta.Version > s.desiredRev.Version || (delta.Version == s.desiredRev.Version && delta.Revision > s.desiredRev.ClientRevision) {
+				s.desiredRev = ConfigRevision{Version: delta.Version, ClientRevision: delta.Revision}
+			}
+		}
+		s.applyErr = err.Error()
+		s.mu.Unlock()
 		http.Error(w, err.Error(), http.StatusBadGateway)
 		return
 	}
@@ -49,9 +82,31 @@ func (s *Server) clientDelta(w http.ResponseWriter, r *http.Request) {
 			s.dns.UpdateClients(clients, removed)
 		}
 	}
-	if err := s.saveConfig(cfg); err != nil {
-		http.Error(w, "could not save client configuration", http.StatusBadGateway)
-		return
+	afterRev := ConfigRevision{Version: cfg.Version, ClientRevision: cfg.ClientRevision}
+	s.mu.Lock()
+	if cfg.ClientRevision != before.ClientRevision || !s.hasAppliedCfg {
+		s.appliedRev = afterRev
+		s.appliedCfg = cloneConfig(cfg)
+		s.hasAppliedCfg = true
+	}
+	if afterRev.Version > s.desiredRev.Version || (afterRev.Version == s.desiredRev.Version && afterRev.ClientRevision >= s.desiredRev.ClientRevision) {
+		s.desiredRev = afterRev
+		s.applyErr = ""
+	}
+	needSave := cfg.ClientRevision != before.ClientRevision || s.durableRev != afterRev || s.saveErr != ""
+	s.mu.Unlock()
+	if needSave {
+		if err := s.runSaveConfig(cfg, nil); err != nil {
+			s.mu.Lock()
+			s.saveErr = "save config: " + err.Error()
+			s.mu.Unlock()
+			http.Error(w, "could not save client configuration", http.StatusBadGateway)
+			return
+		}
+		s.mu.Lock()
+		s.durableRev = afterRev
+		s.saveErr = ""
+		s.mu.Unlock()
 	}
 	writeJSON(w, map[string]bool{"ok": true})
 }
@@ -60,19 +115,46 @@ func (s *Server) saveConfig(cfg engine.Config) error {
 	if s.dir == "" {
 		return nil
 	}
+	data, err := json.Marshal(cfg)
+	if err != nil {
+		return err
+	}
+	return s.saveConfigBytes(data)
+}
+
+func (s *Server) saveConfigBytes(data []byte) error {
+	if s.dir == "" {
+		return nil
+	}
 	tmp, err := os.CreateTemp(s.dir, ".config-*.json")
 	if err != nil {
 		return err
 	}
-	defer os.Remove(tmp.Name())
-	if err := json.NewEncoder(tmp).Encode(cfg); err != nil {
+	tmpName := tmp.Name()
+	defer os.Remove(tmpName)
+	if err := tmp.Chmod(0o600); err != nil {
+		_ = tmp.Close()
+		return err
+	}
+	if _, err := tmp.Write(data); err != nil {
+		_ = tmp.Close()
+		return err
+	}
+	if err := tmp.Sync(); err != nil {
 		_ = tmp.Close()
 		return err
 	}
 	if err := tmp.Close(); err != nil {
 		return err
 	}
-	return os.Rename(tmp.Name(), filepath.Join(s.dir, "config.json"))
+	if err := os.Rename(tmpName, filepath.Join(s.dir, "config.json")); err != nil {
+		return err
+	}
+	if d, err := os.Open(s.dir); err == nil {
+		_ = d.Sync()
+		_ = d.Close()
+	}
+	return nil
 }
 
 func (c *Client) ApplyClientDelta(ctx context.Context, delta engine.ClientDelta) error {

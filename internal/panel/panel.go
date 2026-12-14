@@ -48,27 +48,27 @@ type Panel struct {
 	Webhooks *webhook.Dispatcher
 	Started  time.Time
 
-	nodes         *nodeManager
-	web           *webServer
-	cfgVer        atomic.Int64
-	xrayGen       atomic.Int64
-	mgmtXrayDial  func(ctx context.Context, tag, targetAddr string) (net.Conn, error) // optional override for tests
-	localNodeID   atomic.Int64
-	buildMu       sync.Mutex
-	lastDNSKey    string
-	overviewCache overviewCache
-	portalMu      sync.Mutex
-	certMu        sync.RWMutex
-	cert          *tls.Certificate
-	selfCert      *tls.Certificate
-	ctx           context.Context
-	sys           *sysHandler
-	usage         *usageTracker
-	acme          *acmeState
-	restart       chan struct{}
-	m             *metrics
-	relayOnce     sync.Once
-	relayKey      []byte
+	nodes            *nodeManager
+	web              *webServer
+	cfgVer           atomic.Int64
+	xrayGen          atomic.Int64
+	mgmtXrayDial     func(ctx context.Context, tag, targetAddr string) (net.Conn, error) // optional override for tests
+	localNodeID      atomic.Int64
+	buildMu          sync.Mutex
+	lastDNSKey       string
+	overviewCache    overviewCache
+	portalMu         sync.Mutex
+	certMu           sync.RWMutex
+	cert             *tls.Certificate
+	selfCert         *tls.Certificate
+	ctx              context.Context
+	sys              *sysHandler
+	usage            *usageTracker
+	acme             *acmeState
+	restart          chan struct{}
+	m                *metrics
+	relayOnce        sync.Once
+	relayKey         []byte
 	learnMu          sync.Mutex
 	learnTimer       *time.Timer
 	learnIDs         map[int64]bool
@@ -78,8 +78,8 @@ type Panel struct {
 	portalSyncIDs    map[int64]bool
 	portalSyncClosed bool
 	monitor          monitorState
-	lifecycle     lifecycleState
-	ownerLocks    sync.Map
+	lifecycle        lifecycleState
+	ownerLocks       sync.Map
 }
 
 // Open prepares the panel from dir (database, geo files, CA). It does not start listeners.
@@ -101,6 +101,7 @@ func OpenWithConfig(dir string, cfg store.Config) (*Panel, error) {
 		return nil, fmt.Errorf("database: %w", err)
 	}
 	p := &Panel{Dir: dir, DB: db, Started: time.Now(), restart: make(chan struct{}, 1), m: newMetrics()}
+	p.usage = newUsageTracker(p)
 	p.sys = newSysHandler(slog.NewTextHandler(os.Stderr, &slog.HandlerOptions{Level: slog.LevelInfo}), db)
 	p.Log = slog.New(p.sys)
 	return p, nil
@@ -147,7 +148,10 @@ func (p *Panel) Run(ctx context.Context) error {
 		logsWG.Wait()
 	}()
 
-	p.usage = newUsageTracker(p)
+	if p.usage == nil {
+		p.usage = newUsageTracker(p)
+	}
+	p.usage.init(ctx)
 	p.acme = newACME(p)
 	p.loadCert()
 	if p.Webhooks == nil {
@@ -164,9 +168,9 @@ func (p *Panel) Run(ctx context.Context) error {
 	}()
 
 	local, _ := p.DB.LocalNode()
-	p.Xray = xray.NewManager(p.Dir, filepath.Join(p.Dir, "geo"), p.Log.With("comp", "xray"), func(s xray.Settings) {
-		p.DB.PutJSON(config.KeyXray, s)
-	})
+	p.Xray = xray.NewManager(p.Dir, filepath.Join(p.Dir, "geo"), p.Log.With("comp", "xray"), nil)
+	p.Xray.SetOnSaveDelays(p.saveXrayDelays)
+	p.Xray.SetOnSaveActiveTag(p.saveXrayFailoverActiveTag)
 	p.Xray.SetOnFailover(func(from, to string, delayMS int) {
 		p.notifyXrayChanged()
 		nodeName := "This server"
@@ -181,7 +185,9 @@ func (p *Panel) Run(ctx context.Context) error {
 		})
 	})
 	if local != nil && local.Xray {
-		if err := p.Xray.Apply(config.LoadXray(p.DB)); err != nil {
+		if xcfg, err := config.ReadXray(p.DB); err != nil {
+			p.Log.Warn("xray startup read", "comp", "xray", "err", err)
+		} else if err := p.Xray.Apply(xcfg); err != nil {
 			p.Log.Warn("xray startup", "comp", "xray", "err", err)
 		}
 	}
@@ -193,8 +199,9 @@ func (p *Panel) Run(ctx context.Context) error {
 	}()
 
 	p.Engine = engine.New(engine.Options{
-		Log: p.Log.With("comp", "engine"),
-		Geo: p.Geo,
+		StateDir: p.Dir,
+		Log:      p.Log.With("comp", "engine"),
+		Geo:      p.Geo,
 		Events: func(c logs.Conn) {
 			if a, err := netip.ParseAddr(c.Client); err == nil {
 				c.CC = p.Country(a)
@@ -231,8 +238,13 @@ func (p *Panel) Run(ctx context.Context) error {
 	if ns, err := p.DB.Nodes(); err == nil {
 		p.nodes.sync(ns)
 	}
-	p.Rebuild()
-	dcfg := config.LoadDNS(p.DB)
+	if err := p.rebuild(); err != nil {
+		return fmt.Errorf("initial policy: %w", err)
+	}
+	dcfg, err := config.ReadDNS(p.DB)
+	if err != nil {
+		return err
+	}
 	if !dcfg.Stopped && dcfg.PanelDNS {
 		if err := p.DNS.Start(dcfg); err != nil {
 			p.Log.Error("dns listeners", "comp", "dns", "err", err)
@@ -332,7 +344,10 @@ func (p *Panel) Cert() *tls.Certificate {
 
 // loadCert reads the certificate files of Settings > SSL.
 func (p *Panel) loadCert() error {
-	s := config.LoadSSL(p.DB)
+	s, err := config.ReadSSL(p.DB)
+	if err != nil {
+		return err
+	}
 	if s.Method == "none" || s.Method == "" {
 		p.certMu.Lock()
 		p.cert = nil

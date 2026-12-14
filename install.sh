@@ -11,9 +11,21 @@ set -euo pipefail
 export LC_ALL=C
 
 REPO=kiarash-re/dns-ui
-BIN=/usr/local/bin/dns-ui
-DIR=/etc/dns-ui
+BIN=${DNS_UI_INSTALL_BIN:-/usr/local/bin/dns-ui}
+BIN_DIR=$(dirname "$BIN")
+DIR=${DNS_UI_DIR:-/etc/dns-ui}
 DB_DIR=${DNS_UI_DB_DIR:-/opt/dns-ui-db}
+PG_DATA_DIR=${DNS_UI_PG_DATA_DIR:-/var/lib/postgresql/dns-ui}
+SYSTEMD_UNIT=${DNS_UI_SYSTEMD_UNIT:-/etc/systemd/system/dns-ui.service}
+SYSTEMD_RUN_DIR=${DNS_UI_SYSTEMD_RUN_DIR:-/run/systemd/system}
+DB_ENV_FILE="$DIR/database.env"
+DB_ENV_STAGED="$DIR/database.env.staging"
+DB_ENV_BACKUP="$DIR/.database.env.pre-upgrade"
+BIN_STAGED="${BIN}.new"
+BIN_BACKUP="${BIN}.pre-upgrade"
+UNIT_BACKUP="$DIR/.dns-ui.service.pre-upgrade"
+INSTALL_STATE="$DIR/.install-state"
+MIGRATED_MARKER="$DIR/.sqlite-migrated"
 DB_MODE=''
 DB_URL=''
 DB_DIRECT_URL=''
@@ -68,13 +80,125 @@ human() {
     printf (i == 1 ? "%d %s" : "%.1f %s"), b, u[i] }'
 }
 
-fsize() { if [ -f "$1" ]; then stat -c %s "$1"; else echo 0; fi; }
+fsize() { if [ -f "$1" ]; then stat -c %s "$1" 2>/dev/null || stat -f %z "$1"; else echo 0; fi; }
 
 TMP=''
 CURL_PID=''
+ROLLBACK_NEEDED=0
+ROLLBACK_DONE=0
+ACTIVATION_STARTED=0
+SERVICE_STOPPED=0
+CREATED_BIN_STAGED=0
+CREATED_DB_ENV_STAGED=0
+FRESH_INSTALL=0
+PRIOR_VERSION=''
+PRIOR_HAD_BIN=0
+PRIOR_HAD_DB_ENV=0
+PRIOR_HAD_UNIT=0
+WAS_ACTIVE=0
+SIGNIN_SAVED=0
+MIGRATION_DONE=0
+
+rollback_install() {
+  local rc=0
+  [ "$ROLLBACK_DONE" = 1 ] && return 0
+  ROLLBACK_DONE=1
+
+  if [ "$ACTIVATION_STARTED" = 1 ]; then
+    warn "Rolling back to the previous DNS-UI installation..."
+    if [ "$PRIOR_HAD_BIN" = 1 ]; then
+      if [ -f "$BIN_BACKUP" ]; then
+        if ! mv -f "$BIN_BACKUP" "$BIN"; then
+          error "failed to restore previous binary from $BIN_BACKUP"
+          rc=1
+        fi
+      else
+        error "cannot restore previous binary: backup $BIN_BACKUP is missing"
+        rc=1
+      fi
+    elif [ "$FRESH_INSTALL" = 1 ]; then
+      rm -f "$BIN" || rc=1
+    fi
+
+    if [ "$PRIOR_HAD_DB_ENV" = 1 ]; then
+      if [ -f "$DB_ENV_BACKUP" ]; then
+        if ! mv -f "$DB_ENV_BACKUP" "$DB_ENV_FILE"; then
+          error "failed to restore previous database credentials from $DB_ENV_BACKUP"
+          rc=1
+        else
+          chmod 600 "$DB_ENV_FILE" 2>/dev/null || true
+        fi
+      else
+        error "cannot restore previous database credentials: backup $DB_ENV_BACKUP is missing"
+        rc=1
+      fi
+    else
+      if [ -f "$DB_ENV_FILE" ]; then
+        rm -f "$DB_ENV_FILE" || rc=1
+      fi
+    fi
+
+    if [ "$PRIOR_HAD_UNIT" = 1 ]; then
+      if [ -f "$UNIT_BACKUP" ]; then
+        if ! mv -f "$UNIT_BACKUP" "$SYSTEMD_UNIT"; then
+          error "failed to restore previous systemd unit from $UNIT_BACKUP"
+          rc=1
+        fi
+      else
+        error "cannot restore previous systemd unit: backup $UNIT_BACKUP is missing"
+        rc=1
+      fi
+    else
+      if [ -f "$SYSTEMD_UNIT" ]; then
+        rm -f "$SYSTEMD_UNIT" || rc=1
+      fi
+    fi
+
+    systemctl daemon-reload >/dev/null 2>&1 || true
+  fi
+
+  rm -f "$BIN_STAGED" "$DB_ENV_STAGED" 2>/dev/null || true
+  CREATED_BIN_STAGED=0
+  CREATED_DB_ENV_STAGED=0
+
+  if [ "$WAS_ACTIVE" = 1 ] && { [ "$SERVICE_STOPPED" = 1 ] || [ "$ACTIVATION_STARTED" = 1 ]; }; then
+    warn "Restarting previous DNS-UI service..."
+    if ! systemctl restart dns-ui >/dev/null 2>&1; then
+      warn "failed to restart previous DNS-UI service automatically"
+      rc=1
+    else
+      sleep 1
+      if ! systemctl is-active --quiet dns-ui; then
+        warn "previous DNS-UI service did not become active after rollback"
+        rc=1
+      fi
+    fi
+  fi
+
+  if [ "$rc" = 0 ]; then
+    rm -f "$INSTALL_STATE" "$BIN_BACKUP" "$DB_ENV_BACKUP" "$UNIT_BACKUP" 2>/dev/null || true
+  else
+    warn "rollback encountered errors; preserving recovery state in $INSTALL_STATE"
+  fi
+  return "$rc"
+}
+
 cleanup() {
+  local exit_code=$?
+  trap - EXIT INT TERM
+  set +e
   if [ -n "$CURL_PID" ]; then kill "$CURL_PID" 2>/dev/null || true; fi
-  if [ -n "$TMP" ]; then rm -rf "$TMP"; fi
+  if [ "$exit_code" != 0 ] && [ "$ROLLBACK_NEEDED" = 1 ] && [ "$ROLLBACK_DONE" != 1 ]; then
+    rollback_install || true
+  fi
+  if [ "$CREATED_BIN_STAGED" = 1 ] && [ -f "$BIN_STAGED" ]; then
+    rm -f "$BIN_STAGED" 2>/dev/null || true
+  fi
+  if [ "$CREATED_DB_ENV_STAGED" = 1 ] && [ -f "$DB_ENV_STAGED" ]; then
+    rm -f "$DB_ENV_STAGED" 2>/dev/null || true
+  fi
+  if [ -n "$TMP" ]; then rm -rf "$TMP" 2>/dev/null || true; fi
+  exit "$exit_code"
 }
 trap cleanup EXIT
 trap 'echo; error "interrupted"; exit 130' INT TERM
@@ -187,36 +311,184 @@ is_pgbouncer_url() {
   [[ $1 =~ :6432(/|$|\?) ]]
 }
 
+has_configured_database_env() {
+  local f=$1
+  [ -f "$f" ] && grep -Eq '^[[:space:]]*(export[[:space:]]+)?(DNS_UI_DATABASE_URL|DATABASE_URL)=[^[:space:]#]+' "$f" 2>/dev/null
+}
+
+systemd_has_database_url() {
+  local f
+  for f in "$SYSTEMD_UNIT" "${SYSTEMD_UNIT}.d"/*.conf; do
+    [ -f "$f" ] || continue
+    if grep -Eq '^[[:space:]]*Environment=.*(DNS_UI_DATABASE_URL|DATABASE_URL)=[^[:space:]]+' "$f" 2>/dev/null; then
+      return 0
+    fi
+  done
+  return 1
+}
+
+read_db_env_file() {
+  local f=$1 line k v url='' pgb=''
+  [ -f "$f" ] || return 1
+  while IFS= read -r line || [ -n "$line" ]; do
+    case $line in '' | \#*) continue ;; esac
+    [[ $line == *=* ]] || continue
+    k=${line%%=*}
+    v=${line#*=}
+    k=${k#export }
+    v=${v%\"}; v=${v#\"}; v=${v%\'}; v=${v#\'}
+    case $k in
+      DNS_UI_DATABASE_URL) url=$v ;;
+      DATABASE_URL) [ -n "$url" ] || url=$v ;;
+      DNS_UI_DB_PGBOUNCER) pgb=$v ;;
+    esac
+  done <"$f"
+  [ -n "$url" ] || return 1
+  DB_URL=$url
+  DB_PGBOUNCER=${pgb:-$(is_pgbouncer_url "$DB_URL" && echo true || echo false)}
+  return 0
+}
+
+STATE_PHASE='' STATE_ROLE='' STATE_FRESH_INSTALL=0 STATE_LEGACY_MIGRATION=0
+STATE_MIGRATED=0 STATE_DB_MODE='' STATE_PRIOR_VERSION='' STATE_TARGET_VERSION=''
+STATE_PRIOR_HAD_BIN=0 STATE_PRIOR_HAD_DB_ENV=0 STATE_PRIOR_HAD_UNIT=0
+STATE_WAS_ACTIVE=0 STATE_SIGNIN_SAVED=0
+
+read_install_state() {
+  local f=$1 line k v
+  STATE_PHASE='' STATE_ROLE='' STATE_FRESH_INSTALL=0 STATE_LEGACY_MIGRATION=0
+  STATE_MIGRATED=0 STATE_DB_MODE='' STATE_PRIOR_VERSION='' STATE_TARGET_VERSION=''
+  STATE_PRIOR_HAD_BIN=0 STATE_PRIOR_HAD_DB_ENV=0 STATE_PRIOR_HAD_UNIT=0
+  STATE_WAS_ACTIVE=0 STATE_SIGNIN_SAVED=0
+  [ -f "$f" ] || return 1
+  while IFS= read -r line || [ -n "$line" ]; do
+    [[ $line == *=* ]] || continue
+    k=${line%%=*}
+    v=${line#*=}
+    case $k in
+      PHASE) STATE_PHASE=$v ;;
+      ROLE) STATE_ROLE=$v ;;
+      FRESH_INSTALL) STATE_FRESH_INSTALL=$v ;;
+      LEGACY_MIGRATION) STATE_LEGACY_MIGRATION=$v ;;
+      MIGRATED) STATE_MIGRATED=$v ;;
+      DB_MODE) STATE_DB_MODE=$v ;;
+      PRIOR_VERSION) STATE_PRIOR_VERSION=$v ;;
+      TARGET_VERSION) STATE_TARGET_VERSION=$v ;;
+      PRIOR_HAD_BIN) STATE_PRIOR_HAD_BIN=$v ;;
+      PRIOR_HAD_DB_ENV) STATE_PRIOR_HAD_DB_ENV=$v ;;
+      PRIOR_HAD_UNIT) STATE_PRIOR_HAD_UNIT=$v ;;
+      WAS_ACTIVE) STATE_WAS_ACTIVE=$v ;;
+      SIGNIN_SAVED) STATE_SIGNIN_SAVED=$v ;;
+    esac
+  done <"$f"
+  return 0
+}
+
+write_install_state() {
+  local phase=$1 tmp_state
+  mkdir -p "$DIR"
+  chmod 700 "$DIR"
+  tmp_state=$(mktemp "$DIR/.install-state.XXXXXX")
+  (
+    umask 077
+    cat >"$tmp_state" <<EOF
+PHASE=$phase
+ROLE=${ROLE:-panel}
+FRESH_INSTALL=${FRESH_INSTALL:-0}
+LEGACY_MIGRATION=${LEGACY_SQLITE:-0}
+MIGRATED=${MIGRATION_DONE:-0}
+DB_MODE=${DB_MODE:-}
+PRIOR_VERSION=${PRIOR_VERSION:-}
+TARGET_VERSION=${VERSION:-}
+PRIOR_HAD_BIN=${PRIOR_HAD_BIN:-0}
+PRIOR_HAD_DB_ENV=${PRIOR_HAD_DB_ENV:-0}
+PRIOR_HAD_UNIT=${PRIOR_HAD_UNIT:-0}
+WAS_ACTIVE=${WAS_ACTIVE:-0}
+SIGNIN_SAVED=${SIGNIN_SAVED:-0}
+EOF
+  )
+  chmod 600 "$tmp_state"
+  mv -f "$tmp_state" "$INSTALL_STATE"
+}
+
+write_migrated_marker() {
+  local tmp_marker
+  tmp_marker=$(mktemp "$DIR/.sqlite-migrated.XXXXXX")
+  (
+    umask 077
+    cat >"$tmp_marker" <<EOF
+VERSION=$VERSION
+MIGRATED_AT=$(date -u +%Y-%m-%dT%H:%M:%SZ)
+SOURCE_SQLITE=$DIR/dns-ui.db
+EOF
+  )
+  chmod 600 "$tmp_marker"
+  mv -f "$tmp_marker" "$MIGRATED_MARKER"
+}
+
 # --- checks --------------------------------------------------------------------------------
 
 [ "$(id -u)" = 0 ] || die "run this as root"
-[ -d /run/systemd/system ] || die "DNS-UI needs systemd"
+[ -d "$SYSTEMD_RUN_DIR" ] || die "DNS-UI needs systemd"
 case "$(uname -m)" in
   x86_64 | amd64) ARCH=amd64 ;;
   aarch64 | arm64) ARCH=arm64 ;;
   *) die "unsupported CPU: $(uname -m) (DNS-UI runs on amd64 and arm64)" ;;
 esac
 # work files sit next to where the binary goes: /tmp may be mounted noexec
-mkdir -p /usr/local/bin
-TMP=$(mktemp -d /usr/local/bin/.dns-ui-install.XXXXXX)
+mkdir -p "$BIN_DIR"
+TMP=$(mktemp -d "$BIN_DIR/.dns-ui-install.XXXXXX")
 if ! command -v curl >/dev/null 2>&1; then
   msg "Installing curl..."
   pkg_install curl
 fi
 
 # an existing install is updated and keeps its data
-OLD='' ROLE='' LEGACY_SQLITE=''
-if [ -f "$DIR/database.env" ] || [ -f "$DIR/pki/ca.crt" ] || [ -f "$DIR/dns-ui.db" ] || [ -f "$DIR/node/node.json" ]; then
-  if [ -f "$DIR/node/node.json" ]; then
+OLD='' ROLE='' LEGACY_SQLITE='' PENDING_ACTIVATION=''
+if [ -f "$INSTALL_STATE" ]; then
+  read_install_state "$INSTALL_STATE"
+  if [ "$STATE_LEGACY_MIGRATION" = 1 ] && [ -f "$MIGRATED_MARKER" ] &&
+    [ -f "$DB_ENV_FILE" ] && [ -x "$BIN" ]; then
+    rm -f "$INSTALL_STATE" "$BIN_BACKUP" "$DB_ENV_BACKUP" "$UNIT_BACKUP" "$BIN_STAGED" "$DB_ENV_STAGED" 2>/dev/null || true
+    STATE_PHASE='' STATE_ROLE='' STATE_LEGACY_MIGRATION=0 STATE_MIGRATED=0
+  else
+    PENDING_ACTIVATION=1
+    PRIOR_VERSION=$STATE_PRIOR_VERSION
+    PRIOR_HAD_BIN=$STATE_PRIOR_HAD_BIN
+    PRIOR_HAD_DB_ENV=$STATE_PRIOR_HAD_DB_ENV
+    PRIOR_HAD_UNIT=$STATE_PRIOR_HAD_UNIT
+    WAS_ACTIVE=$STATE_WAS_ACTIVE
+    SIGNIN_SAVED=$STATE_SIGNIN_SAVED
+    MIGRATION_DONE=$STATE_MIGRATED
+    FRESH_INSTALL=$STATE_FRESH_INSTALL
+    ACTIVATION_STARTED=1
+    warn "detected an interrupted previous activation; resuming recovery"
+  fi
+fi
+
+if [ -f "$DB_ENV_FILE" ] || [ -f "$DIR/pki/ca.crt" ] || [ -f "$DIR/dns-ui.db" ] ||
+  [ -f "$DIR/node/node.json" ] || [ -f "$MIGRATED_MARKER" ] || [ -n "$PENDING_ACTIVATION" ]; then
+  if [ -f "$DIR/node/node.json" ] || [ "$STATE_ROLE" = node ]; then
     ROLE=node
   else
     ROLE=panel
   fi
-  if [ "$ROLE" = panel ] && [ -f "$DIR/dns-ui.db" ] && [ ! -f "$DIR/database.env" ]; then
-    LEGACY_SQLITE=1
+  if [ "$ROLE" = panel ] && [ -f "$DIR/dns-ui.db" ] && [ ! -f "$MIGRATED_MARKER" ]; then
+    if [ -n "$PENDING_ACTIVATION" ] && [ "$STATE_LEGACY_MIGRATION" = 1 ]; then
+      LEGACY_SQLITE=1
+    elif [ ! -f "$DB_ENV_FILE" ] && ! systemd_has_database_url; then
+      LEGACY_SQLITE=1
+    fi
   fi
-  OLD=$("$BIN" version 2>/dev/null | awk '{ print $2 }') || true
-  OLD=${OLD:-unknown}
+  if [ "$FRESH_INSTALL" != 1 ]; then
+    OLD=$(DNS_UI_DIR="$DIR" "$BIN" version 2>/dev/null | awk '{ print $2 }') || true
+    if [ -z "$OLD" ] && [ -n "$PRIOR_VERSION" ]; then
+      OLD=$PRIOR_VERSION
+    fi
+    OLD=${OLD:-unknown}
+  fi
+else
+  FRESH_INSTALL=1
 fi
 
 # --- questions -----------------------------------------------------------------------------
@@ -249,7 +521,7 @@ find_release() {
       *) die "$a is not a DNS-UI binary for this server ($ARCH)" ;;
     esac
     cp "$a" "$TMP/dns-ui" && chmod 755 "$TMP/dns-ui"
-    VERSION=$("$TMP/dns-ui" version 2>/dev/null | awk '{ print $2 }') || VERSION=''
+    VERSION=$(DNS_UI_DIR="$DIR" "$TMP/dns-ui" version 2>/dev/null | awk '{ print $2 }') || VERSION=''
     [ -n "$VERSION" ] || die "$a is not a DNS-UI binary for this server ($ARCH)"
     FILE=$(realpath "$a")
     return
@@ -285,7 +557,22 @@ ask_database() {
     DB_PGBOUNCER=${DNS_UI_DB_PGBOUNCER:-$(is_pgbouncer_url "$DB_URL" && echo true || echo false)}
     return
   fi
-  if [ "${DNS_UI_DB_MODE:-}" = docker ] || [ "${DNS_UI_NONINTERACTIVE:-}" = 1 ]; then
+  if [ "${DNS_UI_DB_MODE:-}" = docker ]; then
+    DB_MODE=docker
+    return
+  fi
+  if [ -n "$PENDING_ACTIVATION" ] && { [ -n "$LEGACY_SQLITE" ] || [ "$FRESH_INSTALL" = 1 ]; }; then
+    if [ "$STATE_DB_MODE" = external ]; then
+      if read_db_env_file "$DB_ENV_STAGED" || { [ "$PRIOR_HAD_DB_ENV" = 0 ] && read_db_env_file "$DB_ENV_FILE"; }; then
+        DB_MODE=external
+        return
+      fi
+    elif [ "$STATE_DB_MODE" = docker ]; then
+      DB_MODE=docker
+      return
+    fi
+  fi
+  if [ "${DNS_UI_NONINTERACTIVE:-}" = 1 ]; then
     DB_MODE=docker
     return
   fi
@@ -480,10 +767,13 @@ confirm() {
       label "Database:" "external ($(redact_dsn "$DB_URL"))"
     fi
   fi
+  if [ -n "$PENDING_ACTIVATION" ]; then
+    label "Recovery:" "resuming interrupted previous activation"
+  fi
   if [ -n "$LEGACY_SQLITE" ]; then
     label "Migration:" "legacy SQLite ($DIR/dns-ui.db) -> PostgreSQL"
   fi
-  if [ -z "$OLD" ]; then
+  if [ "$FRESH_INSTALL" = 1 ] && [ "$SIGNIN_SAVED" != 1 ]; then
     if [ "$MODE" = random ]; then
       label "Sign-in:" "random, shown when the install ends"
     else
@@ -495,7 +785,7 @@ confirm() {
       *) label "HTTPS:" "Let's Encrypt for $SSL_HOST$([ "$SSL_MODE" = ip ] && echo ", short-lived")" ;;
     esac
   fi
-  if [ -n "$FILE" ] && [ "$OLD" = "$VERSION" ]; then
+  if [ -n "$FILE" ] && [ "$OLD" = "$VERSION" ] && [ -z "$LEGACY_SQLITE" ] && [ -z "$PENDING_ACTIVATION" ]; then
     echo
     warn "dns-ui $VERSION is installed already, reinstalling"
   fi
@@ -507,7 +797,7 @@ confirm() {
     return
   fi
   echo
-  if [ -n "$OLD" ]; then
+  if [ -n "$OLD" ] && [ "$FRESH_INSTALL" != 1 ]; then
     ask_yn "Proceed with update?" || exit 0
   else
     ask_yn "Proceed with installation?" || exit 0
@@ -517,21 +807,29 @@ confirm() {
 find_release
 if [ -n "$OLD" ] && [ -z "$FILE" ] && [ "$OLD" != unknown ]; then
   if [ "$OLD" = "$VERSION" ]; then
-    msg "DNS-UI $OLD is installed ($ROLE) and up to date"
-    exit 0
-  fi
-  if ! newer "$VERSION" "$OLD"; then
+    if [ -n "$LEGACY_SQLITE" ] || [ -n "$PENDING_ACTIVATION" ]; then
+      msg "DNS-UI $OLD is installed ($ROLE), retrying pending migration/activation for $VERSION"
+    else
+      msg "DNS-UI $OLD is installed ($ROLE) and up to date"
+      exit 0
+    fi
+  elif ! newer "$VERSION" "$OLD"; then
     msg "DNS-UI $OLD is installed ($ROLE), newer than the latest release ($VERSION)"
     exit 0
+  else
+    msg "DNS-UI $OLD is installed ($ROLE), $VERSION is available"
   fi
-  msg "DNS-UI $OLD is installed ($ROLE), $VERSION is available"
 fi
-if [ -z "$OLD" ] || [ -n "$LEGACY_SQLITE" ]; then
+if [ "$FRESH_INSTALL" = 1 ]; then
+  if [ ! -f "$DB_ENV_FILE" ]; then
+    ask_database
+  fi
+  if [ "$SIGNIN_SAVED" != 1 ]; then
+    ask_signin
+    ask_ssl
+  fi
+elif [ -n "$LEGACY_SQLITE" ]; then
   ask_database
-fi
-if [ -z "$OLD" ]; then
-  ask_signin
-  ask_ssl
 fi
 confirm
 
@@ -559,7 +857,7 @@ ensure_docker() {
 
 setup_docker_db() {
   local k v mem_kb mem_mb shared_buffers effective_cache_size maintenance_work_mem ready=''
-  mkdir -p "$DB_DIR" /var/lib/postgresql/dns-ui
+  mkdir -p "$DB_DIR" "$PG_DATA_DIR"
   chmod 700 "$DB_DIR"
   if [ -f "$DB_DIR/.env" ]; then
     while IFS='=' read -r k v; do
@@ -642,7 +940,7 @@ services:
     ports:
       - "127.0.0.1:5432:5432"
     volumes:
-      - /var/lib/postgresql/dns-ui:/var/lib/postgresql/data
+      - $PG_DATA_DIR:/var/lib/postgresql/data
     healthcheck:
       test: ["CMD-SHELL", "pg_isready -q -U \${DB_USER} -d \${DB_NAME}"]
       interval: 5s
@@ -710,10 +1008,14 @@ EOF
   DB_PGBOUNCER=true
 }
 
-write_database_env() {
+write_staged_database_env() {
+  local tmp_env
+  mkdir -p "$DIR"
+  chmod 700 "$DIR"
+  tmp_env=$(mktemp "$DIR/.database.env.staging.XXXXXX")
   (
     umask 077
-    cat >"$DIR/database.env" <<EOF
+    cat >"$tmp_env" <<EOF
 DNS_UI_DATABASE_URL=$DB_URL
 DNS_UI_DB_PGBOUNCER=${DB_PGBOUNCER:-false}
 DNS_UI_DB_MAX_CONNS=25
@@ -724,7 +1026,69 @@ DNS_UI_DB_HEALTH_CHECK_PERIOD=30s
 DNS_UI_DB_CONNECT_TIMEOUT=10s
 EOF
   )
-  chmod 600 "$DIR/database.env"
+  chmod 600 "$tmp_env"
+  mv -f "$tmp_env" "$DB_ENV_STAGED"
+  CREATED_DB_ENV_STAGED=1
+  has_configured_database_env "$DB_ENV_STAGED" || die "failed to stage database credentials"
+}
+
+stage_binary() {
+  local tmp_bin
+  tmp_bin=$(mktemp "$BIN_DIR/.dns-ui.new.XXXXXX")
+  install -m 755 "$TMP/dns-ui" "$tmp_bin"
+  mv -f "$tmp_bin" "$BIN_STAGED"
+  CREATED_BIN_STAGED=1
+}
+
+snapshot_prior_installation() {
+  [ -z "$PENDING_ACTIVATION" ] || return 0
+  PRIOR_VERSION=$OLD
+  if [ -f "$BIN" ]; then
+    PRIOR_HAD_BIN=1
+    cp -p "$BIN" "$BIN_BACKUP"
+    chmod 755 "$BIN_BACKUP"
+  else
+    PRIOR_HAD_BIN=0
+  fi
+  if [ -f "$DB_ENV_FILE" ]; then
+    PRIOR_HAD_DB_ENV=1
+    cp -p "$DB_ENV_FILE" "$DB_ENV_BACKUP"
+    chmod 600 "$DB_ENV_BACKUP"
+  else
+    PRIOR_HAD_DB_ENV=0
+  fi
+  if [ -f "$SYSTEMD_UNIT" ]; then
+    PRIOR_HAD_UNIT=1
+    cp -p "$SYSTEMD_UNIT" "$UNIT_BACKUP"
+  else
+    PRIOR_HAD_UNIT=0
+  fi
+}
+
+write_systemd_unit() {
+  local unit_dir tmp_unit
+  unit_dir=$(dirname "$SYSTEMD_UNIT")
+  mkdir -p "$unit_dir"
+  tmp_unit=$(mktemp "$unit_dir/.dns-ui.service.XXXXXX")
+  cat >"$tmp_unit" <<UNIT
+[Unit]
+Description=DNS-UI
+After=network-online.target docker.service
+Wants=network-online.target docker.service
+
+[Service]
+EnvironmentFile=-$DB_ENV_FILE
+ExecStart=$BIN run
+Restart=always
+RestartSec=2
+SuccessExitStatus=3
+LimitNOFILE=1048576
+
+[Install]
+WantedBy=multi-user.target
+UNIT
+  chmod 644 "$tmp_unit"
+  mv -f "$tmp_unit" "$SYSTEMD_UNIT"
 }
 
 # --- install -------------------------------------------------------------------------------
@@ -749,97 +1113,116 @@ if [ -z "$FILE" ]; then
   [ -n "$want" ] || die "sha256sums.txt has no line for dns-ui-linux-$ARCH"
   [ "$want" = "$got" ] || die "dns-ui-linux-$ARCH: checksum mismatch, the download is broken"
   chmod 755 "$TMP/dns-ui"
-  "$TMP/dns-ui" version >/dev/null 2>&1 || die "the downloaded binary does not run on this server"
+  DNS_UI_DIR="$DIR" "$TMP/dns-ui" version >/dev/null 2>&1 || die "the downloaded binary does not run on this server"
 fi
 
 n=2
 [ -z "$DB_MODE" ] || n=$((n + 1))
 [ -z "$LEGACY_SQLITE" ] || n=$((n + 1))
-[ -n "$OLD" ] || n=$((n + 1))
+if [ "$FRESH_INSTALL" = 1 ] && [ "$SIGNIN_SAVED" != 1 ]; then n=$((n + 1)); fi
 step=0
 msg "Installing DNS-UI $VERSION..."
-step=$((step + 1))
-echo "($step/$n) Copying the binary to $BIN..."
-systemctl stop dns-ui >/dev/null 2>&1 || true
-install -m 755 "$TMP/dns-ui" "$BIN"
+
 mkdir -p "$DIR"
 chmod 700 "$DIR"
-if [ -n "$DB_MODE" ]; then
-  bak=''
-  if [ -n "$LEGACY_SQLITE" ]; then
-    bak="$DIR/dns-ui.db.pre-pg-$(date +%Y%m%d-%H%M%S).bak"
-    cp -p "$DIR/dns-ui.db" "$bak"
-    chmod 600 "$bak"
-    if [ -f "$DIR/dns-ui.db-wal" ]; then
-      cp -p "$DIR/dns-ui.db-wal" "${bak}-wal"
-      chmod 600 "${bak}-wal"
-    fi
-    if [ -f "$DIR/dns-ui.db-shm" ]; then
-      cp -p "$DIR/dns-ui.db-shm" "${bak}-shm"
-      chmod 600 "${bak}-shm"
-    fi
+stage_binary
+
+if [ -z "$PENDING_ACTIVATION" ]; then
+  if systemctl is-active --quiet dns-ui 2>/dev/null; then
+    WAS_ACTIVE=1
+  else
+    WAS_ACTIVE=0
   fi
+fi
+
+if [ -n "$DB_MODE" ]; then
   step=$((step + 1))
   echo "($step/$n) Configuring the PostgreSQL database..."
   if [ "$DB_MODE" = docker ]; then
     ensure_docker
     setup_docker_db
   fi
-  write_database_env
-  if [ -n "$LEGACY_SQLITE" ]; then
-    step=$((step + 1))
-    echo "($step/$n) Migrating legacy SQLite data to PostgreSQL..."
-    if ! "$BIN" migrate-db --sqlite "$DIR/dns-ui.db" --dsn "${DB_DIRECT_URL:-$DB_URL}" \
-      --include-logs --logs-days 31 >"$TMP/log" 2>&1; then
-      error "SQLite to PostgreSQL migration failed:"
-      cat "$TMP/log" >&2
-      error "your SQLite backup is preserved at $bak"
-      exit 1
-    fi
-  fi
+  write_staged_database_env
 fi
+
+if [ -n "$LEGACY_SQLITE" ]; then
+  step=$((step + 1))
+  echo "($step/$n) Migrating legacy SQLite data to PostgreSQL..."
+  ROLLBACK_NEEDED=1
+  systemctl stop dns-ui >/dev/null 2>&1 || true
+  SERVICE_STOPPED=1
+  bak="$DIR/dns-ui.db.pre-pg-$(date +%Y%m%d-%H%M%S).bak"
+  if [ -e "$bak" ]; then
+    bak="${bak%.bak}-$$.bak"
+  fi
+  cp -p "$DIR/dns-ui.db" "$bak"
+  chmod 600 "$bak"
+  if [ -f "$DIR/dns-ui.db-wal" ]; then
+    cp -p "$DIR/dns-ui.db-wal" "${bak}-wal"
+    chmod 600 "${bak}-wal"
+  fi
+  if [ -f "$DIR/dns-ui.db-shm" ]; then
+    cp -p "$DIR/dns-ui.db-shm" "${bak}-shm"
+    chmod 600 "${bak}-shm"
+  fi
+  if ! DNS_UI_DIR="$DIR" "$BIN_STAGED" migrate-db --sqlite "$DIR/dns-ui.db" \
+    --dsn "${DB_DIRECT_URL:-$DB_URL}" --include-logs --logs-days 31 >"$TMP/log" 2>&1; then
+    error "SQLite to PostgreSQL migration failed:"
+    cat "$TMP/log" >&2
+    error "your SQLite database and backup ($bak) are preserved"
+    rollback_install || true
+    exit 1
+  fi
+  MIGRATION_DONE=1
+fi
+
+step=$((step + 1))
+echo "($step/$n) Installing the binary to $BIN..."
+ROLLBACK_NEEDED=1
+if [ "$SERVICE_STOPPED" != 1 ]; then
+  systemctl stop dns-ui >/dev/null 2>&1 || true
+  SERVICE_STOPPED=1
+fi
+snapshot_prior_installation
+write_install_state activating
+ACTIVATION_STARTED=1
+mv -f "$BIN_STAGED" "$BIN"
+CREATED_BIN_STAGED=0
+chmod 755 "$BIN"
+if [ -n "$DB_MODE" ]; then
+  mv -f "$DB_ENV_STAGED" "$DB_ENV_FILE"
+  CREATED_DB_ENV_STAGED=0
+  chmod 600 "$DB_ENV_FILE"
+fi
+
 step=$((step + 1))
 echo "($step/$n) Writing the systemd service..."
-cat >/etc/systemd/system/dns-ui.service <<'UNIT'
-[Unit]
-Description=DNS-UI
-After=network-online.target docker.service
-Wants=network-online.target docker.service
-
-[Service]
-EnvironmentFile=-/etc/dns-ui/database.env
-ExecStart=/usr/local/bin/dns-ui run
-Restart=always
-RestartSec=2
-SuccessExitStatus=3
-LimitNOFILE=1048576
-
-[Install]
-WantedBy=multi-user.target
-UNIT
+write_systemd_unit
 systemctl daemon-reload
-if [ -z "$OLD" ]; then
+if [ "$FRESH_INSTALL" = 1 ] && [ "$SIGNIN_SAVED" != 1 ]; then
   step=$((step + 1))
   echo "($step/$n) Saving the sign-in and panel address..."
   # the password goes in the environment, which ps does not show to other users
-  DNS_UI_PASSWORD=$PASS quiet "saving the sign-in" "$BIN" setting --username "$USER_NAME" \
+  DNS_UI_DIR="$DIR" DNS_UI_PASSWORD=$PASS quiet "saving the sign-in" "$BIN" setting --username "$USER_NAME" \
     --port "$PORT" --path "$WPATH"
   if [ "$SSL_MODE" != none ]; then
-    if "$BIN" setting -h 2>&1 | grep -q -- '-ssl'; then
-      quiet "saving the HTTPS settings" "$BIN" setting --domain "$SSL_HOST" --ssl http \
+    if DNS_UI_DIR="$DIR" "$BIN" setting -h 2>&1 | grep -q -- '-ssl'; then
+      DNS_UI_DIR="$DIR" quiet "saving the HTTPS settings" "$BIN" setting --domain "$SSL_HOST" --ssl http \
         ${SSL_EMAIL:+--email "$SSL_EMAIL"}
     else
       warn "this version cannot set up HTTPS here: use Settings > SSL in the panel"
       SSL_MODE=none
     fi
   fi
+  SIGNIN_SAVED=1
+  write_install_state activating
 fi
 
 # signin shows what a new install needs; it is shown even when the first start fails, since
 # running the installer again only updates
 signin() {
   local uri
-  uri=$("$BIN" uri 2>/dev/null) || uri="http://<server IP>:$PORT$WPATH"
+  uri=$(DNS_UI_DIR="$DIR" "$BIN" uri 2>/dev/null) || uri="http://<server IP>:$PORT$WPATH"
   echo
   label "Panel:" "$uri"
   label "Username:" "$USER_NAME"
@@ -850,25 +1233,47 @@ signin() {
 
 msg "Starting DNS-UI..."
 STARTED=$(date +%s)
-systemctl enable dns-ui >/dev/null 2>&1
-systemctl restart dns-ui
-sleep 2
-if ! systemctl is-active --quiet dns-ui; then
+start_ok=1
+if ! systemctl enable dns-ui >/dev/null 2>&1; then
+  start_ok=0
+elif ! systemctl restart dns-ui; then
+  start_ok=0
+else
+  sleep 2
+  if ! systemctl is-active --quiet dns-ui; then
+    start_ok=0
+  elif ! DNS_UI_DIR="$DIR" "$BIN" version >/dev/null 2>&1; then
+    start_ok=0
+  fi
+fi
+if [ "$start_ok" != 1 ]; then
   error "DNS-UI did not start. Its last log lines:"
   journalctl -u dns-ui -n 15 --no-pager >&2 || true
   if command -v ss >/dev/null 2>&1 && ss -lunH 2>/dev/null | awk '{ print $4 }' | grep -Eq '(^|:)53$'; then
     warn "something else uses port 53: stop it so DNS-UI can answer DNS"
   fi
-  if [ -z "$OLD" ]; then
-    echo
-    msg "The sign-in was saved: use it once DNS-UI runs"
-    signin
+  if [ "$FRESH_INSTALL" = 1 ] && [ "$SIGNIN_SAVED" = 1 ]; then
+    ROLLBACK_NEEDED=0
+    rm -f "$INSTALL_STATE" "$BIN_BACKUP" "$DB_ENV_BACKUP" "$UNIT_BACKUP" 2>/dev/null || true
+    if [ -n "$USER_NAME" ]; then
+      echo
+      msg "The sign-in was saved: use it once DNS-UI runs"
+      signin
+    fi
+  else
+    rollback_install || true
   fi
   exit 1
 fi
 
-if [ -n "$OLD" ]; then
-  msg "DNS-UI is updated to $("$BIN" version | awk '{ print $2 }')"
+if [ -n "$LEGACY_SQLITE" ]; then
+  write_migrated_marker
+fi
+rm -f "$INSTALL_STATE" "$BIN_BACKUP" "$DB_ENV_BACKUP" "$UNIT_BACKUP" "$BIN_STAGED" "$DB_ENV_STAGED" 2>/dev/null || true
+ROLLBACK_NEEDED=0
+
+if [ "$FRESH_INSTALL" != 1 ]; then
+  msg "DNS-UI is updated to $(DNS_UI_DIR="$DIR" "$BIN" version | awk '{ print $2 }')"
   exit 0
 fi
 
@@ -878,7 +1283,7 @@ if [ "$SSL_MODE" != none ]; then
   got='' why=''
   for _ in $(seq 1 60); do
     sleep 2
-    if "$BIN" uri 2>/dev/null | grep -q '^https://'; then got=1; break; fi
+    if DNS_UI_DIR="$DIR" "$BIN" uri 2>/dev/null | grep -q '^https://'; then got=1; break; fi
     why=$(journalctl -u dns-ui --since "@$STARTED" -o cat 2>/dev/null | grep 'certificate renewal failed' |
       tail -n 1 | sed -n 's/.* err=//p' | sed 's/^"//; s/"$//') || why=''
     if [ -n "$why" ]; then break; fi
@@ -892,5 +1297,7 @@ if [ "$SSL_MODE" != none ]; then
 fi
 
 msg "DNS-UI $VERSION is installed"
-signin
-if [ "$SSL_MODE" = none ]; then echo "To use HTTPS later, open Settings > SSL."; fi
+if [ -n "$USER_NAME" ]; then
+  signin
+  if [ "$SSL_MODE" = none ]; then echo "To use HTTPS later, open Settings > SSL."; fi
+fi

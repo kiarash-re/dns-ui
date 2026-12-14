@@ -42,7 +42,9 @@ func (p *Panel) jobs(ctx context.Context) {
 						p.Log.Warn("system history retention failed", "comp", "analytics", "err", err)
 					}
 				}
-				if config.LoadGeneral(p.DB).Retention {
+				if gen, err := config.ReadGeneral(p.DB); err != nil {
+					p.Log.Warn("skip log retention", "comp", "logs", "err", err)
+				} else if gen.Retention {
 					if n, err := p.Logs.Prune(p.DB.Config.RetentionDays); err != nil {
 						p.Log.Warn("log retention failed", "comp", "logs", "err", err)
 					} else if n > 0 {
@@ -108,7 +110,11 @@ func (p *Panel) backupJob(ctx context.Context) {
 }
 
 func (p *Panel) xraySubJob(ctx context.Context) {
-	cfg := config.LoadXray(p.DB)
+	cfg, err := config.ReadXray(p.DB)
+	if err != nil {
+		p.Log.Warn("skip scheduled xray subscription sync", "comp", "xray", "err", err)
+		return
+	}
 	for _, s := range cfg.Subscriptions {
 		if !s.Enabled || s.IntervalH <= 0 {
 			continue

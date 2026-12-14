@@ -22,32 +22,58 @@ import (
 	"time"
 )
 
-const maxLogLines = 500
+const (
+	maxLogLines         = 500
+	defaultReadyTimeout = 5 * time.Second
+	defaultStopDelay    = 150 * time.Millisecond
+	maxDegradedRetries  = 3
+)
 
 // Manager supervises the Xray-core subprocess, TUN policy routing, live logs and auto-failover.
 type Manager struct {
-	dir        string
-	geoDir     string
-	log        *slog.Logger
-	onSave     func(Settings)                     // optional callback when failover switches active tag or tests update delays
-	onFailover func(from, to string, delayMS int) // optional callback when failover switches outbound
-	pass       string                             // internal password for local SOCKS5 inbound
+	dir             string
+	geoDir          string
+	log             *slog.Logger
+	onSave          func(Settings)                                   // legacy callback when failover switches active tag or tests update delays
+	onSaveDelays    func(results []TestResult, checkedAt int64) error // optional targeted persistence for delay probe updates
+	onSaveActiveTag func(from, to string) error                      // optional targeted persistence for failover active_tag switches
+	onFailover      func(from, to string, delayMS int)               // optional callback when failover switches outbound
+	pass            string                                           // internal password for local SOCKS5 inbound
 
-	lifecycleMu      sync.Mutex
-	mu               sync.Mutex
-	cfg              Settings
-	cmd              *exec.Cmd
-	cancelRun        context.CancelFunc
-	running          bool
-	started          time.Time
-	activeTag        string
-	failoverTag      string
-	lastErr          string
-	restarts         int
-	stopping         bool
-	installedChecked bool
-	installedVer     string
-	installedOK      bool
+	// Optional hooks for deterministic testing (nil in production).
+	execCommand      func(name string, args ...string) *exec.Cmd
+	installedCheck   func() (string, bool)
+	probeFunc        func(ctx context.Context, tag string) TestResult
+	readinessCheck   func(ctx context.Context, activeTag string, cfg Settings) error
+	stopDelay        time.Duration
+
+	lifecycleMu              sync.Mutex
+	mu                       sync.Mutex
+	cfg                      Settings
+	cmd                      *exec.Cmd
+	cmdDone                  chan struct{}
+	cancelRun                context.CancelFunc
+	running                  bool
+	recovering               bool
+	degraded                 bool
+	degradedRetries          int
+	settingsRev              uint64
+	started                  time.Time
+	activeTag                string
+	failoverTag              string
+	lastErr                  string
+	restarts                 int
+	stopping                 bool
+	installedChecked         bool
+	installedVer             string
+	installedOK              bool
+	workingValid             bool
+	workingCfg               Settings
+	workingFailoverTag       string
+	workingActiveTag         string
+	workingConfigBytes       []byte
+	readyTimeout             time.Duration
+	failoverIntervalOverride time.Duration
 
 	logMu    sync.Mutex
 	logLines []LogLine
@@ -78,6 +104,45 @@ func (m *Manager) SetOnFailover(fn func(from, to string, delayMS int)) {
 	m.mu.Unlock()
 }
 
+// SetOnSaveDelays registers a targeted persistence callback for delay test updates.
+// When set, TestAll uses it instead of the full-settings onSave callback.
+func (m *Manager) SetOnSaveDelays(fn func(results []TestResult, checkedAt int64) error) {
+	m.mu.Lock()
+	m.onSaveDelays = fn
+	m.mu.Unlock()
+}
+
+// SetOnSaveActiveTag registers a targeted persistence callback for failover active_tag switches.
+// When set, failover uses it instead of the full-settings onSave callback.
+func (m *Manager) SetOnSaveActiveTag(fn func(from, to string) error) {
+	m.mu.Lock()
+	m.onSaveActiveTag = fn
+	m.mu.Unlock()
+}
+
+func cloneSettings(s Settings) Settings {
+	cp := s
+	cp.Outbounds = append([]Outbound(nil), s.Outbounds...)
+	cp.Subscriptions = append([]Subscription(nil), s.Subscriptions...)
+	return cp
+}
+
+func (m *Manager) effectiveReadyTimeout() time.Duration {
+	m.mu.Lock()
+	d := m.readyTimeout
+	m.mu.Unlock()
+	if d > 0 {
+		return d
+	}
+	return defaultReadyTimeout
+}
+
+func (m *Manager) isStopping() bool {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.stopping
+}
+
 // EffectiveConfigHash returns a deterministic SHA-256 hash of cfg with volatile fields
 // (DelayMS, LastCheck, LastError, Subscriptions, MirrorURL) stripped so remote nodes do not
 // restart Xray when delay tests or subscription syncs update metadata.
@@ -99,48 +164,104 @@ func EffectiveConfigHash(cfg Settings) string {
 }
 
 // Apply stores new settings and starts, stops or restarts Xray accordingly.
+// Candidate settings are validated before stopping an active process; if startup
+// or readiness verification fails, the previous working configuration is restored
+// or explicit recovery mode is entered.
 func (m *Manager) Apply(cfg Settings) error {
 	m.lifecycleMu.Lock()
 	defer m.lifecycleMu.Unlock()
 	cfg.Normalize()
-	cfg.Outbounds = append([]Outbound(nil), cfg.Outbounds...)
-	cfg.Subscriptions = append([]Subscription(nil), cfg.Subscriptions...)
+	cfg = cloneSettings(cfg)
+
 	m.mu.Lock()
 	oldTUN := m.cfg.TUNName
-	m.cfg = cfg
-	m.failoverTag = ""
+	prevRunning := m.running
+	prevWorkingValid := m.workingValid
+	prevWorkingCfg := cloneSettings(m.workingCfg)
+	prevWorkingFailoverTag := m.workingFailoverTag
+	prevWorkingActiveTag := m.workingActiveTag
+	prevWorkingBytes := append([]byte(nil), m.workingConfigBytes...)
 	m.mu.Unlock()
+
+	if !cfg.Enabled {
+		if oldTUN != "" && oldTUN != cfg.TUNName {
+			CleanupTUNRoute(oldTUN)
+		}
+		m.stopLocked()
+		m.mu.Lock()
+		m.cfg = cfg
+		m.failoverTag = ""
+		m.activeTag = ""
+		m.recovering = false
+		m.lastErr = ""
+		m.mu.Unlock()
+		return nil
+	}
+
+	// Validate candidate BEFORE stopping a running process or replacing config.json.
+	data, activeTag, err := m.buildAndValidateCandidate(cfg, "")
+	if err != nil {
+		m.mu.Lock()
+		if !prevRunning && !prevWorkingValid {
+			m.cfg = cfg
+			m.failoverTag = ""
+			m.stopping = false
+			m.recovering = true
+		}
+		m.lastErr = err.Error()
+		m.mu.Unlock()
+		return err
+	}
+
 	if oldTUN != "" && oldTUN != cfg.TUNName {
 		CleanupTUNRoute(oldTUN)
 	}
-	if !cfg.Enabled {
-		m.stopLocked()
-		return nil
-	}
 	m.stopLocked()
-	time.Sleep(150 * time.Millisecond)
-	return m.startLocked()
+
+	if err := m.startCandidateLocked(cfg, "", data, activeTag); err != nil {
+		if prevWorkingValid {
+			if cfg.TUNName != "" && cfg.TUNName != prevWorkingCfg.TUNName {
+				CleanupTUNRoute(cfg.TUNName)
+			}
+			return m.rollbackToWorkingLocked(prevWorkingCfg, prevWorkingFailoverTag, prevWorkingActiveTag, prevWorkingBytes, err)
+		}
+		m.mu.Lock()
+		m.cfg = cfg
+		m.failoverTag = ""
+		m.running = false
+		m.stopping = false
+		m.recovering = true
+		m.lastErr = err.Error()
+		m.mu.Unlock()
+		return err
+	}
+	return nil
 }
 
 // Settings returns a deep copy of the current settings.
 func (m *Manager) Settings() Settings {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	cp := m.cfg
-	cp.Outbounds = append([]Outbound(nil), m.cfg.Outbounds...)
-	cp.Subscriptions = append([]Subscription(nil), m.cfg.Subscriptions...)
-	return cp
+	return cloneSettings(m.cfg)
 }
 
-// ValidateConfig checks cfg with `xray run -test` without touching the running process.
-func (m *Manager) ValidateConfig(cfg Settings) error {
-	data, _, err := BuildConfig(cfg, m.pass)
-	if err != nil {
-		return err
+func (m *Manager) buildForStart(cfg Settings, failoverTag string) ([]byte, string, error) {
+	cfg.Normalize()
+	buildCfg := cloneSettings(cfg)
+	if (buildCfg.ActiveTag == "" || buildCfg.ActiveTag == "auto") && failoverTag != "" {
+		for _, o := range buildCfg.Outbounds {
+			if o.Enabled && o.Tag == failoverTag && len(o.RawJSON) > 0 {
+				buildCfg.ActiveTag = failoverTag
+				break
+			}
+		}
 	}
+	return BuildConfig(buildCfg, m.pass)
+}
+
+func (m *Manager) validateConfigBytes(data []byte) error {
 	if _, ok := m.InstalledVersion(); !ok {
-		// Binary not installed yet; JSON structure is already validated by BuildConfig.
-		return nil
+		return errors.New("Xray-core binary is not installed yet (install a version from the Xray page)")
 	}
 	if err := os.MkdirAll(m.dir, 0o700); err != nil {
 		return err
@@ -175,7 +296,68 @@ func (m *Manager) ValidateConfig(cfg Settings) error {
 	return nil
 }
 
-// Start launches the Xray-core subprocess and sets up TUN policy routing.
+func (m *Manager) buildAndValidateCandidate(cfg Settings, failoverTag string) ([]byte, string, error) {
+	if _, ok := m.InstalledVersion(); !ok {
+		return nil, "", errors.New("Xray-core binary is not installed yet (install a version from the Xray page)")
+	}
+	data, activeTag, err := m.buildForStart(cfg, failoverTag)
+	if err != nil {
+		return nil, "", err
+	}
+	if err := m.validateConfigBytes(data); err != nil {
+		return nil, "", err
+	}
+	return data, activeTag, nil
+}
+
+func writeFileAtomic(path string, data []byte, perm os.FileMode) error {
+	dir := filepath.Dir(path)
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		return err
+	}
+	tf, err := os.CreateTemp(dir, ".tmp-*")
+	if err != nil {
+		return err
+	}
+	tmp := tf.Name()
+	cleanup := true
+	defer func() {
+		if cleanup {
+			_ = os.Remove(tmp)
+		}
+	}()
+	if err := tf.Chmod(perm); err != nil {
+		_ = tf.Close()
+		return err
+	}
+	if _, err := tf.Write(data); err != nil {
+		_ = tf.Close()
+		return err
+	}
+	if err := tf.Close(); err != nil {
+		return err
+	}
+	if err := os.Rename(tmp, path); err != nil {
+		return err
+	}
+	cleanup = false
+	return nil
+}
+
+// ValidateConfig checks cfg with `xray run -test` without touching the running process.
+func (m *Manager) ValidateConfig(cfg Settings) error {
+	data, _, err := BuildConfig(cfg, m.pass)
+	if err != nil {
+		return err
+	}
+	if _, ok := m.InstalledVersion(); !ok {
+		// Binary not installed yet; JSON structure is already validated by BuildConfig.
+		return nil
+	}
+	return m.validateConfigBytes(data)
+}
+
+// Start launches the Xray-core subprocess, verifies SOCKS5 readiness and sets up TUN policy routing.
 func (m *Manager) Start() error {
 	m.lifecycleMu.Lock()
 	defer m.lifecycleMu.Unlock()
@@ -188,56 +370,145 @@ func (m *Manager) startLocked() error {
 		m.mu.Unlock()
 		return nil
 	}
-	cfg := m.cfg
-	cfg.Outbounds = append([]Outbound(nil), m.cfg.Outbounds...)
-	cfg.Subscriptions = append([]Subscription(nil), m.cfg.Subscriptions...)
+	cfg := cloneSettings(m.cfg)
 	failoverTag := m.failoverTag
+	prevWorkingValid := m.workingValid
+	prevWorkingCfg := cloneSettings(m.workingCfg)
+	prevWorkingFailoverTag := m.workingFailoverTag
+	prevWorkingActiveTag := m.workingActiveTag
+	prevWorkingBytes := append([]byte(nil), m.workingConfigBytes...)
 	m.mu.Unlock()
 
-	if _, ok := m.InstalledVersion(); !ok {
-		err := errors.New("Xray-core binary is not installed yet (install a version from the Xray page)")
-		m.setErr(err.Error())
-		return err
-	}
-	buildCfg := cfg
-	if (buildCfg.ActiveTag == "" || buildCfg.ActiveTag == "auto") && failoverTag != "" {
-		for _, o := range buildCfg.Outbounds {
-			if o.Enabled && o.Tag == failoverTag && len(o.RawJSON) > 0 {
-				buildCfg.ActiveTag = failoverTag
-				break
-			}
-		}
-	}
-	data, activeTag, err := BuildConfig(buildCfg, m.pass)
+	data, activeTag, err := m.buildAndValidateCandidate(cfg, failoverTag)
 	if err != nil {
-		m.setErr(err.Error())
+		m.mu.Lock()
+		m.lastErr = err.Error()
+		if cfg.Enabled {
+			m.stopping = false
+			m.recovering = true
+		}
+		m.mu.Unlock()
 		return err
 	}
-	if err := os.MkdirAll(m.dir, 0o700); err != nil {
+	if err := m.startCandidateLocked(cfg, failoverTag, data, activeTag); err != nil {
+		if prevWorkingValid && (failoverTag != prevWorkingFailoverTag || EffectiveConfigHash(cfg) != EffectiveConfigHash(prevWorkingCfg)) {
+			return m.rollbackToWorkingLocked(prevWorkingCfg, prevWorkingFailoverTag, prevWorkingActiveTag, prevWorkingBytes, err)
+		}
+		m.mu.Lock()
+		m.running = false
+		m.stopping = false
+		if cfg.Enabled {
+			m.recovering = true
+		}
+		m.lastErr = err.Error()
+		m.mu.Unlock()
 		return err
 	}
-	if err := os.WriteFile(m.ConfigPath(), data, 0o600); err != nil {
+	return nil
+}
+
+// startCandidateLocked writes data to ConfigPath, spawns Xray, verifies readiness,
+// commits working state, and starts the crash supervisor. Caller holds lifecycleMu.
+func (m *Manager) startCandidateLocked(cfg Settings, failoverTag string, data []byte, activeTag string) error {
+	if err := writeFileAtomic(m.ConfigPath(), data, 0o600); err != nil {
 		return err
 	}
 
 	ctx, cancel := context.WithCancel(context.Background())
 	m.mu.Lock()
+	prevCancel := m.cancelRun
 	m.cancelRun = cancel
-	m.activeTag = activeTag
 	m.stopping = false
-	m.lastErr = ""
 	m.mu.Unlock()
+	if prevCancel != nil {
+		prevCancel()
+	}
 
-	if err := m.spawnOnce(ctx, cfg); err != nil {
+	cmd, doneCh, err := m.spawnOnce(ctx, cfg)
+	if err != nil {
 		cancel()
-		m.setErr(err.Error())
+		m.mu.Lock()
+		if m.cancelRun != nil {
+			m.cancelRun = nil
+		}
+		m.mu.Unlock()
 		return err
 	}
+
+	if err := m.waitReady(ctx, cmd, doneCh, cfg, activeTag); err != nil {
+		m.stopLocked()
+		m.mu.Lock()
+		m.stopping = false
+		m.mu.Unlock()
+		return err
+	}
+
+	m.mu.Lock()
+	if m.cmd != cmd || m.stopping {
+		m.mu.Unlock()
+		cancel()
+		return errors.New("xray stopped during startup")
+	}
+	m.cfg = cloneSettings(cfg)
+	m.failoverTag = failoverTag
+	m.activeTag = activeTag
+	m.running = true
+	m.recovering = false
+	m.lastErr = ""
+	m.workingValid = true
+	m.workingCfg = cloneSettings(cfg)
+	m.workingFailoverTag = failoverTag
+	m.workingActiveTag = activeTag
+	m.workingConfigBytes = append([]byte(nil), data...)
+	m.mu.Unlock()
+
 	go m.supervise(ctx)
 	return nil
 }
 
-func (m *Manager) spawnOnce(ctx context.Context, cfg Settings) error {
+// rollbackToWorkingLocked restores the previous working config after a failed start/switch.
+// If rollback also fails, it retains the working config on disk and enters explicit recovery mode.
+// Caller holds lifecycleMu.
+func (m *Manager) rollbackToWorkingLocked(prevCfg Settings, prevFailoverTag, prevActiveTag string, prevBytes []byte, cause error) error {
+	data := prevBytes
+	activeTag := prevActiveTag
+	if len(data) == 0 {
+		var err error
+		data, activeTag, err = m.buildForStart(prevCfg, prevFailoverTag)
+		if err != nil {
+			m.mu.Lock()
+			m.cfg = cloneSettings(prevCfg)
+			m.failoverTag = prevFailoverTag
+			m.activeTag = prevActiveTag
+			m.running = false
+			m.stopping = false
+			m.recovering = true
+			m.lastErr = fmt.Sprintf("%v; rollback config rebuild failed: %v", cause, err)
+			m.mu.Unlock()
+			return fmt.Errorf("%w; rollback failed: %v", cause, err)
+		}
+	}
+	if err := m.startCandidateLocked(prevCfg, prevFailoverTag, data, activeTag); err != nil {
+		_ = writeFileAtomic(m.ConfigPath(), data, 0o600)
+		m.mu.Lock()
+		m.cfg = cloneSettings(prevCfg)
+		m.failoverTag = prevFailoverTag
+		m.activeTag = activeTag
+		m.running = false
+		m.stopping = false
+		m.recovering = true
+		m.lastErr = fmt.Sprintf("%v; rollback to %s failed: %v", cause, activeTag, err)
+		m.mu.Unlock()
+		m.appendLog(fmt.Sprintf("[dns-ui] xray rollback to %s failed; entering recovery mode: %v", activeTag, err))
+		return fmt.Errorf("%w; rollback to %s failed: %v", cause, activeTag, err)
+	}
+	msg := fmt.Sprintf("%v (restored previous working config %s)", cause, activeTag)
+	m.setErr(msg)
+	m.appendLog("[dns-ui] " + msg)
+	return fmt.Errorf("%w (restored previous working config %s)", cause, activeTag)
+}
+
+func (m *Manager) spawnOnce(ctx context.Context, cfg Settings) (*exec.Cmd, <-chan struct{}, error) {
 	cmd := exec.Command(m.BinPath(), "run", "-c", m.ConfigPath())
 	cmd.Env = append(os.Environ(), "XRAY_LOCATION_ASSET="+m.geoDir)
 	pr, pw := io.Pipe()
@@ -246,14 +517,14 @@ func (m *Manager) spawnOnce(ctx context.Context, cfg Settings) error {
 	if err := cmd.Start(); err != nil {
 		pw.Close()
 		pr.Close()
-		return fmt.Errorf("start xray: %w", err)
+		return nil, nil, fmt.Errorf("start xray: %w", err)
 	}
 
+	done := make(chan struct{})
 	m.mu.Lock()
 	m.cmd = cmd
-	m.running = true
+	m.cmdDone = done
 	m.started = time.Now()
-	m.lastErr = ""
 	m.mu.Unlock()
 
 	go func() {
@@ -283,21 +554,136 @@ func (m *Manager) spawnOnce(ctx context.Context, cfg Settings) error {
 	go func() {
 		err := cmd.Wait()
 		pw.Close()
+		var unexpected bool
 		m.mu.Lock()
-		wasStopping := m.stopping
 		if m.cmd == cmd {
+			unexpected = !m.stopping
 			m.running = false
 			m.cmd = nil
-			if !wasStopping && err != nil {
-				m.lastErr = "xray exited: " + err.Error()
+			m.cmdDone = nil
+			if unexpected {
+				if err != nil {
+					m.lastErr = "xray exited: " + err.Error()
+				} else {
+					m.lastErr = "xray exited unexpectedly"
+				}
 			}
 		}
 		m.mu.Unlock()
-		if !wasStopping {
+		close(done)
+		if unexpected {
 			m.appendLog(fmt.Sprintf("[dns-ui] xray process exited: %v", err))
 		}
 	}()
 
+	return cmd, done, nil
+}
+
+func (m *Manager) waitReady(ctx context.Context, cmd *exec.Cmd, doneCh <-chan struct{}, cfg Settings, activeTag string) error {
+	timeout := m.effectiveReadyTimeout()
+	deadline := time.Now().Add(timeout)
+	proxyAddr := fmt.Sprintf("127.0.0.1:%d", cfg.SocksPort)
+	user := activeTag
+	if user == "" {
+		user = "__active__"
+	}
+	var lastProbeErr error
+	for {
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-doneCh:
+			m.mu.Lock()
+			errMsg := m.lastErr
+			m.mu.Unlock()
+			if errMsg != "" {
+				return fmt.Errorf("xray exited before ready: %s", errMsg)
+			}
+			return errors.New("xray exited before becoming ready")
+		default:
+		}
+
+		remaining := time.Until(deadline)
+		if remaining <= 0 {
+			if lastProbeErr != nil {
+				return fmt.Errorf("xray not ready on %s within %s: %w", proxyAddr, timeout, lastProbeErr)
+			}
+			return fmt.Errorf("xray not ready on %s within %s", proxyAddr, timeout)
+		}
+
+		probeTimeout := 250 * time.Millisecond
+		if remaining < probeTimeout {
+			probeTimeout = remaining
+		}
+		pctx, pcancel := context.WithTimeout(ctx, probeTimeout)
+		err := probeSOCKS5Ready(pctx, proxyAddr, user, m.pass)
+		pcancel()
+		if err == nil {
+			// Ensure process is still alive after answering the readiness probe.
+			select {
+			case <-doneCh:
+				return errors.New("xray exited immediately after readiness check")
+			default:
+				return nil
+			}
+		}
+		lastProbeErr = err
+
+		wait := 50 * time.Millisecond
+		if rem := time.Until(deadline); rem < wait {
+			wait = rem
+		}
+		if wait <= 0 {
+			continue
+		}
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-doneCh:
+			continue
+		case <-time.After(wait):
+		}
+	}
+}
+
+func probeSOCKS5Ready(ctx context.Context, proxyAddr, user, pass string) error {
+	var d net.Dialer
+	conn, err := d.DialContext(ctx, "tcp", proxyAddr)
+	if err != nil {
+		return err
+	}
+	defer conn.Close()
+	if dl, ok := ctx.Deadline(); ok {
+		_ = conn.SetDeadline(dl)
+	} else {
+		_ = conn.SetDeadline(time.Now().Add(500 * time.Millisecond))
+	}
+	// 1. Greeting: version 5, 1 method: username/password (0x02)
+	if _, err := conn.Write([]byte{0x05, 0x01, 0x02}); err != nil {
+		return err
+	}
+	var resp [2]byte
+	if _, err := io.ReadFull(conn, resp[:]); err != nil {
+		return err
+	}
+	if resp[0] != 0x05 || resp[1] != 0x02 {
+		return errors.New("socks5 auth negotiation failed")
+	}
+	// 2. RFC 1929 Username/Password auth
+	auth := make([]byte, 0, 3+len(user)+len(pass))
+	auth = append(auth, 0x01, byte(len(user)))
+	auth = append(auth, user...)
+	auth = append(auth, byte(len(pass)))
+	auth = append(auth, pass...)
+	if _, err := conn.Write(auth); err != nil {
+		return err
+	}
+	if _, err := io.ReadFull(conn, resp[:]); err != nil {
+		return err
+	}
+	if resp[1] != 0x00 {
+		return errors.New("socks5 authentication failed")
+	}
 	return nil
 }
 
@@ -314,9 +700,9 @@ func (m *Manager) supervise(ctx context.Context) {
 			m.mu.Lock()
 			running := m.running
 			stopping := m.stopping
-			cfg := m.cfg
+			enabled := m.cfg.Enabled
 			m.mu.Unlock()
-			if stopping || !cfg.Enabled || running {
+			if stopping || !enabled || running {
 				if running {
 					backoff = 2 * time.Second
 				}
@@ -327,27 +713,88 @@ func (m *Manager) supervise(ctx context.Context) {
 				return
 			case <-time.After(backoff):
 			}
+
+			m.lifecycleMu.Lock()
+			if ctx.Err() != nil {
+				m.lifecycleMu.Unlock()
+				return
+			}
 			m.mu.Lock()
 			if m.stopping || m.running || !m.cfg.Enabled {
 				m.mu.Unlock()
+				m.lifecycleMu.Unlock()
 				continue
 			}
 			m.restarts++
-			cfg = m.cfg
+			cfg := cloneSettings(m.cfg)
+			activeTag := m.activeTag
+			if m.workingValid && len(m.workingConfigBytes) > 0 {
+				cfg = cloneSettings(m.workingCfg)
+				activeTag = m.workingActiveTag
+				_ = writeFileAtomic(m.ConfigPath(), m.workingConfigBytes, 0o600)
+			}
 			m.mu.Unlock()
+
 			m.appendLog(fmt.Sprintf("[dns-ui] auto-restarting xray (backoff %s)...", backoff))
-			if err := m.spawnOnce(ctx, cfg); err != nil {
-				m.setErr(err.Error())
+			cmd, doneCh, err := m.spawnOnce(ctx, cfg)
+			if err == nil {
+				err = m.waitReady(ctx, cmd, doneCh, cfg, activeTag)
+				if err != nil {
+					m.killCmdAndWait(cmd, doneCh)
+				}
+			}
+			if err != nil {
+				m.mu.Lock()
+				m.running = false
+				m.recovering = true
+				m.lastErr = err.Error()
+				m.mu.Unlock()
 				if backoff < 30*time.Second {
 					backoff *= 2
 				}
+			} else {
+				m.mu.Lock()
+				if m.cmd == cmd && !m.stopping {
+					m.running = true
+					m.recovering = false
+					m.lastErr = ""
+				}
+				m.mu.Unlock()
+				backoff = 2 * time.Second
 			}
+			m.lifecycleMu.Unlock()
+		}
+	}
+}
+
+func (m *Manager) killCmdAndWait(cmd *exec.Cmd, doneCh <-chan struct{}) {
+	m.mu.Lock()
+	if m.cmd == cmd {
+		m.running = false
+		m.cmd = nil
+		m.cmdDone = nil
+	}
+	m.mu.Unlock()
+	if cmd != nil && cmd.Process != nil {
+		_ = cmd.Process.Kill()
+	}
+	if doneCh != nil {
+		select {
+		case <-doneCh:
+		case <-time.After(2 * time.Second):
 		}
 	}
 }
 
 // Stop shuts down Xray-core and cleans up TUN policy routing.
 func (m *Manager) Stop() {
+	// Cancel any active supervision/readiness wait before acquiring lifecycleMu.
+	m.mu.Lock()
+	cancel := m.cancelRun
+	m.mu.Unlock()
+	if cancel != nil {
+		cancel()
+	}
 	m.lifecycleMu.Lock()
 	defer m.lifecycleMu.Unlock()
 	m.stopLocked()
@@ -356,12 +803,15 @@ func (m *Manager) Stop() {
 func (m *Manager) stopLocked() {
 	m.mu.Lock()
 	m.stopping = true
+	m.recovering = false
 	cancel := m.cancelRun
 	cmd := m.cmd
+	doneCh := m.cmdDone
 	tunName := m.cfg.TUNName
 	m.cancelRun = nil
 	m.running = false
 	m.cmd = nil
+	m.cmdDone = nil
 	m.mu.Unlock()
 
 	if cancel != nil {
@@ -370,16 +820,55 @@ func (m *Manager) stopLocked() {
 	if cmd != nil && cmd.Process != nil {
 		_ = cmd.Process.Kill()
 	}
+	if doneCh != nil {
+		select {
+		case <-doneCh:
+		case <-time.After(2 * time.Second):
+		}
+	}
 	CleanupTUNRoute(tunName)
 }
 
-// Restart stops and starts Xray-core with the latest settings.
+// Restart validates, stops and starts Xray-core with the latest settings.
+// Validation runs before stopping the active process; startup/readiness failures
+// restore the previous working configuration or enter explicit recovery mode.
 func (m *Manager) Restart() error {
 	m.lifecycleMu.Lock()
 	defer m.lifecycleMu.Unlock()
+
+	m.mu.Lock()
+	cfg := cloneSettings(m.cfg)
+	failoverTag := m.failoverTag
+	prevWorkingValid := m.workingValid
+	prevWorkingCfg := cloneSettings(m.workingCfg)
+	prevWorkingFailoverTag := m.workingFailoverTag
+	prevWorkingActiveTag := m.workingActiveTag
+	prevWorkingBytes := append([]byte(nil), m.workingConfigBytes...)
+	m.mu.Unlock()
+
+	data, activeTag, err := m.buildAndValidateCandidate(cfg, failoverTag)
+	if err != nil {
+		m.setErr(err.Error())
+		return err
+	}
+
 	m.stopLocked()
-	time.Sleep(150 * time.Millisecond)
-	return m.startLocked()
+
+	if err := m.startCandidateLocked(cfg, failoverTag, data, activeTag); err != nil {
+		if prevWorkingValid {
+			return m.rollbackToWorkingLocked(prevWorkingCfg, prevWorkingFailoverTag, prevWorkingActiveTag, prevWorkingBytes, err)
+		}
+		m.mu.Lock()
+		m.running = false
+		m.stopping = false
+		if cfg.Enabled {
+			m.recovering = true
+		}
+		m.lastErr = err.Error()
+		m.mu.Unlock()
+		return err
+	}
+	return nil
 }
 
 // ActiveTag reports the outbound currently selected for the TUN inbound.
@@ -395,15 +884,16 @@ func (m *Manager) Status() Status {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	st := Status{
-		Installed: installed,
-		Version:   ver,
-		Running:   m.running,
-		ActiveTag: m.activeTag,
-		Error:     m.lastErr,
-		TUNName:   m.cfg.TUNName,
-		TUNUp:     IsTUNUp(m.cfg.TUNName),
-		SocksAddr: fmt.Sprintf("127.0.0.1:%d", m.cfg.SocksPort),
-		Restarts:  m.restarts,
+		Installed:  installed,
+		Version:    ver,
+		Running:    m.running,
+		Recovering: m.recovering,
+		ActiveTag:  m.activeTag,
+		Error:      m.lastErr,
+		TUNName:    m.cfg.TUNName,
+		TUNUp:      IsTUNUp(m.cfg.TUNName),
+		SocksAddr:  fmt.Sprintf("127.0.0.1:%d", m.cfg.SocksPort),
+		Restarts:   m.restarts,
 	}
 	if m.running && m.cmd != nil && m.cmd.Process != nil {
 		st.PID = m.cmd.Process.Pid

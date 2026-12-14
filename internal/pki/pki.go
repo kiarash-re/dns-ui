@@ -49,7 +49,12 @@ func LoadOrCreateCA(dir string) (*CA, error) {
 		return nil, err
 	}
 	crtPath, keyPath := filepath.Join(dir, "ca.crt"), filepath.Join(dir, "ca.key")
-	if _, err := os.Stat(crtPath); errors.Is(err, os.ErrNotExist) {
+	if _, err := os.Lstat(crtPath); errors.Is(err, os.ErrNotExist) {
+		if _, keyErr := os.Lstat(keyPath); keyErr == nil {
+			return nil, errors.New("pki: CA certificate missing, refusing to replace existing key")
+		} else if !errors.Is(keyErr, os.ErrNotExist) {
+			return nil, keyErr
+		}
 		key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
 		if err != nil {
 			return nil, err
@@ -75,6 +80,12 @@ func LoadOrCreateCA(dir string) (*CA, error) {
 			return nil, err
 		}
 	}
+	return LoadCA(dir)
+}
+
+// LoadCA verifies a saved pair without generating or replacing either file.
+func LoadCA(dir string) (*CA, error) {
+	crtPath, keyPath := filepath.Join(dir, "ca.crt"), filepath.Join(dir, "ca.key")
 	crtPEM, err := os.ReadFile(crtPath)
 	if err != nil {
 		return nil, err
@@ -95,6 +106,9 @@ func LoadOrCreateCA(dir string) (*CA, error) {
 	key, err := x509.ParseECPrivateKey(kb.Bytes)
 	if err != nil {
 		return nil, err
+	}
+	if !cert.IsCA || cert.CheckSignatureFrom(cert) != nil || !key.PublicKey.Equal(cert.PublicKey) {
+		return nil, errors.New("pki: invalid CA or mismatched private key")
 	}
 	return &CA{Cert: cert, Key: key, PEM: crtPEM}, nil
 }

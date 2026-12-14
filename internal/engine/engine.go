@@ -10,6 +10,7 @@ import (
 	"log/slog"
 	"net"
 	"net/netip"
+	"path/filepath"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -189,6 +190,7 @@ type compiled struct {
 
 // Options for New.
 type Options struct {
+	StateDir      string // durable marker for rules owned by this installation
 	Log           *slog.Logger
 	Geo           *geo.Store
 	Events        func(logs.Conn)
@@ -213,12 +215,17 @@ func New(o Options) *Engine {
 	r, _ := resolver.New(nil, 20000)
 	e.res.Store(r)
 	e.l4 = newL4(o.Log)
+	if o.StateDir != "" {
+		e.l4.marker = filepath.Join(o.StateDir, "l4-rules.pending")
+	}
 	if o.Geo != nil {
 		o.Geo.OnChange(func(*geo.Files) {
 			e.applyMu.Lock()
 			defer e.applyMu.Unlock()
 			if c := e.cfg.Load(); c != nil {
-				e.apply(c.cfg)
+				if err := e.apply(c.cfg); err != nil {
+					e.log.Error("reapply engine after geo change", "err", err)
+				}
 			}
 		})
 	}
@@ -272,31 +279,30 @@ func (e *Engine) apply(cfg Config) error {
 		errs = append(errs, err)
 	}
 	// mappings of clients that were blocked or removed are not carried over
-	allowed := func(a netip.Addr, gid int64) bool {
-		cl, ok := c.client(a)
-		return ok && cl.allows(gid)
-	}
-	if err := e.l4.apply(cfg, allowed); err != nil {
+	if err := e.l4.apply(cfg, c.allowsL4); err != nil {
 		errs = append(errs, fmt.Errorf("layer 4: %w", err))
 	}
 	e.refreshSelf(cfg.Pool) // after Layer 4 added the pool IPs to the interface
 	return errors.Join(errs...)
 }
 
-// UpdateClients swaps only the compiled client whitelist without touching listeners,
-// matchers, resolver, or Layer 4 rules.
-func (e *Engine) UpdateClients(clients []ClientConf) {
+// UpdateClients applies a legacy full client list, including L4 withdrawals.
+func (e *Engine) UpdateClients(clients []ClientConf) error {
 	e.applyMu.Lock()
 	defer e.applyMu.Unlock()
 	cur := e.cfg.Load()
 	if cur == nil {
-		return
+		return nil
 	}
 	cfgCopy := cur.cfg
 	cfgCopy.Clients = append([]ClientConf(nil), clients...)
 	next := &compiled{cfg: cfgCopy, matcher: cur.matcher, groups: cur.groups, trusted: cur.trusted}
 	next.buildClientAccess(cfgCopy)
+	if err := e.l4.updateClientAccess(cur.cfg.Throttle, cfgCopy.Throttle, next.allowsL4); err != nil {
+		return err
+	}
 	e.cfg.Store(next)
+	return nil
 }
 
 func (c *compiled) buildClientAccess(cfg Config) {
@@ -334,16 +340,36 @@ func (c *compiled) buildClientAccess(cfg Config) {
 	}
 }
 
+// The panel includes learned addresses in the same versioned client list as
+// static addresses. Until a new address propagates the caller must retry.
+func (c *compiled) allowsL4(a netip.Addr, id int64) bool {
+	cl, ok := c.client(a)
+	return ok && cl.allows(id)
+}
+
 // MapL4 points a client's traffic to a group's pool IP at the real address of name.
 func (e *Engine) MapL4(ctx context.Context, groupID int64, client netip.Addr, name string) (netip.Addr, error) {
 	c := e.cfg.Load()
 	g := c.groups[groupID]
-	if g == nil || g.Layer != "L4" {
+	if !c.cfg.L4 || g == nil || g.Layer != "L4" {
 		return netip.Addr{}, fmt.Errorf("group %d is not a Layer 4 group on this server", groupID)
+	}
+	if !c.allowsL4(client, groupID) {
+		return netip.Addr{}, errors.New("client may not use this Layer 4 group")
 	}
 	ips, err := e.res.Load().LookupIP(ctx, name, false)
 	if err != nil {
 		return netip.Addr{}, err
+	}
+	// Do not hold applyMu over DNS I/O. Both full policies and client-only
+	// updates publish new immutable compiled objects while holding this lock.
+	e.applyMu.Lock()
+	defer e.applyMu.Unlock()
+	if err := ctx.Err(); err != nil {
+		return netip.Addr{}, err
+	}
+	if current := e.cfg.Load(); current != c || !current.allowsL4(client, groupID) {
+		return netip.Addr{}, errors.New("Layer 4 policy changed during lookup")
 	}
 	var real netip.Addr
 	for _, ip := range ips {
@@ -355,7 +381,7 @@ func (e *Engine) MapL4(ctx context.Context, groupID int64, client netip.Addr, na
 	if !real.IsValid() {
 		return netip.Addr{}, fmt.Errorf("%s has no public address", name)
 	}
-	return real, e.l4.mapClient(groupID, client, real, match.Normalize(name))
+	return real, e.l4.mapClient(ctx, groupID, client, real, match.Normalize(name))
 }
 
 // Stats returns counters since the previous call.
@@ -389,9 +415,14 @@ func (e *Engine) Stats() Stats {
 }
 
 // Close stops everything and removes the Layer 4 rules.
-func (e *Engine) Close() {
-	e.setL7(false)
-	e.l4.close()
+func (e *Engine) Close() error {
+	e.applyMu.Lock()
+	defer e.applyMu.Unlock()
+	err := errors.Join(e.setL7(false), e.l4.close())
+	if err != nil && e.log != nil {
+		e.log.Error("stop forwarding", "err", err)
+	}
+	return err
 }
 
 func (e *Engine) addUsage(ip string, n int64) {

@@ -73,8 +73,11 @@ type monitorState struct {
 	fetching    atomic.Int64
 }
 
+func defaultMonitoring() monitorSettings {
+	return monitorSettings{Minutes: 10, CDNGBPerHour: 5, Groups: []monitorGroup{}, Paths: []monitorPath{}}
+}
 func (p *Panel) monitoring() (monitorSettings, error) {
-	s := monitorSettings{Minutes: 10, CDNGBPerHour: 5, Groups: []monitorGroup{}, Paths: []monitorPath{}}
+	s := defaultMonitoring()
 	err := p.DB.GetJSON(monitorKey, &s)
 	return s, err
 }

@@ -52,8 +52,13 @@ type Live struct {
 	Xray            *xray.Status   `json:"xray,omitempty"`
 	Sys             *node.SysStats `json:"sys,omitempty"`
 	GeoVersion      string         `json:"geo_version,omitempty"`
-	DNSRunning      bool           `json:"dns_running,omitempty"`
-	DNSTotal        int64          `json:"dns_total,omitempty"`
+	DNSRunning      bool                 `json:"dns_running,omitempty"`
+	DNSTotal        int64                `json:"dns_total,omitempty"`
+	DesiredConfig   *node.ConfigRevision `json:"desired_config,omitempty"`
+	AppliedConfig   *node.ConfigRevision `json:"applied_config,omitempty"`
+	DurableConfig   *node.ConfigRevision `json:"durable_config,omitempty"`
+	ConfigDegraded  bool                 `json:"config_degraded,omitempty"`
+	ConfigSaveErr   string               `json:"config_save_error,omitempty"`
 }
 
 type remoteNode struct {
@@ -124,10 +129,63 @@ func (r *remoteNode) lockSync(ctx context.Context) error {
 
 func (r *remoteNode) unlockSync() { <-r.syncGate }
 
+func (r *remoteNode) desiredConfig() node.ConfigRevision {
+	return node.ConfigRevision{Version: r.cfg.Version, ClientRevision: r.cfg.ClientRevision}
+}
+
+func (r *remoteNode) appliedConfig() (rev node.ConfigRevision, tracksClients bool) {
+	if cs := r.hello.ConfigStatus; cs != nil {
+		return cs.Applied, true
+	}
+	return node.ConfigRevision{Version: r.hello.Config, ClientRevision: r.hello.ClientRevision}, r.hello.ClientDeltas
+}
+
+func (r *remoteNode) durableConfig() (rev node.ConfigRevision, known bool) {
+	if cs := r.hello.ConfigStatus; cs != nil {
+		return cs.Durable, true
+	}
+	return node.ConfigRevision{}, false
+}
+
+func (r *remoteNode) configDegraded() bool {
+	return r.hello.ConfigStatus != nil && r.hello.ConfigStatus.Degraded
+}
+
+func (r *remoteNode) configSaveErr() string {
+	if r.hello.ConfigStatus != nil {
+		return r.hello.ConfigStatus.SaveErr
+	}
+	return ""
+}
+
+func (r *remoteNode) hasConfigError() bool {
+	if r.err != "" || r.hello.Errors != "" {
+		return true
+	}
+	if cs := r.hello.ConfigStatus; cs != nil {
+		return cs.Degraded || cs.ApplyErr != "" || cs.SaveErr != ""
+	}
+	return false
+}
+
 // synced is called with r.mu held. The node must confirm the same config we sent.
 func (r *remoteNode) synced() bool {
-	return r.cfg.Version != 0 && r.pushed == r.cfg.Version && r.hello.Config == r.cfg.Version &&
-		r.pushedClients == r.cfg.ClientRevision && (!r.hello.ClientDeltas || r.hello.ClientRevision == r.cfg.ClientRevision) && r.err == "" && r.syncErr == ""
+	if r.cfg.Version == 0 || r.pushed != r.cfg.Version || r.pushedClients != r.cfg.ClientRevision {
+		return false
+	}
+	if r.hasConfigError() || r.syncErr != "" {
+		return false
+	}
+	applied, tracksClients := r.appliedConfig()
+	if applied.Version != r.cfg.Version || (tracksClients && applied.ClientRevision != r.cfg.ClientRevision) {
+		return false
+	}
+	if durable, known := r.durableConfig(); known {
+		if durable.Version != r.cfg.Version || durable.ClientRevision != r.cfg.ClientRevision {
+			return false
+		}
+	}
+	return true
 }
 
 // configApplied runs with r.mu held. Changes queued while the request was in flight remain pending.
@@ -139,14 +197,32 @@ func (r *remoteNode) configApplied(cfg engine.Config) {
 }
 
 func (r *remoteNode) observeHello(hello node.Hello) {
+	helloErr := hello.Errors
+	if helloErr == "" && hello.ConfigStatus != nil {
+		if hello.ConfigStatus.ApplyErr != "" && hello.ConfigStatus.SaveErr != "" {
+			helloErr = hello.ConfigStatus.ApplyErr + "; " + hello.ConfigStatus.SaveErr
+		} else {
+			helloErr = cmp.Or(hello.ConfigStatus.ApplyErr, hello.ConfigStatus.SaveErr)
+		}
+	}
+	var drifted bool
+	if cs := hello.ConfigStatus; cs != nil {
+		appliedMatch := cs.Applied.Version == r.pushed && cs.Applied.ClientRevision == r.pushedClients
+		durableMatch := cs.Durable.Version == r.pushed && cs.Durable.ClientRevision == r.pushedClients
+		drifted = !appliedMatch || !durableMatch || cs.Degraded
+	} else {
+		drifted = hello.Config != r.pushed || (hello.ClientDeltas && hello.ClientRevision != r.pushedClients)
+	}
 	if r.seenOnce && (r.hello.Started != hello.Started || r.hello.Version != hello.Version) {
 		// An older binary may have persisted the same config version without the new fields.
 		r.lastSyncOK = time.Time{}
 		r.pushed = 0
-	} else if hello.Errors == "" && (hello.Config != r.pushed || (hello.ClientDeltas && hello.ClientRevision != r.pushedClients)) {
+		r.pushedClients = 0
+	} else if drifted && (helloErr == "" || r.pushed != 0) {
 		r.pushed = 0
+		r.pushedClients = 0
 	}
-	r.hello, r.err = hello, hello.Errors
+	r.hello, r.err = hello, helloErr
 }
 
 const nodeHealthyAge = 12 * time.Second
@@ -266,6 +342,7 @@ func (m *nodeManager) sync(nodes []*store.Node) {
 			r.healthErr, r.syncErr, r.pollErr, r.err = "", "", "", ""
 			r.resetRetry()
 			r.pushed = 0
+			r.pushedClients = 0
 		}
 		m.transition(r)
 		r.mu.Unlock()
@@ -336,7 +413,7 @@ func (m *nodeManager) setConfig(n *store.Node, cfg engine.Config) {
 	}
 	m.mu.Unlock()
 	r.mu.Lock()
-	if r.cfg.Version != cfg.Version {
+	if r.cfg.Version != cfg.Version || r.cfg.ClientRevision != cfg.ClientRevision {
 		r.resetRetry()
 	}
 	r.cfg = cfg
@@ -370,7 +447,8 @@ func (m *nodeManager) isUp(n *store.Node) bool {
 }
 
 func (r *remoteNode) eligible() bool {
-	if r.drain || !r.reachable || !r.authOK || r.unhealthy || r.hello.Config == 0 || r.syncErr != "" || r.hello.Errors != "" {
+	applied, _ := r.appliedConfig()
+	if r.drain || !r.reachable || !r.authOK || r.unhealthy || applied.Version == 0 || r.syncErr != "" || r.hasConfigError() {
 		return false
 	}
 	if r.lastSeen.IsZero() {
@@ -648,9 +726,16 @@ func (m *nodeManager) live(n *store.Node) Live {
 			dnsRunning, _, _ = m.p.DNS.Running()
 			dnsTotal = m.p.DNS.Total()
 		}
+		var localRev *node.ConfigRevision
+		if m.p.Engine != nil {
+			if cfg := m.p.Engine.Config(); cfg.Version > 0 {
+				localRev = &node.ConfigRevision{Version: cfg.Version, ClientRevision: cfg.ClientRevision}
+			}
+		}
 		return Live{Status: "ok", HealthState: "online", Reachable: true, APIResponsive: true, AuthOK: true, TrafficEligible: n.Enabled && !n.Drain, LastSeen: time.Now().Unix(), Version: versionString(), Started: m.p.Started.Unix(), Addrs: addrs,
 			Open: m.local.open, L4Maps: m.local.maps, Spark: m.local.spark.get(), Synced: true, Docker: dockerImage(),
-			Xray: xst, Sys: node.ReadSysStats(), GeoVersion: geoVer, DNSRunning: dnsRunning, DNSTotal: dnsTotal}
+			Xray: xst, Sys: node.ReadSysStats(), GeoVersion: geoVer, DNSRunning: dnsRunning, DNSTotal: dnsTotal,
+			DesiredConfig: localRev, AppliedConfig: localRev, DurableConfig: localRev}
 	}
 	if !n.Enabled {
 		return Live{Status: "off", HealthState: "off", Spark: []int64{}}
@@ -681,8 +766,25 @@ func (m *nodeManager) live(n *store.Node) Live {
 	l.LastHealthOK, l.LastPollOK, l.LastSyncOK = unixTime(r.lastSeen), unixTime(r.lastPollOK), unixTime(r.lastSyncOK)
 	l.SyncError, l.HealthError, l.PollError = r.syncErr, r.healthErr, r.pollErr
 	l.SyncRetryCount, l.NextSyncRetryAt = r.syncRetryCount, unixTime(r.nextSyncRetryAt)
+	if r.cfg.Version > 0 {
+		d := r.desiredConfig()
+		l.DesiredConfig = &d
+	}
+	if applied, _ := r.appliedConfig(); applied.Version > 0 {
+		a := applied
+		l.AppliedConfig = &a
+	}
+	if durable, known := r.durableConfig(); known {
+		du := durable
+		l.DurableConfig = &du
+	}
+	l.ConfigDegraded = r.configDegraded()
+	l.ConfigSaveErr = r.configSaveErr()
 	if l.Error == "" {
-		l.Error = cmp.Or(l.HealthError, l.SyncError, l.PollError)
+		l.Error = cmp.Or(l.ConfigSaveErr, l.HealthError, l.SyncError, l.PollError)
+		if l.Error == "" && l.ConfigDegraded {
+			l.Error = "node configuration degraded"
+		}
 	}
 	healthStale := max(nodeHealthyAge, time.Duration(r.settings.HealthIntervalSec)*time.Second+3*time.Second)
 	l.Status = "warn"
@@ -699,7 +801,7 @@ func (m *nodeManager) live(n *store.Node) Live {
 		l.APIResponsive = false
 	case !r.reachable || !r.apiResponsive || !r.authOK:
 		l.HealthState = "degraded"
-	case r.hello.Errors != "":
+	case r.hasConfigError():
 		l.HealthState = "config_error"
 	case r.syncErr != "":
 		l.HealthState = "online_sync_failed"
@@ -803,7 +905,19 @@ func unixTime(t time.Time) int64 {
 func (r *remoteNode) resetRetry() { r.syncRetryCount = 0; r.nextSyncRetryAt = time.Time{} }
 
 func (r *remoteNode) needsSync() bool {
-	return r.cfg.Version != 0 && (r.pushed != r.cfg.Version || r.clientDelta.Revision != 0)
+	if r.cfg.Version == 0 {
+		return false
+	}
+	if r.pushed != r.cfg.Version || r.pushedClients != r.cfg.ClientRevision || r.clientDelta.Revision != 0 {
+		return true
+	}
+	if cs := r.hello.ConfigStatus; cs != nil {
+		desired := r.desiredConfig()
+		if cs.Degraded || cs.Applied != desired || cs.Durable != desired {
+			return true
+		}
+	}
+	return false
 }
 
 func (m *nodeManager) forceSync(ctx context.Context, id int64) error {
@@ -823,11 +937,13 @@ func (m *nodeManager) sendConfig(ctx context.Context, r *remoteNode, force bool)
 	if force {
 		r.resetRetry()
 		r.pushed = 0
+		r.pushedClients = 0
 	} else if !r.needsSync() || time.Now().Before(r.nextSyncRetryAt) || !r.reachable || !r.authOK {
 		r.mu.Unlock()
 		return nil
 	}
-	c, cfg, delta, full, initial := r.client, r.cfg, r.clientDelta, force || r.pushed != r.cfg.Version, r.lastSeen.IsZero()
+	full := force || r.pushed != r.cfg.Version || r.clientDelta.Revision == 0 || r.configDegraded()
+	c, cfg, delta, initial := r.client, r.cfg, r.clientDelta, r.lastSeen.IsZero()
 	r.mu.Unlock()
 	if c == nil {
 		return errors.New("node is not connected")

@@ -343,8 +343,22 @@ func (m *Manager) installBytes(data []byte, filename string) (string, error) {
 	if wasRunning {
 		m.Stop()
 	}
+	var prevBin string
+	if _, err := os.Stat(m.BinPath()); err == nil {
+		prevBin = filepath.Join(m.Dir(), "xray.prev")
+		_ = os.Remove(prevBin)
+		if err := os.Rename(m.BinPath(), prevBin); err != nil {
+			prevBin = ""
+		}
+	}
 	if err := os.Rename(tmp, m.BinPath()); err != nil {
 		os.Remove(tmp)
+		if prevBin != "" {
+			_ = os.Rename(prevBin, m.BinPath())
+		}
+		if wasRunning {
+			_ = m.Start()
+		}
 		return "", err
 	}
 	m.mu.Lock()
@@ -354,7 +368,30 @@ func (m *Manager) installBytes(data []byte, filename string) (string, error) {
 	enabled := m.cfg.Enabled
 	m.mu.Unlock()
 	if wasRunning || enabled {
-		_ = m.Start()
+		if err := m.Start(); err != nil {
+			if wasRunning && prevBin != "" {
+				// Restore the previous working binary and bring Xray back up.
+				if rErr := os.Rename(prevBin, m.BinPath()); rErr == nil {
+					m.mu.Lock()
+					m.installedChecked = false
+					m.installedOK = false
+					m.installedVer = ""
+					m.mu.Unlock()
+					_, _ = m.InstalledVersion()
+					if rbErr := m.Start(); rbErr != nil {
+						return "", fmt.Errorf("new xray %s failed to start (%w); rollback failed: %v", ver, err, rbErr)
+					}
+					return "", fmt.Errorf("new xray %s failed to start (restored previous binary): %w", ver, err)
+				}
+			}
+			if prevBin != "" {
+				_ = os.Remove(prevBin)
+			}
+			return ver, fmt.Errorf("installed xray %s, but failed to start: %w", ver, err)
+		}
+	}
+	if prevBin != "" {
+		_ = os.Remove(prevBin)
 	}
 	return ver, nil
 }

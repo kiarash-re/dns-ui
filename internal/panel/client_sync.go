@@ -31,6 +31,9 @@ func (p *Panel) syncClients(ids ...int64) {
 			rows, err := p.DB.ClientsByID(ctx, ids)
 			cancel()
 			if err == nil {
+				if p.usage != nil {
+					p.usage.observeClientResets(rows)
+				}
 				p.syncClientIPIndex(rows, ids)
 			}
 		}
@@ -44,6 +47,9 @@ func (p *Panel) syncClients(ids ...int64) {
 	if err != nil {
 		p.Log.Warn("read changed client access", "err", err)
 		return
+	}
+	if p.usage != nil {
+		p.usage.observeClientResets(rows)
 	}
 	p.syncClientIPIndex(rows, ids)
 	p.applyClientChanges(rows, ids, false)
@@ -203,10 +209,24 @@ func (p *Panel) applyClientChanges(rows []*store.Client, ids []int64, full bool)
 				}
 			}
 		}
-	} else if full {
-		nextRates = map[string]int64{}
-		for _, t := range p.usage.compute(&snapshot{gen: config.LoadGeneral(p.DB)}) {
-			nextRates[t.CIDR] = t.Bps
+	} else if full && p.usage != nil {
+		gen, err := config.ReadGeneral(p.DB)
+		if err != nil {
+			if p.Log != nil {
+				p.Log.Warn("read general settings for usage rates", "comp", "clients", "err", err)
+			}
+		} else if !gen.Whitelist {
+			throttles, err := p.usage.compute(&snapshot{gen: gen})
+			if err != nil {
+				if p.Log != nil {
+					p.Log.Warn("compute usage rates", "comp", "clients", "err", err)
+				}
+			} else {
+				nextRates = map[string]int64{}
+				for _, t := range throttles {
+					nextRates[t.CIDR] = t.Bps
+				}
+			}
 		}
 	}
 	if nextRates != nil {

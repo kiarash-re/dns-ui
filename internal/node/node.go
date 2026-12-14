@@ -41,6 +41,7 @@ import (
 	"github.com/Sir-MmD/dns-ui/internal/match"
 	"github.com/Sir-MmD/dns-ui/internal/pki"
 	"github.com/Sir-MmD/dns-ui/internal/resolver"
+	"github.com/Sir-MmD/dns-ui/internal/store"
 	"github.com/Sir-MmD/dns-ui/internal/version"
 	"github.com/Sir-MmD/dns-ui/internal/xray"
 )
@@ -125,22 +126,39 @@ type State struct {
 	Port  int    `json:"port"`
 }
 
+// ConfigRevision identifies a node's main configuration version and client delta revision.
+type ConfigRevision struct {
+	Version        int64 `json:"version"`
+	ClientRevision int64 `json:"client_revision,omitempty"`
+}
+
+// ConfigStatus separates requested, running, and durable configuration state on a node.
+type ConfigStatus struct {
+	Desired  ConfigRevision `json:"desired,omitempty"`
+	Applied  ConfigRevision `json:"applied,omitempty"`
+	Durable  ConfigRevision `json:"durable,omitempty"`
+	Degraded bool           `json:"degraded,omitempty"`
+	ApplyErr string         `json:"apply_error,omitempty"`
+	SaveErr  string         `json:"save_error,omitempty"`
+}
+
 // Hello is a node's description of itself.
 type Hello struct {
-	Version        string       `json:"version"`
-	Arch           string       `json:"arch"`
-	Addrs          []string     `json:"addrs"`
-	Started        int64        `json:"started"`
-	Config         int64        `json:"config"` // version of the config in use
-	ClientRevision int64        `json:"client_revision,omitempty"`
-	ClientDeltas   bool         `json:"client_deltas,omitempty"`
-	Errors         string       `json:"errors,omitempty"`
-	Docker         bool         `json:"docker,omitempty"` // runs in the Docker image: updated by pulling it
-	Xray           *xray.Status `json:"xray,omitempty"`
-	Sys            *SysStats    `json:"sys,omitempty"`
-	GeoVersion     string       `json:"geo_version,omitempty"`
-	DNSRunning     bool         `json:"dns_running,omitempty"`
-	DNSTotal       int64        `json:"dns_total,omitempty"`
+	Version        string        `json:"version"`
+	Arch           string        `json:"arch"`
+	Addrs          []string      `json:"addrs"`
+	Started        int64         `json:"started"`
+	Config         int64         `json:"config"` // version of the config in use
+	ClientRevision int64         `json:"client_revision,omitempty"`
+	ClientDeltas   bool          `json:"client_deltas,omitempty"`
+	ConfigStatus   *ConfigStatus `json:"config_status,omitempty"`
+	Errors         string        `json:"errors,omitempty"`
+	Docker         bool          `json:"docker,omitempty"` // runs in the Docker image: updated by pulling it
+	Xray           *xray.Status  `json:"xray,omitempty"`
+	Sys            *SysStats     `json:"sys,omitempty"`
+	GeoVersion     string        `json:"geo_version,omitempty"`
+	DNSRunning     bool          `json:"dns_running,omitempty"`
+	DNSTotal       int64         `json:"dns_total,omitempty"`
 }
 
 // Poll is the panel's periodic pull.
@@ -261,18 +279,33 @@ type Server struct {
 	relayHTTP *http.Client
 	configMu  sync.Mutex
 
-	mu          sync.Mutex
-	events      []logs.Conn
-	queries     []logs.Query
-	dnsOn       bool
-	dnsSig      string
-	dnsResKey   string
-	dohSrv      *http.Server
-	dohSig      string
-	seq         int64
-	cfgErr      string
-	xrayCfgJSON string
-	xrayPending *xray.Settings
+	mu            sync.Mutex
+	events        []logs.Conn
+	queries       []logs.Query
+	dnsOn         bool
+	dnsSig        string
+	dnsResKey     string
+	dohSrv        *http.Server
+	dohSig        string
+	seq           int64
+	desiredRev    ConfigRevision
+	appliedRev    ConfigRevision
+	durableRev    ConfigRevision
+	appliedCfg    engine.Config
+	hasAppliedCfg bool
+	degraded      bool
+	applyErr      string
+	saveErr       string
+	xrayErr       string
+	xrayCfgJSON   string
+	xrayPending   *xray.Settings
+
+	// Optional subsystem hooks for isolated unit testing.
+	applyXrayFn   func(engine.Config) error
+	applyEngineFn func(engine.Config) error
+	applyDNSFn    func(engine.Config) error
+	applyDeltaFn  func(engine.ClientDelta) (engine.Config, error)
+	saveConfigFn  func(engine.Config) error
 
 	sys sysSampler
 }
@@ -296,20 +329,14 @@ func Run(ctx context.Context, dir string, log *slog.Logger) error {
 	}
 	s.geo = gs
 	s.xray = xray.NewManager(dir, filepath.Join(dir, "geo"), log.With("comp", "xray"), nil)
-	s.eng = engine.New(engine.Options{Log: log, Geo: gs, Events: s.addEvent, XrayDial: s.xray.DialWithOutbound, XrayActiveTag: s.xray.ActiveTag})
+	s.eng = engine.New(engine.Options{StateDir: nd, Log: log, Geo: gs, Events: s.addEvent, XrayDial: s.xray.DialWithOutbound, XrayActiveTag: s.xray.ActiveTag})
 	s.dns = dnssrv.New(log, nil, s.country, nodeMapper{s}, s.dnsCert.Load)
 	s.dns.SetOnQuery(s.addQuery)
 	s.dns.SetOnLearn(s.onDNSLearn)
 	s.dns.SetOnLearnRefresh(s.onDNSLearn)
 	s.dns.SetOnFirstSeen(s.onDNSFirstSeen)
-	if b, err := os.ReadFile(filepath.Join(nd, "config.json")); err == nil {
-		var cfg engine.Config
-		if json.Unmarshal(b, &cfg) == nil {
-			if err := s.applyAll(cfg); err != nil {
-				s.cfgErr = err.Error()
-				log.Warn("saved config applied with errors", "err", err)
-			}
-		}
+	if err := s.loadBootConfig(); err != nil {
+		log.Warn("saved config applied with errors", "err", err)
 	}
 	defer s.xray.Stop()
 	defer s.stopDoH()
@@ -543,21 +570,46 @@ func (s *Server) hello() Hello {
 		dnsTotal = s.dns.Total()
 	}
 	sys := s.collectSysStats()
+	var engRev ConfigRevision
+	if s.eng != nil {
+		ec := s.eng.Config()
+		engRev = ConfigRevision{Version: ec.Version, ClientRevision: ec.ClientRevision}
+	}
 	s.mu.Lock()
-	cfgErr := s.cfgErr
 	if s.dohSrv != nil {
 		dnsRunning = true
 	}
+	applied := s.appliedRev
+	if applied.Version == 0 && !s.degraded && engRev.Version > 0 {
+		applied = engRev
+	}
+	desired := s.desiredRev
+	if desired.Version == 0 && applied.Version > 0 {
+		desired = applied
+	}
+	durable := s.durableRev
+	degraded := s.degraded
+	applyErr := joinErrStrings(s.applyErr, s.xrayErr)
+	saveErr := s.saveErr
+	cfgErr := joinErrStrings(applyErr, saveErr)
 	s.mu.Unlock()
-	cfg := s.eng.Config()
+	cs := &ConfigStatus{
+		Desired:  desired,
+		Applied:  applied,
+		Durable:  durable,
+		Degraded: degraded,
+		ApplyErr: applyErr,
+		SaveErr:  saveErr,
+	}
 	return Hello{
 		Version:        version.Version,
 		Arch:           runtime.GOARCH,
 		Addrs:          addrStrings(),
 		Started:        s.started.Unix(),
-		Config:         cfg.Version,
-		ClientRevision: cfg.ClientRevision,
+		Config:         applied.Version,
+		ClientRevision: applied.ClientRevision,
 		ClientDeltas:   true,
+		ConfigStatus:   cs,
 		Errors:         cfgErr,
 		Docker:         version.Docker(),
 		Xray:           xr,
@@ -879,27 +931,288 @@ func (m nodeMapper) MapL4(ctx context.Context, nodeID, groupID int64, pool, clie
 	return nil
 }
 
-func (s *Server) applyAll(cfg engine.Config) error {
-	return s.applyTimed(cfg, &ServerTimings{})
+func joinErrStrings(parts ...string) string {
+	var nonEmpty []string
+	for _, p := range parts {
+		if p = strings.TrimSpace(p); p != "" {
+			nonEmpty = append(nonEmpty, p)
+		}
+	}
+	return strings.Join(nonEmpty, "; ")
 }
-func (s *Server) applyTimed(cfg engine.Config, t *ServerTimings) error {
+
+func cloneConfig(cfg engine.Config) engine.Config {
+	out := cfg
+	if cfg.Pool != nil {
+		out.Pool = append([]string(nil), cfg.Pool...)
+	}
+	if cfg.Groups != nil {
+		out.Groups = make([]engine.GroupConf, len(cfg.Groups))
+		for i, g := range cfg.Groups {
+			gc := g
+			if g.Domains != nil {
+				gc.Domains = append([]string(nil), g.Domains...)
+			}
+			if g.Geosite != nil {
+				gc.Geosite = append([]string(nil), g.Geosite...)
+			}
+			if g.ExcludeDomains != nil {
+				gc.ExcludeDomains = append([]string(nil), g.ExcludeDomains...)
+			}
+			if g.Ports != nil {
+				gc.Ports = append([]store.Port(nil), g.Ports...)
+			}
+			out.Groups[i] = gc
+		}
+	}
+	if cfg.GlobalBypassDomains != nil {
+		out.GlobalBypassDomains = append([]string(nil), cfg.GlobalBypassDomains...)
+	}
+	if cfg.Clients != nil {
+		out.Clients = make([]engine.ClientConf, len(cfg.Clients))
+		for i, c := range cfg.Clients {
+			cc := c
+			if c.IPs != nil {
+				cc.IPs = append([]string(nil), c.IPs...)
+			}
+			if c.Groups != nil {
+				cc.Groups = append([]int64(nil), c.Groups...)
+			}
+			out.Clients[i] = cc
+		}
+	}
+	if cfg.Throttle != nil {
+		out.Throttle = append([]engine.Throttle(nil), cfg.Throttle...)
+	}
+	if cfg.Upstreams != nil {
+		out.Upstreams = append([]string(nil), cfg.Upstreams...)
+	}
+	if cfg.Reserved != nil {
+		out.Reserved = append([]store.Port(nil), cfg.Reserved...)
+	}
+	if cfg.Trusted != nil {
+		out.Trusted = append([]string(nil), cfg.Trusted...)
+	}
+	if cfg.ProbePeers != nil {
+		out.ProbePeers = append([]engine.ProbePeer(nil), cfg.ProbePeers...)
+	}
+	if cfg.XrayConfig != nil {
+		xc := *cfg.XrayConfig
+		out.XrayConfig = &xc
+	}
+	if cfg.DNS != nil {
+		dc := *cfg.DNS
+		if dc.Upstreams != nil {
+			dc.Upstreams = append([]string(nil), dc.Upstreams...)
+		}
+		if dc.Targets != nil {
+			dc.Targets = append([]engine.DNSTarget(nil), dc.Targets...)
+		}
+		if dc.Groups != nil {
+			dc.Groups = append([]engine.DNSGroup(nil), dc.Groups...)
+		}
+		if dc.GlobalBypassDomains != nil {
+			dc.GlobalBypassDomains = append([]string(nil), dc.GlobalBypassDomains...)
+		}
+		if dc.Listeners != nil {
+			dc.Listeners = append([]config.Listener(nil), dc.Listeners...)
+		}
+		out.DNS = &dc
+	}
+	return out
+}
+
+func stageCandidateConfig(cfg engine.Config) ([]byte, error) {
+	if !validConfig(cfg) {
+		return nil, errors.New("invalid config structure")
+	}
+	if cfg.DNS != nil && cfg.DNS.Enabled {
+		for _, l := range cfg.DNS.Listeners {
+			if !l.Enabled {
+				continue
+			}
+			if l.Port < 0 || l.Port > 65535 {
+				return nil, fmt.Errorf("invalid DNS listener port %d", l.Port)
+			}
+			if ip := strings.TrimSpace(l.IP); ip != "" {
+				if _, err := netip.ParseAddr(ip); err != nil {
+					return nil, fmt.Errorf("invalid DNS listener ip %q", l.IP)
+				}
+			}
+			switch strings.ToLower(strings.TrimSpace(l.Proto)) {
+			case "", "udp", "tcp", "dot", "doh", "doq":
+			default:
+				return nil, fmt.Errorf("invalid DNS listener proto %q", l.Proto)
+			}
+		}
+	}
+	b, err := json.Marshal(cfg)
+	if err != nil {
+		return nil, fmt.Errorf("marshal config: %w", err)
+	}
+	return b, nil
+}
+
+func (s *Server) effectiveAppliedRev() ConfigRevision {
+	var engRev ConfigRevision
+	if s.eng != nil {
+		ec := s.eng.Config()
+		engRev = ConfigRevision{Version: ec.Version, ClientRevision: ec.ClientRevision}
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.appliedRev.Version > 0 || s.degraded {
+		return s.appliedRev
+	}
+	return engRev
+}
+
+func (s *Server) loadBootConfig() error {
+	if s.dir == "" {
+		return nil
+	}
+	s.configMu.Lock()
+	defer s.configMu.Unlock()
+	b, err := os.ReadFile(filepath.Join(s.dir, "config.json"))
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return nil
+		}
+		s.mu.Lock()
+		s.degraded = true
+		s.applyErr = fmt.Sprintf("read boot config: %v", err)
+		s.mu.Unlock()
+		return err
+	}
+	var cfg engine.Config
+	if err := json.Unmarshal(b, &cfg); err != nil {
+		s.mu.Lock()
+		s.degraded = true
+		s.applyErr = fmt.Sprintf("decode boot config: %v", err)
+		s.mu.Unlock()
+		return err
+	}
+	if _, err := stageCandidateConfig(cfg); err != nil {
+		s.mu.Lock()
+		s.degraded = true
+		s.applyErr = fmt.Sprintf("invalid boot config: %v", err)
+		s.mu.Unlock()
+		return err
+	}
+	rev := ConfigRevision{Version: cfg.Version, ClientRevision: cfg.ClientRevision}
+	s.mu.Lock()
+	s.durableRev = rev
+	s.desiredRev = rev
+	s.mu.Unlock()
+	if err, degraded := s.applyCandidate(cfg, engine.Config{}, false, &ServerTimings{}); err != nil {
+		s.mu.Lock()
+		s.degraded = degraded || true
+		s.applyErr = err.Error()
+		s.mu.Unlock()
+		return err
+	}
+	s.mu.Lock()
+	s.appliedRev = rev
+	s.appliedCfg = cloneConfig(cfg)
+	s.hasAppliedCfg = true
+	s.degraded = false
+	s.applyErr = ""
+	s.mu.Unlock()
+	return nil
+}
+
+func (s *Server) runApplyXray(cfg engine.Config) error {
+	if s.applyXrayFn != nil {
+		return s.applyXrayFn(cfg)
+	}
+	return s.applyXray(cfg)
+}
+
+func (s *Server) runApplyEngine(cfg engine.Config) error {
+	if s.applyEngineFn != nil {
+		return s.applyEngineFn(cfg)
+	}
+	if s.eng == nil {
+		return nil
+	}
+	return s.eng.Apply(cfg)
+}
+
+func (s *Server) runApplyDNS(cfg engine.Config) error {
+	if s.applyDNSFn != nil {
+		return s.applyDNSFn(cfg)
+	}
+	return s.applyDNS(cfg)
+}
+
+func (s *Server) runSaveConfig(cfg engine.Config, preMarshaled []byte) error {
+	if s.saveConfigFn != nil {
+		return s.saveConfigFn(cfg)
+	}
+	if preMarshaled != nil {
+		return s.saveConfigBytes(preMarshaled)
+	}
+	return s.saveConfig(cfg)
+}
+
+func (s *Server) applyAll(cfg engine.Config) error {
+	err, _ := s.applyCandidate(cfg, engine.Config{}, false, &ServerTimings{})
+	return err
+}
+
+// applyCandidate stages subsystems sequentially (xray -> engine -> dns) and rolls
+// back any touched subsystems on failure. When rollback fails or no prior working
+// config exists, degraded is true so callers never advertise the failed revision.
+func (s *Server) applyCandidate(cfg, prev engine.Config, hasPrev bool, t *ServerTimings) (error, bool) {
+	rollback := func(step int, cause error) (error, bool) {
+		target := engine.Config{}
+		if hasPrev {
+			target = prev
+		}
+		var rbErrs []error
+		if step >= 3 {
+			if err := s.runApplyDNS(target); err != nil {
+				rbErrs = append(rbErrs, fmt.Errorf("dns edge: %w", err))
+			}
+		}
+		if step >= 2 {
+			if err := s.runApplyEngine(target); err != nil {
+				rbErrs = append(rbErrs, err)
+			}
+		}
+		if step >= 1 {
+			if err := s.runApplyXray(target); err != nil {
+				rbErrs = append(rbErrs, fmt.Errorf("xray: %w", err))
+			}
+		}
+		if len(rbErrs) > 0 {
+			return fmt.Errorf("%w; rollback failed: %w", cause, errors.Join(rbErrs...)), true
+		}
+		return cause, !hasPrev
+	}
+
 	start := time.Now()
-	var errs []error
-	if err := s.applyXray(cfg); err != nil {
-		errs = append(errs, fmt.Errorf("xray: %w", err))
+	if err := s.runApplyXray(cfg); err != nil {
+		t.XrayMS = elapsed(start)
+		return rollback(1, fmt.Errorf("xray: %w", err))
 	}
 	t.XrayMS = elapsed(start)
+
 	start = time.Now()
-	if err := s.eng.Apply(cfg); err != nil {
-		errs = append(errs, err)
+	if err := s.runApplyEngine(cfg); err != nil {
+		t.EngineMS = elapsed(start)
+		return rollback(2, err)
 	}
 	t.EngineMS = elapsed(start)
+
 	start = time.Now()
-	if err := s.applyDNS(cfg); err != nil {
-		errs = append(errs, fmt.Errorf("dns edge: %w", err))
+	if err := s.runApplyDNS(cfg); err != nil {
+		t.DNSMS = elapsed(start)
+		return rollback(3, fmt.Errorf("dns edge: %w", err))
 	}
 	t.DNSMS = elapsed(start)
-	return errors.Join(errs...)
+
+	return nil, false
 }
 
 func (s *Server) applyXray(cfg engine.Config) error {
@@ -911,6 +1224,7 @@ func (s *Server) applyXray(cfg engine.Config) error {
 		s.mu.Lock()
 		s.xrayCfgJSON = ""
 		s.xrayPending = nil
+		s.xrayErr = ""
 		s.mu.Unlock()
 		return nil
 	}
@@ -932,7 +1246,7 @@ func (s *Server) applyXray(cfg engine.Config) error {
 				if err != nil {
 					s.log.Warn("xray-core install failed", "err", err)
 					s.mu.Lock()
-					s.cfgErr = "xray install: " + err.Error()
+					s.xrayErr = "xray install: " + err.Error()
 					s.mu.Unlock()
 					return
 				}
@@ -946,16 +1260,14 @@ func (s *Server) applyXray(cfg engine.Config) error {
 				if err := s.xray.Apply(*p); err != nil {
 					s.log.Warn("xray apply after install failed", "err", err)
 					s.mu.Lock()
-					s.cfgErr = "xray: " + err.Error()
+					s.xrayErr = "xray: " + err.Error()
 					s.mu.Unlock()
 					return
 				}
 				hash := xray.EffectiveConfigHash(*p)
 				s.mu.Lock()
 				s.xrayCfgJSON = hash
-				if strings.HasPrefix(s.cfgErr, "xray") {
-					s.cfgErr = ""
-				}
+				s.xrayErr = ""
 				s.mu.Unlock()
 			}()
 		}
@@ -978,6 +1290,11 @@ func (s *Server) applyXray(cfg engine.Config) error {
 		}
 		s.mu.Lock()
 		s.xrayCfgJSON = hash
+		s.xrayErr = ""
+		s.mu.Unlock()
+	} else {
+		s.mu.Lock()
+		s.xrayErr = ""
 		s.mu.Unlock()
 	}
 	return nil
@@ -991,11 +1308,14 @@ func (s *Server) applyDNS(cfg engine.Config) error {
 		s.dnsOn = false
 		s.dnsSig = ""
 		s.mu.Unlock()
-		if on {
+		if on && s.dns != nil {
 			s.dns.Stop()
 		}
 		s.stopDoH()
 		return nil
+	}
+	if s.dns == nil {
+		return errors.New("dns server not available")
 	}
 	dc := cfg.DNS
 	pol := dnssrv.NewPolicy()
@@ -1128,6 +1448,10 @@ func (s *Server) applyDNS(cfg engine.Config) error {
 			TTL:       dc.TTL,
 		}
 		if err := s.dns.Start(edgeCfg); err != nil {
+			s.mu.Lock()
+			s.dnsOn = false
+			s.dnsSig = ""
+			s.mu.Unlock()
 			errs = append(errs, err)
 		} else {
 			s.mu.Lock()
@@ -1265,38 +1589,72 @@ func (s *Server) putConfig(w http.ResponseWriter, r *http.Request) {
 	s.configMu.Lock()
 	t.LockWaitMS = elapsed(start)
 	start = time.Now()
-	valid := validConfig(cfg)
+	stagedBytes, stageErr := stageCandidateConfig(cfg)
 	t.ValidateMS = elapsed(start)
-	if !valid {
+	if stageErr != nil {
 		s.configMu.Unlock()
-		t.respond(w, r, 400, map[string]string{"error": "invalid config structure"})
+		t.respond(w, r, 400, map[string]string{"error": stageErr.Error()})
 		return
 	}
-	current := s.eng.Config()
+	current := s.effectiveAppliedRev()
 	if cfg.Version < current.Version || (cfg.Version == current.Version && cfg.ClientRevision < current.ClientRevision) {
 		s.configMu.Unlock()
 		t.respond(w, r, 200, map[string]bool{"ok": true})
 		return
 	}
-	err = s.applyTimed(cfg, &t)
+	candRev := ConfigRevision{Version: cfg.Version, ClientRevision: cfg.ClientRevision}
+	s.mu.Lock()
+	s.desiredRev = candRev
+	prevCfg, hasPrev := s.appliedCfg, s.hasAppliedCfg
+	if !hasPrev && !s.degraded && s.eng != nil {
+		if ec := s.eng.Config(); ec.Version > 0 {
+			prevCfg = cloneConfig(ec)
+			hasPrev = true
+			if s.appliedRev.Version == 0 {
+				s.appliedRev = ConfigRevision{Version: ec.Version, ClientRevision: ec.ClientRevision}
+			}
+		}
+	}
+	s.mu.Unlock()
+
+	applyErr, degraded := s.applyCandidate(cfg, prevCfg, hasPrev, &t)
+	if applyErr != nil {
+		s.mu.Lock()
+		s.degraded = degraded
+		s.applyErr = applyErr.Error()
+		s.mu.Unlock()
+		s.configMu.Unlock()
+		t.respond(w, r, 200, map[string]any{"ok": false, "error": applyErr.Error()})
+		return
+	}
+
 	start = time.Now()
 	s.catchUpGeo(cfg.Geo)
 	t.GeoMS = elapsed(start)
 	s.mu.Lock()
-	s.cfgErr = ""
-	if err != nil {
-		s.cfgErr = err.Error()
-	}
+	s.appliedRev = candRev
+	s.appliedCfg = cloneConfig(cfg)
+	s.hasAppliedCfg = true
+	s.degraded = false
+	s.applyErr = ""
 	s.mu.Unlock()
+
 	start = time.Now()
-	if e := s.saveConfig(cfg); e != nil {
-		err = errors.Join(err, e)
-	}
+	saveErr := s.runSaveConfig(cfg, stagedBytes)
 	t.SaveMS = elapsed(start)
+	s.mu.Lock()
+	if saveErr != nil {
+		s.saveErr = "save config: " + saveErr.Error()
+	} else {
+		s.durableRev = candRev
+		s.saveErr = ""
+	}
+	saveMsg := s.saveErr
+	s.mu.Unlock()
 	s.configMu.Unlock()
-	out := map[string]any{"ok": err == nil}
-	if err != nil {
-		out["error"] = err.Error()
+	out := map[string]any{"ok": saveErr == nil}
+	if saveErr != nil {
+		out["error"] = saveMsg
 	}
 	t.respond(w, r, 200, out)
 }
@@ -1553,16 +1911,14 @@ func (s *Server) applyPendingXray() {
 	if err := s.xray.Apply(*p); err != nil {
 		s.log.Warn("xray apply after install failed", "err", err)
 		s.mu.Lock()
-		s.cfgErr = "xray: " + err.Error()
+		s.xrayErr = "xray: " + err.Error()
 		s.mu.Unlock()
 		return
 	}
 	hash := xray.EffectiveConfigHash(*p)
 	s.mu.Lock()
 	s.xrayCfgJSON = hash
-	if strings.HasPrefix(s.cfgErr, "xray") {
-		s.cfgErr = ""
-	}
+	s.xrayErr = ""
 	s.mu.Unlock()
 }
 
@@ -1702,7 +2058,10 @@ func (s *Server) patchClients(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if s.eng != nil {
-		s.eng.UpdateClients(req.Clients)
+		if err := s.eng.UpdateClients(req.Clients); err != nil {
+			http.Error(w, err.Error(), http.StatusBadGateway)
+			return
+		}
 	}
 	if s.dns != nil {
 		if cur := s.dns.Policy(); cur != nil {
@@ -1731,6 +2090,11 @@ func (s *Server) patchClients(w http.ResponseWriter, r *http.Request) {
 			s.dns.SetPolicy(next)
 		}
 	}
+	s.mu.Lock()
+	if s.hasAppliedCfg {
+		s.appliedCfg.Clients = append([]engine.ClientConf(nil), req.Clients...)
+	}
+	s.mu.Unlock()
 	writeJSON(w, map[string]bool{"ok": true})
 }
 

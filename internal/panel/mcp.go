@@ -628,6 +628,9 @@ func (w *webServer) registerMCPTools(s *mcp.Server, admin *store.Admin) {
 				return nil, err
 			}
 			var c *store.Client
+			if !super {
+				defer w.p.lockOwner(admin.ID)()
+			}
 			var existing *store.Client
 			if in.ID > 0 {
 				var err error
@@ -658,9 +661,7 @@ func (w *webServer) registerMCPTools(s *mcp.Server, admin *store.Admin) {
 				}
 				applyTemplateToClient(c, tpl, time.Now())
 			}
-			if !super {
-				defer w.p.lockOwner(admin.ID)()
-			}
+
 			if in.ID > 0 && in.IPs == nil {
 				in.IPs = append([]string(nil), c.IPs...)
 			}
@@ -679,7 +680,6 @@ func (w *webServer) registerMCPTools(s *mcp.Server, admin *store.Admin) {
 			}
 			var clean []string
 			seen := map[string]bool{}
-			var myPrefixes []netip.Prefix
 			for _, ip := range in.IPs {
 				norm, ok := validIPOrPrefix(ip)
 				if !ok {
@@ -688,29 +688,6 @@ func (w *webServer) registerMCPTools(s *mcp.Server, admin *store.Admin) {
 				if !seen[norm] {
 					seen[norm] = true
 					clean = append(clean, norm)
-					if pf, ok := parseAsPrefix(norm); ok {
-						myPrefixes = append(myPrefixes, pf)
-					}
-				}
-			}
-			others, _ := w.p.DB.Clients()
-			for _, o := range others {
-				if o.ID == c.ID {
-					continue
-				}
-				for _, oip := range o.IPs {
-					opf, ok := parseAsPrefix(oip)
-					if !ok {
-						continue
-					}
-					for _, mpf := range myPrefixes {
-						if mpf.Overlaps(opf) {
-							if canAccessClient(admin, o) {
-								return nil, fmt.Errorf("%s already belongs to %s", oip, o.Name)
-							}
-							return nil, errors.New("this IP range conflicts with an existing client")
-						}
-					}
 				}
 			}
 			c.IPs = clean
@@ -783,7 +760,7 @@ func (w *webServer) registerMCPTools(s *mcp.Server, admin *store.Admin) {
 			if !super {
 				ownerID := admin.ID
 				c.OwnerID = &ownerID
-				if err := validateResellerClient(ctx, w.p.DB, admin, c.AllGroups, c.Groups, c.LimitGB, existing, 0, 0); err != nil {
+				if err := validateResellerClient(ctx, w.p.DB, admin, c.AllGroups, c.Groups, c.LimitGB, c.NextPlan, existing, 0, 0); err != nil {
 					return nil, err
 				}
 			}
@@ -810,6 +787,9 @@ func (w *webServer) registerMCPTools(s *mcp.Server, admin *store.Admin) {
 			if err := json.Unmarshal(raw, &in); err != nil {
 				return nil, err
 			}
+			if !super {
+				defer w.p.lockOwner(admin.ID)()
+			}
 			c, err := w.p.DB.Client(in.ClientID)
 			if err != nil {
 				return nil, errors.New("client not found")
@@ -827,7 +807,7 @@ func (w *webServer) registerMCPTools(s *mcp.Server, admin *store.Admin) {
 			existing := *c
 			applyTemplateToClient(c, tpl, time.Now())
 			if !super {
-				if err := validateResellerClient(ctx, w.p.DB, admin, c.AllGroups, c.Groups, c.LimitGB, &existing, 0, 0); err != nil {
+				if err := validateResellerClient(ctx, w.p.DB, admin, c.AllGroups, c.Groups, c.LimitGB, c.NextPlan, &existing, 0, 0); err != nil {
 					return nil, err
 				}
 			}

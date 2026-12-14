@@ -1,26 +1,105 @@
 package panel
 
 import (
+	"archive/tar"
 	"bytes"
 	"context"
+	"crypto/ecdsa"
+	"crypto/elliptic"
+	"crypto/rand"
+	"crypto/sha256"
+	"crypto/tls"
+	"crypto/x509"
+	"crypto/x509/pkix"
+	"encoding/json"
+	"encoding/pem"
+	"math/big"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
+	"time"
 
 	"github.com/Sir-MmD/dns-ui/internal/config"
+	"github.com/Sir-MmD/dns-ui/internal/pki"
 	"github.com/Sir-MmD/dns-ui/internal/store"
+	"github.com/klauspost/compress/zstd"
 )
 
-func seedBackupPanel(t *testing.T) *Panel {
+func writeSelfSignedTLS(t *testing.T, dir string) ([]byte, []byte) {
+	t.Helper()
+	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatalf("GenerateKey: %v", err)
+	}
+	tpl := &x509.Certificate{
+		SerialNumber: big.NewInt(1),
+		Subject:      pkix.Name{CommonName: "panel.example.com"},
+		DNSNames:     []string{"panel.example.com"},
+		NotBefore:    time.Now().Add(-time.Hour),
+		NotAfter:     time.Now().Add(24 * time.Hour),
+		KeyUsage:     x509.KeyUsageDigitalSignature,
+		ExtKeyUsage:  []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth},
+	}
+	der, err := x509.CreateCertificate(rand.Reader, tpl, tpl, &key.PublicKey, key)
+	if err != nil {
+		t.Fatalf("CreateCertificate: %v", err)
+	}
+	keyDER, err := x509.MarshalECPrivateKey(key)
+	if err != nil {
+		t.Fatalf("MarshalECPrivateKey: %v", err)
+	}
+	certPEM := pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: der})
+	keyPEM := pem.EncodeToMemory(&pem.Block{Type: "EC PRIVATE KEY", Bytes: keyDER})
+
+	sslDir := filepath.Join(dir, "ssl")
+	if err := os.MkdirAll(sslDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(sslDir, "fullchain.pem"), certPEM, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(sslDir, "privkey.pem"), keyPEM, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	return certPEM, keyPEM
+}
+
+func writeDatabaseEnv(t *testing.T, dir, dsn string) {
+	t.Helper()
+	content := "DNS_UI_DATABASE_URL=" + dsn + "\n"
+	if err := os.WriteFile(filepath.Join(dir, "database.env"), []byte(content), 0o600); err != nil {
+		t.Fatalf("write database.env: %v", err)
+	}
+}
+
+func caFingerprint(t *testing.T, dir string) [32]byte {
+	t.Helper()
+	ca, err := pki.LoadCA(filepath.Join(dir, "pki"))
+	if err != nil {
+		t.Fatalf("LoadCA(%s): %v", dir, err)
+	}
+	return sha256.Sum256(ca.Cert.Raw)
+}
+
+func openTestPanel(t *testing.T) (*Panel, store.Config) {
 	t.Helper()
 	dir := t.TempDir()
 	cfg, cleanup := store.TestDBConfig(t)
 	t.Cleanup(cleanup)
+	writeDatabaseEnv(t, dir, cfg.URL)
 	p, err := OpenWithConfig(dir, cfg)
 	if err != nil {
 		t.Fatalf("OpenWithConfig: %v", err)
 	}
 	t.Cleanup(func() { p.Close() })
+	return p, cfg
+}
+
+func seedBackupPanel(t *testing.T) *Panel {
+	t.Helper()
+	p, _ := openTestPanel(t)
+	dir := p.Dir
 
 	if err := p.DB.SetAdmin("admin", "secretpass123"); err != nil {
 		t.Fatalf("SetAdmin: %v", err)
@@ -83,22 +162,14 @@ func seedBackupPanel(t *testing.T) *Panel {
 	}
 	p.DB.Audit(store.AuditEntry{Kind: "system", Event: "seed", Details: "backup test", Result: "ok"})
 
-	if err := os.MkdirAll(filepath.Join(dir, "pki"), 0o700); err != nil {
-		t.Fatal(err)
+	if _, err := pki.LoadOrCreateCA(filepath.Join(dir, "pki")); err != nil {
+		t.Fatalf("LoadOrCreateCA: %v", err)
 	}
-	if err := os.WriteFile(filepath.Join(dir, "pki", "ca.crt"), []byte("FAKE-CA-CERT"), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.MkdirAll(filepath.Join(dir, "ssl"), 0o700); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(filepath.Join(dir, "ssl", "cert.pem"), []byte("FAKE-SSL-CERT"), 0o600); err != nil {
-		t.Fatal(err)
-	}
+	writeSelfSignedTLS(t, dir)
 	return p
 }
 
-func assertRestoredPanel(t *testing.T, dst *Panel) {
+func assertRestoredPanel(t *testing.T, dst *Panel, wantCAFP [32]byte, wantTLS bool) {
 	t.Helper()
 	if err := ApplyStagedRestore(dst.Dir); err != nil {
 		t.Fatalf("ApplyStagedRestore: %v", err)
@@ -109,6 +180,9 @@ func assertRestoredPanel(t *testing.T, dst *Panel) {
 	a, err := dst.DB.FirstAdmin()
 	if err != nil || a.Username != "admin" {
 		t.Fatalf("expected admin username 'admin', got %+v err=%v", a, err)
+	}
+	if !store.CheckPassword(a.PassHash, "secretpass123") {
+		t.Fatalf("CheckPassword after restore failed")
 	}
 	gen := config.LoadGeneral(dst.DB)
 	if gen.Domain != "panel.example.com" || gen.Path != "/secret-panel/" {
@@ -142,18 +216,68 @@ func assertRestoredPanel(t *testing.T, dst *Panel) {
 	if err := dst.DB.Pool.QueryRow(ctx, `SELECT doh,latency[1] FROM roll_dns`).Scan(&doh, &bucket); err != nil || doh != 8 || bucket != 8 {
 		t.Fatalf("DNS analytics backup doh=%d, latency bucket=%d, error=%v", doh, bucket, err)
 	}
-	caBytes, err := os.ReadFile(filepath.Join(dst.Dir, "pki", "ca.crt"))
-	if err != nil || string(caBytes) != "FAKE-CA-CERT" {
-		t.Fatalf("expected restored pki/ca.crt, got %q err=%v", string(caBytes), err)
+	gotFP := caFingerprint(t, dst.Dir)
+	if gotFP != wantCAFP {
+		t.Fatalf("CA fingerprint mismatch after restore: got %x want %x", gotFP, wantCAFP)
 	}
-	sslBytes, err := os.ReadFile(filepath.Join(dst.Dir, "ssl", "cert.pem"))
-	if err != nil || string(sslBytes) != "FAKE-SSL-CERT" {
-		t.Fatalf("expected restored ssl/cert.pem, got %q err=%v", string(sslBytes), err)
+	if wantTLS {
+		if _, err := tls.LoadX509KeyPair(
+			filepath.Join(dst.Dir, "ssl", "fullchain.pem"),
+			filepath.Join(dst.Dir, "ssl", "privkey.pem"),
+		); err != nil {
+			t.Fatalf("expected valid restored TLS keypair: %v", err)
+		}
 	}
+	var genID string
+	if err := dst.DB.GetJSON("restore_generation", &genID); err != nil || len(genID) != 32 {
+		t.Fatalf("expected 32-char restore_generation in DB, got %q err=%v", genID, err)
+	}
+	// Second startup pass must be a clean no-op and preserve generation & CA fingerprint.
+	if err := ApplyStagedRestore(dst.Dir); err != nil {
+		t.Fatalf("second ApplyStagedRestore: %v", err)
+	}
+	var genID2 string
+	if err := dst.DB.GetJSON("restore_generation", &genID2); err != nil || genID2 != genID {
+		t.Fatalf("restore_generation changed on second startup: %q vs %q err=%v", genID2, genID, err)
+	}
+	if gotFP2 := caFingerprint(t, dst.Dir); gotFP2 != wantCAFP {
+		t.Fatalf("CA fingerprint changed on second startup: %x vs %x", gotFP2, wantCAFP)
+	}
+}
+
+func buildRawArchive(t *testing.T, entries map[string][]byte) []byte {
+	t.Helper()
+	var buf bytes.Buffer
+	zw, err := zstd.NewWriter(&buf)
+	if err != nil {
+		t.Fatal(err)
+	}
+	tw := tar.NewWriter(zw)
+	for name, data := range entries {
+		if err := tw.WriteHeader(&tar.Header{
+			Name:    name,
+			Mode:    0o600,
+			Size:    int64(len(data)),
+			ModTime: time.Now().UTC(),
+		}); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := tw.Write(data); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := tw.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if err := zw.Close(); err != nil {
+		t.Fatal(err)
+	}
+	return buf.Bytes()
 }
 
 func TestBackupRestorePlainAndEncrypted(t *testing.T) {
 	src := seedBackupPanel(t)
+	wantCAFP := caFingerprint(t, src.Dir)
 
 	for _, tc := range []struct {
 		name     string
@@ -168,14 +292,7 @@ func TestBackupRestorePlainAndEncrypted(t *testing.T) {
 				t.Fatalf("WriteBackup(%s): %v", tc.name, err)
 			}
 
-			dstDir := t.TempDir()
-			dstCfg, cleanup := store.TestDBConfig(t)
-			t.Cleanup(cleanup)
-			dst, err := OpenWithConfig(dstDir, dstCfg)
-			if err != nil {
-				t.Fatalf("OpenWithConfig dst: %v", err)
-			}
-			t.Cleanup(func() { dst.Close() })
+			dst, _ := openTestPanel(t)
 
 			if tc.password != "" {
 				// Wrong password must fail cleanly.
@@ -193,7 +310,315 @@ func TestBackupRestorePlainAndEncrypted(t *testing.T) {
 				t.Fatalf("expected RestartRequested to be signalled after Restore")
 			}
 
-			assertRestoredPanel(t, dst)
+			assertRestoredPanel(t, dst, wantCAFP, true)
 		})
 	}
+}
+
+func TestBackupWriteValidation(t *testing.T) {
+	t.Run("missing_ssl_allowed", func(t *testing.T) {
+		src := seedBackupPanel(t)
+		if err := os.RemoveAll(filepath.Join(src.Dir, "ssl")); err != nil {
+			t.Fatal(err)
+		}
+		var buf bytes.Buffer
+		if err := src.WriteBackup(&buf, ""); err != nil {
+			t.Fatalf("expected WriteBackup to succeed without ssl/: %v", err)
+		}
+	})
+
+	t.Run("missing_ca_key_rejected", func(t *testing.T) {
+		src := seedBackupPanel(t)
+		if err := os.Remove(filepath.Join(src.Dir, "pki", "ca.key")); err != nil {
+			t.Fatal(err)
+		}
+		var buf bytes.Buffer
+		if err := src.WriteBackup(&buf, ""); err == nil {
+			t.Fatalf("expected error when pki/ca.key is missing")
+		}
+	})
+
+	t.Run("invalid_tls_keypair_rejected", func(t *testing.T) {
+		src := seedBackupPanel(t)
+		// Replace privkey.pem with garbage so TLS pair fails validation.
+		if err := os.WriteFile(filepath.Join(src.Dir, "ssl", "privkey.pem"), []byte("NOT-A-KEY"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		var buf bytes.Buffer
+		if err := src.WriteBackup(&buf, ""); err == nil {
+			t.Fatalf("expected error on invalid TLS keypair")
+		}
+	})
+
+	t.Run("unreadable_ssl_dir_rejected", func(t *testing.T) {
+		if os.Geteuid() == 0 {
+			t.Skip("root bypasses directory permission checks")
+		}
+		src := seedBackupPanel(t)
+		sslDir := filepath.Join(src.Dir, "ssl")
+		if err := os.Chmod(sslDir, 0o000); err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = os.Chmod(sslDir, 0o700) })
+
+		var buf bytes.Buffer
+		if err := src.WriteBackup(&buf, ""); err == nil {
+			t.Fatalf("expected permission error on unreadable ssl/ directory")
+		}
+	})
+
+	t.Run("unreadable_pki_dir_rejected", func(t *testing.T) {
+		if os.Geteuid() == 0 {
+			t.Skip("root bypasses directory permission checks")
+		}
+		src := seedBackupPanel(t)
+		pkiDir := filepath.Join(src.Dir, "pki")
+		if err := os.Chmod(pkiDir, 0o000); err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = os.Chmod(pkiDir, 0o700) })
+
+		var buf bytes.Buffer
+		if err := src.WriteBackup(&buf, ""); err == nil {
+			t.Fatalf("expected permission error on unreadable pki/ directory")
+		}
+	})
+}
+
+func TestRestoreLegacyArchiveWithoutManifest(t *testing.T) {
+	src := seedBackupPanel(t)
+	wantCAFP := caFingerprint(t, src.Dir)
+
+	snap, err := src.exportSnapshot(context.Background())
+	if err != nil {
+		t.Fatalf("exportSnapshot: %v", err)
+	}
+	snapBytes, err := json.Marshal(snap)
+	if err != nil {
+		t.Fatal(err)
+	}
+	caCrt, err := os.ReadFile(filepath.Join(src.Dir, "pki", "ca.crt"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	caKey, err := os.ReadFile(filepath.Join(src.Dir, "pki", "ca.key"))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Legacy archive: no manifest.json, no ssl/ directory.
+	legacyArchive := buildRawArchive(t, map[string][]byte{
+		"backup.json": snapBytes,
+		"pki/ca.crt":  caCrt,
+		"pki/ca.key":  caKey,
+	})
+
+	dst, _ := openTestPanel(t)
+	// Pre-populate ssl/ on destination to verify a backup without TLS clears previous managed TLS.
+	writeSelfSignedTLS(t, dst.Dir)
+
+	if err := dst.Restore(bytes.NewReader(legacyArchive), ""); err != nil {
+		t.Fatalf("Restore(legacy): %v", err)
+	}
+	assertRestoredPanel(t, dst, wantCAFP, false)
+
+	if _, err := os.Stat(filepath.Join(dst.Dir, "ssl", "fullchain.pem")); !os.IsNotExist(err) {
+		t.Fatalf("expected previous ssl/fullchain.pem to be cleared by legacy archive without TLS, err=%v", err)
+	}
+}
+
+func TestRestoreRejectsInvalidCredentialsAndTamperedManifest(t *testing.T) {
+	src := seedBackupPanel(t)
+	snap, err := src.exportSnapshot(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	snapBytes, err := json.Marshal(snap)
+	if err != nil {
+		t.Fatal(err)
+	}
+	caCrt, _ := os.ReadFile(filepath.Join(src.Dir, "pki", "ca.crt"))
+	caKey, _ := os.ReadFile(filepath.Join(src.Dir, "pki", "ca.key"))
+
+	// Create a second independent CA to produce a mismatched cert/key pair.
+	otherDir := t.TempDir()
+	if _, err := pki.LoadOrCreateCA(filepath.Join(otherDir, "pki")); err != nil {
+		t.Fatal(err)
+	}
+	otherCAKey, _ := os.ReadFile(filepath.Join(otherDir, "pki", "ca.key"))
+	tlsCert1, _ := writeSelfSignedTLS(t, t.TempDir())
+	_, tlsKey2 := writeSelfSignedTLS(t, t.TempDir())
+
+	t.Run("mismatched_ca_keypair", func(t *testing.T) {
+		dst, _ := openTestPanel(t)
+		archive := buildRawArchive(t, map[string][]byte{
+			"backup.json": snapBytes,
+			"pki/ca.crt":  caCrt,
+			"pki/ca.key":  otherCAKey,
+		})
+		if err := dst.Restore(bytes.NewReader(archive), ""); err == nil {
+			t.Fatalf("expected Restore to reject mismatched CA keypair")
+		}
+	})
+
+	t.Run("missing_ca_key", func(t *testing.T) {
+		dst, _ := openTestPanel(t)
+		archive := buildRawArchive(t, map[string][]byte{
+			"backup.json": snapBytes,
+			"pki/ca.crt":  caCrt,
+		})
+		if err := dst.Restore(bytes.NewReader(archive), ""); err == nil {
+			t.Fatalf("expected Restore to reject archive missing pki/ca.key")
+		}
+	})
+
+	t.Run("mismatched_tls_keypair", func(t *testing.T) {
+		dst, _ := openTestPanel(t)
+		archive := buildRawArchive(t, map[string][]byte{
+			"backup.json":       snapBytes,
+			"pki/ca.crt":        caCrt,
+			"pki/ca.key":        caKey,
+			"ssl/fullchain.pem": tlsCert1,
+			"ssl/privkey.pem":   tlsKey2,
+		})
+		if err := dst.Restore(bytes.NewReader(archive), ""); err == nil {
+			t.Fatalf("expected Restore to reject mismatched TLS keypair")
+		}
+	})
+
+	t.Run("tampered_manifest", func(t *testing.T) {
+		dst, _ := openTestPanel(t)
+		badManifest, _ := json.Marshal(map[string][32]byte{
+			"backup.json": sha256.Sum256([]byte("wrong-content")),
+			"pki/ca.crt":  sha256.Sum256(caCrt),
+			"pki/ca.key":  sha256.Sum256(caKey),
+		})
+		archive := buildRawArchive(t, map[string][]byte{
+			"backup.json":   snapBytes,
+			"pki/ca.crt":    caCrt,
+			"pki/ca.key":    caKey,
+			"manifest.json": badManifest,
+		})
+		err := dst.Restore(bytes.NewReader(archive), "")
+		if err == nil || !strings.Contains(err.Error(), "manifest") {
+			t.Fatalf("expected manifest mismatch error, got %v", err)
+		}
+	})
+}
+
+func TestRestoreInterruptedBeforeAndAfterDBCommit(t *testing.T) {
+	src := seedBackupPanel(t)
+	wantCAFP := caFingerprint(t, src.Dir)
+
+	var backupBuf bytes.Buffer
+	if err := src.WriteBackup(&backupBuf, ""); err != nil {
+		t.Fatalf("WriteBackup: %v", err)
+	}
+
+	t.Run("interrupted_before_db_commit", func(t *testing.T) {
+		dst, _ := openTestPanel(t)
+		if err := dst.DB.SetAdmin("oldadmin", "oldpassword123"); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := pki.LoadOrCreateCA(filepath.Join(dst.Dir, "pki")); err != nil {
+			t.Fatal(err)
+		}
+		oldCAFP := caFingerprint(t, dst.Dir)
+
+		// Stage restore (simulates process exiting before startup ApplyStagedRestore runs).
+		if err := dst.Restore(bytes.NewReader(backupBuf.Bytes()), ""); err != nil {
+			t.Fatalf("Restore: %v", err)
+		}
+
+		// Before DB commit: live DB and live PKI must still be the old generation.
+		a, err := dst.DB.FirstAdmin()
+		if err != nil || a.Username != "oldadmin" {
+			t.Fatalf("expected oldadmin intact before ApplyStagedRestore, got %+v err=%v", a, err)
+		}
+		if gotFP := caFingerprint(t, dst.Dir); gotFP != oldCAFP {
+			t.Fatalf("expected old CA intact before ApplyStagedRestore")
+		}
+
+		// Now startup recovery applies the staged restore cleanly.
+		assertRestoredPanel(t, dst, wantCAFP, true)
+	})
+
+	t.Run("interrupted_after_db_commit_before_file_swap", func(t *testing.T) {
+		dst, _ := openTestPanel(t)
+		if err := dst.DB.SetAdmin("oldadmin", "oldpassword123"); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := pki.LoadOrCreateCA(filepath.Join(dst.Dir, "pki")); err != nil {
+			t.Fatal(err)
+		}
+		oldCAFP := caFingerprint(t, dst.Dir)
+
+		if err := dst.Restore(bytes.NewReader(backupBuf.Bytes()), ""); err != nil {
+			t.Fatalf("Restore: %v", err)
+		}
+
+		// Simulate crash immediately after DB transaction committed restore_generation,
+		// before finishRestore swapped pki/ and ssl/.
+		stage := filepath.Join(dst.Dir, "restore")
+		jb, err := os.ReadFile(filepath.Join(stage, "journal.json"))
+		if err != nil {
+			t.Fatalf("read journal: %v", err)
+		}
+		var j restoreJournal
+		if err := json.Unmarshal(jb, &j); err != nil {
+			t.Fatalf("unmarshal journal: %v", err)
+		}
+		snap, err := readSnapshot(filepath.Join(stage, "backup.json"))
+		if err != nil {
+			t.Fatalf("readSnapshot: %v", err)
+		}
+		ctx := context.Background()
+		tx, err := dst.DB.Pool.Begin(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := importSnapshotTx(ctx, tx, snap); err != nil {
+			tx.Rollback(ctx)
+			t.Fatalf("importSnapshotTx: %v", err)
+		}
+		if _, err := tx.Exec(ctx, `INSERT INTO settings (key,value) VALUES ('restore_generation',to_jsonb($1::text)) ON CONFLICT(key) DO UPDATE SET value=excluded.value`, j.Generation); err != nil {
+			tx.Rollback(ctx)
+			t.Fatalf("set restore_generation: %v", err)
+		}
+		if err := tx.Commit(ctx); err != nil {
+			t.Fatalf("commit: %v", err)
+		}
+
+		// Confirm we are in the mid-crash state: DB has new generation, disk still has old CA.
+		if gotFP := caFingerprint(t, dst.Dir); gotFP != oldCAFP {
+			t.Fatalf("expected old CA still on disk before recovery")
+		}
+
+		// Startup recovery sees DB == j.Generation and completes file swap without re-importing DB.
+		assertRestoredPanel(t, dst, wantCAFP, true)
+
+		// Previous credentials should be archived under .restore-previous-<gen>.
+		prevDir := filepath.Join(dst.Dir, ".restore-previous-"+j.Generation)
+		if _, err := os.Stat(filepath.Join(prevDir, "previous-pki", "ca.crt")); err != nil {
+			t.Fatalf("expected previous CA archived in %s: %v", prevDir, err)
+		}
+		if _, err := os.Stat(filepath.Join(prevDir, "backup.json")); !os.IsNotExist(err) {
+			t.Fatalf("expected backup.json unlinked from archived stage dir")
+		}
+	})
+
+	t.Run("ambiguous_destination_generation_blocks_startup", func(t *testing.T) {
+		dst, _ := openTestPanel(t)
+		if err := dst.Restore(bytes.NewReader(backupBuf.Bytes()), ""); err != nil {
+			t.Fatalf("Restore: %v", err)
+		}
+		// Mutate restore_generation to an unexpected value to simulate an ambiguous state.
+		if err := dst.DB.PutJSON("restore_generation", "unexpected-other-generation-0000"); err != nil {
+			t.Fatal(err)
+		}
+		err := ApplyStagedRestore(dst.Dir)
+		if err == nil || !strings.Contains(err.Error(), "generation changed") {
+			t.Fatalf("expected destination generation changed error, got %v", err)
+		}
+	})
 }

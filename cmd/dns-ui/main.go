@@ -158,11 +158,18 @@ func run() error {
 		// first start without the installer or DNS_UI_USERNAME: a random login, printed once
 		// to the journal (or docker logs)
 		user, pass := store.RandomAlnum(10), store.RandomAlnum(16)
-		p.DB.SetAdmin(user, pass)
-		gen := config.LoadGeneral(p.DB)
+		gen, rev, err := config.ReadGeneralRevision(p.DB)
+		if err != nil {
+			return err
+		}
+		if err := p.DB.SetAdmin(user, pass); err != nil {
+			return err
+		}
 		if gen.Path == "/" {
 			gen.Path = "/" + store.RandomAlnum(12) + "/"
-			p.DB.PutJSON(config.KeyGeneral, gen)
+			if _, err := p.DB.PutVersionedJSON(config.KeyGeneral, gen, rev); err != nil {
+				return err
+			}
 		}
 		fmt.Fprintf(os.Stderr, "First start. Panel: %s  Username: %s  Password: %s\n", panelURI(p.DB), user, pass)
 	}
@@ -271,6 +278,10 @@ func applySettings(in settingsIn) error {
 
 func applySettingsDB(db *store.DB, in settingsIn) error {
 	user, pass, port, path, domain, sslMethod, email, reset2fa, show := &in.user, &in.pass, &in.port, &in.path, &in.domain, &in.ssl, &in.email, &in.reset2fa, &in.show
+	gen, rev, err := config.ReadGeneralRevision(db)
+	if err != nil {
+		return err
+	}
 	if *user != "" || *pass != "" {
 		a, err := db.FirstAdmin()
 		u, pw := *user, *pass
@@ -291,7 +302,6 @@ func applySettingsDB(db *store.DB, in settingsIn) error {
 			fmt.Println("Sign-in changed.")
 		}
 	}
-	gen := config.LoadGeneral(db)
 	if *port != 0 {
 		if *port < 1 || *port > 65535 {
 			return errors.New("the port must be between 1 and 65535")
@@ -319,7 +329,7 @@ func applySettingsDB(db *store.DB, in settingsIn) error {
 		gen.Domain = d
 	}
 	if *port != 0 || *path != "" || *domain != "" {
-		if err := db.PutJSON(config.KeyGeneral, gen); err != nil {
+		if _, err := db.PutVersionedJSON(config.KeyGeneral, gen, rev); err != nil {
 			return err
 		}
 		switch {
@@ -331,7 +341,10 @@ func applySettingsDB(db *store.DB, in settingsIn) error {
 		}
 	}
 	if *sslMethod != "" || *email != "" {
-		ssl := config.LoadSSL(db)
+		ssl, err := config.ReadSSL(db)
+		if err != nil {
+			return err
+		}
 		switch *sslMethod {
 		case "":
 		case "none", "http":
@@ -747,9 +760,11 @@ func saveGeneral(change func(*config.General)) error {
 	if err != nil {
 		return err
 	}
-	gen := config.LoadGeneral(db)
-	change(&gen)
-	err = db.PutJSON(config.KeyGeneral, gen)
+	gen, rev, err := config.ReadGeneralRevision(db)
+	if err == nil {
+		change(&gen)
+		_, err = db.PutVersionedJSON(config.KeyGeneral, gen, rev)
+	}
 	db.Close()
 	if err != nil {
 		return err

@@ -374,7 +374,10 @@ func (w *webServer) restartNode(rw http.ResponseWriter, r *http.Request) {
 	}
 	if n.Local {
 		// the local engine: re-apply its config (listeners and rules start again)
-		w.p.Engine.Close()
+		if err := w.p.Engine.Close(); err != nil {
+			writeErr(rw, http.StatusBadGateway, err.Error())
+			return
+		}
 		w.p.Rebuild()
 		writeJSON(rw, map[string]bool{"ok": true})
 		return

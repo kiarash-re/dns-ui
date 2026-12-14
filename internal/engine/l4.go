@@ -2,7 +2,9 @@ package engine
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"log/slog"
 	"net/netip"
@@ -44,6 +46,11 @@ type nftL4 struct {
 	fwdWarn        bool // warned that IP forwarding is off
 	mu             sync.Mutex
 	active         bool
+	marker         string
+	run            func(context.Context, string) error
+	pendingDelete  bool
+	pendingRules   bool
+	pendingClients bool
 	groups         map[int64]bool
 	maps           map[int64]map[netip.Addr]mapping
 	last           map[string][2]int64 // counters at the previous read: "up"/"down" and per client
@@ -55,15 +62,20 @@ type nftL4 struct {
 }
 
 func newL4(log *slog.Logger) *nftL4 {
-	return &nftL4{log: log, groups: map[int64]bool{}, maps: map[int64]map[netip.Addr]mapping{}, last: map[string][2]int64{}, lastAcc: map[string]int64{}, usageAc: map[string]int64{}}
+	return &nftL4{log: log, run: nft, groups: map[int64]bool{}, maps: map[int64]map[netip.Addr]mapping{}, last: map[string][2]int64{}, lastAcc: map[string]int64{}, usageAc: map[string]int64{}}
 }
 
-func nft(script string) error {
-	cmd := exec.Command("nft", "-f", "-")
+func nft(parent context.Context, script string) error {
+	ctx, cancel := context.WithTimeout(parent, 5*time.Second)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, "nft", "-f", "-")
 	cmd.Stdin = strings.NewReader(script)
 	var out bytes.Buffer
 	cmd.Stdout, cmd.Stderr = &out, &out
 	if err := cmd.Run(); err != nil {
+		if ctx.Err() != nil {
+			return fmt.Errorf("nft: %w", ctx.Err())
+		}
 		msg := strings.TrimSpace(out.String())
 		if msg == "" {
 			msg = err.Error()
@@ -161,18 +173,18 @@ func (l *nftL4) apply(cfg Config, allowed func(client netip.Addr, gid int64) boo
 	defer l.mu.Unlock()
 	script, groups := ruleset(cfg)
 	if !cfg.L4 || len(groups) == 0 {
-		if l.active {
-			nft(fmt.Sprintf("table ip %s\ndelete table ip %s\n", nftTable, nftTable))
-			l.active = false
-		}
-		l.groups = map[int64]bool{}
-		l.last = map[string][2]int64{}
-		l.lastAcc = map[string]int64{}
-		l.resetFlowCounters()
-		return nil
+		return l.disableLocked()
 	}
+	l.pendingRules = true
 	if _, err := exec.LookPath("nft"); err != nil {
 		return fmt.Errorf("the nft command is missing (apt install nftables)")
+	}
+	if l.marker != "" {
+		// A process may exit after applying the batch but before saving its config.
+		// Record ownership first so a disabled startup can reconcile that table.
+		if err := os.WriteFile(l.marker, []byte(nftTable+"\n"), 0600); err != nil {
+			return fmt.Errorf("mark L4 rules: %w", err)
+		}
 	}
 	// a container cannot change this (its /proc/sys is read-only): the host must have it on
 	os.WriteFile("/proc/sys/net/ipv4/ip_forward", []byte("1"), 0o644)
@@ -202,10 +214,11 @@ func (l *nftL4) apply(cfg Config, allowed func(client netip.Addr, gid int64) boo
 			fmt.Fprintf(&keep, "add element ip %s g%d { %s timeout %ds : %s }\n", nftTable, gid, c, int(left.Seconds()), mp.real)
 		}
 	}
-	if err := nft(script + keep.String()); err != nil {
+	if err := l.run(context.Background(), script+keep.String()); err != nil {
 		return err
 	}
 	l.active = true
+	l.pendingRules, l.pendingDelete, l.pendingClients = false, false, false
 	l.groups = groups
 	l.last = map[string][2]int64{}
 	l.lastAcc = map[string]int64{}
@@ -213,13 +226,13 @@ func (l *nftL4) apply(cfg Config, allowed func(client netip.Addr, gid int64) boo
 	return nil
 }
 
-func (l *nftL4) mapClient(gid int64, client, real netip.Addr, name string) error {
+func (l *nftL4) mapClient(ctx context.Context, gid int64, client, real netip.Addr, name string) error {
 	if !client.Is4() || !real.Is4() {
 		return fmt.Errorf("Layer 4 needs IPv4 (client %s, destination %s)", client, real)
 	}
 	l.mu.Lock()
 	defer l.mu.Unlock()
-	if !l.active || !l.groups[gid] {
+	if !l.active || l.pendingDelete || l.pendingRules || l.pendingClients || !l.groups[gid] {
 		return fmt.Errorf("group %d has no Layer 4 rules on this server", gid)
 	}
 	cur, ok := l.maps[gid][client]
@@ -235,11 +248,11 @@ func (l *nftL4) mapClient(gid int64, client, real netip.Addr, name string) error
 	del := fmt.Sprintf("delete element ip %s g%d { %s }\n", nftTable, gid, client)
 	var err error
 	if ok {
-		if err = nft(del + add); err != nil {
-			err = nft(add)
+		if err = l.run(ctx, del+add); err != nil {
+			err = l.run(ctx, add)
 		}
-	} else if err = nft(add); err != nil {
-		err = nft(del + add)
+	} else if err = l.run(ctx, add); err != nil {
+		err = l.run(ctx, del+add)
 	}
 	if err != nil {
 		return err
@@ -296,9 +309,9 @@ func (l *nftL4) counters() (up, down, conns int64) {
 			continue
 		}
 		var c struct {
-			Name    string `json:"name"`
-			Bytes   int64  `json:"bytes"`
-			Packets int64  `json:"packets"`
+			Name  string `json:"name"`
+			Bytes int64 `json:"bytes"`
+			Packets int64 `json:"packets"`
 		}
 		json.Unmarshal(raw, &c)
 		prev := l.last[c.Name]
@@ -379,13 +392,44 @@ func (l *nftL4) usage() map[string]int64 {
 	return out
 }
 
-func (l *nftL4) close() {
+func (l *nftL4) close() error {
 	l.mu.Lock()
 	defer l.mu.Unlock()
-	if l.active {
-		nft(fmt.Sprintf("table ip %s\ndelete table ip %s\n", nftTable, nftTable))
-		l.active = false
+	return l.disableLocked()
+}
+
+// A failed removal leaves enough state to retry on the next apply, close or
+// restart. Never reuse mappings from before a disable, even on failure.
+func (l *nftL4) disableLocked() error {
+	if !l.active && !l.pendingDelete {
+		if l.marker == "" {
+			l.pendingRules = false
+			return nil
+		}
+		if _, err := os.Stat(l.marker); errors.Is(err, os.ErrNotExist) {
+			l.pendingRules = false
+			return nil
+		} else if err != nil {
+			return fmt.Errorf("check L4 ownership: %w", err)
+		}
 	}
+	l.pendingDelete = true
+	clear(l.maps)
+	// Creating the table if absent and deleting it in one batch is idempotent.
+	if err := l.run(context.Background(), fmt.Sprintf("table ip %s\ndelete table ip %s\n", nftTable, nftTable)); err != nil {
+		return fmt.Errorf("remove L4 rules: %w", err)
+	}
+	if l.marker != "" {
+		if err := os.Remove(l.marker); err != nil && !errors.Is(err, os.ErrNotExist) {
+			return fmt.Errorf("clear L4 ownership: %w", err)
+		}
+	}
+	l.active, l.pendingDelete, l.pendingRules, l.pendingClients = false, false, false, false
+	clear(l.groups)
+	clear(l.last)
+	clear(l.lastAcc)
+	l.resetFlowCounters()
+	return nil
 }
 
 // ensurePool adds pool IPs that are missing from this server to the interface of the default

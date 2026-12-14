@@ -66,22 +66,26 @@ func (w *webServer) overviewRollups() overviewRollups {
 	if len(result.top) > 6 {
 		result.top = result.top[:6]
 	}
-	if s, err := p.snapshot(); err == nil {
-		seen := map[string]bool{}
-		for _, t := range p.usage.compute(s) {
-			seen[t.CIDR] = true
-		}
-		if s.gen.Whitelist {
-			for _, c := range s.clients {
-				for _, ip := range c.IPs {
-					if seen[ip] {
-						result.throttled++
-						break
+	if s, err := p.snapshot(); err == nil && p.usage != nil {
+		if throttles, err := p.usage.compute(s); err == nil {
+			seen := map[string]bool{}
+			for _, t := range throttles {
+				seen[t.CIDR] = true
+			}
+			if s.gen.Whitelist {
+				for _, c := range s.clients {
+					for _, ip := range c.IPs {
+						if seen[ip] {
+							result.throttled++
+							break
+						}
 					}
 				}
+			} else {
+				result.throttled = len(seen)
 			}
-		} else {
-			result.throttled = len(seen)
+		} else if p.Log != nil {
+			p.Log.Warn("compute overview throttled count", "comp", "panel", "err", err)
 		}
 	}
 	return result

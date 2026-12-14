@@ -14,30 +14,33 @@ import (
 	"github.com/Sir-MmD/dns-ui/internal/match"
 	"github.com/Sir-MmD/dns-ui/internal/resolver"
 	"github.com/Sir-MmD/dns-ui/internal/store"
+	"github.com/Sir-MmD/dns-ui/internal/xray"
 )
 
 // snapshot is everything read from the database for one rebuild.
 type snapshot struct {
-	groups  []*store.Group
-	nodes   []*store.Node
-	clients []*store.Client
-	gen     config.General
-	dns     config.DNS
-	ssl     config.SSL
+	groups     []*store.Group
+	nodes      []*store.Node
+	clients    []*store.Client
+	gen        config.General
+	dns        config.DNS
+	ssl        config.SSL
+	xray       xray.Settings
+	monitoring monitorSettings
 }
 
 func (p *Panel) snapshot() (*snapshot, error) {
-	s := &snapshot{gen: config.LoadGeneral(p.DB), dns: config.LoadDNS(p.DB), ssl: config.LoadSSL(p.DB)}
-	var err error
-	if s.groups, err = p.DB.Groups(); err != nil {
+	s := &snapshot{gen: config.DefaultGeneral(), dns: config.DefaultDNS(), ssl: config.DefaultSSL(), xray: xray.DefaultSettings(), monitoring: defaultMonitoring()}
+	rows, err := p.DB.ReadPolicy(map[string]any{
+		config.KeyGeneral: &s.gen, config.KeyDNS: &s.dns, config.KeySSL: &s.ssl, config.KeyXray: &s.xray, monitorKey: &s.monitoring,
+	})
+	if err != nil {
 		return nil, err
 	}
-	if s.nodes, err = p.DB.Nodes(); err != nil {
-		return nil, err
-	}
-	if s.clients, err = p.DB.Clients(); err != nil {
-		return nil, err
-	}
+	s.gen.Normalize()
+	s.dns.Normalize()
+	s.xray.Normalize()
+	s.groups, s.nodes, s.clients = rows.Groups, rows.Nodes, rows.Clients
 	return s, nil
 }
 
@@ -62,15 +65,37 @@ func clientBlocked(c *store.Client) bool {
 // Rebuild reads the database and pushes the result to the DNS server, the local engine and
 // every node. It is called after every change.
 func (p *Panel) Rebuild() {
+	if err := p.rebuild(); err != nil {
+		p.Log.Error("rebuild failed", "err", err)
+	}
+}
+
+func (p *Panel) rebuild() error {
 	if p.DNS == nil || p.Engine == nil || p.nodes == nil || p.Geo == nil || p.usage == nil {
-		return
+		return nil
 	}
 	p.buildMu.Lock()
 	defer p.buildMu.Unlock()
 	s, err := p.snapshot()
 	if err != nil {
-		p.Log.Error("rebuild failed", "err", err)
-		return
+		return err
+	}
+	throttle, err := p.usage.compute(s)
+	if err != nil {
+		return err
+	}
+	dnsKey := fmt.Sprintf("%t|%s", s.dns.Cache, strings.Join(s.dns.Upstreams, ","))
+	if dnsKey != p.lastDNSKey {
+		cache := 0
+		if s.dns.Cache {
+			cache = 50000
+		}
+		r, err := resolver.New(s.dns.Upstreams, cache)
+		if err != nil {
+			return fmt.Errorf("bad upstream: %w", err)
+		}
+		p.DNS.SetResolver(r)
+		p.lastDNSKey = dnsKey
 	}
 	ver := time.Now().UnixNano()
 	p.cfgVer.Store(ver)
@@ -98,7 +123,7 @@ func (p *Panel) Rebuild() {
 		t.Addr6, _ = netip.ParseAddr(n.Addr6)
 		pol.Targets[n.ID] = t
 	}
-	monitoring, _ := p.monitoring()
+	monitoring := s.monitoring
 	groupTargets := map[int64][]int64{}
 	var mg []match.Group
 	for _, g := range s.groups {
@@ -150,23 +175,10 @@ func (p *Panel) Rebuild() {
 	p.clientIPIdx.ReplaceAll(s.clients)
 	ccs := p.buildClientConfs(s.clients)
 	p.DNS.SetPolicy(pol)
-	dnsKey := fmt.Sprintf("%t|%s", s.dns.Cache, strings.Join(s.dns.Upstreams, ","))
-	if dnsKey != p.lastDNSKey {
-		cache := 0
-		if s.dns.Cache {
-			cache = 50000
-		}
-		if r, err := resolver.New(s.dns.Upstreams, cache); err == nil {
-			p.DNS.SetResolver(r)
-			p.lastDNSKey = dnsKey
-		} else {
-			p.Log.Error("bad upstream", "comp", "dns", "err", err)
-		}
-	}
 	p.Log.Info("rules loaded", "comp", "dns", "groups", len(pol.Groups), "rules", pol.Matcher.Rules)
 
 	// engine configs, one per node
-	throttle := p.usage.compute(s)
+
 	var trusted []string
 	for _, n := range s.nodes {
 		if n.Local {
@@ -218,7 +230,7 @@ func (p *Panel) Rebuild() {
 		PanelURL:            panelBaseURL(s.gen, p.Cert() != nil, nil),
 	}
 
-	xcfg := config.LoadXray(p.DB)
+	xcfg := s.xray
 	var xrayVer string
 	if p.Xray != nil {
 		if v, ok := p.Xray.InstalledVersion(); ok {
@@ -289,6 +301,7 @@ func (p *Panel) Rebuild() {
 		p.nodes.setConfig(n, cfg)
 	}
 	p.nodes.sync(s.nodes)
+	return nil
 }
 
 // buildClientConfs builds engine.ClientConf slices merging static client IPs with auto-learned IPs.

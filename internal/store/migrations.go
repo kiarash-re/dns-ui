@@ -242,6 +242,7 @@ var schemaMigrations = []migration{
 		},
 	},
 	{version: 6, stmts: []string{`ALTER TABLE nodes ADD COLUMN IF NOT EXISTS mgmt_settings JSONB NOT NULL DEFAULT '{}'::jsonb`}},
+	{version: 7, stmts: clientIntegrity},
 }
 
 // Non-blocking indexes on standard relational tables (executed outside any transaction).
@@ -413,13 +414,24 @@ func (d *DB) migrate(ctx context.Context) error {
 	}
 
 	if d.TimescaleDB {
-		gen := struct {
-			Retention bool `json:"retention"`
-		}{Retention: true}
-		_ = d.GetJSON("general", &gen)
-		if err := d.SyncRetentionPolicy(ctx, gen.Retention, d.Config.RetentionDays); err != nil {
-			return err
-		}
+		return pgx.BeginFunc(ctx, d.Pool, func(tx pgx.Tx) error {
+			if err := lockRetention(ctx, tx); err != nil {
+				return err
+			}
+			gen := struct {
+				Retention bool `json:"retention"`
+			}{Retention: true}
+			var raw []byte
+			err := tx.QueryRow(ctx, "SELECT value FROM settings WHERE key='general' FOR SHARE").Scan(&raw)
+			if err == nil {
+				if err := decodeSection("general", raw, &gen); err != nil {
+					return err
+				}
+			} else if err != pgx.ErrNoRows {
+				return err
+			}
+			return syncRetention(ctx, tx, gen.Retention, d.Config.RetentionDays)
+		})
 	}
 
 	return nil
@@ -465,8 +477,22 @@ func (d *DB) SyncRetentionPolicy(ctx context.Context, enabled bool, keepDays int
 	if !d.TimescaleDB {
 		return nil
 	}
+	return pgx.BeginFunc(ctx, d.Pool, func(tx pgx.Tx) error {
+		if err := lockRetention(ctx, tx); err != nil {
+			return err
+		}
+		return syncRetention(ctx, tx, enabled, keepDays)
+	})
+}
+
+func lockRetention(ctx context.Context, tx pgx.Tx) error {
+	_, err := tx.Exec(ctx, "SELECT pg_advisory_xact_lock(hashtext('dns_ui_retention'))")
+	return err
+}
+
+func syncRetention(ctx context.Context, tx pgx.Tx, enabled bool, keepDays int) error {
 	for _, ht := range hypertables {
-		if _, err := d.Pool.Exec(ctx,
+		if _, err := tx.Exec(ctx,
 			`SELECT remove_retention_policy($1::regclass, if_exists => TRUE)`,
 			ht.table,
 		); err != nil {
@@ -477,7 +503,7 @@ func (d *DB) SyncRetentionPolicy(ctx context.Context, enabled bool, keepDays int
 			days = 30
 		}
 		if (enabled || ht.table == "node_sys_stats") && days > 0 {
-			if _, err := d.Pool.Exec(ctx,
+			if _, err := tx.Exec(ctx,
 				`SELECT add_retention_policy($1::regclass, drop_after => make_interval(days => $2), if_not_exists => TRUE)`,
 				ht.table, days,
 			); err != nil {

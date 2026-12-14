@@ -8,6 +8,7 @@ import (
 	"net/http/httptest"
 	"strconv"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -547,5 +548,232 @@ func TestAuditHardeningMetricsRBACPagesAndUTCExpiry(t *testing.T) {
 	}
 	if counts["active"] < 1 {
 		t.Fatalf("expected at least 1 active client in counts, got %+v", counts)
+	}
+}
+
+func TestResellerConcurrentOverlappingIPAndCIDR(t *testing.T) {
+	w, _, _ := newPortalTestWeb(t)
+	if err := w.p.DB.SetAdmin("superadmin", "superpassword123"); err != nil {
+		t.Fatal(err)
+	}
+	superAdmin, _ := w.p.DB.FirstAdmin()
+	_, superTok, _ := w.p.DB.NewTokenForAdmin(&superAdmin.ID, "super", 0)
+	apiCfg := config.DefaultAPI()
+	apiCfg.Enabled = true
+	_ = w.p.DB.PutJSON(config.KeyAPI, apiCfg)
+
+	localNode := &store.Node{Name: "This server", Local: true, Enabled: true, Addr: "198.51.100.1", L7: true, DNS: true, Joined: true}
+	if err := w.p.DB.SaveNode(localNode); err != nil {
+		t.Fatal(err)
+	}
+	g1 := &store.Group{Name: "SharedGrp", Enabled: true, Layer: "L7", NodeID: localNode.ID, Domains: []string{"example.com"}}
+	if err := w.p.DB.SaveGroup(g1); err != nil {
+		t.Fatal(err)
+	}
+	apiMux := w.api()
+
+	createReseller := func(username string) string {
+		rec := doAPI(t, apiMux, http.MethodPost, "/api/v1/admins", superTok, map[string]any{
+			"username":          username,
+			"password":          "resellerpass123",
+			"role":              "reseller",
+			"enabled":           true,
+			"max_clients":       10,
+			"max_traffic_gb":    100,
+			"allowed_group_ids": []int64{g1.ID},
+		})
+		if rec.Code != http.StatusOK {
+			t.Fatalf("create reseller %s: %d %s", username, rec.Code, rec.Body)
+		}
+		var a store.Admin
+		_ = json.Unmarshal(rec.Body.Bytes(), &a)
+		_, tok, err := w.p.DB.NewTokenForAdmin(&a.ID, username+"-tok", 0)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return tok
+	}
+
+	tokA := createReseller("resellerAlpha")
+	tokB := createReseller("resellerBeta")
+
+	type result struct {
+		code int
+		body string
+	}
+	results := make([]result, 2)
+	start := make(chan struct{})
+	var wg sync.WaitGroup
+	wg.Add(2)
+	go func() {
+		defer wg.Done()
+		<-start
+		rec := doAPI(t, apiMux, http.MethodPost, "/api/v1/clients", tokA, map[string]any{
+			"name":       "AlphaSingleIP",
+			"ips":        []string{"203.0.113.42"},
+			"all_groups": false,
+			"groups":     []int64{g1.ID},
+			"limit_gb":   10,
+		})
+		results[0] = result{code: rec.Code, body: rec.Body.String()}
+	}()
+	go func() {
+		defer wg.Done()
+		<-start
+		rec := doAPI(t, apiMux, http.MethodPost, "/api/v1/clients", tokB, map[string]any{
+			"name":       "BetaOverlappingCIDR",
+			"ips":        []string{"203.0.113.0/24"},
+			"all_groups": false,
+			"groups":     []int64{g1.ID},
+			"limit_gb":   10,
+		})
+		results[1] = result{code: rec.Code, body: rec.Body.String()}
+	}()
+	close(start)
+	wg.Wait()
+
+	var okCount, conflictCount int
+	for i, r := range results {
+		switch r.code {
+		case http.StatusOK:
+			okCount++
+		case http.StatusConflict:
+			conflictCount++
+			// Conflict response must NOT leak the winning client's name or reseller username.
+			for _, secret := range []string{"AlphaSingleIP", "BetaOverlappingCIDR", "resellerAlpha", "resellerBeta"} {
+				if strings.Contains(r.body, secret) {
+					t.Fatalf("conflict response %d leaked owner info %q: %s", i, secret, r.body)
+				}
+			}
+		default:
+			t.Fatalf("unexpected HTTP status for writer %d: %d %s", i, r.code, r.body)
+		}
+	}
+	if okCount != 1 || conflictCount != 1 {
+		t.Fatalf("expected exactly 1 success and 1 conflict, got ok=%d conflict=%d (res0=%+v res1=%+v)", okCount, conflictCount, results[0], results[1])
+	}
+}
+
+func TestResellerQuotaResaveNextPlanAndConcurrentCap(t *testing.T) {
+	w, _, _ := newPortalTestWeb(t)
+	if err := w.p.DB.SetAdmin("superadmin", "superpassword123"); err != nil {
+		t.Fatal(err)
+	}
+	superAdmin, _ := w.p.DB.FirstAdmin()
+	_, superTok, _ := w.p.DB.NewTokenForAdmin(&superAdmin.ID, "super", 0)
+	apiCfg := config.DefaultAPI()
+	apiCfg.Enabled = true
+	_ = w.p.DB.PutJSON(config.KeyAPI, apiCfg)
+
+	localNode := &store.Node{Name: "This server", Local: true, Enabled: true, Addr: "198.51.100.1", L7: true, DNS: true, Joined: true}
+	if err := w.p.DB.SaveNode(localNode); err != nil {
+		t.Fatal(err)
+	}
+	g1 := &store.Group{Name: "QuotaGrp", Enabled: true, Layer: "L7", NodeID: localNode.ID, Domains: []string{"example.com"}}
+	if err := w.p.DB.SaveGroup(g1); err != nil {
+		t.Fatal(err)
+	}
+	apiMux := w.api()
+
+	createReseller := func(username string) (int64, string) {
+		rec := doAPI(t, apiMux, http.MethodPost, "/api/v1/admins", superTok, map[string]any{
+			"username":          username,
+			"password":          "resellerpass123",
+			"role":              "reseller",
+			"enabled":           true,
+			"max_clients":       10,
+			"max_traffic_gb":    100,
+			"allowed_group_ids": []int64{g1.ID},
+		})
+		if rec.Code != http.StatusOK {
+			t.Fatalf("create reseller %s: %d %s", username, rec.Code, rec.Body)
+		}
+		var a store.Admin
+		_ = json.Unmarshal(rec.Body.Bytes(), &a)
+		_, tok, err := w.p.DB.NewTokenForAdmin(&a.ID, username+"-tok", 0)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return a.ID, tok
+	}
+
+	// Part A: Under 100GB cap, creating and re-saving current 10GB + next_plan 100GB stays 100GB.
+	res1ID, res1Tok := createReseller("resQuota1")
+	payload := map[string]any{
+		"name":       "QueuedPlanClient",
+		"ips":        []string{"203.0.113.101"},
+		"all_groups": false,
+		"groups":     []int64{g1.ID},
+		"limit_gb":   10,
+		"next_plan": map[string]any{
+			"limit_gb":   100,
+			"all_groups": false,
+			"group_ids":  []int64{g1.ID},
+		},
+	}
+	rec := doAPI(t, apiMux, http.MethodPost, "/api/v1/clients", res1Tok, payload)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("create client with 10GB + next_plan 100GB: %d %s", rec.Code, rec.Body)
+	}
+	var created store.Client
+	_ = json.Unmarshal(rec.Body.Bytes(), &created)
+
+	_, allocGB, _, err := w.p.DB.OwnerQuotaUsage(context.Background(), res1ID)
+	if err != nil || allocGB != 100 {
+		t.Fatalf("initial OwnerQuotaUsage: allocGB=%v err=%v, want 100", allocGB, err)
+	}
+
+	// Re-save the same client with 10GB + next_plan 100GB -> must succeed and stay 100GB.
+	rec = doAPI(t, apiMux, http.MethodPut, "/api/v1/clients/"+strconv.FormatInt(created.ID, 10), res1Tok, payload)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("re-save client with 10GB + next_plan 100GB: %d %s", rec.Code, rec.Body)
+	}
+	_, allocGB, _, err = w.p.DB.OwnerQuotaUsage(context.Background(), res1ID)
+	if err != nil || allocGB != 100 {
+		t.Fatalf("re-saved OwnerQuotaUsage: allocGB=%v err=%v, want 100", allocGB, err)
+	}
+
+	// Part B: Two concurrent 60GB allocations out of 100GB cap -> exactly one succeeds.
+	res2ID, res2Tok := createReseller("resQuota2")
+	codes := make([]int, 2)
+	bodies := make([]string, 2)
+	start := make(chan struct{})
+	var wg sync.WaitGroup
+	for i := 0; i < 2; i++ {
+		wg.Add(1)
+		go func(idx int) {
+			defer wg.Done()
+			<-start
+			r := doAPI(t, apiMux, http.MethodPost, "/api/v1/clients", res2Tok, map[string]any{
+				"name":       "Concurrent60GB-" + strconv.Itoa(idx),
+				"ips":        []string{"203.0.113." + strconv.Itoa(110+idx)},
+				"all_groups": false,
+				"groups":     []int64{g1.ID},
+				"limit_gb":   60,
+			})
+			codes[idx] = r.Code
+			bodies[idx] = r.Body.String()
+		}(i)
+	}
+	close(start)
+	wg.Wait()
+
+	var okCount, rejectedCount int
+	for i, code := range codes {
+		switch code {
+		case http.StatusOK:
+			okCount++
+		case http.StatusForbidden, http.StatusConflict:
+			rejectedCount++
+		default:
+			t.Fatalf("unexpected status for concurrent 60GB writer %d: %d %s", i, code, bodies[i])
+		}
+	}
+	if okCount != 1 || rejectedCount != 1 {
+		t.Fatalf("expected exactly 1 success and 1 rejection for two concurrent 60GB allocations under 100GB cap, got ok=%d rejected=%d (codes=%v bodies=%v)", okCount, rejectedCount, codes, bodies)
+	}
+	cnt, allocGB, _, err := w.p.DB.OwnerQuotaUsage(context.Background(), res2ID)
+	if err != nil || cnt != 1 || allocGB != 60 {
+		t.Fatalf("final reseller2 quota usage: count=%d allocGB=%v err=%v, want count=1 allocGB=60", cnt, allocGB, err)
 	}
 }

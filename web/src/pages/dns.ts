@@ -24,6 +24,7 @@ const CDN_PRESETS: Record<string, string[]> = {
   epic: ['fastly-download.epicgames.com', 'cloudflare.epicgamescdn.com', 'download.epicgames.com', 'download2.epicgames.com', 'download3.epicgames.com', 'download4.epicgames.com'],
   battlenet: ['level3.blizzard.com', 'blzddist1-a.akamaihd.net', 'blzddist2-a.akamaihd.net', '*.cdn.blizzard.com'],
   riot: ['l3cdn.riotgames.com', 'riotgamespatcher-a.akamaihd.net', '*.dyn.riotcdn.net'],
+  ea: ['akamai.cdn.ea.com', 'lvlt.cdn.ea.com', 'eaassets-a.akamaihd.net', 'origin-a.akamaihd.net', 'blaze.ea.com', '*.blaze.ea.com', 'qoscoordinator.gameservices.ea.com'],
 };
 function tr(key: string, fallback: string, vars?: Record<string, string | number>): string {
   const v = t(key, vars);

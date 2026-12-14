@@ -4,6 +4,7 @@ import { bindSvc, refresh as refreshDns } from '../svc';
 
 interface Listener { proto: string; ip: string; port: number; path?: string; enabled: boolean }
 interface Settings {
+  general_revision: string;
   general: { listen_ip: string; port: number; path: string; domain: string; whitelist: boolean; public_limit_gb: number; public_speed_mbps: number; retention: boolean; client_portal: boolean; portal_path: string };
   ssl: { method: string; email: string; http_port: number; cf_token: string; cert_path: string; key_path: string; auto_renew: boolean };
   cert: { domain: string; issuer: string; expires: number; days: number; valid: boolean; short: boolean };
@@ -23,6 +24,7 @@ const BYPASS_PRESETS: Record<string, string[]> = {
   epic: ['fastly-download.epicgames.com', 'cloudflare.epicgamescdn.com', 'download.epicgames.com', 'download2.epicgames.com', 'download3.epicgames.com', 'download4.epicgames.com'],
   battlenet: ['level3.blizzard.com', 'blzddist1-a.akamaihd.net', 'blzddist2-a.akamaihd.net', '*.cdn.blizzard.com'],
   riot: ['l3cdn.riotgames.com', 'riotgamespatcher-a.akamaihd.net', '*.dyn.riotcdn.net'],
+  ea: ['akamai.cdn.ea.com', 'lvlt.cdn.ea.com', 'eaassets-a.akamaihd.net', 'origin-a.akamaihd.net', 'blaze.ea.com', '*.blaze.ea.com', 'qoscoordinator.gameservices.ea.com'],
 };
 
 const inp = (id: string) => $<HTMLInputElement>(id);
@@ -145,14 +147,25 @@ start(async () => {
     n.textContent = on ? 'Keeps the database small. Turn off to keep every log forever.' : 'Off: every log is kept forever.' + (logInfo ? ' The database grows about ' + bytes(logInfo.per_month) + ' a month.' : '');
     n.style.color = on ? '' : 'var(--warn)';
   }
-  async function saveGeneral(extra: Record<string, unknown> = {}) {
-    const g = Object.assign({}, S.general, {
-      listen_ip: inp('g-ip').value.trim(), port: +inp('g-port').value, path: inp('g-path').value.trim(), domain: inp('g-domain').value.trim(),
-      public_limit_gb: +inp('g-plimit').value || 0, public_speed_mbps: +inp('g-pspeed').value || 0, retention: inp('ret').checked,
+  async function patchGeneral(patch: Partial<Settings['general']>) {
+    const r = await put<Pick<Settings, 'general' | 'general_revision'> & { redirect?: string }>(
+      'settings/general', { ...patch, general_revision: S.general_revision });
+    S.general = r.general;
+    S.general_revision = r.general_revision;
+    return r;
+  }
+  async function saveGeneral(retention?: boolean) {
+    // A retention toggle must never submit unsaved address or quota fields.
+    const fields: Partial<Settings['general']> = retention === undefined ? {
+      listen_ip: inp('g-ip').value.trim(), port: +inp('g-port').value, path: inp('g-path').value.trim(), domain: inp('g-domain').value.trim().toLowerCase(),
+      public_limit_gb: +inp('g-plimit').value || 0, public_speed_mbps: +inp('g-pspeed').value || 0,
       client_portal: inp('g-portal').checked, portal_path: inp('g-portal-path').value.trim() || '/connect',
-    }, extra);
-    const r = await put<{ redirect?: string }>('settings/general', g);
-    S.general = g;
+    } : { retention };
+    for (const key of Object.keys(fields) as (keyof Settings['general'])[]) {
+      if (fields[key] === S.general[key]) delete fields[key];
+    }
+    if (!Object.keys(fields).length) return;
+    const r = await patchGeneral(fields);
     if (r.redirect) { toast('Saved. Moving to the new address…'); setTimeout(() => { location.href = r.redirect!; }, 1500); return; }
     toast('Saved');
     refreshStatus();
@@ -187,7 +200,7 @@ start(async () => {
   inp('ret').addEventListener('change', () => {
     if (inp('ret').checked) {
       retDraw();
-      saveGeneral({ retention: true }).catch(e => { inp('ret').checked = false; retDraw(); fail(e); });
+      saveGeneral(true).catch(e => { inp('ret').checked = false; retDraw(); fail(e); });
       return;
     }
     inp('ret').checked = true;
@@ -202,7 +215,7 @@ start(async () => {
     if ((e.target as HTMLElement).closest('[data-keep-ok]')) {
       inp('ret').checked = false;
       retDraw();
-      saveGeneral({ retention: false }).catch(er => { inp('ret').checked = true; retDraw(); fail(er); });
+      saveGeneral(false).catch(er => { inp('ret').checked = true; retDraw(); fail(er); });
     }
   });
   $('p-restart').addEventListener('click', async () => {
@@ -244,8 +257,7 @@ start(async () => {
   async function saveAddress() {
     const d = inp('g-domain').value.trim().toLowerCase();
     if (d === S.general.domain) return;
-    await put('settings/general', { domain: d });
-    S.general.domain = d;
+    await patchGeneral({ domain: d });
   }
   fillSSL();
   sel('ssl-m').addEventListener('change', sslFields);

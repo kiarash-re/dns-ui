@@ -128,6 +128,27 @@ func ImportSQLiteIntoPG(ctx context.Context, sqlitePath string, dst *store.DB, o
 	if dst == nil || dst.Pool == nil {
 		return nil, errors.New("migrate: destination store.DB is nil")
 	}
+	if opts.DryRun {
+		return ImportSQLiteTx(ctx, sqlitePath, nil, opts)
+	}
+	tx, err := dst.Pool.Begin(ctx)
+	if err != nil {
+		return nil, err
+	}
+	defer tx.Rollback(context.Background())
+	report, err := ImportSQLiteTx(ctx, sqlitePath, tx, opts)
+	if err != nil {
+		return report, err
+	}
+	return report, tx.Commit(ctx)
+}
+
+// ImportSQLiteTx stages converted rows on one connection before touching live
+// tables. The caller commits both the import and any restore marker together.
+func ImportSQLiteTx(ctx context.Context, sqlitePath string, tx pgx.Tx, opts Options) (*Report, error) {
+	if !opts.DryRun && tx == nil {
+		return nil, errors.New("migrate: transaction required")
+	}
 	if opts.BatchSize <= 0 {
 		opts.BatchSize = 5000
 	}
@@ -141,9 +162,11 @@ func ImportSQLiteIntoPG(ctx context.Context, sqlitePath string, dst *store.DB, o
 	}
 	defer src.Close()
 
-	if opts.TruncateFirst && !opts.DryRun {
-		if err := truncateDest(ctx, dst, opts.IncludeLogs); err != nil {
-			return nil, fmt.Errorf("migrate: truncate destination: %w", err)
+	if !opts.DryRun {
+		for _, tbl := range importTables(opts.IncludeLogs) {
+			if _, err := tx.Exec(ctx, "CREATE TEMP TABLE stage_"+tbl+" (LIKE "+tbl+" INCLUDING DEFAULTS) ON COMMIT DROP"); err != nil {
+				return nil, fmt.Errorf("migrate: stage %s: %w", tbl, err)
+			}
 		}
 	}
 
@@ -152,7 +175,7 @@ func ImportSQLiteIntoPG(ctx context.Context, sqlitePath string, dst *store.DB, o
 	// 1. Relational tables (ordered to satisfy foreign-key dependencies).
 	relationalSteps := []struct {
 		name string
-		fn   func(context.Context, *sql.DB, *store.DB, bool) (TableCount, error)
+		fn   func(context.Context, *sql.DB, pgx.Tx, bool) (TableCount, error)
 	}{
 		{"settings", migrateSettings},
 		{"admins", migrateAdmins},
@@ -166,40 +189,40 @@ func ImportSQLiteIntoPG(ctx context.Context, sqlitePath string, dst *store.DB, o
 	}
 
 	for _, step := range relationalSteps {
-		tc, err := step.fn(ctx, src, dst, opts.DryRun)
+		tc, err := step.fn(ctx, src, tx, opts.DryRun)
 		if err != nil {
 			return nil, fmt.Errorf("migrate %s: %w", step.name, err)
 		}
 		report.Tables = append(report.Tables, tc)
 	}
 
-	// 2. Time-series / log tables (batched temp-table COPY + ON CONFLICT DO NOTHING).
+	// 2. Time-series / log tables (batched COPY into staging).
 	if opts.IncludeLogs {
-		tc, err := migrateSyslog(ctx, src, dst, opts)
+		tc, err := migrateSyslog(ctx, src, tx, opts)
 		if err != nil {
 			return nil, fmt.Errorf("migrate syslog: %w", err)
 		}
 		report.Tables = append(report.Tables, tc)
 
-		tc, err = migrateRollDNS(ctx, src, dst, opts)
+		tc, err = migrateRollDNS(ctx, src, tx, opts)
 		if err != nil {
 			return nil, fmt.Errorf("migrate roll_dns: %w", err)
 		}
 		report.Tables = append(report.Tables, tc)
 
-		tc, err = migrateRollTraffic(ctx, src, dst, opts)
+		tc, err = migrateRollTraffic(ctx, src, tx, opts)
 		if err != nil {
 			return nil, fmt.Errorf("migrate roll_traffic: %w", err)
 		}
 		report.Tables = append(report.Tables, tc)
 
-		tc, err = migrateDNSLogs(ctx, src, dst, opts)
+		tc, err = migrateDNSLogs(ctx, src, tx, opts)
 		if err != nil {
 			return nil, fmt.Errorf("migrate dns_logs: %w", err)
 		}
 		report.Tables = append(report.Tables, tc)
 
-		tc, err = migrateConnLogs(ctx, src, dst, opts)
+		tc, err = migrateConnLogs(ctx, src, tx, opts)
 		if err != nil {
 			return nil, fmt.Errorf("migrate conn_logs: %w", err)
 		}
@@ -210,53 +233,79 @@ func ImportSQLiteIntoPG(ctx context.Context, sqlitePath string, dst *store.DB, o
 		return report, nil
 	}
 
-	// 3. Reset identity sequences so subsequent inserts do not collide with migrated IDs.
+	// Only acquire locks on the live tables once conversion has succeeded.
+	if opts.TruncateFirst {
+		var admins int
+		if err := tx.QueryRow(ctx, "SELECT count(*) FROM stage_admins").Scan(&admins); err != nil {
+			return nil, err
+		}
+		if admins == 0 {
+			return nil, errors.New("migrate: replacement has no administrators")
+		}
+		tables := append(importTables(opts.IncludeLogs), "templates", "webhooks")
+		if opts.IncludeLogs {
+			tables = append(tables, "roll_outbound_traffic", "roll_domain_traffic", "node_sys_stats")
+		}
+		if _, err := tx.Exec(ctx, "TRUNCATE TABLE "+strings.Join(tables, ", ")+" RESTART IDENTITY CASCADE"); err != nil {
+			return nil, fmt.Errorf("migrate: truncate destination: %w", err)
+		}
+	}
+	for i := range report.Tables {
+		tc := &report.Tables[i]
+		tbl := tc.Table
+		// LIKE preserves column order and defaults. In merge mode accept a
+		// duplicate key only when all values match the converted source.
+		q := "INSERT INTO " + tbl + " SELECT * FROM stage_" + tbl
+		if !opts.TruncateFirst {
+			q += " ON CONFLICT DO NOTHING"
+		}
+		tag, err := tx.Exec(ctx, q)
+		if err != nil {
+			return nil, fmt.Errorf("migrate: publish %s: %w", tbl, err)
+		}
+		tc.Inserted = tag.RowsAffected()
+		if tc.Inserted != tc.Source {
+			var mismatch bool
+			if err := tx.QueryRow(ctx, "SELECT EXISTS (SELECT * FROM stage_"+tbl+" EXCEPT ALL SELECT * FROM "+tbl+")").Scan(&mismatch); err != nil {
+				return nil, fmt.Errorf("migrate: compare %s: %w", tbl, err)
+			}
+			if mismatch {
+				return nil, fmt.Errorf("migrate: conflicting rows in %s", tbl)
+			}
+		}
+		if err := tx.QueryRow(ctx, "SELECT count(*) FROM "+tbl).Scan(&tc.Dest); err != nil {
+			return nil, fmt.Errorf("migrate: count %s: %w", tbl, err)
+		}
+		if tc.Dest < tc.Source || (opts.TruncateFirst && tc.Dest != tc.Source) {
+			return nil, fmt.Errorf("migrate: %s source %d destination %d", tbl, tc.Source, tc.Dest)
+		}
+	}
 	seqTables := []string{"admins", "api_tokens", "nodes", "groups", "clients", "audit"}
 	if opts.IncludeLogs {
 		seqTables = append(seqTables, "syslog")
 	}
-	if err := resetIdentitySequences(ctx, dst, seqTables); err != nil {
-		return nil, fmt.Errorf("migrate: reset sequences: %w", err)
-	}
-
-	// 4. Post-migration row count verification: dest >= source for every migrated table.
-	for i := range report.Tables {
-		tbl := report.Tables[i].Table
-		var destCount int64
-		if err := dst.Pool.QueryRow(ctx, `SELECT COUNT(*) FROM `+tbl).Scan(&destCount); err != nil {
-			return nil, fmt.Errorf("migrate: verify count for %s: %w", tbl, err)
+	for _, tbl := range seqTables {
+		// Use setval on the underlying sequence rather than ALTER TABLE ... RESTART,
+		// because TimescaleDB rejects ALTER TABLE on hypertables with columnstore enabled.
+		// GREATEST ensures we never rewind a sequence past IDs already issued.
+		var next int64
+		q := "SELECT GREATEST(COALESCE(max(id),0), COALESCE(pg_sequence_last_value(pg_get_serial_sequence($1,'id')::regclass),0))+1 FROM " + tbl
+		if err := tx.QueryRow(ctx, q, tbl).Scan(&next); err != nil {
+			return nil, fmt.Errorf("migrate: next id %s: %w", tbl, err)
 		}
-		report.Tables[i].Dest = destCount
-		if destCount < report.Tables[i].Source {
-			return report, fmt.Errorf("migrate: verification failed for %s: dest count %d < source count %d",
-				tbl, destCount, report.Tables[i].Source)
+		if _, err := tx.Exec(ctx, "SELECT setval(pg_get_serial_sequence($1, 'id'), $2, false)", tbl, next); err != nil {
+			return nil, fmt.Errorf("migrate: reset sequence %s: %w", tbl, err)
 		}
 	}
-
 	return report, nil
 }
 
-func truncateDest(ctx context.Context, dst *store.DB, includeLogs bool) error {
-	tables := []string{"sessions", "api_tokens", "groups", "clients", "nodes", "admins", "settings", "public_usage", "audit"}
+func importTables(includeLogs bool) []string {
+	tables := []string{"settings", "admins", "sessions", "api_tokens", "nodes", "groups", "clients", "public_usage", "audit"}
 	if includeLogs {
-		tables = append(tables, "syslog", "dns_logs", "conn_logs", "roll_dns", "roll_traffic", "roll_outbound_traffic", "roll_domain_traffic", "node_sys_stats")
+		tables = append(tables, "syslog", "roll_dns", "roll_traffic", "dns_logs", "conn_logs")
 	}
-	_, err := dst.Pool.Exec(ctx, `TRUNCATE TABLE `+strings.Join(tables, ", ")+` RESTART IDENTITY CASCADE`)
-	return err
-}
-
-func resetIdentitySequences(ctx context.Context, dst *store.DB, tables []string) error {
-	for _, tbl := range tables {
-		q := fmt.Sprintf(
-			`SELECT setval(pg_get_serial_sequence($1, 'id'), COALESCE((SELECT MAX(id) FROM %s), 1), (SELECT COUNT(*) > 0 FROM %s))`,
-			tbl, tbl,
-		)
-		var ignored sql.NullInt64
-		if err := dst.Pool.QueryRow(ctx, q, tbl).Scan(&ignored); err != nil {
-			return fmt.Errorf("sequence %s: %w", tbl, err)
-		}
-	}
-	return nil
+	return tables
 }
 
 // ---- SQLite schema inspection & conversion helpers ----
@@ -343,7 +392,7 @@ func normalizeJSON(raw, fallback string) string {
 
 // ---- Relational table migrators ----
 
-func migrateSettings(ctx context.Context, src *sql.DB, dst *store.DB, dryRun bool) (TableCount, error) {
+func migrateSettings(ctx context.Context, src *sql.DB, tx pgx.Tx, dryRun bool) (TableCount, error) {
 	tc := TableCount{Table: "settings"}
 	exists, err := sqliteTableExists(ctx, src, "settings")
 	if err != nil || !exists {
@@ -355,15 +404,6 @@ func migrateSettings(ctx context.Context, src *sql.DB, dst *store.DB, dryRun boo
 	}
 	defer rows.Close()
 
-	var tx pgx.Tx
-	if !dryRun {
-		tx, err = dst.Pool.Begin(ctx)
-		if err != nil {
-			return tc, err
-		}
-		defer tx.Rollback(ctx)
-	}
-
 	for rows.Next() {
 		var key, val string
 		if err := rows.Scan(&key, &val); err != nil {
@@ -374,8 +414,7 @@ func migrateSettings(ctx context.Context, src *sql.DB, dst *store.DB, dryRun boo
 			continue
 		}
 		tag, err := tx.Exec(ctx,
-			`INSERT INTO settings (key, value) VALUES ($1, $2::jsonb)
-			 ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value`,
+			`INSERT INTO stage_settings (key, value) VALUES ($1, $2::jsonb)`,
 			key, normalizeJSON(val, "{}"),
 		)
 		if err != nil {
@@ -386,15 +425,10 @@ func migrateSettings(ctx context.Context, src *sql.DB, dst *store.DB, dryRun boo
 	if err := rows.Err(); err != nil {
 		return tc, err
 	}
-	if !dryRun {
-		if err := tx.Commit(ctx); err != nil {
-			return tc, err
-		}
-	}
 	return tc, nil
 }
 
-func migrateAdmins(ctx context.Context, src *sql.DB, dst *store.DB, dryRun bool) (TableCount, error) {
+func migrateAdmins(ctx context.Context, src *sql.DB, tx pgx.Tx, dryRun bool) (TableCount, error) {
 	tc := TableCount{Table: "admins"}
 	exists, err := sqliteTableExists(ctx, src, "admins")
 	if err != nil || !exists {
@@ -414,15 +448,6 @@ func migrateAdmins(ctx context.Context, src *sql.DB, dst *store.DB, dryRun bool)
 	}
 	defer rows.Close()
 
-	var tx pgx.Tx
-	if !dryRun {
-		tx, err = dst.Pool.Begin(ctx)
-		if err != nil {
-			return tc, err
-		}
-		defer tx.Rollback(ctx)
-	}
-
 	for rows.Next() {
 		var (
 			id, created                           int64
@@ -436,10 +461,9 @@ func migrateAdmins(ctx context.Context, src *sql.DB, dst *store.DB, dryRun bool)
 			continue
 		}
 		tag, err := tx.Exec(ctx,
-			`INSERT INTO admins (id, username, pass_hash, totp_secret, theme, created)
-			 OVERRIDING SYSTEM VALUE
-			 VALUES ($1, $2, $3, $4, $5, $6)
-			 ON CONFLICT (id) DO NOTHING`,
+			`INSERT INTO stage_admins (id, username, pass_hash, totp_secret, theme, created)
+			
+			 VALUES ($1, $2, $3, $4, $5, $6)`,
 			id, username, passHash, totpSecret, theme, unixSec(created),
 		)
 		if err != nil {
@@ -450,15 +474,10 @@ func migrateAdmins(ctx context.Context, src *sql.DB, dst *store.DB, dryRun bool)
 	if err := rows.Err(); err != nil {
 		return tc, err
 	}
-	if !dryRun {
-		if err := tx.Commit(ctx); err != nil {
-			return tc, err
-		}
-	}
 	return tc, nil
 }
 
-func migrateSessions(ctx context.Context, src *sql.DB, dst *store.DB, dryRun bool) (TableCount, error) {
+func migrateSessions(ctx context.Context, src *sql.DB, tx pgx.Tx, dryRun bool) (TableCount, error) {
 	tc := TableCount{Table: "sessions"}
 	exists, err := sqliteTableExists(ctx, src, "sessions")
 	if err != nil || !exists {
@@ -469,15 +488,6 @@ func migrateSessions(ctx context.Context, src *sql.DB, dst *store.DB, dryRun boo
 		return tc, err
 	}
 	defer rows.Close()
-
-	var tx pgx.Tx
-	if !dryRun {
-		tx, err = dst.Pool.Begin(ctx)
-		if err != nil {
-			return tc, err
-		}
-		defer tx.Rollback(ctx)
-	}
 
 	for rows.Next() {
 		var (
@@ -492,9 +502,8 @@ func migrateSessions(ctx context.Context, src *sql.DB, dst *store.DB, dryRun boo
 			continue
 		}
 		tag, err := tx.Exec(ctx,
-			`INSERT INTO sessions (token_hash, admin_id, created, expires_at, ip)
-			 VALUES ($1, $2, $3, $4, $5)
-			 ON CONFLICT (token_hash) DO NOTHING`,
+			`INSERT INTO stage_sessions (token_hash, admin_id, created, expires_at, ip)
+			 VALUES ($1, $2, $3, $4, $5)`,
 			tokenHash, adminID, unixSec(created), unixSec(expires), ip,
 		)
 		if err != nil {
@@ -505,15 +514,10 @@ func migrateSessions(ctx context.Context, src *sql.DB, dst *store.DB, dryRun boo
 	if err := rows.Err(); err != nil {
 		return tc, err
 	}
-	if !dryRun {
-		if err := tx.Commit(ctx); err != nil {
-			return tc, err
-		}
-	}
 	return tc, nil
 }
 
-func migrateAPITokens(ctx context.Context, src *sql.DB, dst *store.DB, dryRun bool) (TableCount, error) {
+func migrateAPITokens(ctx context.Context, src *sql.DB, tx pgx.Tx, dryRun bool) (TableCount, error) {
 	tc := TableCount{Table: "api_tokens"}
 	exists, err := sqliteTableExists(ctx, src, "api_tokens")
 	if err != nil || !exists {
@@ -525,15 +529,6 @@ func migrateAPITokens(ctx context.Context, src *sql.DB, dst *store.DB, dryRun bo
 		return tc, err
 	}
 	defer rows.Close()
-
-	var tx pgx.Tx
-	if !dryRun {
-		tx, err = dst.Pool.Begin(ctx)
-		if err != nil {
-			return tc, err
-		}
-		defer tx.Rollback(ctx)
-	}
 
 	for rows.Next() {
 		var (
@@ -548,10 +543,9 @@ func migrateAPITokens(ctx context.Context, src *sql.DB, dst *store.DB, dryRun bo
 			continue
 		}
 		tag, err := tx.Exec(ctx,
-			`INSERT INTO api_tokens (id, name, token_hash, last4, created, last_used, expires_at)
-			 OVERRIDING SYSTEM VALUE
-			 VALUES ($1, $2, $3, $4, $5, $6, $7)
-			 ON CONFLICT (id) DO NOTHING`,
+			`INSERT INTO stage_api_tokens (id, name, token_hash, last4, created, last_used, expires_at)
+			
+			 VALUES ($1, $2, $3, $4, $5, $6, $7)`,
 			id, name, tokenHash, last4, unixSec(created), unixSecNull(lastUsed), unixSecNull(expires),
 		)
 		if err != nil {
@@ -562,15 +556,10 @@ func migrateAPITokens(ctx context.Context, src *sql.DB, dst *store.DB, dryRun bo
 	if err := rows.Err(); err != nil {
 		return tc, err
 	}
-	if !dryRun {
-		if err := tx.Commit(ctx); err != nil {
-			return tc, err
-		}
-	}
 	return tc, nil
 }
 
-func migrateNodes(ctx context.Context, src *sql.DB, dst *store.DB, dryRun bool) (TableCount, error) {
+func migrateNodes(ctx context.Context, src *sql.DB, tx pgx.Tx, dryRun bool) (TableCount, error) {
 	tc := TableCount{Table: "nodes"}
 	exists, err := sqliteTableExists(ctx, src, "nodes")
 	if err != nil || !exists {
@@ -594,15 +583,6 @@ func migrateNodes(ctx context.Context, src *sql.DB, dst *store.DB, dryRun bool) 
 	}
 	defer rows.Close()
 
-	var tx pgx.Tx
-	if !dryRun {
-		tx, err = dst.Pool.Begin(ctx)
-		if err != nil {
-			return tc, err
-		}
-		defer tx.Rollback(ctx)
-	}
-
 	for rows.Next() {
 		var (
 			id, certExpires, joinExpires, created int64
@@ -622,12 +602,11 @@ func migrateNodes(ctx context.Context, src *sql.DB, dst *store.DB, dryRun bool) 
 			continue
 		}
 		tag, err := tx.Exec(ctx,
-			`INSERT INTO nodes (
+			`INSERT INTO stage_nodes (
 				id, name, local, enabled, addr, addr6, api_port, l7, l4, dns, xray, drain,
 				pool, cert_serial, cert_expires, join_hash, join_expires, joined, info, created
-			) OVERRIDING SYSTEM VALUE
-			VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13::jsonb,$14,$15,$16,$17,$18,$19::jsonb,$20)
-			ON CONFLICT (id) DO NOTHING`,
+			)
+			VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13::jsonb,$14,$15,$16,$17,$18,$19::jsonb,$20)`,
 			id, name, local != 0, enabled != 0, addr, addr6, apiPort,
 			l7 != 0, l4 != 0, dnsF != 0, xrayF != 0, drainF != 0,
 			normalizeJSON(pool, "[]"), certSerial, unixSecNull(certExpires),
@@ -642,15 +621,10 @@ func migrateNodes(ctx context.Context, src *sql.DB, dst *store.DB, dryRun bool) 
 	if err := rows.Err(); err != nil {
 		return tc, err
 	}
-	if !dryRun {
-		if err := tx.Commit(ctx); err != nil {
-			return tc, err
-		}
-	}
 	return tc, nil
 }
 
-func migrateGroups(ctx context.Context, src *sql.DB, dst *store.DB, dryRun bool) (TableCount, error) {
+func migrateGroups(ctx context.Context, src *sql.DB, tx pgx.Tx, dryRun bool) (TableCount, error) {
 	tc := TableCount{Table: "groups"}
 	exists, err := sqliteTableExists(ctx, src, "groups")
 	if err != nil || !exists {
@@ -674,15 +648,6 @@ func migrateGroups(ctx context.Context, src *sql.DB, dst *store.DB, dryRun bool)
 	}
 	defer rows.Close()
 
-	var tx pgx.Tx
-	if !dryRun {
-		tx, err = dst.Pool.Begin(ctx)
-		if err != nil {
-			return tc, err
-		}
-		defer tx.Rollback(ctx)
-	}
-
 	for rows.Next() {
 		var (
 			id, nodeID, created, updated           int64
@@ -701,12 +666,11 @@ func migrateGroups(ctx context.Context, src *sql.DB, dst *store.DB, dryRun bool)
 			continue
 		}
 		tag, err := tx.Exec(ctx,
-			`INSERT INTO groups (
+			`INSERT INTO stage_groups (
 				id, name, enabled, position, domains, geosite, layer, node_id, node_ids,
 				all_nodes, pool_ip, pool_auto, ports, xray_outbound, created, updated
-			) OVERRIDING SYSTEM VALUE
-			VALUES ($1,$2,$3,$4,$5::jsonb,$6::jsonb,$7,$8,$9::jsonb,$10,$11,$12,$13::jsonb,$14,$15,$16)
-			ON CONFLICT (id) DO NOTHING`,
+			)
+			VALUES ($1,$2,$3,$4,$5::jsonb,$6::jsonb,$7,$8,$9::jsonb,$10,$11,$12,$13::jsonb,$14,$15,$16)`,
 			id, name, enabled != 0, position,
 			normalizeJSON(domains, "[]"), normalizeJSON(geosite, "[]"),
 			layer, nodeID, normalizeJSON(nodeIDs, "[]"), allNodes != 0,
@@ -721,15 +685,10 @@ func migrateGroups(ctx context.Context, src *sql.DB, dst *store.DB, dryRun bool)
 	if err := rows.Err(); err != nil {
 		return tc, err
 	}
-	if !dryRun {
-		if err := tx.Commit(ctx); err != nil {
-			return tc, err
-		}
-	}
 	return tc, nil
 }
 
-func migrateClients(ctx context.Context, src *sql.DB, dst *store.DB, dryRun bool) (TableCount, error) {
+func migrateClients(ctx context.Context, src *sql.DB, tx pgx.Tx, dryRun bool) (TableCount, error) {
 	tc := TableCount{Table: "clients"}
 	exists, err := sqliteTableExists(ctx, src, "clients")
 	if err != nil || !exists {
@@ -752,15 +711,6 @@ func migrateClients(ctx context.Context, src *sql.DB, dst *store.DB, dryRun bool
 	}
 	defer rows.Close()
 
-	var tx pgx.Tx
-	if !dryRun {
-		tx, err = dst.Pool.Begin(ctx)
-		if err != nil {
-			return tc, err
-		}
-		defer tx.Rollback(ctx)
-	}
-
 	for rows.Next() {
 		var (
 			id, usedBytes, periodStart, created int64
@@ -780,12 +730,11 @@ func migrateClients(ctx context.Context, src *sql.DB, dst *store.DB, dryRun bool
 			continue
 		}
 		tag, err := tx.Exec(ctx,
-			`INSERT INTO clients (
+			`INSERT INTO stage_clients (
 				id, name, enabled, ips, all_groups, group_ids, limit_gb, speed_mbps,
 				reset, expires, used_bytes, period_start, auth_key, auth_ip, created
-			) OVERRIDING SYSTEM VALUE
-			VALUES ($1,$2,$3,$4::jsonb,$5,$6::jsonb,$7,$8,$9,$10,$11,$12,$13,$14,$15)
-			ON CONFLICT (id) DO NOTHING`,
+			)
+			VALUES ($1,$2,$3,$4::jsonb,$5,$6::jsonb,$7,$8,$9,$10,$11,$12,$13,$14,$15)`,
 			id, name, enabled != 0, normalizeJSON(ips, "[]"), allGroups != 0,
 			normalizeJSON(groupIDs, "[]"), limitGB, speedMbps, reset, expires,
 			usedBytes, unixSecNull(periodStart), authKey, authIP, unixSec(created),
@@ -798,15 +747,10 @@ func migrateClients(ctx context.Context, src *sql.DB, dst *store.DB, dryRun bool
 	if err := rows.Err(); err != nil {
 		return tc, err
 	}
-	if !dryRun {
-		if err := tx.Commit(ctx); err != nil {
-			return tc, err
-		}
-	}
 	return tc, nil
 }
 
-func migratePublicUsage(ctx context.Context, src *sql.DB, dst *store.DB, dryRun bool) (TableCount, error) {
+func migratePublicUsage(ctx context.Context, src *sql.DB, tx pgx.Tx, dryRun bool) (TableCount, error) {
 	tc := TableCount{Table: "public_usage"}
 	exists, err := sqliteTableExists(ctx, src, "public_usage")
 	if err != nil || !exists {
@@ -817,15 +761,6 @@ func migratePublicUsage(ctx context.Context, src *sql.DB, dst *store.DB, dryRun 
 		return tc, err
 	}
 	defer rows.Close()
-
-	var tx pgx.Tx
-	if !dryRun {
-		tx, err = dst.Pool.Begin(ctx)
-		if err != nil {
-			return tc, err
-		}
-		defer tx.Rollback(ctx)
-	}
 
 	for rows.Next() {
 		var (
@@ -840,9 +775,8 @@ func migratePublicUsage(ctx context.Context, src *sql.DB, dst *store.DB, dryRun 
 			continue
 		}
 		tag, err := tx.Exec(ctx,
-			`INSERT INTO public_usage (ip, period, bytes)
-			 VALUES ($1, $2, $3)
-			 ON CONFLICT (ip, period) DO NOTHING`,
+			`INSERT INTO stage_public_usage (ip, period, bytes)
+			 VALUES ($1, $2, $3)`,
 			ip, period, bytes,
 		)
 		if err != nil {
@@ -853,15 +787,10 @@ func migratePublicUsage(ctx context.Context, src *sql.DB, dst *store.DB, dryRun 
 	if err := rows.Err(); err != nil {
 		return tc, err
 	}
-	if !dryRun {
-		if err := tx.Commit(ctx); err != nil {
-			return tc, err
-		}
-	}
 	return tc, nil
 }
 
-func migrateAudit(ctx context.Context, src *sql.DB, dst *store.DB, dryRun bool) (TableCount, error) {
+func migrateAudit(ctx context.Context, src *sql.DB, tx pgx.Tx, dryRun bool) (TableCount, error) {
 	tc := TableCount{Table: "audit"}
 	exists, err := sqliteTableExists(ctx, src, "audit")
 	if err != nil || !exists {
@@ -873,15 +802,6 @@ func migrateAudit(ctx context.Context, src *sql.DB, dst *store.DB, dryRun bool) 
 		return tc, err
 	}
 	defer rows.Close()
-
-	var tx pgx.Tx
-	if !dryRun {
-		tx, err = dst.Pool.Begin(ctx)
-		if err != nil {
-			return tc, err
-		}
-		defer tx.Rollback(ctx)
-	}
 
 	for rows.Next() {
 		var (
@@ -896,10 +816,9 @@ func migrateAudit(ctx context.Context, src *sql.DB, dst *store.DB, dryRun bool) 
 			continue
 		}
 		tag, err := tx.Exec(ctx,
-			`INSERT INTO audit (id, ts, kind, event, details, ip, cc, result)
-			 OVERRIDING SYSTEM VALUE
-			 VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
-			 ON CONFLICT (id) DO NOTHING`,
+			`INSERT INTO stage_audit (id, ts, kind, event, details, ip, cc, result)
+			
+			 VALUES ($1, $2, $3, $4, $5, $6, $7, $8)`,
 			id, unixSec(ts), kind, event, details, ip, cc, result,
 		)
 		if err != nil {
@@ -910,64 +829,12 @@ func migrateAudit(ctx context.Context, src *sql.DB, dst *store.DB, dryRun bool) 
 	if err := rows.Err(); err != nil {
 		return tc, err
 	}
-	if !dryRun {
-		if err := tx.Commit(ctx); err != nil {
-			return tc, err
-		}
-	}
 	return tc, nil
-}
-
-// ---- Batched temp-table COPY helper for time-series tables ----
-
-func flushCopyBatch(
-	ctx context.Context,
-	dst *store.DB,
-	targetTable string,
-	cols []string,
-	conflictCols string,
-	overridingSystem bool,
-	batch [][]any,
-) (int64, error) {
-	if len(batch) == 0 {
-		return 0, nil
-	}
-	tx, err := dst.Pool.Begin(ctx)
-	if err != nil {
-		return 0, err
-	}
-	defer tx.Rollback(ctx)
-
-	tmpName := "tmp_" + targetTable
-	if _, err := tx.Exec(ctx, fmt.Sprintf(`CREATE TEMP TABLE %s (LIKE %s INCLUDING DEFAULTS) ON COMMIT DROP`, tmpName, targetTable)); err != nil {
-		return 0, err
-	}
-	if _, err := tx.CopyFrom(ctx, pgx.Identifier{tmpName}, cols, pgx.CopyFromRows(batch)); err != nil {
-		return 0, err
-	}
-
-	colList := strings.Join(cols, ", ")
-	overrideClause := ""
-	if overridingSystem {
-		overrideClause = " OVERRIDING SYSTEM VALUE"
-	}
-	mergeSQL := fmt.Sprintf(
-		`INSERT INTO %s (%s)%s SELECT %s FROM %s ON CONFLICT (%s) DO NOTHING`,
-		targetTable, colList, overrideClause, colList, tmpName, conflictCols,
-	)
-	tag, err := tx.Exec(ctx, mergeSQL)
-	if err != nil {
-		return 0, err
-	}
-	if err := tx.Commit(ctx); err != nil {
-		return 0, err
-	}
-	return tag.RowsAffected(), nil
 }
 
 // ---- Time-series / log table migrators ----
 
-func migrateSyslog(ctx context.Context, src *sql.DB, dst *store.DB, opts Options) (TableCount, error) {
+func migrateSyslog(ctx context.Context, src *sql.DB, tx pgx.Tx, opts Options) (TableCount, error) {
 	tc := TableCount{Table: "syslog"}
 	exists, err := sqliteTableExists(ctx, src, "syslog")
 	if err != nil || !exists {
@@ -1006,7 +873,7 @@ func migrateSyslog(ctx context.Context, src *sql.DB, dst *store.DB, opts Options
 		}
 		batch = append(batch, []any{id, unixMs(ts), level, comp, msg})
 		if len(batch) >= opts.BatchSize {
-			n, err := flushCopyBatch(ctx, dst, "syslog", cols, "ts, id", true, batch)
+			n, err := tx.CopyFrom(ctx, pgx.Identifier{"stage_syslog"}, cols, pgx.CopyFromRows(batch))
 			if err != nil {
 				return tc, err
 			}
@@ -1018,7 +885,7 @@ func migrateSyslog(ctx context.Context, src *sql.DB, dst *store.DB, opts Options
 		return tc, err
 	}
 	if !opts.DryRun && len(batch) > 0 {
-		n, err := flushCopyBatch(ctx, dst, "syslog", cols, "ts, id", true, batch)
+		n, err := tx.CopyFrom(ctx, pgx.Identifier{"stage_syslog"}, cols, pgx.CopyFromRows(batch))
 		if err != nil {
 			return tc, err
 		}
@@ -1027,7 +894,7 @@ func migrateSyslog(ctx context.Context, src *sql.DB, dst *store.DB, opts Options
 	return tc, nil
 }
 
-func migrateRollDNS(ctx context.Context, src *sql.DB, dst *store.DB, opts Options) (TableCount, error) {
+func migrateRollDNS(ctx context.Context, src *sql.DB, tx pgx.Tx, opts Options) (TableCount, error) {
 	tc := TableCount{Table: "roll_dns"}
 	exists, err := sqliteTableExists(ctx, src, "roll_dns")
 	if err != nil || !exists {
@@ -1066,7 +933,7 @@ func migrateRollDNS(ctx context.Context, src *sql.DB, dst *store.DB, opts Option
 		}
 		batch = append(batch, []any{unixSec(minute), nodeID, groupID, int16(layer), cc, int16(rcode), n, ms, hits, slow})
 		if len(batch) >= opts.BatchSize {
-			ins, err := flushCopyBatch(ctx, dst, "roll_dns", cols, "bucket, node_id, group_id, layer, cc, rcode", false, batch)
+			ins, err := tx.CopyFrom(ctx, pgx.Identifier{"stage_roll_dns"}, cols, pgx.CopyFromRows(batch))
 			if err != nil {
 				return tc, err
 			}
@@ -1078,7 +945,7 @@ func migrateRollDNS(ctx context.Context, src *sql.DB, dst *store.DB, opts Option
 		return tc, err
 	}
 	if !opts.DryRun && len(batch) > 0 {
-		ins, err := flushCopyBatch(ctx, dst, "roll_dns", cols, "bucket, node_id, group_id, layer, cc, rcode", false, batch)
+		ins, err := tx.CopyFrom(ctx, pgx.Identifier{"stage_roll_dns"}, cols, pgx.CopyFromRows(batch))
 		if err != nil {
 			return tc, err
 		}
@@ -1087,7 +954,7 @@ func migrateRollDNS(ctx context.Context, src *sql.DB, dst *store.DB, opts Option
 	return tc, nil
 }
 
-func migrateRollTraffic(ctx context.Context, src *sql.DB, dst *store.DB, opts Options) (TableCount, error) {
+func migrateRollTraffic(ctx context.Context, src *sql.DB, tx pgx.Tx, opts Options) (TableCount, error) {
 	tc := TableCount{Table: "roll_traffic"}
 	exists, err := sqliteTableExists(ctx, src, "roll_traffic")
 	if err != nil || !exists {
@@ -1125,7 +992,7 @@ func migrateRollTraffic(ctx context.Context, src *sql.DB, dst *store.DB, opts Op
 		}
 		batch = append(batch, []any{unixSec(minute), nodeID, int16(layer), up, down, conns})
 		if len(batch) >= opts.BatchSize {
-			ins, err := flushCopyBatch(ctx, dst, "roll_traffic", cols, "bucket, node_id, layer", false, batch)
+			ins, err := tx.CopyFrom(ctx, pgx.Identifier{"stage_roll_traffic"}, cols, pgx.CopyFromRows(batch))
 			if err != nil {
 				return tc, err
 			}
@@ -1137,7 +1004,7 @@ func migrateRollTraffic(ctx context.Context, src *sql.DB, dst *store.DB, opts Op
 		return tc, err
 	}
 	if !opts.DryRun && len(batch) > 0 {
-		ins, err := flushCopyBatch(ctx, dst, "roll_traffic", cols, "bucket, node_id, layer", false, batch)
+		ins, err := tx.CopyFrom(ctx, pgx.Identifier{"stage_roll_traffic"}, cols, pgx.CopyFromRows(batch))
 		if err != nil {
 			return tc, err
 		}
@@ -1181,7 +1048,7 @@ func listDayTables(ctx context.Context, src *sql.DB, prefix string, re *regexp.R
 	return out, rows.Err()
 }
 
-func migrateDNSLogs(ctx context.Context, src *sql.DB, dst *store.DB, opts Options) (TableCount, error) {
+func migrateDNSLogs(ctx context.Context, src *sql.DB, tx pgx.Tx, opts Options) (TableCount, error) {
 	tc := TableCount{Table: "dns_logs"}
 	tables, err := listDayTables(ctx, src, "dns", dayTableDNSRe, opts.LogsDays)
 	if err != nil || len(tables) == 0 {
@@ -1244,7 +1111,7 @@ func migrateDNSLogs(ctx context.Context, src *sql.DB, dst *store.DB, opts Option
 				int16(layer), int16(rcode), cache != 0, answer, int32(ms), proto,
 			})
 			if len(batch) >= opts.BatchSize {
-				ins, err := flushCopyBatch(ctx, dst, "dns_logs", cols, "ts, id", false, batch)
+				ins, err := tx.CopyFrom(ctx, pgx.Identifier{"stage_dns_logs"}, cols, pgx.CopyFromRows(batch))
 				if err != nil {
 					rows.Close()
 					return tc, err
@@ -1261,7 +1128,7 @@ func migrateDNSLogs(ctx context.Context, src *sql.DB, dst *store.DB, opts Option
 	}
 
 	if !opts.DryRun && len(batch) > 0 {
-		ins, err := flushCopyBatch(ctx, dst, "dns_logs", cols, "ts, id", false, batch)
+		ins, err := tx.CopyFrom(ctx, pgx.Identifier{"stage_dns_logs"}, cols, pgx.CopyFromRows(batch))
 		if err != nil {
 			return tc, err
 		}
@@ -1270,7 +1137,7 @@ func migrateDNSLogs(ctx context.Context, src *sql.DB, dst *store.DB, opts Option
 	return tc, nil
 }
 
-func migrateConnLogs(ctx context.Context, src *sql.DB, dst *store.DB, opts Options) (TableCount, error) {
+func migrateConnLogs(ctx context.Context, src *sql.DB, tx pgx.Tx, opts Options) (TableCount, error) {
 	tc := TableCount{Table: "conn_logs"}
 	tables, err := listDayTables(ctx, src, "conn", dayTableConnRe, opts.LogsDays)
 	if err != nil || len(tables) == 0 {
@@ -1324,7 +1191,7 @@ func migrateConnLogs(ctx context.Context, src *sql.DB, dst *store.DB, opts Optio
 				proto, nodeID, groupID, pool, up, down, result,
 			})
 			if len(batch) >= opts.BatchSize {
-				ins, err := flushCopyBatch(ctx, dst, "conn_logs", cols, "ts, id", false, batch)
+				ins, err := tx.CopyFrom(ctx, pgx.Identifier{"stage_conn_logs"}, cols, pgx.CopyFromRows(batch))
 				if err != nil {
 					rows.Close()
 					return tc, err
@@ -1341,7 +1208,7 @@ func migrateConnLogs(ctx context.Context, src *sql.DB, dst *store.DB, opts Optio
 	}
 
 	if !opts.DryRun && len(batch) > 0 {
-		ins, err := flushCopyBatch(ctx, dst, "conn_logs", cols, "ts, id", false, batch)
+		ins, err := tx.CopyFrom(ctx, pgx.Identifier{"stage_conn_logs"}, cols, pgx.CopyFromRows(batch))
 		if err != nil {
 			return tc, err
 		}

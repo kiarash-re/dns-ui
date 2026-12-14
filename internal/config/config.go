@@ -151,34 +151,73 @@ const (
 	KeyXray     = "xray"
 )
 
-// Load reads a section with its defaults filled in.
-func LoadGeneral(db *store.DB) General {
+// ReadGeneralRevision distinguishes absent settings from query or decode errors.
+func ReadGeneralRevision(db *store.DB) (General, string, error) {
 	v := DefaultGeneral()
-	db.GetJSON(KeyGeneral, &v)
+	rev, err := db.GetVersionedJSON(KeyGeneral, &v)
+	if err != nil {
+		return General{}, "", err
+	}
+	v.Normalize()
+	return v, rev, nil
+}
+
+func (v *General) Normalize() {
 	if v.Path == "" {
 		v.Path = "/"
 	}
 	if v.PortalPath == "" {
 		v.PortalPath = "/connect"
 	}
+}
+
+func ReadGeneral(db *store.DB) (General, error) {
+	v, _, err := ReadGeneralRevision(db)
+	return v, err
+}
+
+// LoadGeneral is only for display. Writes and policy decisions must use ReadGeneral.
+func LoadGeneral(db *store.DB) General {
+	v, err := ReadGeneral(db)
+	if err != nil {
+		return General{Whitelist: true}
+	}
 	return v
+}
+
+func ReadSSL(db *store.DB) (SSL, error) {
+	v := DefaultSSL()
+	if _, err := db.GetVersionedJSON(KeySSL, &v); err != nil {
+		return SSL{}, err
+	}
+	return v, nil
 }
 
 func LoadSSL(db *store.DB) SSL {
-	v := DefaultSSL()
-	db.GetJSON(KeySSL, &v)
+	v, _ := ReadSSL(db)
 	return v
 }
 
-func LoadDNS(db *store.DB) DNS {
-	v := DefaultDNS()
-	db.GetJSON(KeyDNS, &v)
+func (v *DNS) Normalize() {
 	if v.AutoLearnTTLH <= 0 {
 		v.AutoLearnTTLH = 6
 	}
 	if v.GlobalBypassDomains == nil {
 		v.GlobalBypassDomains = []string{}
 	}
+}
+
+func ReadDNS(db *store.DB) (DNS, error) {
+	v := DefaultDNS()
+	if _, err := db.GetVersionedJSON(KeyDNS, &v); err != nil {
+		return DNS{}, err
+	}
+	v.Normalize()
+	return v, nil
+}
+
+func LoadDNS(db *store.DB) DNS {
+	v, _ := ReadDNS(db)
 	return v
 }
 
@@ -206,10 +245,17 @@ func LoadUpdate(db *store.DB) Update {
 	return v
 }
 
-func LoadXray(db *store.DB) xray.Settings {
+func ReadXray(db *store.DB) (xray.Settings, error) {
 	v := xray.DefaultSettings()
-	db.GetJSON(KeyXray, &v)
+	if _, err := db.GetVersionedJSON(KeyXray, &v); err != nil {
+		return xray.Settings{}, err
+	}
 	v.Normalize()
+	return v, nil
+}
+
+func LoadXray(db *store.DB) xray.Settings {
+	v, _ := ReadXray(db)
 	return v
 }
 

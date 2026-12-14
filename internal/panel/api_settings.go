@@ -3,6 +3,7 @@ package panel
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net"
@@ -47,7 +48,21 @@ func keep(in, old string) string {
 func jsonMarshal(v any) ([]byte, error) { return json.Marshal(v) }
 
 func (w *webServer) getSettings(rw http.ResponseWriter, r *http.Request) {
-	ssl := config.LoadSSL(w.p.DB)
+	gen, rev, err := config.ReadGeneralRevision(w.p.DB)
+	if err != nil {
+		writeErr(rw, 500, "could not read general settings")
+		return
+	}
+	dnsCfg, err := config.ReadDNS(w.p.DB)
+	if err != nil {
+		writeErr(rw, 500, "could not read DNS settings")
+		return
+	}
+	ssl, err := config.ReadSSL(w.p.DB)
+	if err != nil {
+		writeErr(rw, 500, "could not read SSL settings")
+		return
+	}
 	ssl.CFToken = mask(ssl.CFToken)
 	tg := config.LoadTelegram(w.p.DB)
 	tg.Token = mask(tg.Token)
@@ -59,10 +74,10 @@ func (w *webServer) getSettings(rw http.ResponseWriter, r *http.Request) {
 		acct["totp"] = a.TOTPSecret != ""
 	}
 	writeJSON(rw, map[string]any{
-		"general":   config.LoadGeneral(w.p.DB),
+		"general": gen, "general_revision": rev,
 		"ssl":       ssl,
 		"cert":      w.p.certInfo(),
-		"dns":       config.LoadDNS(w.p.DB),
+		"dns":       dnsCfg,
 		"geo":       config.LoadGeo(w.p.DB),
 		"telegram":  tg,
 		"api":       config.LoadAPI(w.p.DB),
@@ -141,7 +156,10 @@ func (w *webServer) applyDNSSettings(old, v config.DNS, restartListeners bool) (
 				v.Listeners[i].Path = "/dns-query"
 			}
 			p := dohPath(&v.Listeners[i])
-			gen := config.LoadGeneral(w.p.DB)
+			gen, err := config.ReadGeneral(w.p.DB)
+			if err != nil {
+				return config.DNS{}, "", err
+			}
 			if !config.ValidPath(p) || p == "/" || ((l.Port == 0 || l.Port == gen.Port) && p == gen.Path) {
 				return config.DNS{}, "", fmt.Errorf("DoH: use a path like /dns-query (letters, digits and . _ ~ - /), not / or the panel path")
 			}
@@ -173,7 +191,9 @@ func (w *webServer) applyDNSSettings(old, v config.DNS, restartListeners bool) (
 		v.AutoLearnTTLH = 6
 	}
 	v.Stopped = old.Stopped
-	w.p.DB.PutJSON(config.KeyDNS, v)
+	if err := w.p.DB.PutJSON(config.KeyDNS, v); err != nil {
+		return config.DNS{}, "", err
+	}
 	w.p.Rebuild()
 	var warn string
 	if w.p.DNS != nil && (restartListeners || old.PanelDNS != v.PanelDNS) {
@@ -203,7 +223,37 @@ func (w *webServer) putSettings(rw http.ResponseWriter, r *http.Request) {
 	out := map[string]any{"ok": true}
 	switch sec {
 	case config.KeyGeneral:
-		old := config.LoadGeneral(w.p.DB)
+		old, revision, err := config.ReadGeneralRevision(w.p.DB)
+		if err != nil {
+			writeErr(rw, 500, "could not read general settings")
+			return
+		}
+		var fields map[string]json.RawMessage
+		if err := json.Unmarshal(body, &fields); err != nil || len(fields) == 0 {
+			fail("expected a settings patch")
+			return
+		}
+		// Retain single-field clients. Whole forms must include the revision they edited.
+		if raw, ok := fields["general_revision"]; ok {
+			var expected string
+			if json.Unmarshal(raw, &expected) != nil || expected != revision {
+				writeErr(rw, 409, store.ErrSettingConflict.Error())
+				return
+			}
+		} else if len(fields) > 1 {
+			writeErr(rw, 409, "reload settings and send general_revision for multiple fields")
+			return
+		}
+		dnsCfg, err := config.ReadDNS(w.p.DB)
+		if err != nil {
+			writeErr(rw, 500, "could not read DNS settings")
+			return
+		}
+		ssl, err := config.ReadSSL(w.p.DB)
+		if err != nil {
+			writeErr(rw, 500, "could not read SSL settings")
+			return
+		}
 		v := old
 		if err := json.Unmarshal(body, &v); err != nil {
 			fail(err.Error())
@@ -223,7 +273,7 @@ func (w *webServer) putSettings(rw http.ResponseWriter, r *http.Request) {
 			fail("the URI path must start and end with / and have only letters, digits and . _ ~ - /")
 			return
 		}
-		for _, l := range config.LoadDNS(w.p.DB).Listeners {
+		for _, l := range dnsCfg.Listeners {
 			if l.Proto == "doh" && l.Enabled && (l.Port == 0 || l.Port == v.Port) && dohPath(&l) == v.Path {
 				fail("DNS over HTTPS uses this path on this port")
 				return
@@ -234,7 +284,7 @@ func (w *webServer) putSettings(rw http.ResponseWriter, r *http.Request) {
 			fail("the address must be a domain like panel.example.com or an IP address")
 			return
 		}
-		if v.Domain != old.Domain && config.IsIP(v.Domain) && config.LoadSSL(w.p.DB).Method == "cf" {
+		if v.Domain != old.Domain && config.IsIP(v.Domain) && ssl.Method == "cf" {
 			fail("a Cloudflare token can only prove a domain: switch SSL to Let's Encrypt (HTTP) for an IP address")
 			return
 		}
@@ -262,13 +312,19 @@ func (w *webServer) putSettings(rw http.ResponseWriter, r *http.Request) {
 				ln.Close()
 			}
 		}
-		w.p.DB.PutJSON(config.KeyGeneral, v)
-		w.audit(r, "change", "Settings changed", "General"+changed(old, v), "saved")
-		if v.Retention != old.Retention {
-			if err := w.p.DB.SyncRetentionPolicy(r.Context(), v.Retention, w.p.DB.Config.RetentionDays); err != nil {
-				w.p.Log.Warn("sync retention policy failed", "comp", "logs", "err", err)
-			}
+		nextRev, err := w.p.DB.SaveGeneral(r.Context(), v, revision, v.Retention != old.Retention, v.Retention)
+		if errors.Is(err, store.ErrSettingConflict) {
+			writeErr(rw, 409, err.Error())
+			return
 		}
+		if err != nil {
+			w.p.Log.Error("save general settings", "err", err)
+			writeErr(rw, 500, "could not save general settings and retention policy")
+			return
+		}
+		out["general_revision"] = nextRev
+		out["general"] = v
+		w.audit(r, "change", "Settings changed", "General"+changed(old, v), "saved")
 		if v.Whitelist != old.Whitelist || v.PublicLimitGB != old.PublicLimitGB || v.PublicSpeedMbps != old.PublicSpeedMbps {
 			w.p.Rebuild()
 		}
@@ -287,7 +343,11 @@ func (w *webServer) putSettings(rw http.ResponseWriter, r *http.Request) {
 			}
 		}
 	case config.KeySSL:
-		old := config.LoadSSL(w.p.DB)
+		old, err := config.ReadSSL(w.p.DB)
+		if err != nil {
+			writeErr(rw, 500, "could not read SSL settings")
+			return
+		}
 		v := old
 		if err := json.Unmarshal(body, &v); err != nil {
 			fail(err.Error())
@@ -300,11 +360,19 @@ func (w *webServer) putSettings(rw http.ResponseWriter, r *http.Request) {
 			fail("unknown method")
 			return
 		}
-		if v.Method == "cf" && config.IsIP(config.LoadGeneral(w.p.DB).Domain) {
+		gen, err := config.ReadGeneral(w.p.DB)
+		if err != nil {
+			writeErr(rw, 500, "could not read general settings")
+			return
+		}
+		if v.Method == "cf" && config.IsIP(gen.Domain) {
 			fail("a Cloudflare token can only prove a domain: use Let's Encrypt (HTTP) for an IP address")
 			return
 		}
-		w.p.DB.PutJSON(config.KeySSL, v)
+		if err := w.p.DB.PutJSON(config.KeySSL, v); err != nil {
+			writeErr(rw, 500, "could not save SSL settings")
+			return
+		}
 		if v.Method == "custom" || v.Method == "none" {
 			if err := w.p.loadCert(); err != nil {
 				fail("the certificate did not load: " + err.Error())
@@ -320,7 +388,11 @@ func (w *webServer) putSettings(rw http.ResponseWriter, r *http.Request) {
 			out["reload"] = true
 		}
 	case config.KeyDNS:
-		old := config.LoadDNS(w.p.DB)
+		old, err := config.ReadDNS(w.p.DB)
+		if err != nil {
+			writeErr(rw, 500, "could not read DNS settings")
+			return
+		}
 		v := old
 		v.Listeners = append([]config.Listener(nil), old.Listeners...)
 		if err := json.Unmarshal(body, &v); err != nil {
@@ -433,8 +505,11 @@ func (w *webServer) dnsStatus(rw http.ResponseWriter, r *http.Request) {
 }
 
 func (w *webServer) dnsAction(rw http.ResponseWriter, r *http.Request) {
-	cfg := config.LoadDNS(w.p.DB)
-	var err error
+	cfg, err := config.ReadDNS(w.p.DB)
+	if err != nil {
+		writeErr(rw, 500, "could not read DNS settings")
+		return
+	}
 	switch r.PathValue("action") {
 	case "stop":
 		w.p.DNS.Stop()

@@ -55,17 +55,18 @@ type Subscription struct {
 
 // Status is the live runtime state of the Xray-core supervisor.
 type Status struct {
-	Installed bool   `json:"installed"`
-	Version   string `json:"version"`
-	Running   bool   `json:"running"`
-	PID       int    `json:"pid"`
-	Started   int64  `json:"started"`
-	Error     string `json:"error,omitempty"`
-	ActiveTag string `json:"active_tag"`
-	TUNName   string `json:"tun_name"`
-	TUNUp     bool   `json:"tun_up"`
-	SocksAddr string `json:"socks_addr"`
-	Restarts  int    `json:"restarts"`
+	Installed  bool   `json:"installed"`
+	Version    string `json:"version"`
+	Running    bool   `json:"running"`
+	Recovering bool   `json:"recovering,omitempty"`
+	PID        int    `json:"pid"`
+	Started    int64  `json:"started"`
+	Error      string `json:"error,omitempty"`
+	ActiveTag  string `json:"active_tag"`
+	TUNName    string `json:"tun_name"`
+	TUNUp      bool   `json:"tun_up"`
+	SocksAddr  string `json:"socks_addr"`
+	Restarts   int    `json:"restarts"`
 }
 
 // LogLine is one captured stdout/stderr line from Xray-core.

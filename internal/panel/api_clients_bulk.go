@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/csv"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"net/netip"
@@ -15,6 +16,14 @@ import (
 	"github.com/Sir-MmD/dns-ui/internal/config"
 	"github.com/Sir-MmD/dns-ui/internal/store"
 )
+
+func writeClientSaveErr(rw http.ResponseWriter, err error) {
+	if errors.Is(err, store.ErrAddressConflict) || errors.Is(err, store.ErrOwnerQuota) {
+		writeErr(rw, http.StatusConflict, err.Error())
+		return
+	}
+	writeErr(rw, http.StatusInternalServerError, err.Error())
+}
 
 func (w *webServer) bulkClients(rw http.ResponseWriter, r *http.Request) {
 	var in struct {
@@ -53,6 +62,10 @@ func (w *webServer) bulkClients(rw http.ResponseWriter, r *http.Request) {
 
 	ctx, cancel := context.WithTimeout(r.Context(), 20*time.Second)
 	defer cancel()
+	admin := reqAdmin(r)
+	if admin != nil && !isSuperadmin(admin) {
+		defer w.p.lockOwner(admin.ID)()
+	}
 	clients, err := w.p.DB.ClientsByID(ctx, ids)
 	if err != nil {
 		writeErr(rw, 500, err.Error())
@@ -61,10 +74,6 @@ func (w *webServer) bulkClients(rw http.ResponseWriter, r *http.Request) {
 	if len(clients) != len(ids) {
 		writeErr(rw, 404, "one or more selected clients do not exist")
 		return
-	}
-	admin := reqAdmin(r)
-	if !isSuperadmin(admin) {
-		defer w.p.lockOwner(admin.ID)()
 	}
 	for _, c := range clients {
 		if !canAccessClient(admin, c) {
@@ -97,14 +106,8 @@ func (w *webServer) bulkClients(rw http.ResponseWriter, r *http.Request) {
 			}
 			deltaGB := 0.0
 			for _, c := range clients {
-				oldEff := c.LimitGB
-				if c.NextPlan != nil && c.NextPlan.LimitGB > oldEff {
-					oldEff = c.NextPlan.LimitGB
-				}
-				newEff := tpl.LimitGB
-				if c.NextPlan != nil && c.NextPlan.LimitGB > newEff {
-					newEff = c.NextPlan.LimitGB
-				}
+				oldEff := effectiveClientLimitGB(c.LimitGB, c.NextPlan)
+				newEff := effectiveClientLimitGB(tpl.LimitGB, c.NextPlan)
 				deltaGB += newEff - oldEff
 			}
 			if curAlloc+deltaGB > admin.MaxTrafficGB+1e-9 {
@@ -142,7 +145,7 @@ func (w *webServer) bulkClients(rw http.ResponseWriter, r *http.Request) {
 			}
 		}
 		if err := w.p.DB.BulkSaveClients(ctx, clients); err != nil {
-			writeErr(rw, 500, err.Error())
+			writeClientSaveErr(rw, err)
 			return
 		}
 	case "disable":
@@ -151,7 +154,7 @@ func (w *webServer) bulkClients(rw http.ResponseWriter, r *http.Request) {
 			c.Status = "disabled"
 		}
 		if err := w.p.DB.BulkSaveClients(ctx, clients); err != nil {
-			writeErr(rw, 500, err.Error())
+			writeClientSaveErr(rw, err)
 			return
 		}
 	case "delete":
@@ -178,7 +181,7 @@ func (w *webServer) bulkClients(rw http.ResponseWriter, r *http.Request) {
 			}
 		}
 		if err := w.p.DB.BulkSaveClients(ctx, clients); err != nil {
-			writeErr(rw, 500, err.Error())
+			writeClientSaveErr(rw, err)
 			return
 		}
 	case "setgroups", "set_groups":
@@ -191,7 +194,7 @@ func (w *webServer) bulkClients(rw http.ResponseWriter, r *http.Request) {
 			}
 		}
 		if err := w.p.DB.BulkSaveClients(ctx, clients); err != nil {
-			writeErr(rw, 500, err.Error())
+			writeClientSaveErr(rw, err)
 			return
 		}
 	case "applytemplate", "apply_template":
@@ -199,7 +202,7 @@ func (w *webServer) bulkClients(rw http.ResponseWriter, r *http.Request) {
 			applyTemplateToClient(c, tpl, now)
 		}
 		if err := w.p.DB.BulkSaveClients(ctx, clients); err != nil {
-			writeErr(rw, 500, err.Error())
+			writeClientSaveErr(rw, err)
 			return
 		}
 	default:
@@ -522,7 +525,7 @@ func (w *webServer) importClients(rw http.ResponseWriter, r *http.Request) {
 	}
 
 	admin := reqAdmin(r)
-	if !isSuperadmin(admin) {
+	if admin != nil && !isSuperadmin(admin) {
 		defer w.p.lockOwner(admin.ID)()
 	}
 	var tpl *store.Template
@@ -796,7 +799,7 @@ func (w *webServer) importClients(rw http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if err := w.p.DB.BulkSaveClients(ctx, toCreate); err != nil {
-		writeErr(rw, 500, err.Error())
+		writeClientSaveErr(rw, err)
 		return
 	}
 	newIDs := make([]int64, 0, len(toCreate))

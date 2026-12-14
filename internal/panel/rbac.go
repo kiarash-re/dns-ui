@@ -62,15 +62,22 @@ func allowedGroupSet(a *store.Admin) map[int64]bool {
 	return set
 }
 
+func effectiveClientLimitGB(limitGB float64, np *store.NextPlan) float64 {
+	if np != nil && np.LimitGB > limitGB {
+		return np.LimitGB
+	}
+	return limitGB
+}
+
 // validateResellerClient enforces a reseller's allowed_group_ids, max_clients, and max_traffic_gb quotas.
-func validateResellerClient(ctx context.Context, db *store.DB, a *store.Admin, allGroups bool, groups []int64, newLimitGB float64, existing *store.Client, extraClients int, extraLimitGB float64) error {
+func validateResellerClient(ctx context.Context, db *store.DB, a *store.Admin, allGroups bool, groups []int64, newLimitGB float64, nextPlan *store.NextPlan, existing *store.Client, extraClients int, extraLimitGB float64) error {
 	if isSuperadmin(a) {
 		return nil
 	}
 	if a == nil {
 		return errors.New("unauthorized")
 	}
-	if !finiteNonNeg(newLimitGB) || !finiteNonNeg(extraLimitGB) {
+	if !finiteNonNeg(newLimitGB) || !finiteNonNeg(extraLimitGB) || (nextPlan != nil && !finiteNonNeg(nextPlan.LimitGB)) {
 		return errors.New("invalid traffic limit")
 	}
 	allowed := allowedGroupSet(a)
@@ -88,7 +95,7 @@ func validateResellerClient(ctx context.Context, db *store.DB, a *store.Admin, a
 			return fmt.Errorf("DNS group %d is not allowed for this reseller", gid)
 		}
 	}
-	if a.MaxTrafficGB > 0 && newLimitGB <= 0 {
+	if a.MaxTrafficGB > 0 && (newLimitGB <= 0 || (nextPlan != nil && nextPlan.LimitGB <= 0)) {
 		return errors.New("resellers with a traffic quota must set a positive GB limit on clients")
 	}
 	if a.MaxClients > 0 || a.MaxTrafficGB > 0 {
@@ -105,9 +112,10 @@ func validateResellerClient(ctx context.Context, db *store.DB, a *store.Admin, a
 		}
 		prevGB := 0.0
 		if existing != nil {
-			prevGB = existing.LimitGB
+			prevGB = effectiveClientLimitGB(existing.LimitGB, existing.NextPlan)
 		}
-		nextAllocGB := curAllocGB - prevGB + newLimitGB + extraLimitGB
+		newEffGB := effectiveClientLimitGB(newLimitGB, nextPlan)
+		nextAllocGB := curAllocGB - prevGB + newEffGB + extraLimitGB
 		if a.MaxTrafficGB > 0 && nextAllocGB > a.MaxTrafficGB+1e-9 {
 			return fmt.Errorf("reseller traffic quota exceeded (%.1f / %.1f GB)", nextAllocGB, a.MaxTrafficGB)
 		}
@@ -180,7 +188,7 @@ func normalizeNextPlan(db *store.DB, ctx context.Context, a *store.Admin, in *st
 		}
 	}
 	if !isSuperadmin(a) {
-		if err := validateResellerClient(ctx, db, a, np.AllGroups, np.Groups, np.LimitGB, existing, 0, 0); err != nil {
+		if err := validateResellerClient(ctx, db, a, np.AllGroups, np.Groups, np.LimitGB, nil, existing, 0, 0); err != nil {
 			return nil, err
 		}
 	}

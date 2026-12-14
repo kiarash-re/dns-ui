@@ -129,7 +129,7 @@ export function currentUser(): Me | null { return me; }
 export function isSuperadmin(): boolean { return !me || !me.role || me.role === 'superadmin'; }
 
 export interface Status {
-  version: string; latest: string; update: boolean; whitelist: boolean; host: string; arch: string;
+  version: string; latest: string; update: boolean; whitelist: boolean; general_revision: string; host: string; arch: string;
   nodes: { total: number; ok: number; warn: number; down: number };
   dns: { running: boolean; since: number }; time: number;
 }
@@ -219,7 +219,7 @@ function cachedStatus(): Status | null {
 /** whitelist or public mode, switched from the top bar pill (and the Clients page) */
 async function toggleMode() {
   if (!status) return;
-  const toPublic = status.whitelist;
+  const toPublic = status.whitelist, revision = status.general_revision;
   let none = false;
   if (!toPublic) { try { none = (await get<unknown[]>('clients')).length === 0; } catch { /* ask anyway */ } }
   const ok = await confirmBox(toPublic ? 'Switch to public mode?' : 'Switch to whitelist mode?',
@@ -229,7 +229,7 @@ async function toggleMode() {
     toPublic ? 'Switch to public' : 'Switch to whitelist', toPublic);
   if (!ok) return;
   try {
-    await put('settings/general', { whitelist: !toPublic });
+    await put('settings/general', { whitelist: !toPublic, general_revision: revision });
     await refreshStatus();
     toast(toPublic ? 'Public mode is on' : 'Whitelist mode is on');
     setTimeout(() => location.reload(), 600);

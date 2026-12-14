@@ -4,6 +4,7 @@ import (
 	"context"
 	"database/sql"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -340,5 +341,223 @@ func TestImportSQLiteIntoPG_IdempotentAndSequences(t *testing.T) {
 	}
 	if newClient.ID <= 9 {
 		t.Errorf("SaveClient assigned ID=%d, want > 9", newClient.ID)
+	}
+
+	// Verify admins, audit, and syslog sequences also advanced past migrated max IDs.
+	var newAdminID int64
+	if err := dst.Pool.QueryRow(ctx,
+		`INSERT INTO admins(username, pass_hash, created) VALUES ('post-admin', '$2a$10$hash3', now()) RETURNING id`,
+	).Scan(&newAdminID); err != nil {
+		t.Fatalf("insert admin after migration failed: %v", err)
+	}
+	if newAdminID <= 5 {
+		t.Errorf("new admin ID=%d, want > 5", newAdminID)
+	}
+
+	var newAuditID int64
+	if err := dst.Pool.QueryRow(ctx,
+		`INSERT INTO audit(ts, kind, event, details, result) VALUES (now(), 'system', 'post', 'seq check', 'ok') RETURNING id`,
+	).Scan(&newAuditID); err != nil {
+		t.Fatalf("insert audit after migration failed: %v", err)
+	}
+	if newAuditID <= 6 {
+		t.Errorf("new audit ID=%d, want > 6", newAuditID)
+	}
+
+	var newSyslogID int64
+	if err := dst.Pool.QueryRow(ctx,
+		`INSERT INTO syslog(ts, level, comp, msg) VALUES (now(), 'info', 'test', 'seq check') RETURNING id`,
+	).Scan(&newSyslogID); err != nil {
+		t.Fatalf("insert syslog after migration failed: %v", err)
+	}
+	if newSyslogID <= 8 {
+		t.Errorf("new syslog ID=%d, want > 8", newSyslogID)
+	}
+}
+
+func TestImportSQLiteIntoPG_FailureMidImportLeavesLiveIntact(t *testing.T) {
+	ctx := context.Background()
+
+	seedLive := func(t *testing.T, dst *store.DB) {
+		t.Helper()
+		if err := dst.SetAdmin("liveadmin", "livepassword123"); err != nil {
+			t.Fatalf("SetAdmin: %v", err)
+		}
+		n := &store.Node{Name: "live-node", Local: true, Enabled: true, Addr: "198.51.100.1", L7: true}
+		if err := dst.SaveNode(n); err != nil {
+			t.Fatalf("SaveNode: %v", err)
+		}
+		c := &store.Client{Name: "LiveClient", Enabled: true, IPs: []string{"198.51.100.2"}, AllGroups: true, Reset: "month"}
+		if err := dst.SaveClient(c); err != nil {
+			t.Fatalf("SaveClient: %v", err)
+		}
+	}
+
+	assertLiveIntact := func(t *testing.T, dst *store.DB) {
+		t.Helper()
+		if got := dst.AdminCount(); got != 1 {
+			t.Fatalf("expected 1 live admin intact, got %d", got)
+		}
+		a, err := dst.FirstAdmin()
+		if err != nil || a.Username != "liveadmin" {
+			t.Fatalf("expected liveadmin intact, got %+v err=%v", a, err)
+		}
+		cs, err := dst.Clients()
+		if err != nil || len(cs) != 1 || cs[0].Name != "LiveClient" {
+			t.Fatalf("expected LiveClient intact, got %+v err=%v", cs, err)
+		}
+	}
+
+	t.Run("staging_failure_in_merge_mode", func(t *testing.T) {
+		dst := store.OpenTestDB(t)
+		seedLive(t, dst)
+
+		// Build a SQLite DB where admins and nodes are valid, but groups is malformed (missing required columns).
+		dbPath := filepath.Join(t.TempDir(), "broken-stage.db")
+		db, err := sql.Open("sqlite", "file:"+dbPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		nowSec := time.Now().UTC().Unix()
+		_, err = db.Exec(`
+			CREATE TABLE settings (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+			CREATE TABLE admins (id INTEGER PRIMARY KEY, username TEXT NOT NULL, pass_hash TEXT NOT NULL, created INTEGER NOT NULL);
+			CREATE TABLE nodes (id INTEGER PRIMARY KEY, name TEXT NOT NULL, local INTEGER, enabled INTEGER, addr TEXT, addr6 TEXT,
+				api_port INTEGER, l7 INTEGER, l4 INTEGER, pool TEXT, cert_serial TEXT, cert_expires INTEGER,
+				join_hash TEXT, join_expires INTEGER, joined INTEGER, info TEXT, created INTEGER);
+			CREATE TABLE groups (id INTEGER PRIMARY KEY, bad_col TEXT);
+			INSERT INTO admins VALUES (99, 'sqliteadmin', '$2a$10$hash', ?);
+			INSERT INTO nodes VALUES (99, 'sqlite-node', 0, 1, '198.51.100.88', '', 2097, 1, 0, '[]', '', 0, '', 0, 1, '{}', ?);
+		`, nowSec, nowSec)
+		db.Close()
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		if _, err := ImportSQLiteIntoPG(ctx, dbPath, dst, Options{IncludeLogs: false, TruncateFirst: false}); err == nil {
+			t.Fatalf("expected error on malformed groups table during staging")
+		}
+		assertLiveIntact(t, dst)
+	})
+
+	t.Run("publish_fk_failure_in_replace_mode", func(t *testing.T) {
+		dst := store.OpenTestDB(t)
+		seedLive(t, dst)
+
+		// Valid staging, but groups.node_id=999 violates FK during publish after TRUNCATE.
+		dbPath := filepath.Join(t.TempDir(), "broken-fk.db")
+		db, err := sql.Open("sqlite", "file:"+dbPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		nowSec := time.Now().UTC().Unix()
+		_, err = db.Exec(`
+			CREATE TABLE settings (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+			CREATE TABLE admins (id INTEGER PRIMARY KEY, username TEXT NOT NULL, pass_hash TEXT NOT NULL, created INTEGER NOT NULL);
+			CREATE TABLE nodes (id INTEGER PRIMARY KEY, name TEXT NOT NULL, local INTEGER, enabled INTEGER, addr TEXT, addr6 TEXT,
+				api_port INTEGER, l7 INTEGER, l4 INTEGER, pool TEXT, cert_serial TEXT, cert_expires INTEGER,
+				join_hash TEXT, join_expires INTEGER, joined INTEGER, info TEXT, created INTEGER);
+			CREATE TABLE groups (id INTEGER PRIMARY KEY, name TEXT, enabled INTEGER, position INTEGER, domains TEXT, geosite TEXT,
+				layer TEXT, node_id INTEGER, pool_ip TEXT, pool_auto INTEGER, ports TEXT, created INTEGER, updated INTEGER);
+			INSERT INTO admins VALUES (1, 'sqliteadmin', '$2a$10$hash', ?);
+			INSERT INTO nodes VALUES (1, 'sqlite-node', 1, 1, '198.51.100.88', '', 2097, 1, 0, '[]', '', 0, '', 0, 1, '{}', ?);
+			INSERT INTO groups VALUES (1, 'BadFK', 1, 1, '[]', '[]', 'L7', 999, '', 1, '[]', ?, ?);
+		`, nowSec, nowSec, nowSec, nowSec)
+		db.Close()
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		if _, err := ImportSQLiteIntoPG(ctx, dbPath, dst, Options{IncludeLogs: false, TruncateFirst: true}); err == nil {
+			t.Fatalf("expected FK error during publish")
+		}
+		// Because TRUNCATE + publish run in one transaction, live data must remain completely intact.
+		assertLiveIntact(t, dst)
+	})
+}
+
+func TestImportSQLiteIntoPG_MergeConflictReported(t *testing.T) {
+	ctx := context.Background()
+	dbPath, _ := buildTestSQLite(t)
+	dst := store.OpenTestDB(t)
+
+	// First import succeeds.
+	if _, err := ImportSQLiteIntoPG(ctx, dbPath, dst, Options{IncludeLogs: true, LogsDays: 31}); err != nil {
+		t.Fatalf("initial import: %v", err)
+	}
+
+	// Mutate an existing client row in PG so ID=1 now has different content from SQLite.
+	if _, err := dst.Pool.Exec(ctx, `UPDATE clients SET name = 'DifferentAlice' WHERE id = 1`); err != nil {
+		t.Fatalf("mutate client: %v", err)
+	}
+
+	// Also add a brand-new client (id=42) to the SQLite source to verify rollback leaves no partial rows.
+	srcDB, err := sql.Open("sqlite", "file:"+dbPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := srcDB.Exec(`INSERT INTO clients(id, name, enabled, ips, all_groups, group_ids, limit_gb, speed_mbps, reset, expires, used_bytes, period_start, auth_key, auth_ip, created)
+		VALUES (42, 'NewClient', 1, '["198.51.100.42"]', 1, '[]', 0, 0, 'month', '', 0, 0, '', '', ?)`, time.Now().UTC().Unix()); err != nil {
+		srcDB.Close()
+		t.Fatal(err)
+	}
+	srcDB.Close()
+
+	// Merge mode must detect the conflicting row on clients and roll back the entire import.
+	_, err = ImportSQLiteIntoPG(ctx, dbPath, dst, Options{IncludeLogs: true, LogsDays: 31, TruncateFirst: false})
+	if err == nil || !strings.Contains(err.Error(), "conflicting rows in clients") {
+		t.Fatalf("expected conflicting rows error in clients, got: %v", err)
+	}
+
+	// Verify id=42 was rolled back and id=1 kept its destination value.
+	var count int
+	if err := dst.Pool.QueryRow(ctx, `SELECT COUNT(*) FROM clients WHERE id = 42`).Scan(&count); err != nil || count != 0 {
+		t.Fatalf("expected conflicting merge to roll back id=42, count=%d err=%v", count, err)
+	}
+	var name string
+	if err := dst.Pool.QueryRow(ctx, `SELECT name FROM clients WHERE id = 1`).Scan(&name); err != nil || name != "DifferentAlice" {
+		t.Fatalf("expected id=1 to remain 'DifferentAlice', got %q err=%v", name, err)
+	}
+}
+
+func TestImportSQLiteIntoPG_InterruptedBeforeCommitAndRetry(t *testing.T) {
+	ctx := context.Background()
+	dbPath, expected := buildTestSQLite(t)
+	dst := store.OpenTestDB(t)
+
+	// Seed pre-existing live data.
+	if err := dst.SetAdmin("before", "beforepass123"); err != nil {
+		t.Fatal(err)
+	}
+
+	// Start import in a transaction and abort (rollback) before commit.
+	tx, err := dst.Pool.Begin(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := ImportSQLiteTx(ctx, dbPath, tx, Options{IncludeLogs: true, LogsDays: 31, TruncateFirst: true}); err != nil {
+		tx.Rollback(ctx)
+		t.Fatalf("ImportSQLiteTx before simulated crash: %v", err)
+	}
+	if err := tx.Rollback(ctx); err != nil {
+		t.Fatalf("rollback: %v", err)
+	}
+
+	// Live DB must still contain only the pre-existing admin.
+	a, err := dst.FirstAdmin()
+	if err != nil || a.Username != "before" || dst.AdminCount() != 1 {
+		t.Fatalf("expected pre-existing live data unchanged after rollback, got admin=%+v count=%d err=%v", a, dst.AdminCount(), err)
+	}
+
+	// Retry the full import and commit: must succeed cleanly with exact expected counts.
+	rep, err := ImportSQLiteIntoPG(ctx, dbPath, dst, Options{IncludeLogs: true, LogsDays: 31, TruncateFirst: true})
+	if err != nil {
+		t.Fatalf("retry import failed: %v", err)
+	}
+	for _, tc := range rep.Tables {
+		want := expected[tc.Table]
+		if tc.Source != want || tc.Dest != want || tc.Inserted != want {
+			t.Errorf("retry table %s: source=%d dest=%d inserted=%d, want %d", tc.Table, tc.Source, tc.Dest, tc.Inserted, want)
+		}
 	}
 }

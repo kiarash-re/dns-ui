@@ -8,6 +8,7 @@ import (
 	"crypto/aes"
 	"crypto/cipher"
 	"crypto/rand"
+	"crypto/sha256"
 	"encoding/binary"
 	"encoding/json"
 	"errors"
@@ -21,8 +22,6 @@ import (
 	"github.com/jackc/pgx/v5"
 	"github.com/klauspost/compress/zstd"
 	"golang.org/x/crypto/scrypt"
-
-	"github.com/Sir-MmD/dns-ui/internal/migrate"
 )
 
 // Backups are one .tar.zst with a consistent PostgreSQL JSON snapshot (backup.json),
@@ -567,7 +566,13 @@ func (p *Panel) importSnapshot(ctx context.Context, snap *backupSnapshot) error 
 		return err
 	}
 	defer tx.Rollback(ctx)
+	if err := importSnapshotTx(ctx, tx, snap); err != nil {
+		return err
+	}
+	return tx.Commit(ctx)
+}
 
+func importSnapshotTx(ctx context.Context, tx pgx.Tx, snap *backupSnapshot) error {
 	if _, err := tx.Exec(ctx, `TRUNCATE settings, admins, sessions, api_tokens, nodes, groups, templates, webhooks, clients, public_usage, audit, roll_dns, roll_traffic, roll_outbound_traffic, roll_domain_traffic, node_sys_stats RESTART IDENTITY CASCADE`); err != nil {
 		return fmt.Errorf("truncate: %w", err)
 	}
@@ -703,13 +708,16 @@ func (p *Panel) importSnapshot(ctx context.Context, snap *backupSnapshot) error 
 		}
 	}
 
-	return tx.Commit(ctx)
+	return nil
 }
 
 // WriteBackup streams a backup to w.
 func (p *Panel) WriteBackup(w io.Writer, password string) error {
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
 	defer cancel()
+	if err := validateCredentials(p.Dir); err != nil {
+		return err
+	}
 	snap, err := p.exportSnapshot(ctx)
 	if err != nil {
 		return fmt.Errorf("database snapshot: %w", err)
@@ -743,12 +751,10 @@ func (p *Panel) WriteBackup(w io.Writer, password string) error {
 	if _, err := tw.Write(snapBytes); err != nil {
 		return err
 	}
+	files := map[string][32]byte{"backup.json": sha256.Sum256(snapBytes)}
 	add := func(path, name string) error {
 		f, err := os.Open(path)
 		if err != nil {
-			if errors.Is(err, os.ErrNotExist) {
-				return nil
-			}
 			return err
 		}
 		defer f.Close()
@@ -759,11 +765,21 @@ func (p *Panel) WriteBackup(w io.Writer, password string) error {
 		if err := tw.WriteHeader(&tar.Header{Name: name, Mode: int64(st.Mode().Perm()), Size: st.Size(), ModTime: st.ModTime()}); err != nil {
 			return err
 		}
-		_, err = io.Copy(tw, f)
-		return err
+		hash := sha256.New()
+		if _, err = io.Copy(io.MultiWriter(tw, hash), f); err != nil {
+			return err
+		}
+		files[name] = [32]byte(hash.Sum(nil))
+		return nil
 	}
 	for _, d := range []string{"pki", "ssl"} {
-		entries, _ := os.ReadDir(filepath.Join(p.Dir, d))
+		entries, err := os.ReadDir(filepath.Join(p.Dir, d))
+		if err != nil {
+			if d == "ssl" && errors.Is(err, os.ErrNotExist) {
+				continue
+			}
+			return err
+		}
 		for _, e := range entries {
 			if e.Type().IsRegular() {
 				if err := add(filepath.Join(p.Dir, d, e.Name()), d+"/"+e.Name()); err != nil {
@@ -771,6 +787,16 @@ func (p *Panel) WriteBackup(w io.Writer, password string) error {
 				}
 			}
 		}
+	}
+	manifest, err := json.Marshal(files)
+	if err != nil {
+		return err
+	}
+	if err := tw.WriteHeader(&tar.Header{Name: "manifest.json", Mode: 0600, Size: int64(len(manifest))}); err != nil {
+		return err
+	}
+	if _, err := tw.Write(manifest); err != nil {
+		return err
 	}
 	if err := tw.Close(); err != nil {
 		return err
@@ -818,6 +844,7 @@ func (p *Panel) Restore(r io.Reader, password string) error {
 	}
 	defer os.RemoveAll(tmp)
 	tr := tar.NewReader(zr)
+	files := map[string][32]byte{}
 	foundJSON := false
 	foundSQLite := false
 	for {
@@ -831,19 +858,26 @@ func (p *Panel) Restore(r io.Reader, password string) error {
 			}
 			return fmt.Errorf("not a DNS-UI backup or a damaged one: %w", err)
 		}
+		if h.Typeflag != tar.TypeReg {
+			continue
+		}
 		name := filepath.Clean(h.Name)
 		if strings.HasPrefix(name, "..") || filepath.IsAbs(name) ||
-			!(name == "backup.json" || name == "dns-ui.db" || strings.HasPrefix(name, "pki/") || strings.HasPrefix(name, "ssl/")) {
+			!(name == "manifest.json" || name == "backup.json" || name == "dns-ui.db" || strings.HasPrefix(name, "pki/") || strings.HasPrefix(name, "ssl/")) {
 			continue
 		}
 		dst := filepath.Join(tmp, name)
-		os.MkdirAll(filepath.Dir(dst), 0o700)
-		f, err := os.OpenFile(dst, os.O_CREATE|os.O_TRUNC|os.O_WRONLY, 0o600)
+		if err := os.MkdirAll(filepath.Dir(dst), 0o700); err != nil {
+			return err
+		}
+		f, err := os.OpenFile(dst, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o600)
 		if err != nil {
 			return err
 		}
-		n, err := io.Copy(f, io.LimitReader(tr, limit-written+1))
-		f.Close()
+		hash := sha256.New()
+		n, err := io.Copy(io.MultiWriter(f, hash), io.LimitReader(tr, limit-written+1))
+		err = errors.Join(err, f.Sync(), f.Close())
+		files[name] = [32]byte(hash.Sum(nil))
 		if err != nil {
 			return err
 		}
@@ -857,80 +891,20 @@ func (p *Panel) Restore(r io.Reader, password string) error {
 			foundSQLite = true
 		}
 	}
-	if !foundJSON && !foundSQLite {
-		return errors.New("the backup has no database")
+	// Consume the zstd checksum and the authenticated final chunk, even when
+	// the tar reader has already seen its end marker.
+	if n, err := io.Copy(io.Discard, io.LimitReader(zr, 1)); err != nil || n != 0 {
+		return errors.New("damaged backup trailer")
 	}
-
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
-	defer cancel()
-
-	if foundJSON {
-		b, err := os.ReadFile(filepath.Join(tmp, "backup.json"))
-		if err != nil {
-			return fmt.Errorf("read backup snapshot: %w", err)
-		}
-		var snap backupSnapshot
-		if err := json.Unmarshal(b, &snap); err != nil {
-			return fmt.Errorf("invalid backup snapshot: %w", err)
-		}
-		if snap.Version != 2 {
-			return fmt.Errorf("unsupported backup version %d", snap.Version)
-		}
-		if len(snap.Admins) == 0 {
-			return errors.New("the backup has no admin account")
-		}
-		if err := p.importSnapshot(ctx, &snap); err != nil {
-			return fmt.Errorf("restore database: %w", err)
-		}
-		p.clientIPIdx.Invalidate()
-		os.Remove(filepath.Join(tmp, "backup.json"))
-	} else {
-		sqlitePath := filepath.Join(tmp, "dns-ui.db")
-		adminCount, err := migrate.ValidateSQLite(sqlitePath)
-		if err != nil {
-			return fmt.Errorf("the backup database does not open: %w", err)
-		}
-		if adminCount == 0 {
-			return errors.New("the backup has no admin account")
-		}
-		if _, err := migrate.ImportSQLiteIntoPG(ctx, sqlitePath, p.DB, migrate.Options{
-			TruncateFirst: true,
-			IncludeLogs:   true,
-		}); err != nil {
-			return fmt.Errorf("import legacy backup: %w", err)
-		}
-		p.clientIPIdx.Invalidate()
-		os.Remove(sqlitePath)
-		os.Remove(filepath.Join(tmp, "dns-ui.db-wal"))
-		os.Remove(filepath.Join(tmp, "dns-ui.db-shm"))
+	if foundJSON == foundSQLite {
+		return errors.New("expected exactly one backup database")
 	}
-
-	// stage pki/ and ssl/ next to the live files; main swaps them in on restart
-	stage := filepath.Join(p.Dir, "restore")
-	os.RemoveAll(stage)
-	if err := os.Rename(tmp, stage); err != nil {
+	if err := p.stageRestore(tmp, files); err != nil {
 		return err
 	}
-	p.Log.Info("backup restored, restarting", "comp", "panel")
+	p.Log.Info("backup staged for restore on restart", "comp", "panel")
 	p.requestRestart()
 	return nil
-}
-
-// ApplyStagedRestore moves staged pki/ and ssl/ directories into place. main calls it before opening the panel.
-func ApplyStagedRestore(dir string) error {
-	stage := filepath.Join(dir, "restore")
-	if _, err := os.Stat(stage); err != nil {
-		return nil
-	}
-	for _, d := range []string{"pki", "ssl"} {
-		if _, err := os.Stat(filepath.Join(stage, d)); err == nil {
-			os.RemoveAll(filepath.Join(dir, d))
-			if err := os.Rename(filepath.Join(stage, d), filepath.Join(dir, d)); err != nil {
-				return err
-			}
-		}
-	}
-	return os.RemoveAll(stage)
 }
 
 // ---- encryption: scrypt key, AES-256-GCM in 1 MiB chunks ----

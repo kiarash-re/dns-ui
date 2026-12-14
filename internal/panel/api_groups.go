@@ -4,7 +4,6 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
-	"net/netip"
 	"sort"
 	"strings"
 	"time"
@@ -657,12 +656,5 @@ func (w *webServer) geoSites(rw http.ResponseWriter, r *http.Request) {
 
 // parse helpers shared by the node and client editors
 func validIPOrPrefix(s string) (string, bool) {
-	s = strings.TrimSpace(s)
-	if p, err := netip.ParsePrefix(s); err == nil {
-		return p.Masked().String(), true
-	}
-	if a, err := netip.ParseAddr(s); err == nil {
-		return a.Unmap().String(), true
-	}
-	return s, false
+	return store.NormalizeIPOrPrefix(s)
 }

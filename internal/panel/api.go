@@ -174,7 +174,11 @@ func (w *webServer) putTheme(rw http.ResponseWriter, r *http.Request) {
 
 // status feeds the top bar: version, update, whitelist mode and node health.
 func (w *webServer) status(rw http.ResponseWriter, r *http.Request) {
-	gen := config.LoadGeneral(w.p.DB)
+	gen, rev, err := config.ReadGeneralRevision(w.p.DB)
+	if err != nil {
+		writeErr(rw, 500, "could not read general settings")
+		return
+	}
 	latest, avail := w.p.UpdateAvailable()
 	nodes, _ := w.p.DB.Nodes()
 	var total, ok, warn, down int
@@ -196,7 +200,7 @@ func (w *webServer) status(rw http.ResponseWriter, r *http.Request) {
 	host, _ := os.Hostname()
 	writeJSON(rw, map[string]any{
 		"version": version.Version, "latest": latest, "update": avail,
-		"whitelist": gen.Whitelist, "host": host, "arch": runtime.GOARCH,
+		"general_revision": rev, "whitelist": gen.Whitelist, "host": host, "arch": runtime.GOARCH,
 		"nodes": map[string]int{"total": total, "ok": ok, "warn": warn, "down": down},
 		"dns":   map[string]any{"running": running, "since": since.Unix()},
 		"time":  time.Now().Unix(),

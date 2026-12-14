@@ -10,6 +10,7 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"os"
 	"sort"
 	"strings"
 	"sync"
@@ -106,106 +107,405 @@ func (m *Manager) TestAll(ctx context.Context) []TestResult {
 			m.cfg.Outbounds[i].LastError = r.Error
 		}
 	}
-	updated := m.cfg
-	updated.Outbounds = append([]Outbound(nil), m.cfg.Outbounds...)
-	updated.Subscriptions = append([]Subscription(nil), m.cfg.Subscriptions...)
+	updated := cloneSettings(m.cfg)
+	onSaveDelays := m.onSaveDelays
+	onSave := m.onSave
 	m.mu.Unlock()
-	if m.onSave != nil {
-		m.onSave(updated)
+	if onSaveDelays != nil {
+		if err := onSaveDelays(results, now); err != nil && m.log != nil {
+			m.log.Warn("save xray outbound delays failed", "comp", "xray", "err", err)
+		}
+	} else if onSave != nil {
+		onSave(updated)
 	}
 	return results
 }
 
+func (m *Manager) failoverInterval() time.Duration {
+	m.mu.Lock()
+	override := m.failoverIntervalOverride
+	sec := m.cfg.FailoverIntervalSec
+	m.mu.Unlock()
+	if override > 0 {
+		return override
+	}
+	interval := time.Duration(sec) * time.Second
+	if interval < 15*time.Second {
+		interval = 60 * time.Second
+	}
+	return interval
+}
+
 // RunFailoverLoop periodically checks the active outbound when Failover is enabled,
-// switching automatically to the highest-priority healthy backup outbound on failure.
+// switching automatically to the highest-priority healthy backup outbound on failure,
+// and actively recovers a stopped process when Xray is enabled.
 func (m *Manager) RunFailoverLoop(ctx context.Context) {
 	fails := 0
 	for {
-		cfg := m.Settings()
-		interval := time.Duration(cfg.FailoverIntervalSec) * time.Second
-		if interval < 15*time.Second {
-			interval = 60 * time.Second
-		}
+		interval := m.failoverInterval()
 		select {
 		case <-ctx.Done():
 			return
 		case <-time.After(interval):
 		}
-		cfg = m.Settings()
-		if !cfg.Enabled || !cfg.Failover || !m.Status().Running {
-			fails = 0
-			continue
-		}
-		active := m.Status().ActiveTag
-		if active == "" {
-			continue
-		}
-		tctx, cancel := context.WithTimeout(ctx, 10*time.Second)
-		res := m.TestOutbound(tctx, active)
-		cancel()
-		now := time.Now().Unix()
-		m.mu.Lock()
-		for i := range m.cfg.Outbounds {
-			if m.cfg.Outbounds[i].Tag == active {
-				m.cfg.Outbounds[i].DelayMS = res.DelayMS
-				m.cfg.Outbounds[i].LastCheck = now
-				m.cfg.Outbounds[i].LastError = res.Error
+		m.runFailoverTick(ctx, &fails)
+	}
+}
+
+func (m *Manager) runFailoverTick(ctx context.Context, fails *int) {
+	cfg := m.Settings()
+	if !cfg.Enabled {
+		*fails = 0
+		return
+	}
+	st := m.Status()
+	if !st.Running {
+		*fails = 0
+		if !m.isStopping() {
+			if err := m.recoverFromStopped(ctx); err != nil {
+				m.appendLog(fmt.Sprintf("[dns-ui] xray recovery attempt failed: %v", err))
+				if m.log != nil {
+					m.log.Warn("xray recovery failed", "comp", "xray", "err", err)
+				}
 			}
 		}
+		return
+	}
+	if !cfg.Failover {
+		*fails = 0
+		return
+	}
+	active := st.ActiveTag
+	if active == "" {
+		return
+	}
+	tctx, cancel := context.WithTimeout(ctx, 10*time.Second)
+	res := m.TestOutbound(tctx, active)
+	cancel()
+	now := time.Now().Unix()
+	m.mu.Lock()
+	for i := range m.cfg.Outbounds {
+		if m.cfg.Outbounds[i].Tag == active {
+			m.cfg.Outbounds[i].DelayMS = res.DelayMS
+			m.cfg.Outbounds[i].LastCheck = now
+			m.cfg.Outbounds[i].LastError = res.Error
+		}
+	}
+	m.mu.Unlock()
+	if res.OK {
+		*fails = 0
+		return
+	}
+	*fails++
+	m.appendLog(fmt.Sprintf("[dns-ui] failover check failed for %s (%d/2): %s", active, *fails, res.Error))
+	if *fails < 2 {
+		return
+	}
+
+	// Re-read current settings so backup candidates reflect any recent edits.
+	cfg = m.Settings()
+	if !cfg.Enabled || !cfg.Failover {
+		*fails = 0
+		return
+	}
+	var backups []Outbound
+	for _, o := range cfg.Outbounds {
+		if o.Enabled && o.Tag != active && len(o.RawJSON) > 0 {
+			backups = append(backups, o)
+		}
+	}
+	sort.SliceStable(backups, func(i, j int) bool { return backups[i].Priority < backups[j].Priority })
+	for _, b := range backups {
+		if ctx.Err() != nil {
+			return
+		}
+		bctx, bcancel := context.WithTimeout(ctx, 10*time.Second)
+		br := m.TestOutbound(bctx, b.Tag)
+		bcancel()
+		if !br.OK {
+			continue
+		}
+		switched, err := m.failoverSwitch(ctx, active, b.Tag, br.DelayMS)
+		if err != nil {
+			m.appendLog(fmt.Sprintf("[dns-ui] failover switch %s -> %s failed: %v", active, b.Tag, err))
+			if m.log != nil {
+				m.log.Warn("xray failover switch failed", "comp", "xray", "from", active, "to", b.Tag, "err", err)
+			}
+			// If rollback left Xray stopped (explicit recovery), stop probing backups now;
+			// the next tick will execute recoverFromStopped.
+			if !m.Status().Running {
+				*fails = 0
+				return
+			}
+			continue
+		}
+		if switched {
+			*fails = 0
+			return
+		}
+		// State changed concurrently (e.g. user applied a new config); stop this failover cycle.
+		*fails = 0
+		return
+	}
+}
+
+// failoverSwitch validates the target outbound config, switches the running Xray process,
+// verifies readiness, persists the active tag (when pinned), and invokes onFailover ONLY
+// after readiness is confirmed. On failure, it restores the previous working config or
+// enters explicit recovery mode.
+func (m *Manager) failoverSwitch(ctx context.Context, fromTag, toTag string, delayMS int) (bool, error) {
+	if ctx.Err() != nil {
+		return false, ctx.Err()
+	}
+
+	m.lifecycleMu.Lock()
+	m.mu.Lock()
+	if !m.cfg.Enabled || !m.cfg.Failover || !m.running || m.stopping {
 		m.mu.Unlock()
-		if res.OK {
-			fails = 0
-			continue
+		m.lifecycleMu.Unlock()
+		return false, nil
+	}
+	if m.activeTag != fromTag {
+		m.mu.Unlock()
+		m.lifecycleMu.Unlock()
+		return false, nil
+	}
+	var targetExists bool
+	for _, o := range m.cfg.Outbounds {
+		if o.Enabled && o.Tag == toTag && len(o.RawJSON) > 0 {
+			targetExists = true
+			break
 		}
-		fails++
-		m.appendLog(fmt.Sprintf("[dns-ui] failover check failed for %s (%d/2): %s", active, fails, res.Error))
-		if fails < 2 {
-			continue
+	}
+	if !targetExists {
+		m.mu.Unlock()
+		m.lifecycleMu.Unlock()
+		return false, nil
+	}
+
+	candCfg := cloneSettings(m.cfg)
+	var candFailoverTag string
+	var shouldSave bool
+	if candCfg.ActiveTag == "" || candCfg.ActiveTag == "auto" {
+		candFailoverTag = toTag
+	} else {
+		candCfg.ActiveTag = toTag
+		candFailoverTag = ""
+		shouldSave = true
+	}
+
+	prevWorkingValid := m.workingValid
+	prevWorkingCfg := cloneSettings(m.workingCfg)
+	prevWorkingFailoverTag := m.workingFailoverTag
+	prevWorkingActiveTag := m.workingActiveTag
+	prevWorkingBytes := append([]byte(nil), m.workingConfigBytes...)
+	if !prevWorkingValid {
+		prevWorkingCfg = cloneSettings(m.cfg)
+		prevWorkingFailoverTag = m.failoverTag
+		prevWorkingActiveTag = m.activeTag
+		prevWorkingBytes, _ = os.ReadFile(m.ConfigPath())
+		prevWorkingValid = true
+	}
+
+	onSaveActiveTag := m.onSaveActiveTag
+	onSave := m.onSave
+	onFailover := m.onFailover
+	m.mu.Unlock()
+
+	// 1. Validate candidate config BEFORE touching the running process or mutating state.
+	data, activeTag, err := m.buildAndValidateCandidate(candCfg, candFailoverTag)
+	if err != nil {
+		m.setErr(fmt.Sprintf("failover candidate %s invalid: %v", toTag, err))
+		m.lifecycleMu.Unlock()
+		return false, err
+	}
+
+	// 2. Stop old process, start candidate, and verify SOCKS5 readiness.
+	m.stopLocked()
+	if err := m.startCandidateLocked(candCfg, candFailoverTag, data, activeTag); err != nil {
+		rbErr := m.rollbackToWorkingLocked(prevWorkingCfg, prevWorkingFailoverTag, prevWorkingActiveTag, prevWorkingBytes, fmt.Errorf("failover to %s failed: %w", toTag, err))
+		m.lifecycleMu.Unlock()
+		return false, rbErr
+	}
+
+	updated := cloneSettings(candCfg)
+	m.lifecycleMu.Unlock()
+
+	// 3. Process is confirmed running and ready on toTag: persist (if pinned) and notify.
+	m.appendLog(fmt.Sprintf("[dns-ui] failover switched active outbound %s -> %s (%dms)", fromTag, toTag, delayMS))
+	if m.log != nil {
+		m.log.Warn("xray failover switched outbound", "comp", "xray", "from", fromTag, "to", toTag, "delay_ms", delayMS)
+	}
+	if shouldSave {
+		if onSaveActiveTag != nil {
+			if err := onSaveActiveTag(fromTag, toTag); err != nil {
+				m.appendLog(fmt.Sprintf("[dns-ui] failover active_tag persistence failed: %v", err))
+				if m.log != nil {
+					m.log.Warn("xray failover active_tag save failed", "comp", "xray", "from", fromTag, "to", toTag, "err", err)
+				}
+				m.setErr("failover active_tag save failed: " + err.Error())
+			}
+		} else if onSave != nil {
+			onSave(updated)
 		}
-		// Find first healthy backup outbound by priority.
+	}
+	if onFailover != nil {
+		go onFailover(fromTag, toTag, delayMS)
+	}
+	return true, nil
+}
+
+// recoverFromStopped attempts to restore Xray when enabled but not running (e.g., after a
+// failed start/rollback entered explicit recovery mode or after an unexpected exit).
+func (m *Manager) recoverFromStopped(ctx context.Context) error {
+	if ctx.Err() != nil {
+		return ctx.Err()
+	}
+
+	m.lifecycleMu.Lock()
+	m.mu.Lock()
+	if !m.cfg.Enabled || m.stopping || m.running {
+		m.mu.Unlock()
+		m.lifecycleMu.Unlock()
+		return nil
+	}
+	cfg := cloneSettings(m.cfg)
+	failoverTag := m.failoverTag
+	prevActive := m.activeTag
+	workingValid := m.workingValid
+	workingCfg := cloneSettings(m.workingCfg)
+	workingFailoverTag := m.workingFailoverTag
+	workingActiveTag := m.workingActiveTag
+	workingBytes := append([]byte(nil), m.workingConfigBytes...)
+	onSaveActiveTag := m.onSaveActiveTag
+	onSave := m.onSave
+	onFailover := m.onFailover
+	m.mu.Unlock()
+
+	type candidate struct {
+		cfg         Settings
+		failoverTag string
+		preBuilt    []byte
+		preActive   string
+		shouldSave  bool
+		switched    bool
+	}
+	var attempts []candidate
+	triedTags := map[string]bool{}
+
+	if workingValid && workingCfg.Enabled {
+		attempts = append(attempts, candidate{
+			cfg:         workingCfg,
+			failoverTag: workingFailoverTag,
+			preBuilt:    workingBytes,
+			preActive:   workingActiveTag,
+		})
+		if workingActiveTag != "" {
+			triedTags[workingActiveTag] = true
+		}
+	}
+
+	if !workingValid || EffectiveConfigHash(cfg) != EffectiveConfigHash(workingCfg) || failoverTag != workingFailoverTag {
+		attempts = append(attempts, candidate{
+			cfg:         cfg,
+			failoverTag: failoverTag,
+		})
+		if curActive := ResolveActiveTag(cfg); curActive != "" && failoverTag == "" {
+			triedTags[curActive] = true
+		}
+	}
+
+	if cfg.Failover {
 		var backups []Outbound
 		for _, o := range cfg.Outbounds {
-			if o.Enabled && o.Tag != active {
+			if o.Enabled && len(o.RawJSON) > 0 && !triedTags[o.Tag] {
 				backups = append(backups, o)
 			}
 		}
 		sort.SliceStable(backups, func(i, j int) bool { return backups[i].Priority < backups[j].Priority })
 		for _, b := range backups {
-			bctx, bcancel := context.WithTimeout(ctx, 10*time.Second)
-			br := m.TestOutbound(bctx, b.Tag)
-			bcancel()
-			if br.OK {
-				m.appendLog(fmt.Sprintf("[dns-ui] failover switching active outbound %s -> %s (%dms)", active, b.Tag, br.DelayMS))
-				if m.log != nil {
-					m.log.Warn("xray failover switched outbound", "comp", "xray", "from", active, "to", b.Tag, "delay_ms", br.DelayMS)
-				}
-				m.mu.Lock()
-				var shouldSave bool
-				if m.cfg.ActiveTag == "" || m.cfg.ActiveTag == "auto" {
-					m.failoverTag = b.Tag
-					m.activeTag = b.Tag
-				} else {
-					m.cfg.ActiveTag = b.Tag
-					m.activeTag = b.Tag
-					shouldSave = true
-				}
-				updated := m.cfg
-				updated.Outbounds = append([]Outbound(nil), m.cfg.Outbounds...)
-				updated.Subscriptions = append([]Subscription(nil), m.cfg.Subscriptions...)
-				onFailover := m.onFailover
-				m.mu.Unlock()
-				if shouldSave && m.onSave != nil {
-					m.onSave(updated)
-				}
-				_ = m.Restart()
-				if onFailover != nil {
-					go onFailover(active, b.Tag, br.DelayMS)
-				}
-				fails = 0
-				break
+			c := cloneSettings(cfg)
+			var fTag string
+			var save bool
+			if c.ActiveTag == "" || c.ActiveTag == "auto" {
+				fTag = b.Tag
+			} else {
+				c.ActiveTag = b.Tag
+				save = true
 			}
+			attempts = append(attempts, candidate{
+				cfg:         c,
+				failoverTag: fTag,
+				shouldSave:  save,
+				switched:    true,
+			})
 		}
 	}
+
+	var lastErr error
+	for _, a := range attempts {
+		if ctx.Err() != nil {
+			m.lifecycleMu.Unlock()
+			return ctx.Err()
+		}
+		var data []byte
+		var activeTag string
+		var err error
+		if len(a.preBuilt) > 0 {
+			if err = m.validateConfigBytes(a.preBuilt); err == nil {
+				data = a.preBuilt
+				activeTag = a.preActive
+			}
+		} else {
+			data, activeTag, err = m.buildAndValidateCandidate(a.cfg, a.failoverTag)
+		}
+		if err != nil {
+			lastErr = err
+			continue
+		}
+		if err = m.startCandidateLocked(a.cfg, a.failoverTag, data, activeTag); err != nil {
+			lastErr = err
+			continue
+		}
+		updated := cloneSettings(a.cfg)
+		m.lifecycleMu.Unlock()
+
+		m.appendLog(fmt.Sprintf("[dns-ui] xray recovered (active: %s)", activeTag))
+		if m.log != nil {
+			m.log.Info("xray recovered", "comp", "xray", "active_tag", activeTag)
+		}
+		if a.switched {
+			if a.shouldSave {
+				if onSaveActiveTag != nil {
+					if err := onSaveActiveTag(prevActive, activeTag); err != nil {
+						m.appendLog(fmt.Sprintf("[dns-ui] recovery active_tag persistence failed: %v", err))
+						if m.log != nil {
+							m.log.Warn("xray recovery active_tag save failed", "comp", "xray", "from", prevActive, "to", activeTag, "err", err)
+						}
+						m.setErr("recovery active_tag save failed: " + err.Error())
+					}
+				} else if onSave != nil {
+					onSave(updated)
+				}
+			}
+			if onFailover != nil && prevActive != "" && prevActive != activeTag {
+				go onFailover(prevActive, activeTag, 0)
+			}
+		}
+		return nil
+	}
+
+	if lastErr == nil {
+		lastErr = errors.New("no valid xray outbound available for recovery")
+	}
+	m.mu.Lock()
+	m.running = false
+	m.stopping = false
+	m.recovering = true
+	m.lastErr = "xray recovery failed: " + lastErr.Error()
+	m.mu.Unlock()
+	m.lifecycleMu.Unlock()
+	return lastErr
 }
 
 // FetchSubscription downloads a subscription URL (base64 or plain-text share links)

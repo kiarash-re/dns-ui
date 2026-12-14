@@ -3,7 +3,7 @@ package engine
 import (
 	"errors"
 	"maps"
-	"net/netip"
+
 	"slices"
 	"sort"
 )
@@ -118,10 +118,7 @@ func (e *Engine) ApplyClientDelta(delta ClientDelta) (Config, error) {
 	}
 	next := &compiled{cfg: cfg, matcher: cur.matcher, groups: cur.groups, trusted: cur.trusted}
 	next.buildClientAccess(cfg)
-	if err := e.l4.updateClientAccess(cur.cfg.Throttle, cfg.Throttle, func(a netip.Addr, id int64) bool {
-		cl, ok := next.client(a)
-		return ok && cl.allows(id)
-	}); err != nil {
+	if err := e.l4.updateClientAccess(cur.cfg.Throttle, cfg.Throttle, next.allowsL4); err != nil {
 		return cur.cfg, err
 	}
 	e.cfg.Store(next)

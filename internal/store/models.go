@@ -3,6 +3,8 @@ package store
 import (
 	"context"
 	"errors"
+	"fmt"
+	"net/netip"
 	"strings"
 	"time"
 
@@ -641,49 +643,9 @@ func (d *DB) Client(id int64) (*Client, error) {
 }
 
 func (d *DB) SaveClient(c *Client) error {
-	if c.IPs == nil {
-		c.IPs = []string{}
-	}
-	if c.Groups == nil {
-		c.Groups = []int64{}
-	}
-	if c.MaxDevices <= 0 {
-		c.MaxDevices = 3
-	}
-	normalizeClientStatus(c)
-
 	ctx, cancel := d.queryCtx()
 	defer cancel()
-
-	if c.ID == 0 {
-		c.Created = now()
-		if c.PeriodStart == 0 {
-			c.PeriodStart = c.Created
-		}
-		err := d.Pool.QueryRow(ctx, `INSERT INTO clients(
-			name,enabled,status,on_hold_days,first_seen_at,next_plan,owner_id,
-			ips,all_groups,group_ids,limit_gb,speed_mbps,reset,expires,
-			used_bytes,period_start,auth_key,auth_ip,max_devices,created
-		) VALUES($1,$2,$3,$4,$5,$6::jsonb,$7,$8::jsonb,$9,$10::jsonb,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20)
-		RETURNING id`,
-			c.Name, c.Enabled, c.Status, c.OnHoldDays, unixToNullTime(c.FirstSeenAt), marshalNullableNextPlan(c.NextPlan), c.OwnerID,
-			marshalJSON(c.IPs), c.AllGroups, marshalJSON(c.Groups),
-			c.LimitGB, c.SpeedMbps, c.Reset, c.Expires,
-			c.UsedBytes, unixToNullTime(c.PeriodStart), c.AuthKey, c.AuthIP, c.MaxDevices, unixToTime(c.Created),
-		).Scan(&c.ID)
-		return uniq(err, "a client with this name exists")
-	}
-
-	_, err := d.Pool.Exec(ctx, `UPDATE clients SET
-		name=$1,enabled=$2,status=$3,on_hold_days=$4,first_seen_at=$5,next_plan=$6::jsonb,owner_id=$7,
-		ips=$8::jsonb,all_groups=$9,group_ids=$10::jsonb,
-		limit_gb=$11,speed_mbps=$12,reset=$13,expires=$14,auth_key=$15,auth_ip=$16,max_devices=$17
-		WHERE id=$18`,
-		c.Name, c.Enabled, c.Status, c.OnHoldDays, unixToNullTime(c.FirstSeenAt), marshalNullableNextPlan(c.NextPlan), c.OwnerID,
-		marshalJSON(c.IPs), c.AllGroups, marshalJSON(c.Groups),
-		c.LimitGB, c.SpeedMbps, c.Reset, c.Expires, c.AuthKey, c.AuthIP, c.MaxDevices, c.ID,
-	)
-	return uniq(err, "a client with this name exists")
+	return d.BulkSaveClients(ctx, []*Client{c})
 }
 
 // ClientByAuthKey looks up a client by its self-registration key.
@@ -712,40 +674,57 @@ func (d *DB) SetClientAuthKey(id int64, key string) error {
 
 // SetClientAuthIP updates a client's IP list and last self-registered IP.
 func (d *DB) SetClientAuthIP(id int64, ips []string, authIP string) error {
-	if ips == nil {
-		ips = []string{}
+	normIPs, err := normalizeClientIPs(ips)
+	if err != nil {
+		return err
+	}
+	if s := strings.TrimSpace(authIP); s != "" {
+		a, parseErr := netip.ParseAddr(s)
+		if parseErr != nil {
+			return fmt.Errorf("invalid auth IP: %s", authIP)
+		}
+		authIP = a.Unmap().String()
+	} else {
+		authIP = ""
 	}
 	ctx, cancel := d.queryCtx()
 	defer cancel()
 
-	_, err := d.Pool.Exec(ctx, `UPDATE clients SET ips = $1::jsonb, auth_ip = $2 WHERE id = $3`, marshalJSON(ips), authIP, id)
-	return err
+	_, err = d.Pool.Exec(ctx, `UPDATE clients SET ips = $1::jsonb, auth_ip = $2 WHERE id = $3`, marshalJSON(normIPs), authIP, id)
+	return clientWriteError(err)
 }
 
 // TransferClientAuthIP atomically registers ipStr as toID's dynamic auth_ip (Last-Writer-Wins).
-// When fromID > 0 and fromID != toID, it removes ipStr from fromID's dynamic auth_ip and IPs
-// inside the same PostgreSQL transaction (locking rows in sorted ID order to prevent deadlocks).
+// When another client holds ipStr as dynamic auth_ip, it removes ipStr from that client's dynamic
+// auth_ip and IPs inside the same PostgreSQL transaction (locking rows in sorted ID order).
+// Static IPs and CIDRs owned by another client are protected by client_networks and return ErrAddressConflict.
 // No TTL or expiration is applied to auth_ip.
 func (d *DB) TransferClientAuthIP(ctx context.Context, fromID, toID int64, ipStr string) (target *Client, prev *Client, err error) {
 	if toID <= 0 {
 		return nil, nil, ErrNotFound
 	}
+	ipAddr, parseErr := netip.ParseAddr(strings.TrimSpace(ipStr))
+	if parseErr != nil {
+		return nil, nil, fmt.Errorf("invalid IP address: %s", ipStr)
+	}
+	ipAddr = ipAddr.Unmap()
+	ipStr = ipAddr.String()
 	if ctx == nil {
 		var cancel context.CancelFunc
 		ctx, cancel = d.queryCtx()
 		defer cancel()
 	}
-	ids := []int64{toID}
-	if fromID > 0 && fromID != toID {
-		if fromID < toID {
-			ids = []int64{fromID, toID}
-		} else {
-			ids = []int64{toID, fromID}
-		}
-	}
 	err = RetryTx(ctx, d.Pool, 3, func(tx pgx.Tx) error {
-		target = nil
-		prev = nil
+		target, prev = nil, nil
+		// The index is a hint. Re-read the current dynamic owner after waiting.
+		if _, e := tx.Exec(ctx, `SELECT pg_advisory_xact_lock(hashtextextended($1, 1))`, ipStr); e != nil {
+			return e
+		}
+		var ownerID int64
+		if e := tx.QueryRow(ctx, `SELECT COALESCE((SELECT id FROM clients WHERE auth_ip=$1 AND auth_ip<>'' LIMIT 1),0)`, ipStr).Scan(&ownerID); e != nil {
+			return e
+		}
+		ids := []int64{toID, ownerID}
 		rows, err := tx.Query(ctx, `SELECT `+clientCols+` FROM clients WHERE id = ANY($1) ORDER BY id FOR UPDATE`, ids)
 		if err != nil {
 			return err
@@ -771,11 +750,13 @@ func (d *DB) TransferClientAuthIP(ctx context.Context, fromID, toID int64, ipStr
 		}
 
 		// Remove dynamic auth_ip from previous owner if it still holds ipStr as dynamic auth_ip.
-		if fromID > 0 && fromID != toID {
-			if src := locked[fromID]; src != nil && src.AuthIP == ipStr {
+		if ownerID > 0 && ownerID != toID {
+			if src := locked[ownerID]; src != nil && src.AuthIP == ipStr {
 				nextSrcIPs := make([]string, 0, len(src.IPs))
+				removed := false
 				for _, existing := range src.IPs {
-					if existing == ipStr {
+					if !removed && sameSingleIP(existing, ipAddr) {
+						removed = true
 						continue
 					}
 					nextSrcIPs = append(nextSrcIPs, existing)
@@ -790,22 +771,44 @@ func (d *DB) TransferClientAuthIP(ctx context.Context, fromID, toID int64, ipStr
 		}
 
 		// Replace dst's previous dynamic auth_ip while preserving any static admin IPs/CIDRs.
+		var dstAuthAddr netip.Addr
+		dstHasAuth := false
+		if s := strings.TrimSpace(dst.AuthIP); s != "" {
+			if a, err := netip.ParseAddr(s); err == nil {
+				dstAuthAddr = a.Unmap()
+				dstHasAuth = true
+			}
+		}
 		nextDstIPs := make([]string, 0, len(dst.IPs)+1)
-		alreadyPresent := false
+		alreadyDynamic := false
+		coveredByStatic := false
+		skippedOldDynamic := false
 		for _, existing := range dst.IPs {
-			if dst.AuthIP != "" && existing == dst.AuthIP && existing != ipStr {
+			isOldDynamic := dstHasAuth && !skippedOldDynamic && sameSingleIP(existing, dstAuthAddr)
+			if isOldDynamic {
+				skippedOldDynamic = true
+				if dstAuthAddr != ipAddr {
+					continue
+				}
+				alreadyDynamic = true
+				nextDstIPs = append(nextDstIPs, existing)
 				continue
 			}
-			if existing == ipStr {
-				alreadyPresent = true
+			if prefixCoversIP(existing, ipAddr) {
+				coveredByStatic = true
 			}
 			nextDstIPs = append(nextDstIPs, existing)
 		}
-		if !alreadyPresent {
-			nextDstIPs = append(nextDstIPs, ipStr)
+		if coveredByStatic {
+			// ipStr is already covered by dst's static IP/CIDR; keep it static so it cannot be stolen via LWW.
+			dst.AuthIP = ""
+		} else {
+			if !alreadyDynamic {
+				nextDstIPs = append(nextDstIPs, ipStr)
+			}
+			dst.AuthIP = ipStr
 		}
 		dst.IPs = nextDstIPs
-		dst.AuthIP = ipStr
 		if _, err := tx.Exec(ctx, `UPDATE clients SET ips = $1::jsonb, auth_ip = $2 WHERE id = $3`, marshalJSON(dst.IPs), dst.AuthIP, dst.ID); err != nil {
 			return err
 		}
@@ -813,7 +816,7 @@ func (d *DB) TransferClientAuthIP(ctx context.Context, fromID, toID int64, ipStr
 		return nil
 	})
 	if err != nil {
-		return nil, nil, err
+		return nil, nil, clientWriteError(err)
 	}
 	return target, prev, nil
 }
@@ -923,13 +926,16 @@ func (d *DB) ApplyNextPlan(ctx context.Context, id int64, at time.Time) (*Client
 			}
 			np := c.NextPlan
 			if c.OwnerID != nil {
-				owner, oerr := scanAdmin(tx.QueryRow(ctx, `SELECT `+adminCols+` FROM admins WHERE id = $1 FOR UPDATE`, *c.OwnerID))
+				owner, oerr := scanAdmin(tx.QueryRow(ctx, `SELECT `+adminCols+` FROM admins WHERE id = $1 FOR NO KEY UPDATE`, *c.OwnerID))
+				if oerr != nil && !errors.Is(oerr, pgx.ErrNoRows) {
+					return oerr
+				}
 				if oerr == nil && !owner.IsSuperadmin() {
 					allowed := map[int64]bool{}
 					for _, g := range owner.AllowedGroupIDs {
 						allowed[g] = true
 					}
-					ok := owner.Enabled && !np.AllGroups && (owner.MaxTrafficGB <= 0 || np.LimitGB > 0)
+					ok := owner.Enabled && !np.AllGroups && len(np.Groups) > 0 && (owner.MaxTrafficGB <= 0 || np.LimitGB > 0)
 					for _, g := range np.Groups {
 						if !allowed[g] {
 							ok = false
@@ -1014,9 +1020,11 @@ func (d *DB) BulkSaveClients(ctx context.Context, clients []*Client) error {
 	origIDs := make([]int64, len(clients))
 	for i, c := range clients {
 		origIDs[i] = c.ID
-		if c.IPs == nil {
-			c.IPs = []string{}
+		normIPs, err := normalizeClientIPs(c.IPs)
+		if err != nil {
+			return err
 		}
+		c.IPs = normIPs
 		if c.Groups == nil {
 			c.Groups = []int64{}
 		}
@@ -1025,7 +1033,7 @@ func (d *DB) BulkSaveClients(ctx context.Context, clients []*Client) error {
 		}
 		normalizeClientStatus(c)
 	}
-	return d.WithWritePermit(ctx, func(ctx context.Context) error {
+	err := d.WithWritePermit(ctx, func(ctx context.Context) error {
 		return RetryTx(ctx, d.Pool, 3, func(tx pgx.Tx) error {
 			ts := now()
 			for i, c := range clients {
@@ -1064,9 +1072,15 @@ func (d *DB) BulkSaveClients(ctx context.Context, clients []*Client) error {
 					return uniq(err, "a client with this name exists")
 				}
 			}
-			return nil
+			return checkClientQuotas(ctx, tx, clients)
 		})
 	})
+	if err != nil {
+		for i, c := range clients {
+			c.ID = origIDs[i]
+		}
+	}
+	return clientWriteError(err)
 }
 
 // BulkDeleteClients deletes all clients in ids atomically in one transaction.

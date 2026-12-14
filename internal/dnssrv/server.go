@@ -70,16 +70,19 @@ type Server struct {
 	total      atomic.Int64
 	l4fail     atomic.Int64
 
-	inflight  chan struct{} // queries being answered, to drop floods instead of piling up
-	mapSem    chan struct{} // Layer 4 mappings being installed
-	mapRate   rateGate      // new Layer 4 mappings per second
-	mapFlight singleflight.Group
-	rrl       rrl
+	inflight      chan struct{} // queries being answered, to drop floods instead of piling up
+	mapSem        chan struct{} // Layer 4 mappings being installed
+	mapRate       rateGate      // new Layer 4 mappings per second
+	mapFlight     singleflight.Group
+	mapGeneration atomic.Uint64
+	rrl           rrl
 }
 
 type mapKey struct {
-	group  int64
-	client netip.Addr
+	generation uint64
+	node       int64
+	group      int64
+	client     netip.Addr
 }
 
 type mapSeen struct {
@@ -124,10 +127,8 @@ func (s *Server) UpdateClients(upsert []ClientUpdate, remove []int64) {
 	if p := s.policy.Load(); p != nil {
 		p.UpdateClients(upsert, remove)
 	}
-	s.recent.Range(func(k, _ any) bool {
-		s.recent.Delete(k)
-		return true
-	})
+	s.mapGeneration.Add(1)
+	s.recent.Clear()
 }
 
 // SetOnLearnReassign reports the client that lost an IP when it was assigned to someone else.
@@ -216,6 +217,7 @@ func (s *Server) CacheHitRatio() float64 {
 // SetPolicy swaps the policy (groups, targets, clients) live.
 func (s *Server) SetPolicy(p *Policy) {
 	s.policy.Store(p)
+	s.mapGeneration.Add(1)
 	s.recent.Clear()
 }
 
@@ -487,8 +489,8 @@ func (s *Server) serve(w dns.ResponseWriter, r *dns.Msg, proto string) {
 
 // mapL4 installs a Layer 4 mapping, with a limit on how many start each second and run at
 // once, so a flood of spoofed queries cannot queue up without end.
-func (s *Server) mapL4(ctx context.Context, g *GroupRule, client netip.Addr, name string) error {
-	key := fmt.Sprintf("%d|%s|%s", g.ID, client, name)
+func (s *Server) mapL4(ctx context.Context, k mapKey, pool netip.Addr, name string) error {
+	key := fmt.Sprintf("%d|%d|%d|%s|%s", k.generation, k.node, k.group, k.client, name)
 	_, err, _ := s.mapFlight.Do(key, func() (any, error) {
 		if !s.mapRate.allow() {
 			return nil, errors.New("too many new Layer 4 mappings, try again")
@@ -501,7 +503,10 @@ func (s *Server) mapL4(ctx context.Context, g *GroupRule, client netip.Addr, nam
 		case <-mctx.Done():
 			return nil, mctx.Err()
 		}
-		return nil, s.mapper.MapL4(mctx, g.NodeID, g.ID, g.Pool, client, name)
+		if k.generation != s.mapGeneration.Load() {
+			return nil, errors.New("Layer 4 policy changed while waiting")
+		}
+		return nil, s.mapper.MapL4(mctx, k.node, k.group, pool, k.client, name)
 	})
 	return err
 }
@@ -557,6 +562,7 @@ func (s *Server) answerWithToken(ctx context.Context, r *dns.Msg, client netip.A
 		s.total.Add(1)
 	}
 	q := r.Question[0]
+	generation := s.mapGeneration.Load()
 	p := s.policy.Load()
 	entry := logs.Query{TS: start.UnixMilli(), Client: client.String(), Name: strings.TrimSuffix(strings.ToLower(q.Name), "."), Type: q.Qtype, Proto: proto}
 	if s.country != nil && client.IsValid() {
@@ -603,7 +609,7 @@ func (s *Server) answerWithToken(ctx context.Context, r *dns.Msg, client netip.A
 
 	if gid := p.Matcher.Match(q.Name); gid != 0 && cl.Allows(gid) {
 		if g := p.Groups[gid]; g != nil {
-			if m, handled := s.group(ctx, r, p, g, client, &entry, record); handled {
+			if m, handled := s.group(ctx, r, p, g, client, &entry, record, generation); handled {
 				return m, g, entry.NodeID
 			}
 		}
@@ -625,7 +631,7 @@ func (s *Server) answerWithToken(ctx context.Context, r *dns.Msg, client netip.A
 }
 
 // group answers a name that belongs to a DNS group. handled=false sends it upstream.
-func (s *Server) group(ctx context.Context, r *dns.Msg, p *Policy, g *GroupRule, client netip.Addr, e *logs.Query, doMap bool) (*dns.Msg, bool) {
+func (s *Server) group(ctx context.Context, r *dns.Msg, p *Policy, g *GroupRule, client netip.Addr, e *logs.Query, doMap bool, generation uint64) (*dns.Msg, bool) {
 	q := r.Question[0]
 	t := g.PickTargetFor(p.Targets, q.Qtype)
 	if t == nil {
@@ -646,9 +652,9 @@ func (s *Server) group(ctx context.Context, r *dns.Msg, p *Policy, g *GroupRule,
 			if doMap && s.mapper != nil && client.Is4() {
 				// one mapping per client and group: a name of the group other than the last
 				// one looked up must re-point it
-				key, name := mapKey{g.ID, client}, strings.ToLower(strings.TrimSuffix(q.Name, "."))
+				key, name := mapKey{generation: generation, node: t.NodeID, group: g.ID, client: client}, strings.ToLower(strings.TrimSuffix(q.Name, "."))
 				if v, ok := s.recent.Load(key); !ok || v.(mapSeen).name != name || time.Since(v.(mapSeen).at) > 60*time.Second {
-					if err := s.mapL4(ctx, g, client, name); err != nil {
+					if err := s.mapL4(ctx, key, g.Pool, name); err != nil {
 						s.l4fail.Add(1)
 						s.log.Warn("l4 mapping failed", "group", g.Name, "client", client, "name", q.Name, "err", err)
 						m.Rcode = dns.RcodeServerFailure
@@ -657,6 +663,13 @@ func (s *Server) group(ctx context.Context, r *dns.Msg, p *Policy, g *GroupRule,
 						return m, true
 					}
 					s.remember(key, name)
+				}
+				// Old lookup completions cannot authorize an answer or populate the
+				// next generation's singleflight/cache, even after an A -> B -> A move.
+				if generation != s.mapGeneration.Load() {
+					s.recent.Delete(key)
+					m.Rcode, e.Rcode, e.Answer = dns.RcodeServerFailure, dns.RcodeServerFailure, "mapping policy changed"
+					return m, true
 				}
 			}
 		} else {

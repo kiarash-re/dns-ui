@@ -118,7 +118,7 @@ func (w *webServer) saveClient(rw http.ResponseWriter, r *http.Request) {
 		return
 	}
 	admin := reqAdmin(r)
-	if !isSuperadmin(admin) {
+	if admin != nil && !isSuperadmin(admin) {
 		defer w.p.lockOwner(admin.ID)()
 	}
 	id := pathID(r)
@@ -214,35 +214,6 @@ func (w *webServer) saveClient(rw http.ResponseWriter, r *http.Request) {
 	if c.IPs == nil {
 		c.IPs = []string{}
 	}
-	// the same IP or overlapping CIDR range may belong to one client only
-	var myPrefixes []netip.Prefix
-	for _, ip := range c.IPs {
-		if pf, ok := parseAsPrefix(ip); ok {
-			myPrefixes = append(myPrefixes, pf)
-		}
-	}
-	others, _ := w.p.DB.Clients()
-	for _, o := range others {
-		if o.ID == c.ID {
-			continue
-		}
-		for _, ip := range o.IPs {
-			opf, ok := parseAsPrefix(ip)
-			if !ok {
-				continue
-			}
-			for _, mpf := range myPrefixes {
-				if mpf.Overlaps(opf) {
-					if canAccessClient(admin, o) {
-						writeErr(rw, 400, ip+" already belongs to "+o.Name)
-					} else {
-						writeErr(rw, 400, "this IP range conflicts with an existing client")
-					}
-					return
-				}
-			}
-		}
-	}
 	validIn := filterValidGroups(w.p.DB, in.Groups)
 	if !in.AllGroups && len(in.Groups) > 0 && len(validIn) == 0 {
 		writeErr(rw, 400, "none of the selected DNS groups exist")
@@ -314,7 +285,7 @@ func (w *webServer) saveClient(rw http.ResponseWriter, r *http.Request) {
 		c.OwnerID = &ownerID
 		ctx, cancel := context.WithTimeout(r.Context(), 10*time.Second)
 		defer cancel()
-		if err := validateResellerClient(ctx, w.p.DB, admin, c.AllGroups, c.Groups, c.LimitGB, existing, 0, 0); err != nil {
+		if err := validateResellerClient(ctx, w.p.DB, admin, c.AllGroups, c.Groups, c.LimitGB, c.NextPlan, existing, 0, 0); err != nil {
 			writeErr(rw, 403, err.Error())
 			return
 		}
@@ -322,6 +293,10 @@ func (w *webServer) saveClient(rw http.ResponseWriter, r *http.Request) {
 		c.OwnerID = in.OwnerID
 	}
 	if err := w.p.DB.SaveClient(c); err != nil {
+		if errors.Is(err, store.ErrAddressConflict) || errors.Is(err, store.ErrOwnerQuota) {
+			writeErr(rw, http.StatusConflict, err.Error())
+			return
+		}
 		writeErr(rw, 500, err.Error())
 		return
 	}
@@ -342,12 +317,16 @@ func (w *webServer) toggleClient(rw http.ResponseWriter, r *http.Request) {
 		writeErr(rw, 400, err.Error())
 		return
 	}
+	admin := reqAdmin(r)
+	if admin != nil && !isSuperadmin(admin) {
+		defer w.p.lockOwner(admin.ID)()
+	}
 	c, err := w.p.DB.Client(pathID(r))
 	if err != nil {
 		writeErr(rw, 404, "no such client")
 		return
 	}
-	if !canAccessClient(reqAdmin(r), c) {
+	if !canAccessClient(admin, c) {
 		writeErr(rw, 403, "forbidden")
 		return
 	}
@@ -358,6 +337,10 @@ func (w *webServer) toggleClient(rw http.ResponseWriter, r *http.Request) {
 		c.Status = "disabled"
 	}
 	if err := w.p.DB.SaveClient(c); err != nil {
+		if errors.Is(err, store.ErrAddressConflict) || errors.Is(err, store.ErrOwnerQuota) {
+			writeErr(rw, http.StatusConflict, err.Error())
+			return
+		}
 		writeErr(rw, 500, err.Error())
 		return
 	}
@@ -416,6 +399,9 @@ func (w *webServer) resetClient(rw http.ResponseWriter, r *http.Request) {
 func parseAsPrefix(s string) (netip.Prefix, bool) {
 	s = strings.TrimSpace(s)
 	if p, err := netip.ParsePrefix(s); err == nil {
+		if p.Addr().Is4In6() && p.Bits() >= 96 {
+			p = netip.PrefixFrom(p.Addr().Unmap(), p.Bits()-96)
+		}
 		return p.Masked(), true
 	}
 	if a, err := netip.ParseAddr(s); err == nil {

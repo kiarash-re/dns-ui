@@ -18,6 +18,192 @@ import (
 	"github.com/Sir-MmD/dns-ui/internal/xray"
 )
 
+const maxXrayCASRetries = 8
+
+var (
+	errXrayNoChange      = errors.New("no xray settings change")
+	errXraySubStale      = errors.New("subscription changed or was deleted during sync")
+	errXrayFailoverStale = errors.New("xray active outbound changed concurrently; skipping stale failover write")
+)
+
+type xrayValidationError struct {
+	Err error
+}
+
+func (e *xrayValidationError) Error() string { return e.Err.Error() }
+func (e *xrayValidationError) Unwrap() error { return e.Err }
+
+type xrayApplyError struct {
+	Err error
+}
+
+func (e *xrayApplyError) Error() string { return e.Err.Error() }
+func (e *xrayApplyError) Unwrap() error { return e.Err }
+
+func writeJSONCode(rw http.ResponseWriter, code int, v any) {
+	rw.Header().Set("Content-Type", "application/json")
+	rw.Header().Set("Cache-Control", "no-store")
+	rw.WriteHeader(code)
+	_ = json.NewEncoder(rw).Encode(v)
+}
+
+func readXraySettingsRev(db *store.DB) (xray.Settings, string, error) {
+	v := xray.DefaultSettings()
+	rev, err := db.GetVersionedJSON(config.KeyXray, &v)
+	if err != nil {
+		return xray.Settings{}, "", err
+	}
+	v.Normalize()
+	return v, rev, nil
+}
+
+// mutateXraySettings performs an optimistic-concurrency update of config.KeyXray using
+// DB.GetVersionedJSON and DB.PutVersionedJSON. When expectedRev is non-empty, a mismatch
+// fails immediately with store.ErrSettingConflict without retrying. When expectedRev is
+// empty, concurrent modifications retry against the fresh row up to maxXrayCASRetries.
+func mutateXraySettings(db *store.DB, expectedRev string, mutate func(cfg *xray.Settings) error) (xray.Settings, string, error) {
+	expectedRev = strings.TrimSpace(expectedRev)
+	attempts := maxXrayCASRetries
+	if expectedRev != "" {
+		attempts = 1
+	}
+	for i := 0; i < attempts; i++ {
+		cfg, rev, err := readXraySettingsRev(db)
+		if err != nil {
+			return xray.Settings{}, "", err
+		}
+		if expectedRev != "" && rev != expectedRev {
+			return xray.Settings{}, "", store.ErrSettingConflict
+		}
+		if err := mutate(&cfg); err != nil {
+			if errors.Is(err, errXrayNoChange) {
+				return cfg, rev, nil
+			}
+			return xray.Settings{}, "", err
+		}
+		cfg.Normalize()
+		newRev, err := db.PutVersionedJSON(config.KeyXray, cfg, rev)
+		if err == nil {
+			return cfg, newRev, nil
+		}
+		if errors.Is(err, store.ErrSettingConflict) {
+			if expectedRev != "" {
+				return xray.Settings{}, "", store.ErrSettingConflict
+			}
+			continue
+		}
+		return xray.Settings{}, "", err
+	}
+	return xray.Settings{}, "", store.ErrSettingConflict
+}
+
+func writeXrayMutateErr(rw http.ResponseWriter, err error) {
+	var ve *xrayValidationError
+	switch {
+	case errors.As(err, &ve):
+		writeErr(rw, 400, ve.Error())
+	case errors.Is(err, store.ErrNotFound):
+		writeErr(rw, 404, err.Error())
+	case errors.Is(err, store.ErrSettingConflict), errors.Is(err, errXraySubStale):
+		writeErr(rw, 409, err.Error())
+	default:
+		writeErr(rw, 500, err.Error())
+	}
+}
+
+func (p *Panel) applyLocalXray(cfg xray.Settings) error {
+	if p.Xray == nil {
+		return nil
+	}
+	local, err := p.DB.LocalNode()
+	if err != nil {
+		if errors.Is(err, store.ErrNotFound) {
+			if !cfg.Enabled {
+				p.Xray.Stop()
+			}
+			return nil
+		}
+		return fmt.Errorf("read local node: %w", err)
+	}
+	if local != nil && local.Xray {
+		return p.Xray.Apply(cfg)
+	}
+	if !cfg.Enabled {
+		p.Xray.Stop()
+	}
+	return nil
+}
+
+// saveXrayDelays merges delay probe metadata into current DB settings without clobbering
+// concurrent edits, deletions or subscriptions.
+func (p *Panel) saveXrayDelays(results []xray.TestResult, checkedAt int64) error {
+	if len(results) == 0 {
+		return nil
+	}
+	byID := make(map[string]xray.TestResult, len(results))
+	for _, r := range results {
+		if r.ID != "" {
+			byID[r.ID] = r
+		}
+	}
+	if len(byID) == 0 {
+		return nil
+	}
+	_, _, err := mutateXraySettings(p.DB, "", func(cfg *xray.Settings) error {
+		changed := false
+		for i := range cfg.Outbounds {
+			if r, ok := byID[cfg.Outbounds[i].ID]; ok {
+				cfg.Outbounds[i].DelayMS = r.DelayMS
+				cfg.Outbounds[i].LastCheck = checkedAt
+				cfg.Outbounds[i].LastError = r.Error
+				changed = true
+			}
+		}
+		if !changed {
+			return errXrayNoChange
+		}
+		return nil
+	})
+	return err
+}
+
+// saveXrayFailoverActiveTag persists a pinned active_tag switch only if Xray and failover
+// are still enabled, ActiveTag still equals from, and the target tag still exists and is enabled.
+func (p *Panel) saveXrayFailoverActiveTag(from, to string) error {
+	_, _, err := mutateXraySettings(p.DB, "", func(cfg *xray.Settings) error {
+		if !cfg.Enabled || !cfg.Failover {
+			return errXrayFailoverStale
+		}
+		if cfg.ActiveTag != from {
+			return errXrayFailoverStale
+		}
+		var exists bool
+		for _, o := range cfg.Outbounds {
+			if o.Enabled && o.Tag == to && len(o.RawJSON) > 0 {
+				exists = true
+				break
+			}
+		}
+		if !exists {
+			return errXrayFailoverStale
+		}
+		cfg.ActiveTag = to
+		return nil
+	})
+	return err
+}
+
+func syncRawJSONTag(raw json.RawMessage, tag string) json.RawMessage {
+	var rawMap map[string]any
+	if json.Unmarshal(raw, &rawMap) == nil {
+		rawMap["tag"] = tag
+		if b, err := json.Marshal(rawMap); err == nil {
+			return b
+		}
+	}
+	return raw
+}
+
 type xrayNodeView struct {
 	ID     int64        `json:"id"`
 	Name   string       `json:"name"`
@@ -63,14 +249,24 @@ func (w *webServer) snapshotXrayDelays() map[int64]map[string]xray.TestResult {
 	return out
 }
 
-func (w *webServer) localXrayEnabled() bool {
-	local, err := w.p.DB.LocalNode()
-	return err == nil && local != nil && local.Xray
+func (w *webServer) xrayStatus() xray.Status {
+	if w.p.Xray == nil {
+		return xray.Status{}
+	}
+	return w.p.Xray.Status()
 }
 
 func (w *webServer) xrayState(rw http.ResponseWriter, r *http.Request) {
-	cfg := config.LoadXray(w.p.DB)
-	allNodes, _ := w.p.DB.Nodes()
+	cfg, rev, err := readXraySettingsRev(w.p.DB)
+	if err != nil {
+		writeErr(rw, 500, "could not read xray settings: "+err.Error())
+		return
+	}
+	allNodes, err := w.p.DB.Nodes()
+	if err != nil {
+		writeErr(rw, 500, "could not read nodes: "+err.Error())
+		return
+	}
 	xrayNodes := make([]xrayNodeView, 0)
 	for _, n := range allNodes {
 		if !n.Enabled || !n.Xray {
@@ -86,7 +282,7 @@ func (w *webServer) xrayState(rw http.ResponseWriter, r *http.Request) {
 			v.CC = w.p.Country(a)
 		}
 		if n.Local {
-			st := w.p.Xray.Status()
+			st := w.xrayStatus()
 			v.Status = &st
 			v.Online = true
 		} else if w.p.nodes != nil {
@@ -97,16 +293,17 @@ func (w *webServer) xrayState(rw http.ResponseWriter, r *http.Request) {
 		xrayNodes = append(xrayNodes, v)
 	}
 	writeJSON(rw, map[string]any{
-		"status":      w.p.Xray.Status(),
+		"status":      w.xrayStatus(),
 		"settings":    cfg,
+		"revision":    rev,
 		"nodes":       xrayNodes,
 		"node_delays": w.snapshotXrayDelays(),
 	})
 }
 
 func (w *webServer) xrayPutSettings(rw http.ResponseWriter, r *http.Request) {
-	cur := config.LoadXray(w.p.DB)
 	var patch struct {
+		Revision            string  `json:"revision"`
 		Enabled             *bool   `json:"enabled"`
 		MirrorURL           *string `json:"mirror_url"`
 		TUNName             *string `json:"tun_name"`
@@ -124,97 +321,138 @@ func (w *webServer) xrayPutSettings(rw http.ResponseWriter, r *http.Request) {
 		writeErr(rw, 400, err.Error())
 		return
 	}
-	if patch.Enabled != nil {
-		cur.Enabled = *patch.Enabled
-	}
-	if patch.MirrorURL != nil {
-		cur.MirrorURL = strings.TrimSpace(*patch.MirrorURL)
-	}
-	if patch.TUNName != nil {
-		cur.TUNName = strings.TrimSpace(*patch.TUNName)
-	}
-	if patch.TUNAddr != nil {
-		cur.TUNAddr = strings.TrimSpace(*patch.TUNAddr)
-	}
-	if patch.TUNMTU != nil {
-		cur.TUNMTU = *patch.TUNMTU
-	}
-	if patch.SocksPort != nil {
-		cur.SocksPort = *patch.SocksPort
-	}
-	if patch.ActiveTag != nil {
-		cur.ActiveTag = strings.TrimSpace(*patch.ActiveTag)
-	}
-	if patch.Failover != nil {
-		cur.Failover = *patch.Failover
-	}
-	if patch.FailoverIntervalSec != nil {
-		cur.FailoverIntervalSec = *patch.FailoverIntervalSec
-	}
-	if patch.FailoverTestURL != nil {
-		cur.FailoverTestURL = strings.TrimSpace(*patch.FailoverTestURL)
-	}
-	if patch.KillSwitch != nil {
-		cur.KillSwitch = *patch.KillSwitch
-	}
-	if patch.LogLevel != nil {
-		cur.LogLevel = strings.TrimSpace(*patch.LogLevel)
-	}
-	cur.Normalize()
-	if cur.Enabled && len(cur.Outbounds) > 0 {
-		if err := w.p.Xray.ValidateConfig(cur); err != nil {
-			writeErr(rw, 400, err.Error())
-			return
+	cur, newRev, err := mutateXraySettings(w.p.DB, patch.Revision, func(cfg *xray.Settings) error {
+		if patch.Enabled != nil {
+			cfg.Enabled = *patch.Enabled
 		}
-	}
-	if err := w.p.DB.PutJSON(config.KeyXray, cur); err != nil {
-		writeErr(rw, 500, err.Error())
+		if patch.MirrorURL != nil {
+			cfg.MirrorURL = strings.TrimSpace(*patch.MirrorURL)
+		}
+		if patch.TUNName != nil {
+			cfg.TUNName = strings.TrimSpace(*patch.TUNName)
+		}
+		if patch.TUNAddr != nil {
+			cfg.TUNAddr = strings.TrimSpace(*patch.TUNAddr)
+		}
+		if patch.TUNMTU != nil {
+			cfg.TUNMTU = *patch.TUNMTU
+		}
+		if patch.SocksPort != nil {
+			cfg.SocksPort = *patch.SocksPort
+		}
+		if patch.ActiveTag != nil {
+			cfg.ActiveTag = strings.TrimSpace(*patch.ActiveTag)
+		}
+		if patch.Failover != nil {
+			cfg.Failover = *patch.Failover
+		}
+		if patch.FailoverIntervalSec != nil {
+			cfg.FailoverIntervalSec = *patch.FailoverIntervalSec
+		}
+		if patch.FailoverTestURL != nil {
+			cfg.FailoverTestURL = strings.TrimSpace(*patch.FailoverTestURL)
+		}
+		if patch.KillSwitch != nil {
+			cfg.KillSwitch = *patch.KillSwitch
+		}
+		if patch.LogLevel != nil {
+			cfg.LogLevel = strings.TrimSpace(*patch.LogLevel)
+		}
+		cfg.Normalize()
+		if cfg.Enabled && len(cfg.Outbounds) > 0 && w.p.Xray != nil {
+			if err := w.p.Xray.ValidateConfig(*cfg); err != nil {
+				return &xrayValidationError{Err: err}
+			}
+		}
+		return nil
+	})
+	if err != nil {
+		writeXrayMutateErr(rw, err)
 		return
 	}
-	if w.localXrayEnabled() {
-		if err := w.p.Xray.Apply(cur); err != nil && cur.Enabled {
-			w.p.Log.Warn("xray apply", "comp", "xray", "err", err)
-		}
-	} else if !cur.Enabled {
-		w.p.Xray.Stop()
-	}
+	applyErr := w.p.applyLocalXray(cur)
 	w.p.xrayGen.Add(1)
 	w.p.Rebuild()
+	if applyErr != nil && cur.Enabled {
+		if w.p.Log != nil {
+			w.p.Log.Warn("xray apply", "comp", "xray", "err", applyErr)
+		}
+		w.audit(r, "change", "Xray settings changed", "local apply failed: "+applyErr.Error(), "saved")
+		writeJSONCode(rw, 500, map[string]any{
+			"error":       "settings saved, but local Xray apply failed: " + applyErr.Error(),
+			"saved":       true,
+			"apply_error": applyErr.Error(),
+			"status":      w.xrayStatus(),
+			"settings":    cur,
+			"revision":    newRev,
+		})
+		return
+	}
 	w.audit(r, "change", "Xray settings changed", "", "saved")
-	writeJSON(rw, map[string]any{"status": w.p.Xray.Status(), "settings": cur})
+	writeJSON(rw, map[string]any{"status": w.xrayStatus(), "settings": cur, "revision": newRev})
 }
 
 func (w *webServer) xrayAction(rw http.ResponseWriter, r *http.Request) {
 	act := r.PathValue("action")
-	cfg := config.LoadXray(w.p.DB)
-	var err error
+	var cfg xray.Settings
+	var applyErr error
 	switch act {
 	case "start":
-		cfg.Enabled = true
-		w.p.DB.PutJSON(config.KeyXray, cfg)
-		if w.localXrayEnabled() {
-			err = w.p.Xray.Apply(cfg)
+		var err error
+		cfg, _, err = mutateXraySettings(w.p.DB, "", func(c *xray.Settings) error {
+			c.Enabled = true
+			c.Normalize()
+			if w.p.Xray != nil {
+				if err := w.p.Xray.ValidateConfig(*c); err != nil {
+					return &xrayValidationError{Err: err}
+				}
+			}
+			return nil
+		})
+		if err != nil {
+			writeXrayMutateErr(rw, err)
+			return
 		}
+		applyErr = w.p.applyLocalXray(cfg)
 	case "stop":
-		cfg.Enabled = false
-		w.p.DB.PutJSON(config.KeyXray, cfg)
-		w.p.Xray.Stop()
-	case "restart":
-		if w.localXrayEnabled() {
-			err = w.p.Xray.Apply(cfg)
+		var err error
+		cfg, _, err = mutateXraySettings(w.p.DB, "", func(c *xray.Settings) error {
+			c.Enabled = false
+			return nil
+		})
+		if err != nil {
+			writeXrayMutateErr(rw, err)
+			return
 		}
+		if w.p.Xray != nil {
+			w.p.Xray.Stop()
+		}
+	case "restart":
+		var err error
+		cfg, _, err = readXraySettingsRev(w.p.DB)
+		if err != nil {
+			writeErr(rw, 500, "could not read xray settings: "+err.Error())
+			return
+		}
+		applyErr = w.p.applyLocalXray(cfg)
 	default:
 		writeErr(rw, 404, "unknown action")
 		return
 	}
 	w.p.xrayGen.Add(1)
 	w.p.Rebuild()
-	if err != nil {
-		writeErr(rw, 400, err.Error())
+	if applyErr != nil {
+		w.audit(r, "system", "Xray "+act, "failed: "+applyErr.Error(), "error")
+		writeJSONCode(rw, 400, map[string]any{
+			"error":       applyErr.Error(),
+			"saved":       act != "restart",
+			"apply_error": applyErr.Error(),
+			"status":      w.xrayStatus(),
+		})
 		return
 	}
 	w.audit(r, "system", "Xray "+act, "", "ok")
-	writeJSON(rw, w.p.Xray.Status())
+	writeJSON(rw, w.xrayStatus())
 }
 
 func (w *webServer) xrayLogs(rw http.ResponseWriter, r *http.Request) {
@@ -228,7 +466,11 @@ func (w *webServer) xrayLogs(rw http.ResponseWriter, r *http.Request) {
 }
 
 func (w *webServer) xrayVersions(rw http.ResponseWriter, r *http.Request) {
-	cfg := config.LoadXray(w.p.DB)
+	cfg, _, err := readXraySettingsRev(w.p.DB)
+	if err != nil {
+		writeErr(rw, 500, "could not read xray settings: "+err.Error())
+		return
+	}
 	mirror := r.URL.Query().Get("mirror")
 	if mirror == "" {
 		mirror = cfg.MirrorURL
@@ -291,7 +533,11 @@ func (w *webServer) xrayInstallVersion(rw http.ResponseWriter, r *http.Request) 
 		writeErr(rw, 400, err.Error())
 		return
 	}
-	cfg := config.LoadXray(w.p.DB)
+	cfg, _, err := readXraySettingsRev(w.p.DB)
+	if err != nil {
+		writeErr(rw, 500, "could not read xray settings: "+err.Error())
+		return
+	}
 	mirror := strings.TrimSpace(in.Mirror)
 	if mirror == "" {
 		mirror = cfg.MirrorURL
@@ -313,15 +559,28 @@ func (w *webServer) xrayInstallVersion(rw http.ResponseWriter, r *http.Request) 
 		writeErr(rw, 502, err.Error())
 		return
 	}
-	if w.localXrayEnabled() && cfg.Enabled {
-		if err := w.p.Xray.Apply(cfg); err != nil {
-			w.p.Log.Warn("xray apply after install", "comp", "xray", "err", err)
-		}
+	var applyErr error
+	if cfg.Enabled {
+		applyErr = w.p.applyLocalXray(cfg)
 		w.p.xrayGen.Add(1)
 	}
 	w.p.Rebuild()
+	if applyErr != nil {
+		if w.p.Log != nil {
+			w.p.Log.Warn("xray apply after install", "comp", "xray", "err", applyErr)
+		}
+		w.audit(r, "system", "Xray-core installed", ver+" (apply failed: "+applyErr.Error()+")", "error")
+		writeJSONCode(rw, 500, map[string]any{
+			"error":       "Xray-core installed, but local apply failed: " + applyErr.Error(),
+			"installed":   true,
+			"version":     ver,
+			"apply_error": applyErr.Error(),
+			"status":      w.xrayStatus(),
+		})
+		return
+	}
 	w.audit(r, "system", "Xray-core installed", ver, "ok")
-	writeJSON(rw, map[string]any{"ok": true, "version": ver, "status": w.p.Xray.Status()})
+	writeJSON(rw, map[string]any{"ok": true, "version": ver, "status": w.xrayStatus()})
 }
 
 func (w *webServer) xrayUploadBinary(rw http.ResponseWriter, r *http.Request) {
@@ -366,20 +625,38 @@ func (w *webServer) xrayUploadBinary(rw http.ResponseWriter, r *http.Request) {
 		writeErr(rw, 400, err.Error())
 		return
 	}
-	cfg := config.LoadXray(w.p.DB)
-	if w.localXrayEnabled() && cfg.Enabled {
-		if err := w.p.Xray.Apply(cfg); err != nil {
-			w.p.Log.Warn("xray apply after upload", "comp", "xray", "err", err)
-		}
+	cfg, _, err := readXraySettingsRev(w.p.DB)
+	if err != nil {
+		writeErr(rw, 500, "Xray-core uploaded, but failed to read xray settings: "+err.Error())
+		return
+	}
+	var applyErr error
+	if cfg.Enabled {
+		applyErr = w.p.applyLocalXray(cfg)
 		w.p.xrayGen.Add(1)
 	}
 	w.p.Rebuild()
+	if applyErr != nil {
+		if w.p.Log != nil {
+			w.p.Log.Warn("xray apply after upload", "comp", "xray", "err", applyErr)
+		}
+		w.audit(r, "system", "Xray-core uploaded", ver+" ("+hdr.Filename+", apply failed: "+applyErr.Error()+")", "error")
+		writeJSONCode(rw, 500, map[string]any{
+			"error":       "Xray-core uploaded, but local apply failed: " + applyErr.Error(),
+			"installed":   true,
+			"version":     ver,
+			"apply_error": applyErr.Error(),
+			"status":      w.xrayStatus(),
+		})
+		return
+	}
 	w.audit(r, "system", "Xray-core uploaded", ver+" ("+hdr.Filename+")", "ok")
-	writeJSON(rw, map[string]any{"ok": true, "version": ver, "status": w.p.Xray.Status()})
+	writeJSON(rw, map[string]any{"ok": true, "version": ver, "status": w.xrayStatus()})
 }
 
 func (w *webServer) xrayAddOutbound(rw http.ResponseWriter, r *http.Request) {
 	var in struct {
+		Revision string          `json:"revision"`
 		Name     string          `json:"name"`
 		Tag      string          `json:"tag"`
 		URI      string          `json:"uri"`
@@ -391,7 +668,6 @@ func (w *webServer) xrayAddOutbound(rw http.ResponseWriter, r *http.Request) {
 		writeErr(rw, 400, err.Error())
 		return
 	}
-	cfg := config.LoadXray(w.p.DB)
 	if strings.TrimSpace(in.URI) != "" {
 		var lines []string
 		for _, ln := range strings.Split(in.URI, "\n") {
@@ -402,9 +678,7 @@ func (w *webServer) xrayAddOutbound(rw http.ResponseWriter, r *http.Request) {
 			lines = append(lines, ln)
 		}
 		if len(lines) > 1 {
-			next := cfg
-			next.Outbounds = append([]xray.Outbound{}, cfg.Outbounds...)
-			var added []xray.Outbound
+			var parsed []xray.Outbound
 			var parseErrs []string
 			for _, ln := range lines {
 				ob, err := xray.ParseURI(ln)
@@ -412,22 +686,12 @@ func (w *webServer) xrayAddOutbound(rw http.ResponseWriter, r *http.Request) {
 					parseErrs = append(parseErrs, err.Error())
 					continue
 				}
-				ob.Tag = xray.UniqueTag(ob.Tag, next.Outbounds, "")
 				if in.Enabled != nil {
 					ob.Enabled = *in.Enabled
 				}
-				ob.Priority = len(next.Outbounds) + 1
-				var rawMap map[string]any
-				if json.Unmarshal(ob.RawJSON, &rawMap) == nil {
-					rawMap["tag"] = ob.Tag
-					if b, err := json.Marshal(rawMap); err == nil {
-						ob.RawJSON = b
-					}
-				}
-				next.Outbounds = append(next.Outbounds, *ob)
-				added = append(added, *ob)
+				parsed = append(parsed, *ob)
 			}
-			if len(added) == 0 {
+			if len(parsed) == 0 {
 				msg := "no valid share links found"
 				if len(parseErrs) > 0 {
 					msg = parseErrs[0]
@@ -435,43 +699,75 @@ func (w *webServer) xrayAddOutbound(rw http.ResponseWriter, r *http.Request) {
 				writeErr(rw, 400, msg)
 				return
 			}
-			if err := w.p.Xray.ValidateConfig(next); err != nil {
-				writeErr(rw, 400, err.Error())
+			var added []xray.Outbound
+			next, newRev, err := mutateXraySettings(w.p.DB, in.Revision, func(cfg *xray.Settings) error {
+				added = make([]xray.Outbound, 0, len(parsed))
+				pool := append([]xray.Outbound{}, cfg.Outbounds...)
+				for _, base := range parsed {
+					ob := base
+					ob.Tag = xray.UniqueTag(ob.Tag, pool, "")
+					ob.Priority = len(pool) + 1
+					ob.RawJSON = syncRawJSONTag(ob.RawJSON, ob.Tag)
+					pool = append(pool, ob)
+					added = append(added, ob)
+				}
+				cfg.Outbounds = pool
+				if w.p.Xray != nil {
+					if err := w.p.Xray.ValidateConfig(*cfg); err != nil {
+						return &xrayValidationError{Err: err}
+					}
+				}
+				return nil
+			})
+			if err != nil {
+				writeXrayMutateErr(rw, err)
 				return
 			}
-			if err := w.p.DB.PutJSON(config.KeyXray, next); err != nil {
-				writeErr(rw, 500, err.Error())
-				return
-			}
-			if next.Enabled && w.localXrayEnabled() {
-				_ = w.p.Xray.Apply(next)
+			var applyErr error
+			if next.Enabled {
+				applyErr = w.p.applyLocalXray(next)
 			}
 			w.p.xrayGen.Add(1)
 			w.p.Rebuild()
+			if applyErr != nil {
+				w.audit(r, "change", "Xray outbounds imported", fmt.Sprintf("%d added (apply failed: %v)", len(added), applyErr), "saved")
+				writeJSONCode(rw, 500, map[string]any{
+					"error":       "outbounds saved, but local Xray apply failed: " + applyErr.Error(),
+					"saved":       true,
+					"apply_error": applyErr.Error(),
+					"added":       added,
+					"count":       len(added),
+					"errors":      parseErrs,
+					"revision":    newRev,
+					"status":      w.xrayStatus(),
+				})
+				return
+			}
 			w.audit(r, "change", "Xray outbounds imported", fmt.Sprintf("%d added", len(added)), "saved")
-			writeJSON(rw, map[string]any{"ok": true, "added": added, "count": len(added), "errors": parseErrs})
+			writeJSON(rw, map[string]any{"ok": true, "added": added, "count": len(added), "errors": parseErrs, "revision": newRev})
 			return
 		}
 		if len(lines) == 1 {
 			in.URI = lines[0]
 		}
 	}
-	var ob *xray.Outbound
+
+	var parsedOB *xray.Outbound
 	var err error
 	if strings.TrimSpace(in.URI) != "" {
-		ob, err = xray.ParseURI(in.URI)
+		parsedOB, err = xray.ParseURI(in.URI)
 		if err != nil {
 			writeErr(rw, 400, err.Error())
 			return
 		}
 		if strings.TrimSpace(in.Name) != "" {
-			ob.Name = strings.TrimSpace(in.Name)
+			parsedOB.Name = strings.TrimSpace(in.Name)
 		}
 		if strings.TrimSpace(in.Tag) != "" {
-			ob.Tag = in.Tag
+			parsedOB.Tag = in.Tag
 		}
 	} else if len(in.RawJSON) > 0 {
-		ob, err = xray.ParseRawJSON(in.RawJSON, in.Tag, in.Name)
+		parsedOB, err = xray.ParseRawJSON(in.RawJSON, in.Tag, in.Name)
 		if err != nil {
 			writeErr(rw, 400, err.Error())
 			return
@@ -480,46 +776,59 @@ func (w *webServer) xrayAddOutbound(rw http.ResponseWriter, r *http.Request) {
 		writeErr(rw, 400, "provide a share link (uri) or raw_json")
 		return
 	}
-	ob.Tag = xray.UniqueTag(ob.Tag, cfg.Outbounds, "")
 	if in.Enabled != nil {
-		ob.Enabled = *in.Enabled
-	}
-	if in.Priority > 0 {
-		ob.Priority = in.Priority
-	} else {
-		ob.Priority = len(cfg.Outbounds) + 1
-	}
-	// Keep tag synchronized inside RawJSON.
-	var rawMap map[string]any
-	if json.Unmarshal(ob.RawJSON, &rawMap) == nil {
-		rawMap["tag"] = ob.Tag
-		if b, err := json.Marshal(rawMap); err == nil {
-			ob.RawJSON = b
-		}
+		parsedOB.Enabled = *in.Enabled
 	}
 
-	next := cfg
-	next.Outbounds = append(append([]xray.Outbound{}, cfg.Outbounds...), *ob)
-	if err := w.p.Xray.ValidateConfig(next); err != nil {
-		writeErr(rw, 400, err.Error())
+	var savedOB xray.Outbound
+	next, newRev, err := mutateXraySettings(w.p.DB, in.Revision, func(cfg *xray.Settings) error {
+		ob := *parsedOB
+		ob.Tag = xray.UniqueTag(ob.Tag, cfg.Outbounds, "")
+		if in.Priority > 0 {
+			ob.Priority = in.Priority
+		} else {
+			ob.Priority = len(cfg.Outbounds) + 1
+		}
+		ob.RawJSON = syncRawJSONTag(ob.RawJSON, ob.Tag)
+		cfg.Outbounds = append(append([]xray.Outbound{}, cfg.Outbounds...), ob)
+		if w.p.Xray != nil {
+			if err := w.p.Xray.ValidateConfig(*cfg); err != nil {
+				return &xrayValidationError{Err: err}
+			}
+		}
+		savedOB = ob
+		return nil
+	})
+	if err != nil {
+		writeXrayMutateErr(rw, err)
 		return
 	}
-	if err := w.p.DB.PutJSON(config.KeyXray, next); err != nil {
-		writeErr(rw, 500, err.Error())
-		return
-	}
-	if next.Enabled && w.localXrayEnabled() {
-		_ = w.p.Xray.Apply(next)
+	var applyErr error
+	if next.Enabled {
+		applyErr = w.p.applyLocalXray(next)
 	}
 	w.p.xrayGen.Add(1)
 	w.p.Rebuild()
-	w.audit(r, "change", "Xray outbound added", ob.Tag+" ("+ob.Protocol+")", "saved")
-	writeJSON(rw, ob)
+	if applyErr != nil {
+		w.audit(r, "change", "Xray outbound added", savedOB.Tag+" (apply failed: "+applyErr.Error()+")", "saved")
+		writeJSONCode(rw, 500, map[string]any{
+			"error":       "outbound saved, but local Xray apply failed: " + applyErr.Error(),
+			"saved":       true,
+			"apply_error": applyErr.Error(),
+			"outbound":    savedOB,
+			"revision":    newRev,
+			"status":      w.xrayStatus(),
+		})
+		return
+	}
+	w.audit(r, "change", "Xray outbound added", savedOB.Tag+" ("+savedOB.Protocol+")", "saved")
+	writeJSON(rw, savedOB)
 }
 
 func (w *webServer) xrayUpdateOutbound(rw http.ResponseWriter, r *http.Request) {
 	id := r.PathValue("id")
 	var in struct {
+		Revision string          `json:"revision"`
 		Name     string          `json:"name"`
 		Tag      string          `json:"tag"`
 		URI      string          `json:"uri"`
@@ -531,146 +840,190 @@ func (w *webServer) xrayUpdateOutbound(rw http.ResponseWriter, r *http.Request) 
 		writeErr(rw, 400, err.Error())
 		return
 	}
-	cfg := config.LoadXray(w.p.DB)
-	idx := -1
-	for i := range cfg.Outbounds {
-		if cfg.Outbounds[i].ID == id {
-			idx = i
-			break
+	var updatedOB xray.Outbound
+	next, newRev, err := mutateXraySettings(w.p.DB, in.Revision, func(cfg *xray.Settings) error {
+		idx := -1
+		for i := range cfg.Outbounds {
+			if cfg.Outbounds[i].ID == id {
+				idx = i
+				break
+			}
 		}
-	}
-	if idx < 0 {
-		writeErr(rw, 404, "outbound not found")
+		if idx < 0 {
+			return fmt.Errorf("%w: outbound not found", store.ErrNotFound)
+		}
+		cur := cfg.Outbounds[idx]
+		oldTag := cur.Tag
+		if strings.TrimSpace(in.URI) != "" && in.URI != cur.URI {
+			parsed, err := xray.ParseURI(in.URI)
+			if err != nil {
+				return &xrayValidationError{Err: err}
+			}
+			cur.URI = parsed.URI
+			cur.RawJSON = parsed.RawJSON
+			cur.Protocol = parsed.Protocol
+			cur.Address = parsed.Address
+			cur.Port = parsed.Port
+			cur.Source = "uri"
+		} else if len(in.RawJSON) > 0 {
+			parsed, err := xray.ParseRawJSON(in.RawJSON, in.Tag, in.Name)
+			if err != nil {
+				return &xrayValidationError{Err: err}
+			}
+			cur.RawJSON = parsed.RawJSON
+			cur.Protocol = parsed.Protocol
+			cur.Address = parsed.Address
+			cur.Port = parsed.Port
+		}
+		if strings.TrimSpace(in.Name) != "" {
+			cur.Name = strings.TrimSpace(in.Name)
+		}
+		if strings.TrimSpace(in.Tag) != "" && in.Tag != cur.Tag {
+			cur.Tag = xray.UniqueTag(in.Tag, cfg.Outbounds, cur.ID)
+		}
+		if in.Enabled != nil {
+			cur.Enabled = *in.Enabled
+		}
+		if in.Priority != nil {
+			cur.Priority = *in.Priority
+		}
+		cur.RawJSON = syncRawJSONTag(cur.RawJSON, cur.Tag)
+		obs := append([]xray.Outbound{}, cfg.Outbounds...)
+		obs[idx] = cur
+		cfg.Outbounds = obs
+		if cfg.ActiveTag == oldTag && cur.Tag != oldTag {
+			cfg.ActiveTag = cur.Tag
+		}
+		if cfg.Enabled && w.p.Xray != nil {
+			if err := w.p.Xray.ValidateConfig(*cfg); err != nil {
+				return &xrayValidationError{Err: err}
+			}
+		}
+		updatedOB = cur
+		return nil
+	})
+	if err != nil {
+		writeXrayMutateErr(rw, err)
 		return
 	}
-	cur := cfg.Outbounds[idx]
-	if strings.TrimSpace(in.URI) != "" && in.URI != cur.URI {
-		parsed, err := xray.ParseURI(in.URI)
-		if err != nil {
-			writeErr(rw, 400, err.Error())
-			return
-		}
-		cur.URI = parsed.URI
-		cur.RawJSON = parsed.RawJSON
-		cur.Protocol = parsed.Protocol
-		cur.Address = parsed.Address
-		cur.Port = parsed.Port
-		cur.Source = "uri"
-	} else if len(in.RawJSON) > 0 {
-		parsed, err := xray.ParseRawJSON(in.RawJSON, in.Tag, in.Name)
-		if err != nil {
-			writeErr(rw, 400, err.Error())
-			return
-		}
-		cur.RawJSON = parsed.RawJSON
-		cur.Protocol = parsed.Protocol
-		cur.Address = parsed.Address
-		cur.Port = parsed.Port
-	}
-	if strings.TrimSpace(in.Name) != "" {
-		cur.Name = strings.TrimSpace(in.Name)
-	}
-	if strings.TrimSpace(in.Tag) != "" && in.Tag != cur.Tag {
-		cur.Tag = xray.UniqueTag(in.Tag, cfg.Outbounds, cur.ID)
-	}
-	if in.Enabled != nil {
-		cur.Enabled = *in.Enabled
-	}
-	if in.Priority != nil {
-		cur.Priority = *in.Priority
-	}
-	var rawMap map[string]any
-	if json.Unmarshal(cur.RawJSON, &rawMap) == nil {
-		rawMap["tag"] = cur.Tag
-		if b, err := json.Marshal(rawMap); err == nil {
-			cur.RawJSON = b
-		}
-	}
-	next := cfg
-	next.Outbounds = append([]xray.Outbound{}, cfg.Outbounds...)
-	next.Outbounds[idx] = cur
+	var applyErr error
 	if next.Enabled {
-		if err := w.p.Xray.ValidateConfig(next); err != nil {
-			writeErr(rw, 400, err.Error())
-			return
-		}
-	}
-	if err := w.p.DB.PutJSON(config.KeyXray, next); err != nil {
-		writeErr(rw, 500, err.Error())
-		return
-	}
-	if next.Enabled && w.localXrayEnabled() {
-		_ = w.p.Xray.Apply(next)
+		applyErr = w.p.applyLocalXray(next)
 	}
 	w.p.xrayGen.Add(1)
 	w.p.Rebuild()
-	w.audit(r, "change", "Xray outbound updated", cur.Tag, "saved")
-	writeJSON(rw, cur)
+	if applyErr != nil {
+		w.audit(r, "change", "Xray outbound updated", updatedOB.Tag+" (apply failed: "+applyErr.Error()+")", "saved")
+		writeJSONCode(rw, 500, map[string]any{
+			"error":       "outbound saved, but local Xray apply failed: " + applyErr.Error(),
+			"saved":       true,
+			"apply_error": applyErr.Error(),
+			"outbound":    updatedOB,
+			"revision":    newRev,
+			"status":      w.xrayStatus(),
+		})
+		return
+	}
+	w.audit(r, "change", "Xray outbound updated", updatedOB.Tag, "saved")
+	writeJSON(rw, updatedOB)
 }
 
 func (w *webServer) xrayDeleteOutbound(rw http.ResponseWriter, r *http.Request) {
 	id := r.PathValue("id")
-	cfg := config.LoadXray(w.p.DB)
-	var removed *xray.Outbound
-	kept := make([]xray.Outbound, 0, len(cfg.Outbounds))
-	for _, o := range cfg.Outbounds {
-		if o.ID == id {
-			cp := o
-			removed = &cp
-			continue
+	expectedRev := r.URL.Query().Get("revision")
+	var removed xray.Outbound
+	cfg, newRev, err := mutateXraySettings(w.p.DB, expectedRev, func(c *xray.Settings) error {
+		var found bool
+		kept := make([]xray.Outbound, 0, len(c.Outbounds))
+		for _, o := range c.Outbounds {
+			if o.ID == id {
+				removed = o
+				found = true
+				continue
+			}
+			kept = append(kept, o)
 		}
-		kept = append(kept, o)
-	}
-	if removed == nil {
-		writeErr(rw, 404, "outbound not found")
+		if !found {
+			return fmt.Errorf("%w: outbound not found", store.ErrNotFound)
+		}
+		c.Outbounds = kept
+		if c.ActiveTag == removed.Tag {
+			c.ActiveTag = "auto"
+		}
+		return nil
+	})
+	if err != nil {
+		writeXrayMutateErr(rw, err)
 		return
 	}
-	cfg.Outbounds = kept
-	if cfg.ActiveTag == removed.Tag {
-		cfg.ActiveTag = "auto"
-	}
-	if err := w.p.DB.PutJSON(config.KeyXray, cfg); err != nil {
-		writeErr(rw, 500, err.Error())
-		return
-	}
-	if cfg.Enabled && w.localXrayEnabled() {
-		_ = w.p.Xray.Apply(cfg)
+	var applyErr error
+	if cfg.Enabled {
+		applyErr = w.p.applyLocalXray(cfg)
 	}
 	w.p.xrayGen.Add(1)
 	w.p.Rebuild()
+	if applyErr != nil {
+		w.audit(r, "change", "Xray outbound deleted", removed.Tag+" (apply failed: "+applyErr.Error()+")", "saved")
+		writeJSONCode(rw, 500, map[string]any{
+			"error":       "outbound deleted, but local Xray apply failed: " + applyErr.Error(),
+			"saved":       true,
+			"apply_error": applyErr.Error(),
+			"revision":    newRev,
+			"status":      w.xrayStatus(),
+		})
+		return
+	}
 	w.audit(r, "change", "Xray outbound deleted", removed.Tag, "saved")
-	writeJSON(rw, map[string]bool{"ok": true})
+	writeJSON(rw, map[string]any{"ok": true, "revision": newRev})
 }
 
 func (w *webServer) xrayActivateOutbound(rw http.ResponseWriter, r *http.Request) {
 	id := r.PathValue("id")
-	cfg := config.LoadXray(w.p.DB)
+	expectedRev := r.URL.Query().Get("revision")
 	var tag string
-	for _, o := range cfg.Outbounds {
-		if o.ID == id {
-			tag = o.Tag
-			break
+	cfg, newRev, err := mutateXraySettings(w.p.DB, expectedRev, func(c *xray.Settings) error {
+		tag = ""
+		for _, o := range c.Outbounds {
+			if o.ID == id {
+				tag = o.Tag
+				break
+			}
 		}
-	}
-	if tag == "" {
-		writeErr(rw, 404, "outbound not found")
+		if tag == "" {
+			return fmt.Errorf("%w: outbound not found", store.ErrNotFound)
+		}
+		c.ActiveTag = tag
+		if c.Enabled && w.p.Xray != nil {
+			if err := w.p.Xray.ValidateConfig(*c); err != nil {
+				return &xrayValidationError{Err: err}
+			}
+		}
+		return nil
+	})
+	if err != nil {
+		writeXrayMutateErr(rw, err)
 		return
 	}
-	cfg.ActiveTag = tag
-	if err := w.p.DB.PutJSON(config.KeyXray, cfg); err != nil {
-		writeErr(rw, 500, err.Error())
-		return
-	}
-	if cfg.Enabled && w.localXrayEnabled() {
-		if err := w.p.Xray.Apply(cfg); err != nil {
-			writeErr(rw, 500, err.Error())
-			return
-		}
+	var applyErr error
+	if cfg.Enabled {
+		applyErr = w.p.applyLocalXray(cfg)
 	}
 	w.p.xrayGen.Add(1)
 	w.p.Rebuild()
+	if applyErr != nil {
+		w.audit(r, "change", "Xray active outbound changed", tag+" (apply failed: "+applyErr.Error()+")", "saved")
+		writeJSONCode(rw, 500, map[string]any{
+			"error":       "active outbound saved, but local Xray apply failed: " + applyErr.Error(),
+			"saved":       true,
+			"apply_error": applyErr.Error(),
+			"active_tag":  tag,
+			"revision":    newRev,
+			"status":      w.xrayStatus(),
+		})
+		return
+	}
 	w.audit(r, "change", "Xray active outbound changed", tag, "saved")
-	writeJSON(rw, map[string]any{"ok": true, "active_tag": tag, "status": w.p.Xray.Status()})
+	writeJSON(rw, map[string]any{"ok": true, "active_tag": tag, "revision": newRev, "status": w.xrayStatus()})
 }
 
 func parseXrayNodeTarget(r *http.Request) string {
@@ -708,7 +1061,10 @@ func (w *webServer) runXrayTest(ctx context.Context, target, tag string, cfg xra
 		return list
 	}
 
-	nodes, _ := w.p.DB.Nodes()
+	nodes, err := w.p.DB.Nodes()
+	if err != nil {
+		return nil, nil, 500, fmt.Errorf("read nodes: %w", err)
+	}
 	var local *store.Node
 	for _, n := range nodes {
 		if n.Local {
@@ -719,8 +1075,12 @@ func (w *webServer) runXrayTest(ctx context.Context, target, tag string, cfg xra
 
 	runLocal := func() []xray.TestResult {
 		if local != nil && local.Xray && cfg.Enabled && !w.p.Xray.Status().Running {
-			if err := w.p.Xray.Apply(cfg); err == nil {
-				time.Sleep(300 * time.Millisecond)
+			if err := w.p.Xray.Apply(cfg); err != nil {
+				if tag != "" {
+					res := []xray.TestResult{{ID: tagToID[tag], Tag: tag, OK: false, DelayMS: -1, Error: "xray start failed: " + err.Error()}}
+					w.setXrayDelays(local.ID, res)
+					return res
+				}
 			}
 		}
 		var res []xray.TestResult
@@ -825,7 +1185,11 @@ func (w *webServer) runXrayTest(ctx context.Context, target, tag string, cfg xra
 
 func (w *webServer) xrayTestOutbound(rw http.ResponseWriter, r *http.Request) {
 	id := r.PathValue("id")
-	cfg := config.LoadXray(w.p.DB)
+	cfg, _, err := readXraySettingsRev(w.p.DB)
+	if err != nil {
+		writeErr(rw, 500, "could not read xray settings: "+err.Error())
+		return
+	}
 	idx := -1
 	for i := range cfg.Outbounds {
 		if cfg.Outbounds[i].ID == id {
@@ -864,7 +1228,11 @@ func (w *webServer) xrayTestOutbound(rw http.ResponseWriter, r *http.Request) {
 }
 
 func (w *webServer) xrayTestAll(rw http.ResponseWriter, r *http.Request) {
-	cfg := config.LoadXray(w.p.DB)
+	cfg, _, err := readXraySettingsRev(w.p.DB)
+	if err != nil {
+		writeErr(rw, 500, "could not read xray settings: "+err.Error())
+		return
+	}
 	target := parseXrayNodeTarget(r)
 	byNode, flat, code, err := w.runXrayTest(r.Context(), target, "", cfg)
 	if err != nil {
@@ -889,14 +1257,18 @@ func (w *webServer) xrayNodeRestart(rw http.ResponseWriter, r *http.Request) {
 			writeErr(rw, 400, "Xray is disabled on this server")
 			return
 		}
-		cfg := config.LoadXray(w.p.DB)
+		cfg, _, err := readXraySettingsRev(w.p.DB)
+		if err != nil {
+			writeErr(rw, 500, "could not read xray settings: "+err.Error())
+			return
+		}
 		if err := w.p.Xray.Apply(cfg); err != nil {
 			writeErr(rw, 400, err.Error())
 			return
 		}
 		w.p.notifyXrayChanged()
 		w.audit(r, "system", "Xray restarted", n.Name, "ok")
-		writeJSON(rw, map[string]any{"ok": true, "status": w.p.Xray.Status()})
+		writeJSON(rw, map[string]any{"ok": true, "status": w.xrayStatus()})
 		return
 	}
 	ctx, cancel := context.WithTimeout(r.Context(), 15*time.Second)
@@ -956,7 +1328,11 @@ func (w *webServer) xrayNodeUpdate(rw http.ResponseWriter, r *http.Request) {
 		writeErr(rw, 404, "no such node")
 		return
 	}
-	cfg := config.LoadXray(w.p.DB)
+	cfg, _, err := readXraySettingsRev(w.p.DB)
+	if err != nil {
+		writeErr(rw, 500, "could not read xray settings: "+err.Error())
+		return
+	}
 	mirror := strings.TrimSpace(in.Mirror)
 	if mirror == "" {
 		mirror = cfg.MirrorURL
@@ -968,13 +1344,26 @@ func (w *webServer) xrayNodeUpdate(rw http.ResponseWriter, r *http.Request) {
 			writeErr(rw, 502, err.Error())
 			return
 		}
+		var applyErr error
 		if n.Xray && cfg.Enabled {
-			if err := w.p.Xray.Apply(cfg); err != nil {
-				w.p.Log.Warn("xray apply after update", "comp", "xray", "err", err)
-			}
+			applyErr = w.p.Xray.Apply(cfg)
 			w.p.xrayGen.Add(1)
 		}
 		w.p.Rebuild()
+		if applyErr != nil {
+			if w.p.Log != nil {
+				w.p.Log.Warn("xray apply after update", "comp", "xray", "err", applyErr)
+			}
+			w.audit(r, "system", "Xray-core updated", n.Name+": "+installed+" (apply failed: "+applyErr.Error()+")", "error")
+			writeJSONCode(rw, 500, map[string]any{
+				"error":       "Xray-core updated, but local apply failed: " + applyErr.Error(),
+				"installed":   true,
+				"version":     installed,
+				"apply_error": applyErr.Error(),
+				"status":      w.xrayStatus(),
+			})
+			return
+		}
 		w.audit(r, "system", "Xray-core updated", n.Name+": "+installed, "ok")
 		writeJSON(rw, map[string]any{"ok": true, "version": installed})
 		return
@@ -991,6 +1380,7 @@ func (w *webServer) xrayNodeUpdate(rw http.ResponseWriter, r *http.Request) {
 
 func (w *webServer) xrayAddSub(rw http.ResponseWriter, r *http.Request) {
 	var in struct {
+		Revision  string `json:"revision"`
 		Name      string `json:"name"`
 		URL       string `json:"url"`
 		Enabled   *bool  `json:"enabled"`
@@ -1018,16 +1408,56 @@ func (w *webServer) xrayAddSub(rw http.ResponseWriter, r *http.Request) {
 		Enabled:   en,
 		IntervalH: in.IntervalH,
 	}
-	cfg := config.LoadXray(w.p.DB)
-	cfg.Subscriptions = append(cfg.Subscriptions, sub)
-	if err := w.p.DB.PutJSON(config.KeyXray, cfg); err != nil {
-		writeErr(rw, 500, err.Error())
+	_, _, err := mutateXraySettings(w.p.DB, in.Revision, func(cfg *xray.Settings) error {
+		cfg.Subscriptions = append(append([]xray.Subscription{}, cfg.Subscriptions...), sub)
+		return nil
+	})
+	if err != nil {
+		writeXrayMutateErr(rw, err)
 		return
 	}
 	if in.SyncNow {
-		if updated, err := w.p.syncXraySub(r.Context(), sub.ID); err == nil {
-			sub = updated
+		updated, syncErr := w.p.syncXraySub(r.Context(), sub.ID)
+		if syncErr != nil {
+			var applyErr *xrayApplyError
+			switch {
+			case errors.As(syncErr, &applyErr):
+				w.audit(r, "change", "Xray subscription added", sub.Name+" (synced, apply failed: "+applyErr.Error()+")", "saved")
+				writeJSONCode(rw, 500, map[string]any{
+					"error":        "subscription added and synced, but local Xray apply failed: " + applyErr.Error(),
+					"saved":        true,
+					"synced":       true,
+					"apply_error":  applyErr.Error(),
+					"subscription": updated,
+					"status":       w.xrayStatus(),
+				})
+				return
+			case errors.Is(syncErr, errXraySubStale), errors.Is(syncErr, store.ErrSettingConflict):
+				w.audit(r, "change", "Xray subscription added", sub.Name+" (sync stale)", "saved")
+				writeJSONCode(rw, 409, map[string]any{
+					"error":        "subscription saved, but initial sync was superseded: " + syncErr.Error(),
+					"saved":        true,
+					"synced":       false,
+					"sync_error":   syncErr.Error(),
+					"subscription": sub,
+				})
+				return
+			default:
+				w.audit(r, "change", "Xray subscription added", sub.Name+" (sync failed: "+syncErr.Error()+")", "saved")
+				if updated.ID == "" {
+					updated = sub
+				}
+				writeJSONCode(rw, 502, map[string]any{
+					"error":        "subscription saved, but initial sync failed: " + syncErr.Error(),
+					"saved":        true,
+					"synced":       false,
+					"sync_error":   syncErr.Error(),
+					"subscription": updated,
+				})
+				return
+			}
 		}
+		sub = updated
 	}
 	w.audit(r, "change", "Xray subscription added", sub.Name, "saved")
 	writeJSON(rw, sub)
@@ -1036,6 +1466,7 @@ func (w *webServer) xrayAddSub(rw http.ResponseWriter, r *http.Request) {
 func (w *webServer) xrayUpdateSub(rw http.ResponseWriter, r *http.Request) {
 	id := r.PathValue("id")
 	var in struct {
+		Revision  string `json:"revision"`
 		Name      string `json:"name"`
 		URL       string `json:"url"`
 		Enabled   *bool  `json:"enabled"`
@@ -1045,88 +1476,137 @@ func (w *webServer) xrayUpdateSub(rw http.ResponseWriter, r *http.Request) {
 		writeErr(rw, 400, err.Error())
 		return
 	}
-	cfg := config.LoadXray(w.p.DB)
-	idx := -1
-	for i := range cfg.Subscriptions {
-		if cfg.Subscriptions[i].ID == id {
-			idx = i
-			break
+	var updatedSub xray.Subscription
+	_, _, err := mutateXraySettings(w.p.DB, in.Revision, func(cfg *xray.Settings) error {
+		idx := -1
+		for i := range cfg.Subscriptions {
+			if cfg.Subscriptions[i].ID == id {
+				idx = i
+				break
+			}
 		}
-	}
-	if idx < 0 {
-		writeErr(rw, 404, "subscription not found")
+		if idx < 0 {
+			return fmt.Errorf("%w: subscription not found", store.ErrNotFound)
+		}
+		subs := append([]xray.Subscription{}, cfg.Subscriptions...)
+		if strings.TrimSpace(in.Name) != "" {
+			subs[idx].Name = strings.TrimSpace(in.Name)
+		}
+		if strings.TrimSpace(in.URL) != "" {
+			subs[idx].URL = strings.TrimSpace(in.URL)
+		}
+		if in.Enabled != nil {
+			subs[idx].Enabled = *in.Enabled
+		}
+		if in.IntervalH != nil {
+			subs[idx].IntervalH = *in.IntervalH
+		}
+		cfg.Subscriptions = subs
+		updatedSub = subs[idx]
+		return nil
+	})
+	if err != nil {
+		writeXrayMutateErr(rw, err)
 		return
 	}
-	if strings.TrimSpace(in.Name) != "" {
-		cfg.Subscriptions[idx].Name = strings.TrimSpace(in.Name)
-	}
-	if strings.TrimSpace(in.URL) != "" {
-		cfg.Subscriptions[idx].URL = strings.TrimSpace(in.URL)
-	}
-	if in.Enabled != nil {
-		cfg.Subscriptions[idx].Enabled = *in.Enabled
-	}
-	if in.IntervalH != nil {
-		cfg.Subscriptions[idx].IntervalH = *in.IntervalH
-	}
-	if err := w.p.DB.PutJSON(config.KeyXray, cfg); err != nil {
-		writeErr(rw, 500, err.Error())
-		return
-	}
-	writeJSON(rw, cfg.Subscriptions[idx])
+	writeJSON(rw, updatedSub)
 }
 
 func (w *webServer) xrayDeleteSub(rw http.ResponseWriter, r *http.Request) {
 	id := r.PathValue("id")
-	cfg := config.LoadXray(w.p.DB)
-	var found bool
-	subs := make([]xray.Subscription, 0, len(cfg.Subscriptions))
-	for _, s := range cfg.Subscriptions {
-		if s.ID == id {
-			found = true
-			continue
+	expectedRev := r.URL.Query().Get("revision")
+	cfg, newRev, err := mutateXraySettings(w.p.DB, expectedRev, func(c *xray.Settings) error {
+		var found bool
+		subs := make([]xray.Subscription, 0, len(c.Subscriptions))
+		for _, s := range c.Subscriptions {
+			if s.ID == id {
+				found = true
+				continue
+			}
+			subs = append(subs, s)
 		}
-		subs = append(subs, s)
-	}
-	if !found {
-		writeErr(rw, 404, "subscription not found")
-		return
-	}
-	source := "sub:" + id
-	kept := make([]xray.Outbound, 0, len(cfg.Outbounds))
-	for _, o := range cfg.Outbounds {
-		if o.Source != source {
+		if !found {
+			return fmt.Errorf("%w: subscription not found", store.ErrNotFound)
+		}
+		source := "sub:" + id
+		kept := make([]xray.Outbound, 0, len(c.Outbounds))
+		removedTags := map[string]bool{}
+		for _, o := range c.Outbounds {
+			if o.Source == source {
+				removedTags[o.Tag] = true
+				continue
+			}
 			kept = append(kept, o)
 		}
-	}
-	cfg.Subscriptions = subs
-	cfg.Outbounds = kept
-	if err := w.p.DB.PutJSON(config.KeyXray, cfg); err != nil {
-		writeErr(rw, 500, err.Error())
+		c.Subscriptions = subs
+		c.Outbounds = kept
+		if c.ActiveTag != "" && c.ActiveTag != "auto" && removedTags[c.ActiveTag] {
+			c.ActiveTag = "auto"
+		}
+		return nil
+	})
+	if err != nil {
+		writeXrayMutateErr(rw, err)
 		return
 	}
-	if cfg.Enabled && w.localXrayEnabled() {
-		_ = w.p.Xray.Apply(cfg)
+	var applyErr error
+	if cfg.Enabled {
+		applyErr = w.p.applyLocalXray(cfg)
 	}
 	w.p.xrayGen.Add(1)
 	w.p.Rebuild()
+	if applyErr != nil {
+		w.audit(r, "change", "Xray subscription deleted", id+" (apply failed: "+applyErr.Error()+")", "saved")
+		writeJSONCode(rw, 500, map[string]any{
+			"error":       "subscription deleted, but local Xray apply failed: " + applyErr.Error(),
+			"saved":       true,
+			"apply_error": applyErr.Error(),
+			"revision":    newRev,
+			"status":      w.xrayStatus(),
+		})
+		return
+	}
 	w.audit(r, "change", "Xray subscription deleted", id, "saved")
-	writeJSON(rw, map[string]bool{"ok": true})
+	writeJSON(rw, map[string]any{"ok": true, "revision": newRev})
 }
 
 func (w *webServer) xraySyncSub(rw http.ResponseWriter, r *http.Request) {
 	id := r.PathValue("id")
 	sub, err := w.p.syncXraySub(r.Context(), id)
 	if err != nil {
-		writeErr(rw, 502, err.Error())
-		return
+		var applyErr *xrayApplyError
+		switch {
+		case errors.As(err, &applyErr):
+			w.audit(r, "system", "Xray subscription synced", sub.Name+" (apply failed: "+applyErr.Error()+")", "error")
+			writeJSONCode(rw, 500, map[string]any{
+				"error":        "subscription synced, but local Xray apply failed: " + applyErr.Error(),
+				"saved":        true,
+				"synced":       true,
+				"apply_error":  applyErr.Error(),
+				"subscription": sub,
+				"status":       w.xrayStatus(),
+			})
+			return
+		case errors.Is(err, store.ErrNotFound):
+			writeErr(rw, 404, "subscription not found")
+			return
+		case errors.Is(err, errXraySubStale), errors.Is(err, store.ErrSettingConflict):
+			writeErr(rw, 409, err.Error())
+			return
+		default:
+			writeErr(rw, 502, err.Error())
+			return
+		}
 	}
 	w.audit(r, "system", "Xray subscription synced", sub.Name, "ok")
 	writeJSON(rw, sub)
 }
 
 func (p *Panel) syncXraySub(ctx context.Context, id string) (xray.Subscription, error) {
-	cfg := config.LoadXray(p.DB)
+	cfg, _, err := readXraySettingsRev(p.DB)
+	if err != nil {
+		return xray.Subscription{}, err
+	}
 	idx := -1
 	for i := range cfg.Subscriptions {
 		if cfg.Subscriptions[i].ID == id {
@@ -1137,34 +1617,103 @@ func (p *Panel) syncXraySub(ctx context.Context, id string) (xray.Subscription, 
 	if idx < 0 {
 		return xray.Subscription{}, store.ErrNotFound
 	}
-	sub := cfg.Subscriptions[idx]
-	obs, err := xray.FetchSubscription(ctx, sub, cfg.MirrorURL, cfg.Outbounds)
-	sub.LastSync = time.Now().Unix()
-	if err != nil {
-		sub.LastError = err.Error()
-		cfg.Subscriptions[idx] = sub
-		p.DB.PutJSON(config.KeyXray, cfg)
-		return sub, err
-	}
-	sub.LastError = ""
-	sub.LastCount = len(obs)
-	cfg.Subscriptions[idx] = sub
-	source := "sub:" + id
-	kept := make([]xray.Outbound, 0, len(cfg.Outbounds)+len(obs))
-	for _, o := range cfg.Outbounds {
-		if o.Source != source {
+	// Snapshot subscription identity and fetch outside any DB write/lock.
+	fetchedSub := cfg.Subscriptions[idx]
+	fetchedMirror := cfg.MirrorURL
+
+	obs, fetchErr := xray.FetchSubscription(ctx, fetchedSub, fetchedMirror, nil)
+	syncTS := time.Now().Unix()
+
+	var updatedSub xray.Subscription
+	committedCfg, _, mergeErr := mutateXraySettings(p.DB, "", func(cur *xray.Settings) error {
+		curIdx := -1
+		for i := range cur.Subscriptions {
+			if cur.Subscriptions[i].ID == id {
+				curIdx = i
+				break
+			}
+		}
+		if curIdx < 0 {
+			return fmt.Errorf("%w: subscription %s was deleted during sync", errXraySubStale, id)
+		}
+		curSub := cur.Subscriptions[curIdx]
+		if curSub.URL != fetchedSub.URL {
+			return fmt.Errorf("%w: subscription %s URL changed during sync", errXraySubStale, id)
+		}
+		if fetchedSub.Enabled && !curSub.Enabled {
+			return fmt.Errorf("%w: subscription %s was disabled during sync", errXraySubStale, id)
+		}
+		if curSub.LastSync != fetchedSub.LastSync {
+			return fmt.Errorf("%w: subscription %s was already synced concurrently", errXraySubStale, id)
+		}
+
+		ts := syncTS
+		if ts <= curSub.LastSync {
+			ts = curSub.LastSync + 1
+		}
+		curSub.LastSync = ts
+
+		subs := append([]xray.Subscription{}, cur.Subscriptions...)
+		if fetchErr != nil {
+			curSub.LastError = fetchErr.Error()
+			subs[curIdx] = curSub
+			cur.Subscriptions = subs
+			updatedSub = curSub
+			return nil
+		}
+
+		curSub.LastError = ""
+		curSub.LastCount = len(obs)
+		subs[curIdx] = curSub
+		cur.Subscriptions = subs
+		updatedSub = curSub
+
+		source := "sub:" + id
+		kept := make([]xray.Outbound, 0, len(cur.Outbounds)+len(obs))
+		removedTags := map[string]bool{}
+		for _, o := range cur.Outbounds {
+			if o.Source == source {
+				removedTags[o.Tag] = true
+				continue
+			}
 			kept = append(kept, o)
 		}
+		pool := kept
+		for _, base := range obs {
+			ob := base
+			ob.Source = source
+			ob.Tag = xray.UniqueTag(ob.Tag, pool, "")
+			ob.RawJSON = syncRawJSONTag(ob.RawJSON, ob.Tag)
+			pool = append(pool, ob)
+		}
+		cur.Outbounds = pool
+		if cur.ActiveTag != "" && cur.ActiveTag != "auto" && removedTags[cur.ActiveTag] {
+			stillExists := false
+			for _, o := range cur.Outbounds {
+				if o.Tag == cur.ActiveTag {
+					stillExists = true
+					break
+				}
+			}
+			if !stillExists {
+				cur.ActiveTag = "auto"
+			}
+		}
+		return nil
+	})
+	if mergeErr != nil {
+		return xray.Subscription{}, mergeErr
 	}
-	cfg.Outbounds = append(kept, obs...)
-	if err := p.DB.PutJSON(config.KeyXray, cfg); err != nil {
-		return sub, err
+	if fetchErr != nil {
+		return updatedSub, fetchErr
 	}
-	if cfg.Enabled {
-		if local, err := p.DB.LocalNode(); err == nil && local != nil && local.Xray {
-			_ = p.Xray.Apply(cfg)
+
+	p.xrayGen.Add(1)
+	p.Rebuild()
+	if committedCfg.Enabled {
+		if err := p.applyLocalXray(committedCfg); err != nil {
+			return updatedSub, &xrayApplyError{Err: err}
 		}
 	}
-	p.Rebuild()
-	return sub, nil
+	return updatedSub, nil
 }

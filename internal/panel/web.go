@@ -31,16 +31,16 @@ import (
 const sessionCookie = "dns-ui-session"
 
 type webServer struct {
-	p           *Panel
-	relayAuth   node.RelayAuthorizer
-	mu          sync.Mutex
-	srvs        []*http.Server
-	lns         []net.Listener
-	base        string
-	tls         bool
-	fails       sync.Map // tryKey -> *failCount
-	swept       time.Time
-	totp        sync.Map // admin id -> last two-factor time step used, so a code works once
+	p                  *Panel
+	relayAuth          node.RelayAuthorizer
+	mu                 sync.Mutex
+	srvs               []*http.Server
+	lns                []net.Listener
+	base               string
+	tls                bool
+	fails              sync.Map // tryKey -> *failCount
+	swept              time.Time
+	totp               sync.Map // admin id -> last two-factor time step used, so a code works once
 	static             fs.FS
 	xrayDelayMu        sync.RWMutex
 	xrayDelays         map[int64]map[string]xray.TestResult
@@ -61,8 +61,14 @@ func newWebServer(p *Panel) *webServer { return &webServer{p: p, static: webui.F
 func (w *webServer) start() error {
 	w.mu.Lock()
 	defer w.mu.Unlock()
-	gen := config.LoadGeneral(w.p.DB)
-	dns := config.LoadDNS(w.p.DB)
+	gen, err := config.ReadGeneral(w.p.DB)
+	if err != nil {
+		return err
+	}
+	dns, err := config.ReadDNS(w.p.DB)
+	if err != nil {
+		return err
+	}
 	w.base = panelBasePath(gen.Path)
 	var doh *config.Listener
 	if dns.PanelDNS {

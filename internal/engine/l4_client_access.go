@@ -1,6 +1,7 @@
 package engine
 
 import (
+	"context"
 	"fmt"
 	"net/netip"
 	"strings"
@@ -37,9 +38,13 @@ func l4ThrottleRules(out *strings.Builder, command, prefix string, bps int64) {
 func (l *nftL4) updateClientAccess(before, after []Throttle, allowed func(netip.Addr, int64) bool) error {
 	l.mu.Lock()
 	defer l.mu.Unlock()
+	if l.pendingDelete || l.pendingRules {
+		return fmt.Errorf("Layer 4 rules require reconciliation")
+	}
 	if !l.active {
 		return nil
 	}
+	l.pendingClients = true
 	oldRates, newRates := ipv4ThrottleRates(before), ipv4ThrottleRates(after)
 	ratesChanged := len(oldRates) != len(newRates)
 	if !ratesChanged {
@@ -56,7 +61,7 @@ func (l *nftL4) updateClientAccess(before, after []Throttle, allowed func(netip.
 		for prefix, rate := range newRates {
 			l4ThrottleRules(&script, "add rule ip "+nftTable+" "+l4ThrottleChain+" ", prefix, rate)
 		}
-		if err := nft(script.String()); err != nil {
+		if err := l.run(context.Background(), script.String()); err != nil {
 			return err
 		}
 	}
@@ -66,7 +71,7 @@ func (l *nftL4) updateClientAccess(before, after []Throttle, allowed func(netip.
 			if !mapping.expires.After(now) {
 				delete(clients, ip)
 			} else if !allowed(ip, id) {
-				if err := nft(fmt.Sprintf("delete element ip %s g%d { %s }\n", nftTable, id, ip)); err != nil {
+				if err := l.run(context.Background(), fmt.Sprintf("delete element ip %s g%d { %s }\n", nftTable, id, ip)); err != nil {
 					msg := err.Error()
 					if !strings.Contains(msg, "No such file or directory") && !strings.Contains(msg, "does not exist") && time.Now().Before(mapping.expires) {
 						return err
@@ -76,5 +81,6 @@ func (l *nftL4) updateClientAccess(before, after []Throttle, allowed func(netip.
 			}
 		}
 	}
+	l.pendingClients = false
 	return nil
 }

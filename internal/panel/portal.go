@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"crypto/rand"
 	"encoding/xml"
+	"errors"
 	"fmt"
 	"net"
 	"net/http"
@@ -383,6 +384,11 @@ func (w *webServer) portalRegister(rw http.ResponseWriter, r *http.Request) {
 	// Atomically register ipStr on c (and if held as dynamic auth_ip by dynamicOwner,
 	// transfer it via Last-Writer-Wins inside a single PostgreSQL transaction).
 	updated, prevOwner, err := w.p.DB.TransferClientAuthIP(r.Context(), dynamicOwner, c.ID, ipStr)
+	if errors.Is(err, store.ErrAddressConflict) {
+		w.p.clientIPIdx.Invalidate()
+		writeErr(rw, http.StatusConflict, err.Error())
+		return
+	}
 	if err != nil {
 		writeErr(rw, http.StatusInternalServerError, err.Error())
 		return

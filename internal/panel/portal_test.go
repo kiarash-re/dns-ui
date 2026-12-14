@@ -1,8 +1,10 @@
 package panel
 
 import (
+	"context"
 	"encoding/json"
 	"encoding/xml"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"strconv"
@@ -470,5 +472,86 @@ func TestPortalMobileConfig(t *testing.T) {
 	dotBody := dotRec.Body.String()
 	if !strings.Contains(dotBody, "<string>TLS</string>") || !strings.Contains(dotBody, strings.ToLower(c1.AuthKey)+".dns.example.com") {
 		t.Fatalf("expected DoT TLS profile, got:\n%s", dotBody)
+	}
+}
+
+func TestPortalDynamicTransferVsStaticOwnership(t *testing.T) {
+	w, alice, bob := newPortalTestWeb(t)
+	ctx := context.Background()
+
+	// Alice owns 198.51.100.1 statically; add another client owning 192.0.2.0/24 statically.
+	cidrOwner := &store.Client{
+		Name:      "StaticCIDR",
+		Enabled:   true,
+		IPs:       []string{"192.0.2.0/24"},
+		AllGroups: true,
+		Reset:     "month",
+		AuthKey:   "static-cidr-key-1234567890",
+	}
+	if err := w.p.DB.SaveClient(cidrOwner); err != nil {
+		t.Fatalf("SaveClient(cidrOwner): %v", err)
+	}
+
+	// 1. Even bypassing the in-memory index (e.g. stale cache), DB-level TransferClientAuthIP
+	// must refuse to steal a static single IP or an IP inside a static CIDR.
+	if _, _, err := w.p.DB.TransferClientAuthIP(ctx, 0, bob.ID, "198.51.100.1"); !errors.Is(err, store.ErrAddressConflict) {
+		t.Fatalf("expected ErrAddressConflict transferring Alice's static IP, got %v", err)
+	}
+	if _, _, err := w.p.DB.TransferClientAuthIP(ctx, 0, bob.ID, "192.0.2.77"); !errors.Is(err, store.ErrAddressConflict) {
+		t.Fatalf("expected ErrAddressConflict transferring IP inside static CIDR, got %v", err)
+	}
+
+	// Verify static owners were untouched.
+	gotAlice, err := w.p.DB.Client(alice.ID)
+	if err != nil || len(gotAlice.IPs) != 1 || gotAlice.IPs[0] != "198.51.100.1" {
+		t.Fatalf("Alice static IP altered: %+v err=%v", gotAlice, err)
+	}
+	gotBob, err := w.p.DB.Client(bob.ID)
+	if err != nil || gotBob.AuthIP != "" {
+		t.Fatalf("Bob should not have acquired static IP: %+v err=%v", gotBob, err)
+	}
+
+	// 2. Concurrent race between static IP save (Alice claiming 198.51.100.222 statically)
+	// and dynamic transfer (Bob claiming 198.51.100.222 dynamically): at most one wins,
+	// the loser gets ErrAddressConflict, and no two clients ever share 198.51.100.222.
+	alice.IPs = append(alice.IPs, "198.51.100.222")
+	var staticErr, dynErr error
+	start := make(chan struct{})
+	var wg sync.WaitGroup
+	wg.Add(2)
+	go func() {
+		defer wg.Done()
+		<-start
+		staticErr = w.p.DB.SaveClient(alice)
+	}()
+	go func() {
+		defer wg.Done()
+		<-start
+		_, _, dynErr = w.p.DB.TransferClientAuthIP(ctx, 0, bob.ID, "198.51.100.222")
+	}()
+	close(start)
+	wg.Wait()
+
+	// Exactly one must succeed and the other must get ErrAddressConflict.
+	staticWon := staticErr == nil && errors.Is(dynErr, store.ErrAddressConflict)
+	dynWon := dynErr == nil && errors.Is(staticErr, store.ErrAddressConflict)
+	if !staticWon && !dynWon {
+		t.Fatalf("expected exactly one winner and one ErrAddressConflict; staticErr=%v dynErr=%v", staticErr, dynErr)
+	}
+
+	all, err := w.p.DB.Clients()
+	if err != nil {
+		t.Fatal(err)
+	}
+	owners := 0
+	for _, cl := range all {
+		for _, ip := range cl.IPs {
+			if ip == "198.51.100.222" {
+				owners++
+			}
+		}
+	}
+	if owners != 1 {
+		t.Fatalf("expected exactly 1 owner of 198.51.100.222 after race, got %d", owners)
 	}
 }
