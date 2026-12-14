@@ -1,8 +1,8 @@
 # dns-ui roadmap and acceptance record
 
-## Current status · 2026-12-14
+## Current status · 2026-12-15
 
-[Release v1.4.0](https://github.com/kiarash-re/dns-ui/releases/tag/v1.4.0) ([commit 38814e5](https://github.com/kiarash-re/dns-ui/commit/38814e525320e1deaebeada985edea388e0bead3)) is published on `main`, shipping M4–M7 and Public Mode client management (`f7fc294`).
+[Release v1.5.0](https://github.com/kiarash-re/dns-ui/releases/tag/v1.5.0) ([commit 92a11e8](https://github.com/kiarash-re/dns-ui/commit/92a11e888d8d850134f62d077d31c69975f15cf4)) adds per-node Edge preferences, compact L4 pools and Analytics reporting. Panel pages share versioned assets and reuse the authenticated profile (`8f0b7f9`).
 
 | Milestone | Status | Outcome or next decision |
 | --- | --- | --- |
@@ -10,8 +10,8 @@
 | M5 · Policy changes | Accepted · released in `v1.4.0` | Preview and audit changes, reconcile failed applications and guard rollback. Migration 10 adds the policy journal. |
 | M6 · Domain investigation | Accepted · released in `v1.4.0` | Share domain detail across five UI entry points, REST and MCP. Migration 11 adds bounded probe history. |
 | M7 · Controlled automation | Passed isolated VM acceptance · released in `v1.4.0` (staged fleet validation pending) | Start with observation and dry runs. Require explicit per-group opt-in before automated changes. |
-| Next #1 · Per-DNS-Node Edge Affinity & L4 sizing | Implemented · pending release | Migration 13 adds per-DNS-node `preferred_edge_id` and per-group `edge_overrides` with centralized sync and automatic failover; L4 auto-allocation packs unique-port services on the primary Edge IP and supports compact `/28` CIDR pools with utilization telemetry. |
-| Next #2 · Analytics & QoE upgrades | Implemented · verified locally | Migration 14 adds `client_status_stats` history; ships outbound time-series (`Top 8 + Other`), `Top 8 + Other` domains, Top 10 clients by GB & DNS queries, hardware totals, per-node Up/Down split, Cache/Layer/Protocol donuts, `NodeStatsModal` drill-down, interactive Jalali/Gregorian picker, Cost & Bypass ROI with M5 preview flow, Service/Edge/DNS QoE (`p50/p95/p99`, `SERVFAIL`, L7 failure rates), Abuse detection (IP-hopping & spikes), KPI period deltas, CSV export, daily/weekly Telegram digests, MCP `get_analytics_summary`, and full EN/FA RTL-safe i18n. |
+| Per-DNS-Node Edge Affinity & L4 sizing | Released in `v1.5.0` · `f4eaaba` | Migration 13 adds per-DNS-node `preferred_edge_id` and per-group `edge_overrides` with centralized sync and automatic failover; L4 auto-allocation packs unique-port services on the primary Edge IP and supports compact `/28` CIDR pools with utilization telemetry. |
+| Analytics & QoE upgrades | Released in `v1.5.0` · `ba79022` | Migration 14 adds `client_status_stats` history; ships outbound time-series (`Top 8 + Other`), `Top 8 + Other` domains, Top 10 clients by GB & DNS queries, hardware totals, per-node Up/Down split, Cache/Layer/Protocol donuts, `NodeStatsModal` drill-down, interactive Jalali/Gregorian picker, Cost & Bypass ROI with M5 preview flow, Service/Edge/DNS QoE (`p50/p95/p99`, `SERVFAIL`, L7 failure rates), Abuse detection (IP-hopping & spikes), KPI period deltas, CSV export, daily/weekly Telegram digests, MCP `get_analytics_summary`, and full EN/FA RTL-safe i18n. |
 | M8 · Performance and maintainability | Planned | Measure representative workloads before choosing indexes or refactoring hot paths. |
 
 See the [architecture decisions](architecture-next.md) and [REST/MCP contracts](mcp.md). The [original L7 proposal](l7-auto-diagnostics-roadmap.md) records the motivating use cases. Two failed TCP probes cannot establish a protocol, and excluding a domain from one group can expose a match in another group.
@@ -39,21 +39,22 @@ See the [M7 operator guide](m7-controlled-automation.md) for mode limits, recove
 
 **Acceptance** requires tests for duplicate observations, oscillation, rate limits, conflicting edits, approval, emergency disable, notification failure, partial application, restart recovery, expiry and justified automatic rollback.
 
-## Next priorities after v1.4.0
+## Released in v1.5.0
 
-### 1. Per-DNS-Node Edge Affinity & L4 sizing (Priority #1)
+### 1. Per-DNS-Node Edge Affinity & L4 sizing
 
 1. **Per-DNS-Node Edge preference (`Preferred Edge / Edge Mapping`).** Allow each DNS node to specify a preferred Edge (for example `DNS-1 -> gcore-tr-01`, `DNS-2 -> netcup-de`, `DNS-3 -> Edge 3`) so users can switch locations/Edges immediately by changing DNS IP when an ISP path degrades or an Edge IP faces challenges.
 2. **Centralized sync and automatic failover.** Keep all DNS groups, rules, Global CDN Bypass, DoH/DoT and L4 policies synchronized from one Panel (avoiding config drift), and fall back automatically to the next healthy Edge if a DNS node's preferred Edge goes down or is flagged.
 3. **Realistic L4 IP sizing.** Scope Smart DNS L4 to domain-addressed login, chat and lobby endpoints (e.g. Battle.net `1119`, Riot Chat `5223`, CoD/Xbox `3074`, Supercell `9339`, EA Blaze), not raw-IP UDP match servers. Unique-port services share the primary Edge IP; only same-port multi-destination endpoints require extra pool IPs, so **8–14 IPs (`/28`)** cover practical Smart DNS needs without a `/24`.
 
-### 2. Analytics & QoE upgrades (Priority #2 — Implemented)
+### 2. Analytics & QoE upgrades
 
 1. **Remaining core charts.** Outbound traffic time-series by tag (`Top 8 + Other`), `Top 8 + Other` domains, `Top 10` clients by both GB and DNS query count, historical client status trends (Migration 14 `client_status_stats` with 30-day retention), page-wide server filter with `NodeStatsModal` drill-down, interactive Jalali/Gregorian date picker, hardware totals (CPU cores, RAM/disk capacity), per-node upload/download split, and Cache / Protocol / Layer donut charts.
 2. **Cost & Bypass ROI.** Separate expensive Iran/tunnel (`1x`) traffic from direct foreign Edge (`0x`) traffic, quantify bandwidth saved by Global CDN Bypass, and surface high-traffic non-bypassed candidates with one-click M5 policy preview bypass.
 3. **Service-level view & QoE.** Aggregate traffic and errors by service/group alongside raw domains, track deduplicated L7 failure rates (reset/timeout/TLS fail/refused/failed) per Edge and service, and expose DNS latency (`p50/p95/p99`) and `SERVFAIL` rate per DNS node.
 4. **Abuse detection & reporting.** Flag excessive IP-hopping (account sharing) and sudden >=3x query/traffic spikes; add period-over-period deltas on KPI cards, formula-sanitized CSV export (`GET /api/v1/analytics/export`), scheduled daily/weekly + on-demand Telegram summary digests (`POST /api/v1/analytics/digest/send`), and read-only superadmin MCP `get_analytics_summary`.
-5. **Local verification.** `go vet ./...`, `go build ./...`, `cd web && npm run check && npm run build` (12 pages), and `go test -race -count=1 ./...` passed across all 18 Go test packages against isolated local PostgreSQL (`TestTimescaleHypertablesCompressionAndRetention` and `TestDBStats/timescaledb` skipped due to missing TimescaleDB extension).
+5. **Backup and restore** (`92a11e8`). Snapshots include client-status history. Legacy snapshots clear stale samples, and SQLite replacement clears them when importing logs. Staged restores accept legacy node records before migration 13.
+6. **Release verification.** Go vet, build and race tests passed with isolated PostgreSQL 17 and TimescaleDB 2.32.3 coverage. TypeScript checks and the 12-page web build passed.
 
 ## M8 · Performance and maintainability
 
