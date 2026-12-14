@@ -127,6 +127,7 @@ func (w *webServer) registerMCPTools(s *mcp.Server, admin *store.Admin) {
 	}
 
 	w.registerAutomationMCP(s, admin)
+	w.registerGREMCP(s, admin)
 
 	// ---- Read-only tools ----
 

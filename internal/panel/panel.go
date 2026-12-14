@@ -27,7 +27,9 @@ import (
 	"github.com/Sir-MmD/dns-ui/internal/dnssrv"
 	"github.com/Sir-MmD/dns-ui/internal/engine"
 	"github.com/Sir-MmD/dns-ui/internal/geo"
+	"github.com/Sir-MmD/dns-ui/internal/gre"
 	"github.com/Sir-MmD/dns-ui/internal/logs"
+	"github.com/Sir-MmD/dns-ui/internal/node"
 	"github.com/Sir-MmD/dns-ui/internal/pki"
 	"github.com/Sir-MmD/dns-ui/internal/store"
 	"github.com/Sir-MmD/dns-ui/internal/webhook"
@@ -53,7 +55,11 @@ type Panel struct {
 	cfgVer           atomic.Int64
 	xrayGen          atomic.Int64
 	mgmtXrayDial     func(ctx context.Context, tag, targetAddr string) (net.Conn, error) // optional override for tests
+	greProbeDial     node.DialFunc                                                       // optional override for tests
 	rebuildFn        func() (PolicyReconcileReport, error)                               // optional override for tests
+	greMgr           *gre.Manager
+	greStore         greNodeStore // optional override for tests; defaults to DB
+	greLocks         sync.Map
 	localNodeID      atomic.Int64
 	automationCursor string
 	automationMu     sync.Mutex
@@ -103,7 +109,7 @@ func OpenWithConfig(dir string, cfg store.Config) (*Panel, error) {
 	if err != nil {
 		return nil, fmt.Errorf("database: %w", err)
 	}
-	p := &Panel{Dir: dir, DB: db, Started: time.Now(), restart: make(chan struct{}, 1), m: newMetrics()}
+	p := &Panel{Dir: dir, DB: db, Started: time.Now(), restart: make(chan struct{}, 1), m: newMetrics(), greMgr: gre.NewManager(nil)}
 	p.usage = newUsageTracker(p)
 	p.sys = newSysHandler(slog.NewTextHandler(os.Stderr, &slog.HandlerOptions{Level: slog.LevelInfo}), db)
 	p.Log = slog.New(p.sys)

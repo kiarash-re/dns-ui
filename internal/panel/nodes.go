@@ -4,6 +4,7 @@ import (
 	"cmp"
 	"context"
 	"errors"
+	"fmt"
 	"math/rand/v2"
 	"net"
 	"net/netip"
@@ -70,6 +71,7 @@ type remoteNode struct {
 	port            int
 	mgmtMode        string
 	mgmtXrayTag     string
+	mgmtGRESig      string
 	xrayGen         int64
 	client          *node.Client
 	cfg             engine.Config
@@ -319,20 +321,25 @@ func (m *nodeManager) sync(nodes []*store.Node) {
 		port := n.EffectiveMgmtPort()
 		mode := n.EffectiveMgmtMode()
 		tag := strings.TrimSpace(n.MgmtXrayTag)
+		greSig := nodeGRESignature(n.MgmtGRE)
 		r.mu.Lock()
 		r.name = n.Name
 		r.drain = n.Drain
 		settings := n.EffectiveMgmtSettings()
 		needsRebuild := r.settings != settings || r.client == nil || r.host != host || r.port != port ||
-			r.mgmtMode != mode || r.mgmtXrayTag != tag ||
+			r.mgmtMode != mode || r.mgmtXrayTag != tag || r.mgmtGRESig != greSig ||
 			(mode == "xray" && r.xrayGen != curXrayGen)
 		if needsRebuild {
 			if r.client != nil {
 				r.client.Close()
 			}
 			r.host, r.port = host, port
-			r.mgmtMode, r.mgmtXrayTag = mode, tag
+			r.mgmtMode, r.mgmtXrayTag, r.mgmtGRESig = mode, tag, greSig
 			r.xrayGen = curXrayGen
+			if mode == store.MgmtModeGRE4 || mode == store.MgmtModeGRE6 {
+				nodeCopy := *n
+				go m.p.ensurePanelGRE(&nodeCopy)
+			}
 			r.client = m.p.managementClient(n, mode)
 			r.settings = settings
 			r.since = time.Now()
@@ -360,18 +367,43 @@ func (m *nodeManager) sync(nodes []*store.Node) {
 	}
 }
 
+func nodeGRESignature(cfg store.NodeGREConfig) string {
+	return fmt.Sprintf("%s|%s|%s|%s|%s|%s|%d|%d|%d|%d|%d",
+		cfg.Mode, cfg.Interface, cfg.PanelOuterIP, cfg.NodeOuterIP,
+		cfg.PanelInnerIP, cfg.NodeInnerIP, cfg.PrefixLen, cfg.MTU, cfg.TTL, cfg.Key, cfg.MSS)
+}
+
 func (p *Panel) managementClient(n *store.Node, mode string) *node.Client {
 	id := n.ID
 	var dial node.DialFunc
-	if mode == "xray" {
+	var host string
+	switch strings.ToLower(strings.TrimSpace(mode)) {
+	case store.MgmtModeGRE4, store.MgmtModeGRE6:
+		host = strings.TrimSpace(n.MgmtGRE.NodeInnerIP)
+		if host == "" {
+			host = n.EffectiveMgmtAddr()
+		}
+		if p.greProbeDial != nil {
+			dial = p.greProbeDial
+		}
+	case store.MgmtModeXray:
+		host = strings.TrimSpace(n.MgmtAddr)
+		if host == "" {
+			host = strings.TrimSpace(n.Addr)
+		}
 		tag := strings.TrimSpace(n.MgmtXrayTag)
 		dial = func(ctx context.Context, _ string, addr string) (net.Conn, error) {
 			return p.dialManagementViaXray(ctx, tag, addr)
 		}
+	default: // "direct"
+		host = strings.TrimSpace(n.MgmtAddr)
+		if host == "" {
+			host = strings.TrimSpace(n.Addr)
+		}
 	}
 	o := n.EffectiveMgmtSettings()
-	return node.NewClientWithOptions(id, n.EffectiveMgmtAddr(), n.EffectiveMgmtPort(), p.CA, func(serial string) bool {
-		return p.nodeCertOK(id, serial)
+	return node.NewClientWithOptions(id, host, n.EffectiveMgmtPort(), p.CA, func(serial string) bool {
+		return p.greCertOK(id, serial)
 	}, dial, node.ClientOptions{
 		Protocol:          o.Protocol,
 		ConnectTimeout:    time.Duration(o.ConnectTimeoutMS) * time.Millisecond,
@@ -469,12 +501,23 @@ func (m *nodeManager) run(ctx context.Context) {
 	defer m.sync(nil)
 	t := time.NewTicker(time.Second)
 	local := time.NewTicker(3 * time.Second)
+	greReconcile := time.NewTicker(30 * time.Second)
+	defer greReconcile.Stop()
 	defer local.Stop()
 	defer t.Stop()
+	var greBusy atomic.Bool
 	for {
 		select {
 		case <-ctx.Done():
 			return
+		case <-greReconcile.C:
+			if greBusy.CompareAndSwap(false, true) {
+				go func() {
+					defer greBusy.Store(false)
+					m.p.reconcilePanelGRE(ctx)
+				}()
+			}
+			continue
 		case <-local.C:
 			m.collectLocal()
 			m.p.m.sample(m.p.DNS.Total()+m.edgeQueries.Load(), m.p.proxiedShare(30*time.Second))

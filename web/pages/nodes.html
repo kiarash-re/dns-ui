@@ -75,6 +75,7 @@
 .checks label{ display:inline-flex; align-items:center; gap:7px; cursor:pointer; }
 .checks input{ accent-color:var(--accent); width:15px; height:15px; }
 .tag--xray{ background:var(--accent-weak); color:var(--accent); }
+.tag--gre{ background:var(--info-weak); color:var(--info); }
 .badge.role-fd{ background:var(--ok-weak); color:var(--text-2); }
 .badge.role-ir{ background:var(--accent-weak); color:var(--accent); }
 .badge.role-cp{ background:var(--info-weak); color:var(--info); }
@@ -112,6 +113,39 @@
 
 /* Xray update modal */
 .nx-cur{ padding:10px 12px; border-radius:10px; background:var(--surface-2); font-size:calc(12.5px*var(--fs)); margin-bottom:14px; display:flex; align-items:center; gap:8px; flex-wrap:wrap; }
+
+/* GRE tunnel modal */
+#m-node-gre .dialog-foot{ flex-wrap:wrap; align-items:center; }
+.ng-sec{ margin-bottom:14px; }
+.ng-summary{ display:flex; align-items:center; gap:8px; flex-wrap:wrap; padding:10px 12px; border-radius:10px; background:var(--surface-2); border:1px solid var(--border); font-size:calc(12px*var(--fs)); }
+.ng-summary .ng-kv{ display:inline-flex; align-items:center; gap:5px; color:var(--text-2); }
+.ng-summary .ng-kv b{ color:var(--text); font-family:var(--font-mono); font-weight:600; }
+.ng-banners{ display:flex; flex-direction:column; gap:8px; }
+.ng-banners:empty{ display:none; }
+.ng-banners .callout ul{ margin:4px 0 0; padding-inline-start:18px; }
+.ng-ifaces{ display:grid; grid-template-columns:repeat(2,minmax(0,1fr)); gap:10px; }
+@media (max-width:640px){ .ng-ifaces{ grid-template-columns:1fr; } }
+.ng-iface{ background:var(--surface-2); border:1px solid var(--border); border-radius:10px; padding:10px 12px; display:flex; flex-direction:column; gap:6px; min-width:0; }
+.ng-iface-head{ display:flex; align-items:center; justify-content:space-between; gap:8px; font-weight:600; font-size:calc(12.5px*var(--fs)); }
+.ng-iface-meta{ display:grid; grid-template-columns:auto minmax(0,1fr); gap:4px 10px; font-size:calc(11.5px*var(--fs)); }
+.ng-iface-meta dt{ color:var(--text-3); }
+.ng-iface-meta dd{ margin:0; font-family:var(--font-mono); color:var(--text-2); overflow:hidden; text-overflow:ellipsis; white-space:nowrap; text-align:end; }
+.ng-stages{ border:1px solid var(--border); border-radius:10px; padding:10px 12px; background:var(--surface-2); }
+.ng-stages-h{ font-size:calc(12px*var(--fs)); font-weight:700; color:var(--text); margin-bottom:8px; display:flex; align-items:center; gap:6px; }
+.ng-stage-list{ display:flex; flex-direction:column; gap:6px; }
+.ng-stage{ display:grid; grid-template-columns:auto minmax(0,1fr) auto; gap:4px 10px; align-items:start; padding:6px 8px; border-radius:8px; background:var(--surface); border:1px solid var(--border); font-size:calc(12px*var(--fs)); }
+.ng-stage-lbl{ font-weight:600; color:var(--text); }
+.ng-stage-msg{ font-size:calc(11.5px*var(--fs)); color:var(--text-2); margin-top:2px; word-break:break-word; }
+.ng-stage-err{ font-family:var(--font-mono); font-size:calc(11px*var(--fs)); color:var(--error); margin-top:2px; word-break:break-word; }
+.ng-stage-ms{ font-family:var(--font-mono); font-size:calc(11px*var(--fs)); color:var(--text-3); white-space:nowrap; }
+.ng-form-box{ border-top:1px solid var(--border); padding-top:14px; }
+.ng-grid{ display:grid; grid-template-columns:repeat(2,minmax(0,1fr)); gap:10px 12px; }
+.ng-grid.three{ grid-template-columns:repeat(3,minmax(0,1fr)); }
+@media (max-width:640px){ .ng-grid, .ng-grid.three{ grid-template-columns:1fr; } }
+.ng-hint-btn{ background:transparent; border:0; padding:0; color:var(--accent); font:inherit; cursor:pointer; text-decoration:underline; }
+#ng-adv summary{ cursor:pointer; padding-block:8px; font-weight:600; font-size:calc(12.5px*var(--fs)); color:var(--text-2); }
+.ng-callout-actions{ margin-top:8px; display:flex; gap:8px; flex-wrap:wrap; }
+.badge.info{ background:var(--info-weak); color:var(--info); }
 </style>
 </head>
 <body>
@@ -183,15 +217,28 @@
       </div></div>
       <div class="frow" id="n-port-row"><label for="n-port" data-i18n="nodes.node_port">Node port</label><div><input class="input mono" id="n-port" value="2097" style="max-width:120px"><div class="hint">The panel reaches the node here (TCP, mTLS). Open it in the node's firewall.</div></div></div>
       <div class="frow" id="n-mgmt-mode-row"><label for="n-mgmt-mode" data-i18n="nodes.mgmt_mode">Management path</label><div>
-        <select class="select" id="n-mgmt-mode" style="max-width:240px">
+        <select class="select" id="n-mgmt-mode" style="max-width:260px">
           <option value="direct" data-i18n="nodes.mgmt_direct">Direct</option>
           <option value="xray" data-i18n="nodes.mgmt_xray">Via Panel Xray</option>
+          <option value="gre4" data-i18n="nodes.mgmt_gre4">GRE4 Tunnel (IPv4)</option>
+          <option value="gre6" data-i18n="nodes.mgmt_gre6">GRE6 Tunnel (IPv6)</option>
         </select>
         <div class="hint" data-i18n="nodes.mgmt_mode_hint">How the panel connects to this node's mTLS API. DNS answers always return the node's public address.</div>
       </div></div>
       <div class="frow" id="n-mgmt-xray-row" hidden><label for="n-mgmt-xray-tag" data-i18n="nodes.mgmt_xray_tag">Xray outbound tag</label><div>
         <input class="input mono" id="n-mgmt-xray-tag" data-i18n-placeholder="nodes.mgmt_xray_tag_placeholder" placeholder="Leave empty for active outbound" style="max-width:260px">
         <div class="hint" data-i18n="nodes.mgmt_xray_tag_hint">Optional panel Xray outbound tag. Empty uses the currently active outbound.</div>
+      </div></div>
+      <div class="frow" id="n-mgmt-gre-row" hidden><label data-i18n="nodes.gre_btn">GRE Tunnel</label><div>
+        <div class="callout">
+          <svg class="icon icon-16" style="flex-shrink:0"><use href="#i-link"></use></svg>
+          <div>
+            <div id="n-mgmt-gre-text" data-i18n="nodes.mgmt_gre_callout">GRE tunnels are provisioned via a safe 6-stage verification &amp; cutover wizard with automatic dead-man's-switch rollback so you never lose management access.</div>
+            <div class="ng-callout-actions">
+              <button type="button" class="btn btn--primary" id="n-open-gre"><svg class="icon icon-14"><use href="#i-link"></use></svg><span data-i18n="nodes.mgmt_gre_open_wizard">Configure / Activate GRE Tunnel</span></button>
+            </div>
+          </div>
+        </div>
       </div></div>
       <div class="frow" id="n-mgmt-addr-row"><label for="n-mgmt-addr" data-i18n="nodes.mgmt_endpoint">Management address</label><div>
         <div style="display:flex;gap:8px;flex-wrap:wrap">
@@ -325,6 +372,111 @@
       <span style="flex:1"></span>
       <button type="button" class="btn" data-close data-i18n="common.cancel">Cancel</button>
       <button type="button" class="btn btn--primary" id="nx-update"><svg class="icon icon-14"><use href="#i-download"></use></svg><span data-i18n="nodes.install_update">Install / Update Xray</span></button>
+    </div>
+  </div>
+</div>
+
+<!-- GRE Management Tunnel Modal -->
+<div class="modal" id="m-node-gre" hidden>
+  <div class="dialog dialog--wide" role="dialog" aria-modal="true" aria-labelledby="ng-title">
+    <div class="dialog-head"><h2 id="ng-title" data-i18n="nodes.gre_title">GRE Management Tunnel</h2><button class="icon-btn" data-close aria-label="Close"><svg class="icon icon-16"><use href="#i-x"></use></svg></button></div>
+    <div class="dialog-body">
+      <div id="ng-loading" class="empty" hidden data-i18n="common.loading">Loading…</div>
+      <div id="ng-content">
+        <div class="ng-sec" id="ng-overview"></div>
+        <div class="ng-sec ng-banners" id="ng-banners"></div>
+        <div class="ng-sec ng-ifaces" id="ng-ifaces"></div>
+        <div class="ng-sec" id="ng-error-box" hidden></div>
+        <div class="ng-sec" id="ng-stages" hidden></div>
+
+        <div class="ng-form-box" id="ng-form">
+          <div class="frow">
+            <label for="ng-mode" data-i18n="nodes.gre_mode_label">Tunnel mode</label>
+            <div>
+              <select class="select" id="ng-mode" style="max-width:260px">
+                <option value="gre4" data-i18n="nodes.mgmt_gre4">GRE4 Tunnel (IPv4)</option>
+                <option value="gre6" data-i18n="nodes.mgmt_gre6">GRE6 Tunnel (IPv6)</option>
+              </select>
+            </div>
+          </div>
+
+          <div class="ng-sec callout" id="ng-mode-info"></div>
+
+          <div class="ng-sec ng-grid">
+            <div class="field">
+              <label for="ng-panel-outer" data-i18n="nodes.gre_panel_outer_ip">Panel outer IP</label>
+              <input class="input mono" id="ng-panel-outer" dir="ltr" autocomplete="off" spellcheck="false" placeholder="203.0.113.10">
+              <div class="help" id="ng-panel-outer-hint"></div>
+            </div>
+            <div class="field">
+              <label for="ng-node-outer" data-i18n="nodes.gre_node_outer_ip">Node outer IP</label>
+              <input class="input mono" id="ng-node-outer" dir="ltr" autocomplete="off" spellcheck="false" placeholder="198.51.100.50">
+              <div class="help" id="ng-node-outer-hint"></div>
+            </div>
+          </div>
+
+          <div class="ng-sec ng-grid three">
+            <div class="field">
+              <label for="ng-panel-inner" data-i18n="nodes.gre_panel_inner_ip">Panel inner IP</label>
+              <input class="input mono" id="ng-panel-inner" dir="ltr" autocomplete="off" spellcheck="false" placeholder="10.250.2.1">
+            </div>
+            <div class="field">
+              <label for="ng-node-inner" data-i18n="nodes.gre_node_inner_ip">Node inner IP</label>
+              <input class="input mono" id="ng-node-inner" dir="ltr" autocomplete="off" spellcheck="false" placeholder="10.250.2.2">
+            </div>
+            <div class="field">
+              <label for="ng-prefix-len" data-i18n="nodes.gre_prefix_len">Prefix length</label>
+              <input class="input mono" id="ng-prefix-len" type="number" dir="ltr" min="1" max="127" value="30">
+            </div>
+          </div>
+
+          <div class="ng-sec ng-grid three">
+            <div class="field">
+              <label for="ng-iface" data-i18n="nodes.gre_interface">Interface name</label>
+              <input class="input mono" id="ng-iface" dir="ltr" autocomplete="off" spellcheck="false" maxlength="15" placeholder="dnsgre2">
+            </div>
+            <div class="field">
+              <label for="ng-mtu" data-i18n="nodes.gre_mtu">MTU</label>
+              <input class="input mono" id="ng-mtu" type="number" dir="ltr" min="576" max="1476" value="1400">
+            </div>
+            <div class="field">
+              <label for="ng-ttl" data-i18n="nodes.gre_ttl">TTL / Hop limit</label>
+              <input class="input mono" id="ng-ttl" type="number" dir="ltr" min="1" max="255" value="64">
+            </div>
+          </div>
+
+          <details id="ng-adv" class="ng-sec">
+            <summary data-i18n="nodes.gre_advanced">Advanced GRE options</summary>
+            <div class="ng-grid three" style="margin-top:8px">
+              <div class="field">
+                <label for="ng-key" data-i18n="nodes.gre_key">GRE key (0 = disabled)</label>
+                <input class="input mono" id="ng-key" type="number" dir="ltr" min="0" max="4294967295" value="0">
+              </div>
+              <div class="field">
+                <label for="ng-mss" data-i18n="nodes.gre_mss">TCP MSS clamp (0 = auto)</label>
+                <input class="input mono" id="ng-mss" type="number" dir="ltr" min="0" max="1436" value="0">
+              </div>
+              <div class="field">
+                <label for="ng-fallback" data-i18n="nodes.gre_fallback_mode">Fallback management path</label>
+                <select class="select" id="ng-fallback">
+                  <option value="direct" data-i18n="nodes.mgmt_direct">Direct</option>
+                  <option value="xray" data-i18n="nodes.mgmt_xray">Via Panel Xray</option>
+                </select>
+                <div class="help" data-i18n="nodes.gre_fallback_hint">Management path restored when disconnecting or deleting the GRE tunnel.</div>
+              </div>
+            </div>
+          </details>
+        </div>
+      </div>
+    </div>
+    <div class="dialog-foot">
+      <button type="button" class="btn" id="ng-refresh"><svg class="icon icon-14"><use href="#i-refresh"></use></svg><span data-i18n="common.refresh">Refresh</span></button>
+      <button type="button" class="btn btn--danger" id="ng-delete" hidden><svg class="icon icon-14"><use href="#i-trash"></use></svg><span data-i18n="nodes.gre_delete">Delete Tunnel</span></button>
+      <button type="button" class="btn" id="ng-disconnect" hidden><span data-i18n="nodes.gre_disconnect">Disconnect (Fallback)</span></button>
+      <button type="button" class="btn" id="ng-reconnect" hidden><span data-i18n="nodes.gre_reconnect">Reconnect</span></button>
+      <span style="flex:1"></span>
+      <button type="button" class="btn" data-close data-i18n="common.close">Close</button>
+      <button type="button" class="btn btn--primary" id="ng-apply"><svg class="icon icon-14"><use href="#i-link"></use></svg><span data-i18n="nodes.gre_apply">Setup &amp; Activate Tunnel</span></button>
     </div>
   </div>
 </div>

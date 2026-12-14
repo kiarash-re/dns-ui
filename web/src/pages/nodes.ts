@@ -44,10 +44,102 @@ interface NodePoolSummary {
   recommended_pool_size: string;
   sizing_hint?: 'direct_only' | 'compact_28' | 'oversized' | string;
 }
+interface NodeGREConfig {
+  mode?: string;
+  interface?: string;
+  panel_outer_ip?: string;
+  node_outer_ip?: string;
+  panel_inner_ip?: string;
+  node_inner_ip?: string;
+  prefix_len?: number;
+  mtu?: number;
+  ttl?: number;
+  key?: number;
+  mss?: number;
+  fallback_mode?: string;
+}
+interface GREStageResult {
+  stage: string;
+  label: string;
+  status: 'ok' | 'failed' | 'skipped' | 'rolled_back' | 'running' | string;
+  duration_ms?: number;
+  message?: string;
+  error?: string;
+}
+interface NodeGREState {
+  status?: string;
+  last_action?: string;
+  last_attempt_at?: number;
+  last_success_at?: number;
+  last_error?: string;
+  hint?: string;
+  latency_ms?: number;
+  mtu_verified?: boolean;
+  stages?: GREStageResult[];
+}
+interface GREPreflightResult {
+  ok: boolean;
+  os: string;
+  mode: string;
+  has_ip_binary: boolean;
+  has_modprobe: boolean;
+  kernel_module_loaded: boolean;
+  ipv6_enabled: boolean;
+  can_manage_links: boolean;
+  warnings?: string[];
+  errors?: string[];
+}
+interface GREInterfaceStatus {
+  interface: string;
+  exists: boolean;
+  up: boolean;
+  oper_state?: string;
+  mtu?: number;
+  addrs?: string[];
+  rx_bytes?: number;
+  tx_bytes?: number;
+  rx_packets?: number;
+  tx_packets?: number;
+  error?: string;
+}
+interface NodeGREStatusResponse {
+  configured: boolean;
+  committed?: Record<string, unknown>;
+  staged?: Record<string, unknown>;
+  staged_expires_at?: number;
+  interface: GREInterfaceStatus;
+  preflight: GREPreflightResult;
+  error?: string;
+}
+interface GREGetResponse {
+  node_id: number;
+  mgmt_mode: string;
+  config: NodeGREConfig;
+  state: NodeGREState;
+  panel_status: GREInterfaceStatus;
+  panel_preflight: Record<string, GREPreflightResult>;
+  node_reachable: boolean;
+  node_unsupported: boolean;
+  node_status?: NodeGREStatusResponse | null;
+  node_error?: string;
+  detected_panel_v4?: string;
+  detected_panel_v6?: string;
+  defaults: Record<string, NodeGREConfig>;
+}
+interface GREApplyResponse {
+  ok: boolean;
+  mgmt_mode?: string;
+  config?: NodeGREConfig;
+  state?: NodeGREState;
+  stages?: GREStageResult[];
+  error?: string;
+  hint?: string;
+}
 interface Node {
   id: number; name: string; local: boolean; enabled: boolean; drain?: boolean; addr: string; addr6: string; api_port: number;
   mgmt_settings?: { protocol?: string; [key: string]: string | number | undefined };
   mgmt_addr?: string; mgmt_port?: number; mgmt_mode?: string; mgmt_xray_tag?: string;
+  mgmt_gre?: NodeGREConfig; mgmt_gre_state?: NodeGREState;
   l7: boolean; l4: boolean; dns: boolean; xray: boolean; pool: string[];
   preferred_edge_id?: number; edge_overrides?: Record<string, number>;
   edge_affinity?: NodeEdgeAffinityStatus; pool_summary?: NodePoolSummary;
@@ -100,6 +192,64 @@ function sysHtml(s?: SysStats): string {
   if (!parts.length) return '';
   const tip = s.load1 > 0 ? ' title="Load average (1m): ' + s.load1.toFixed(2) + '"' : '';
   return '<div class="n-sys"' + tip + '>' + parts.join(' · ') + '</div>';
+}
+
+function isGREMode(m?: string): m is 'gre4' | 'gre6' {
+  return m === 'gre4' || m === 'gre6';
+}
+
+function isGREConfigured(cfg?: NodeGREConfig | null): boolean {
+  if (!cfg) return false;
+  return !!(
+    (cfg.mode && cfg.mode.trim())
+    || (cfg.panel_outer_ip && cfg.panel_outer_ip.trim())
+    || (cfg.node_outer_ip && cfg.node_outer_ip.trim())
+    || (cfg.panel_inner_ip && cfg.panel_inner_ip.trim())
+    || (cfg.node_inner_ip && cfg.node_inner_ip.trim())
+  );
+}
+
+function greModeDisplay(mode?: string): string {
+  if (mode === 'gre4') return 'GRE4';
+  if (mode === 'gre6') return 'GRE6';
+  if (mode === 'xray') return tr('nodes.mgmt_xray', 'Via Panel Xray');
+  return tr('nodes.mgmt_direct', 'Direct');
+}
+
+function greStatusLabel(st?: string): string {
+  const s = st || 'unconfigured';
+  return tr('nodes.gre_status_' + s, s);
+}
+
+function greStatusTone(st?: string): string {
+  switch (st) {
+    case 'active': return 'ok';
+    case 'provisioning': return 'info';
+    case 'degraded':
+    case 'rolled_back': return 'warn';
+    case 'failed': return 'err';
+    default: return '';
+  }
+}
+
+async function greRequest<T>(method: string, path: string, body?: unknown): Promise<{ ok: boolean; status: number; data: T | null; errorText: string }> {
+  const init: RequestInit = { method, headers: { 'X-DNS-UI': '1' }, credentials: 'same-origin' };
+  if (body !== undefined) {
+    (init.headers as Record<string, string>)['Content-Type'] = 'application/json';
+    init.body = JSON.stringify(body);
+  }
+  const r = await fetch('api/v1/' + path, init);
+  if (r.status === 401 && !location.pathname.endsWith('/login')) {
+    location.href = 'login';
+    throw new Error('sign in first');
+  }
+  const text = await r.text();
+  let data: T | null = null;
+  try { data = text ? JSON.parse(text) as T : null; } catch { /* not JSON */ }
+  const errMsg = (data && typeof data === 'object' && 'error' in data && typeof (data as { error?: unknown }).error === 'string')
+    ? String((data as { error?: string }).error)
+    : (text || r.statusText);
+  return { ok: r.ok, status: r.status, data, errorText: errMsg };
 }
 
 function meterClass(pct: number): string {
@@ -302,6 +452,21 @@ start(async () => {
       + (n.dns ? '<span class="tag tag--dns">DNS</span>' : '')
       + (n.xray ? '<span class="tag tag--xray">Xray</span>' : '')
       + (!n.local && n.mgmt_mode === 'xray' ? '<span class="tag tag--xray" title="' + esc(tr('nodes.mgmt_via_xray_tip', 'Managed via panel Xray')) + '">' + esc(tr('nodes.mgmt_xray_badge', 'Mgmt: Xray')) + (n.mgmt_xray_tag ? ' (' + esc(n.mgmt_xray_tag) + ')' : '') + '</span>' : '')
+      + (!n.local && isGREMode(n.mgmt_mode) ? (() => {
+        const modeUp = n.mgmt_mode!.toUpperCase();
+        const iface = n.mgmt_gre?.interface || '';
+        const peer = n.mgmt_gre?.node_inner_ip || '';
+        const arrow = document.documentElement.dir === 'rtl' ? '←' : '→';
+        const suffix = iface && peer ? ' (' + iface + ' ' + arrow + ' ' + peer + ')' : iface ? ' (' + iface + ')' : '';
+        const tip = tr('nodes.mgmt_gre_tip', 'Managed via {mode} tunnel ({iface} → {ip})', { mode: modeUp, iface: iface || '-', ip: peer || '-' });
+        return '<span class="tag tag--gre" title="' + esc(tip) + '"><bdi>' + esc(tr('nodes.mgmt_gre_badge', 'Mgmt: {mode}', { mode: modeUp })) + esc(suffix) + '</bdi></span>';
+      })() : '')
+      + (!n.local && (n.mgmt_gre_state?.status === 'degraded' || n.mgmt_gre_state?.status === 'rolled_back' || n.mgmt_gre_state?.status === 'failed') ? (() => {
+        const st = n.mgmt_gre_state!.status!;
+        const tone = st === 'failed' ? 'err' : 'warn';
+        const tip = n.mgmt_gre_state?.last_error ? ' title="' + esc(n.mgmt_gre_state.last_error) + '"' : '';
+        return '<span class="badge ' + tone + '"' + tip + '>GRE: ' + esc(greStatusLabel(st)) + '</span>';
+      })() : '')
       + (!n.local && n.mgmt_addr ? '<span class="tag" title="' + esc(tr('nodes.mgmt_custom_addr_tip', 'Custom management endpoint')) + '">Mgmt: ' + esc(n.mgmt_addr) + (n.mgmt_port ? ':' + n.mgmt_port : '') + '</span>' : '')
       + (l.reachable && !l.traffic_eligible && !n.local ? '<span class="badge warn">' + esc(mg('excluded')) + '</span>' : '')
       + (l.docker ? '<span class="tag">Docker</span>' : '')
@@ -319,6 +484,7 @@ start(async () => {
       + '<div class="n-actions">'
       + '<button type="button" class="icon-btn" data-stats="' + n.id + '" data-id="' + n.id + '" aria-label="Stats" title="' + esc(tr('nodes.stats', 'Stats')) + '">' + icon('i-gauge', 'icon-16') + '</button>'
       + (!n.local && n.joined ? '<button type="button" class="icon-btn" data-diag="' + n.id + '" aria-label="' + esc(t('nodes.diag')) + '" title="' + esc(t('nodes.diag')) + '">' + icon('i-activity', 'icon-16') + '</button>' : '')
+      + (!n.local ? '<button type="button" class="icon-btn' + (isGREMode(n.mgmt_mode) ? ' is-on' : '') + '" data-gre="' + n.id + '" data-id="' + n.id + '" aria-label="' + esc(tr('nodes.gre_btn', 'GRE Tunnel')) + '" title="' + esc(tr('nodes.gre_btn', 'GRE Tunnel')) + '">' + icon('i-link', 'icon-16') + '</button>' : '')
       + (canOperate ? '<button type="button" class="icon-btn" data-logs="' + n.id + '" data-id="' + n.id + '" aria-label="Logs" title="' + esc(tr('nodes.live_logs', 'Live logs')) + '">' + icon('i-terminal', 'icon-16') + '</button>' : '')
       + (canOperate ? '<button type="button" class="icon-btn" data-sync="' + n.id + '" data-id="' + n.id + '" aria-label="Force sync" title="' + esc(tr('nodes.sync', 'Force sync')) + '">' + icon('i-route', 'icon-16') + '</button>' : '')
       + (canOperate ? '<button type="button" class="icon-btn" data-geo="' + n.id + '" data-id="' + n.id + '" aria-label="Update geofiles" title="' + esc(tr('nodes.geo_update', 'Update geofiles')) + '">' + icon('i-map', 'icon-16') + '</button>' : '')
@@ -368,7 +534,7 @@ start(async () => {
   function filteredNodes(): Node[] {
     const q = inp('n-q').value.trim().toLowerCase();
     return nodes.filter(n => {
-      if (q && !n.name.toLowerCase().includes(q) && !n.addr.toLowerCase().includes(q) && !(n.mgmt_addr || '').toLowerCase().includes(q)) return false;
+      if (q && !n.name.toLowerCase().includes(q) && !n.addr.toLowerCase().includes(q) && !(n.mgmt_addr || '').toLowerCase().includes(q) && !(n.mgmt_gre?.interface || '').toLowerCase().includes(q) && !(n.mgmt_gre?.node_inner_ip || '').toLowerCase().includes(q)) return false;
       if (roleFilter === 'dns' && !n.dns) return false;
       if (roleFilter === 'edge' && !isEdgeOnly(n)) return false;
       if (statusFilter === 'online' && !isOnline(n)) return false;
@@ -498,10 +664,23 @@ start(async () => {
   }
   function mgmtVis() {
     const isLocal = !!(self && self.local);
+    const mode = sel('n-mgmt-mode').value;
+    const isGRE = !isLocal && isGREMode(mode);
     $('n-advanced').hidden = isLocal;
     $('n-mgmt-mode-row').hidden = isLocal;
     $('n-mgmt-addr-row').hidden = isLocal;
-    $('n-mgmt-xray-row').hidden = isLocal || sel('n-mgmt-mode').value !== 'xray';
+    $('n-mgmt-xray-row').hidden = isLocal || mode !== 'xray';
+    $('n-mgmt-gre-row').hidden = !isGRE;
+    if (isGRE) {
+      const openBtn = $<HTMLButtonElement>('n-open-gre');
+      if (self) {
+        $('n-mgmt-gre-text').textContent = tr('nodes.mgmt_gre_callout', "GRE tunnels are provisioned via a safe 6-stage verification & cutover wizard with automatic dead-man's-switch rollback so you never lose management access.");
+        openBtn.hidden = false;
+      } else {
+        $('n-mgmt-gre-text').textContent = tr('nodes.mgmt_gre_callout_new', 'Save and join this node using Direct or Xray first, then open the GRE Tunnel wizard to safely verify and cut over.');
+        openBtn.hidden = true;
+      }
+    }
   }
   function drawPool() {
     $('n-pool').innerHTML = pool.filter(p => !self || self.detected.indexOf(p) < 0).map(p => '<span class="dtag" style="background:color-mix(in srgb,var(--s3) 14%,transparent);color:var(--s3)">' + esc(p) + '<button type="button" data-rmp="' + esc(p) + '" aria-label="Remove">' + icon('i-x', 'icon-14') + '</button></span>').join('');
@@ -583,7 +762,8 @@ start(async () => {
     inp('n-drain').checked = n ? !!n.drain : false;
     inp('n-name').value = n ? n.name : ''; inp('n-addr').value = n ? n.addr : '';
     inp('n-port').value = String(n && n.api_port ? n.api_port : 2097);
-    sel('n-mgmt-mode').value = n && n.mgmt_mode === 'xray' ? 'xray' : 'direct';
+    const curMgmtMode = n && (n.mgmt_mode === 'xray' || n.mgmt_mode === 'gre4' || n.mgmt_mode === 'gre6') ? n.mgmt_mode : 'direct';
+    sel('n-mgmt-mode').value = curMgmtMode;
     inp('n-mgmt-xray-tag').value = n && n.mgmt_xray_tag ? n.mgmt_xray_tag : '';
     inp('n-mgmt-addr').value = n && n.mgmt_addr ? n.mgmt_addr : '';
     inp('n-mgmt-port').value = n && n.mgmt_port ? String(n.mgmt_port) : '';
@@ -607,6 +787,14 @@ start(async () => {
   inp('n-l4').addEventListener('change', poolVis);
   inp('n-dns').addEventListener('change', dnsVis);
   sel('n-mgmt-mode').addEventListener('change', mgmtVis);
+  $('n-open-gre').addEventListener('click', () => {
+    if (!self) return;
+    const target = self;
+    const want = sel('n-mgmt-mode').value;
+    const pref: 'gre4' | 'gre6' = want === 'gre6' ? 'gre6' : 'gre4';
+    $('m-node').hidden = true;
+    openGREModal(target, pref);
+  });
   $('n-copy').addEventListener('click', () => {
     copyText($('n-cmd-t').textContent || '').then(() => toast('Install command copied'), () => toast('Select the command and copy it', 'err'));
   });
@@ -619,7 +807,22 @@ start(async () => {
       const pending = inp('n-pool-q').value.trim(); if (pending) { if (!commitPool(pending)) return; inp('n-pool-q').value = ''; }
       const invalid = settings.find(el => !el.validity.valid);
       if (invalid && !self?.local) { advanced.open = true; invalid.reportValidity(); return; }
-      const mgmtMode = sel('n-mgmt-mode').value === 'xray' ? 'xray' : 'direct';
+      const rawMgmtMode = sel('n-mgmt-mode').value;
+      const mgmtMode = (rawMgmtMode === 'xray' || rawMgmtMode === 'gre4' || rawMgmtMode === 'gre6') ? rawMgmtMode : 'direct';
+      if (!self?.local && isGREMode(mgmtMode)) {
+        const hasMatchingGRE = !!(self && isGREConfigured(self.mgmt_gre) && (self.mgmt_gre?.mode || '').toLowerCase() === mgmtMode);
+        if (!hasMatchingGRE) {
+          if (self) {
+            const target = self;
+            toast(tr('nodes.mgmt_gre_save_guide', 'Use the GRE Tunnel wizard to verify and activate {mode} safely.', { mode: mgmtMode.toUpperCase() }));
+            $('m-node').hidden = true;
+            openGREModal(target, mgmtMode);
+          } else {
+            toast(tr('nodes.mgmt_gre_callout_new', 'Save and join this node using Direct or Xray first, then open the GRE Tunnel wizard to safely verify and cut over.'), 'err');
+          }
+          return;
+        }
+      }
       const mgmtPortVal = parseInt(inp('n-mgmt-port').value.trim(), 10);
       const prefEdgeVal = inp('n-dns').checked ? (parseInt(sel('n-preferred-edge').value, 10) || 0) : 0;
       const body = {
@@ -640,6 +843,7 @@ start(async () => {
         mgmt_settings: { protocol: sel('n-protocol').value, ...Object.fromEntries(settings.map(el => [el.id.slice(2), el.valueAsNumber])) },
         mgmt_mode: mgmtMode,
         mgmt_xray_tag: mgmtMode === 'xray' ? inp('n-mgmt-xray-tag').value.trim() : '',
+        ...(self?.mgmt_gre && isGREConfigured(self.mgmt_gre) ? { mgmt_gre: self.mgmt_gre } : {}),
       };
       if (self) {
         await put('nodes/' + self.id, body);
@@ -980,7 +1184,7 @@ start(async () => {
     const mode = sel('nd-mode'), protocol = sel('nd-protocol'), test = sel('nd-test');
     const out = $('nd-result'), summary = $('nd-summary'), tabs = $('nd-tabs');
     const path = 'nodes/' + n.id + '/diagnostics';
-    const xray = n.mgmt_mode === 'xray';
+    const nonDirect = n.mgmt_mode === 'xray' || isGREMode(n.mgmt_mode);
     const report: Record<string, HistoryReport | TestResult> = {};
     const choices: Record<string, string[]> = {
       overview: ['single'], connection: ['single', 'repeated', 'protocol_compare'],
@@ -988,14 +1192,14 @@ start(async () => {
     };
     let tab = 'overview';
     $('nd-name').textContent = n.name;
-    $('nd-current').textContent = t('nodes.diag_current') + ' · ' + t(xray ? 'nodes.mgmt_xray' : 'nodes.mgmt_direct');
+    $('nd-current').textContent = t('nodes.diag_current') + ' · ' + greModeDisplay(n.mgmt_mode);
     mode.value = 'current';
-    mode.options[1].hidden = !xray;
+    mode.options[1].hidden = !nonDirect;
     protocol.value = n.mgmt_settings?.protocol || 'auto';
     tabs.innerHTML = Object.keys(choices).map(k => '<button type="button" class="btn" data-tab="' + k + '">' + esc(mg(k)) + '</button>').join('');
     function lock(pending: boolean) {
       run.disabled = test.disabled = pending;
-      mode.disabled = pending || !xray;
+      mode.disabled = pending || !nonDirect;
       protocol.disabled = pending || test.value === 'protocol_compare';
       tabs.querySelectorAll('button').forEach(button => { button.disabled = pending; });
     }
@@ -1043,6 +1247,473 @@ start(async () => {
     openModal('m-node-diag');
   }
 
+  // ---- GRE Management Tunnel Modal (#m-node-gre) ----
+  let greNodeId = 0;
+  let greData: GREGetResponse | null = null;
+  let greReqSeq = 0;
+  let greBusy = false;
+
+  const GRE_PIPELINE_STAGES: { stage: string; fallback: string }[] = [
+    { stage: 'validate', fallback: 'Validate configuration & preflight' },
+    { stage: 'panel_setup', fallback: 'Configure panel GRE interface' },
+    { stage: 'node_setup', fallback: 'Stage GRE interface on remote node' },
+    { stage: 'verify', fallback: 'Verify mTLS & 4 KB MTU over GRE' },
+    { stage: 'commit', fallback: 'Commit GRE configuration on node' },
+    { stage: 'cutover', fallback: 'Switch panel management traffic to GRE' },
+  ];
+
+  function looksLikeIPv6(s: string): boolean { return s.includes(':'); }
+  function looksLikeIPv4(s: string): boolean { return /^\d{1,3}(\.\d{1,3}){3}$/.test(s.trim()); }
+
+  function renderGREModeInfo(mode: 'gre4' | 'gre6') {
+    const modeText = mode === 'gre6'
+      ? tr('nodes.gre_info_gre6', 'GRE6 requires IPv6 outer IPs (IPv6 Next Header 47 + ip6_gre). Supports inner IPv4 (MTU 576–1448, default 1380) or inner IPv6 (MTU 1280–1448).')
+      : tr('nodes.gre_info_gre4', 'GRE4 requires IPv4 outer IPs (IP protocol 47). Supports inner IPv4 (MTU 576–1476, default 1400) or inner IPv6 (MTU 1280–1476).');
+    const secText = tr('nodes.gre_info_security', 'End-to-end TLS 1.3 mTLS remains active inside GRE. Permit IP protocol 47 between both outer IPs in host and datacenter firewalls.');
+    $('ng-mode-info').innerHTML = icon('i-shield', 'icon-16')
+      + '<div><div>' + esc(modeText) + '</div><div style="margin-top:4px;color:var(--text-2)">' + esc(secText) + '</div></div>';
+    inp('ng-mtu').max = mode === 'gre6' ? '1448' : '1476';
+    inp('ng-panel-outer').placeholder = mode === 'gre6' ? '2001:db8::10' : '203.0.113.10';
+    inp('ng-node-outer').placeholder = mode === 'gre6' ? '2001:db8::20' : '198.51.100.50';
+    inp('ng-panel-inner').placeholder = mode === 'gre6' ? 'fd00:250:2::1' : '10.250.2.1';
+    inp('ng-node-inner').placeholder = mode === 'gre6' ? 'fd00:250:2::2' : '10.250.2.2';
+  }
+
+  function renderGREDetectedHints(data: GREGetResponse, mode: 'gre4' | 'gre6') {
+    const n = nodeById(data.node_id);
+    const panelIP = mode === 'gre6' ? (data.detected_panel_v6 || '') : (data.detected_panel_v4 || '');
+    const nodeIP = mode === 'gre6' ? (n?.addr6 || '') : (n?.addr || '');
+    $('ng-panel-outer-hint').innerHTML = panelIP
+      ? tr('nodes.gre_detected', 'Detected: {ip}', { ip: '<button type="button" class="ng-hint-btn mono" data-fill-target="ng-panel-outer" data-fill-val="' + esc(panelIP) + '" dir="ltr">' + esc(panelIP) + '</button>' })
+      : esc(tr('nodes.gre_detected_none', 'Not detected automatically'));
+    $('ng-node-outer-hint').innerHTML = nodeIP
+      ? tr('nodes.gre_detected', 'Detected: {ip}', { ip: '<button type="button" class="ng-hint-btn mono" data-fill-target="ng-node-outer" data-fill-val="' + esc(nodeIP) + '" dir="ltr">' + esc(nodeIP) + '</button>' })
+      : esc(tr('nodes.gre_detected_none', 'Not detected automatically'));
+  }
+
+  function renderGREOverview(data: GREGetResponse) {
+    const st = data.state || {};
+    const statusKey = st.status || (isGREConfigured(data.config) ? 'disconnected' : 'unconfigured');
+    const tone = greStatusTone(statusKey);
+    const parts: string[] = [
+      '<span class="ng-kv">' + esc(tr('nodes.gre_active_mode', 'Active management')) + ': <b>' + esc(greModeDisplay(data.mgmt_mode)) + '</b></span>',
+      '<span class="ng-kv">' + esc(tr('nodes.gre_tunnel_status', 'Tunnel status')) + ': <span class="badge' + (tone ? ' ' + tone : '') + '">' + esc(greStatusLabel(statusKey)) + '</span></span>',
+    ];
+    if (st.last_attempt_at) {
+      parts.push('<span class="ng-kv">' + esc(tr('nodes.gre_last_attempt', 'Last attempt')) + ': <b dir="ltr">' + esc(dateTime(st.last_attempt_at * 1000)) + '</b></span>');
+    }
+    if (st.latency_ms && st.latency_ms > 0) {
+      parts.push('<span class="ng-kv">' + esc(tr('nodes.gre_verified_latency', 'Verified latency')) + ': <b dir="ltr">' + st.latency_ms.toFixed(1) + ' ms</b></span>');
+    }
+    if (st.mtu_verified) {
+      parts.push('<span class="badge ok">' + esc(tr('nodes.gre_mtu_ok', '4 KB MTU OK')) + '</span>');
+    }
+    $('ng-overview').innerHTML = '<div class="ng-summary">' + parts.join('') + '</div>';
+  }
+
+  function renderGREBanners(data: GREGetResponse, mode: 'gre4' | 'gre6') {
+    const n = nodeById(data.node_id);
+    const banners: string[] = [];
+    if (n && !n.joined) {
+      banners.push('<div class="callout warn">' + icon('i-alert', 'icon-16') + '<div>' + esc(tr('nodes.gre_warn_not_joined', 'This node has not joined the panel yet. Join the node first before configuring a GRE tunnel.')) + '</div></div>');
+    } else if (data.node_unsupported) {
+      banners.push('<div class="callout err">' + icon('i-alert', 'icon-16') + '<div>' + esc(tr('nodes.gre_warn_unsupported', 'This remote node is running an older version without GRE management support. Update the node first and retry.')) + '</div></div>');
+    } else if (!data.node_reachable) {
+      const errDetail = data.node_error ? '<div class="ns-err" dir="ltr" style="margin-top:4px">' + esc(data.node_error) + '</div>' : '';
+      banners.push('<div class="callout warn">' + icon('i-alert', 'icon-16') + '<div><div>' + esc(tr('nodes.gre_warn_unreachable', 'Node is currently unreachable over its active management path. An active Direct or Xray path is required to remotely configure the node.')) + '</div>' + errDetail + '</div></div>');
+    }
+
+    const panelPF = data.panel_preflight?.[mode];
+    if (panelPF?.errors?.length) {
+      banners.push('<div class="callout err">' + icon('i-alert', 'icon-16') + '<div><b>' + esc(tr('nodes.gre_preflight_panel_err', 'Panel preflight check failed')) + ' (' + esc(mode.toUpperCase()) + ')</b><ul>'
+        + panelPF.errors.map(e => '<li>' + esc(e) + '</li>').join('') + '</ul></div></div>');
+    }
+    if (panelPF?.warnings?.length) {
+      banners.push('<div class="callout warn">' + icon('i-alert', 'icon-16') + '<div><b>' + esc(tr('nodes.gre_preflight_panel_warn', 'Panel preflight warning')) + ' (' + esc(mode.toUpperCase()) + ')</b><ul>'
+        + panelPF.warnings.map(w => '<li>' + esc(w) + '</li>').join('') + '</ul></div></div>');
+    }
+
+    const nodePF = data.node_status?.preflight;
+    if (nodePF?.errors?.length) {
+      banners.push('<div class="callout err">' + icon('i-alert', 'icon-16') + '<div><b>' + esc(tr('nodes.gre_preflight_node_err', 'Node preflight check failed')) + '</b><ul>'
+        + nodePF.errors.map(e => '<li>' + esc(e) + '</li>').join('') + '</ul></div></div>');
+    }
+    if (nodePF?.warnings?.length) {
+      banners.push('<div class="callout warn">' + icon('i-alert', 'icon-16') + '<div><b>' + esc(tr('nodes.gre_preflight_node_warn', 'Node preflight warning')) + '</b><ul>'
+        + nodePF.warnings.map(w => '<li>' + esc(w) + '</li>').join('') + '</ul></div></div>');
+    }
+    $('ng-banners').innerHTML = banners.join('');
+  }
+
+  function renderGREIfaceCard(title: string, iface?: GREInterfaceStatus | null, unavailableNote?: string): string {
+    if (unavailableNote) {
+      return '<div class="ng-iface"><div class="ng-iface-head"><span>' + esc(title) + '</span><span class="badge warn">' + esc(tr('nodes.gre_iface_unavailable', 'Unavailable')) + '</span></div>'
+        + '<div class="help">' + esc(unavailableNote) + '</div></div>';
+    }
+    const exists = !!(iface && iface.exists);
+    const up = !!(iface && iface.up);
+    const badge = exists
+      ? (up ? '<span class="badge ok">' + esc(tr('nodes.gre_iface_up', 'UP')) + '</span>' : '<span class="badge warn">' + esc(tr('nodes.gre_iface_down', 'DOWN')) + '</span>')
+      : '<span class="badge">' + esc(tr('nodes.gre_iface_missing', 'Not created')) + '</span>';
+    const name = iface?.interface || '—';
+    const addrs = iface?.addrs?.length ? iface.addrs.join(', ') : '—';
+    const mtu = iface?.mtu ? String(iface.mtu) : '—';
+    const pkts = tr('nodes.gre_iface_pkts', 'pkts');
+    const rx = exists ? bytes(iface?.rx_bytes || 0) + ' (' + fmt(iface?.rx_packets || 0) + ' ' + pkts + ')' : '—';
+    const tx = exists ? bytes(iface?.tx_bytes || 0) + ' (' + fmt(iface?.tx_packets || 0) + ' ' + pkts + ')' : '—';
+    return '<div class="ng-iface">'
+      + '<div class="ng-iface-head"><span>' + esc(title) + ' <b class="mono" dir="ltr">' + esc(name) + '</b></span>' + badge + '</div>'
+      + '<dl class="ng-iface-meta">'
+      + '<dt>' + esc(tr('nodes.gre_iface_addrs', 'Addresses')) + '</dt><dd dir="ltr" title="' + esc(addrs) + '">' + esc(addrs) + '</dd>'
+      + '<dt>' + esc(tr('nodes.gre_iface_mtu', 'MTU')) + '</dt><dd dir="ltr">' + esc(mtu) + '</dd>'
+      + '<dt>' + esc(tr('nodes.gre_iface_rx', 'RX')) + '</dt><dd dir="ltr">' + esc(rx) + '</dd>'
+      + '<dt>' + esc(tr('nodes.gre_iface_tx', 'TX')) + '</dt><dd dir="ltr">' + esc(tx) + '</dd>'
+      + '</dl>'
+      + (iface?.error ? '<div class="ns-err" dir="ltr">' + esc(iface.error) + '</div>' : '')
+      + '</div>';
+  }
+
+  function renderGREInterfaces(data: GREGetResponse) {
+    const panelCard = renderGREIfaceCard(tr('nodes.gre_panel_iface', 'Panel interface'), data.panel_status);
+    let nodeUnavail = '';
+    if (data.node_unsupported) nodeUnavail = tr('nodes.gre_warn_unsupported', 'Node version does not support GRE management.');
+    else if (!data.node_reachable) nodeUnavail = data.node_error || tr('nodes.gre_warn_unreachable', 'Node unreachable');
+    const nodeCard = renderGREIfaceCard(tr('nodes.gre_node_iface', 'Node interface'), data.node_status?.interface, nodeUnavail);
+    $('ng-ifaces').innerHTML = panelCard + nodeCard;
+  }
+
+  function renderGREErrorBox(errStr?: string, hint?: string, rolledBack?: boolean) {
+    const box = $('ng-error-box');
+    if (!errStr && !hint && !rolledBack) {
+      box.hidden = true;
+      box.innerHTML = '';
+      return;
+    }
+    const cls = rolledBack ? 'callout warn' : 'callout err';
+    let inner = '<div><b>' + esc(tr('nodes.gre_error_title', 'Troubleshooting & Error Details')) + '</b>';
+    if (rolledBack) {
+      inner += '<div style="margin-top:4px;font-weight:600">' + esc(tr('nodes.gre_rollback_preserved', 'Automatic rollback preserved your previous management path.')) + '</div>';
+    }
+    if (errStr) {
+      inner += '<div class="ns-err" dir="ltr" style="margin-top:4px">' + esc(errStr) + '</div>';
+    }
+    if (hint) {
+      inner += '<div style="margin-top:6px"><b>' + esc(tr('nodes.gre_hint_label', 'Suggested fix')) + ':</b> ' + esc(hint) + '</div>';
+    }
+    inner += '</div>';
+    box.hidden = false;
+    box.innerHTML = '<div class="' + cls + '">' + icon('i-alert', 'icon-16') + inner + '</div>';
+  }
+
+  function renderGREStages(stages?: GREStageResult[]) {
+    const el = $('ng-stages');
+    if (!stages || !stages.length) {
+      el.hidden = true;
+      el.innerHTML = '';
+      return;
+    }
+    const badgeFor = (st: string) => {
+      const cls = st === 'ok' ? 'ok' : st === 'failed' ? 'err' : st === 'rolled_back' ? 'warn' : st === 'running' ? 'info' : '';
+      const lbl = tr('nodes.gre_stage_status_' + st, st);
+      return '<span class="badge' + (cls ? ' ' + cls : '') + '">' + esc(lbl) + '</span>';
+    };
+    const rows = stages.map(s => {
+      const lbl = tr('nodes.gre_stage_' + s.stage, s.label || s.stage);
+      const ms = typeof s.duration_ms === 'number' && s.status !== 'running' ? s.duration_ms + ' ms' : '';
+      return '<div class="ng-stage">'
+        + badgeFor(s.status)
+        + '<div><div class="ng-stage-lbl">' + esc(lbl) + '</div>'
+        + (s.message ? '<div class="ng-stage-msg">' + esc(s.message) + '</div>' : '')
+        + (s.error ? '<div class="ng-stage-err" dir="ltr">' + esc(s.error) + '</div>' : '')
+        + '</div>'
+        + '<span class="ng-stage-ms" dir="ltr">' + esc(ms) + '</span>'
+        + '</div>';
+    }).join('');
+    el.hidden = false;
+    el.innerHTML = '<div class="ng-stages"><div class="ng-stages-h">' + icon('i-route', 'icon-14') + '<span>' + esc(tr('nodes.gre_stages_title', 'Cutover pipeline (6 stages)')) + '</span></div>'
+      + '<div class="ng-stage-list">' + rows + '</div></div>';
+  }
+
+  function updateGREActionButtons(data: GREGetResponse | null) {
+    const configured = !!(data && isGREConfigured(data.config));
+    const activeOrDegraded = !!(data && (isGREMode(data.mgmt_mode) || data.state?.status === 'active' || data.state?.status === 'degraded'));
+    $('ng-reconnect').hidden = !configured;
+    $('ng-disconnect').hidden = !activeOrDegraded;
+    $('ng-delete').hidden = !configured;
+    const applyBtn = $<HTMLButtonElement>('ng-apply');
+    const n = data ? nodeById(data.node_id) : null;
+    const canApply = !greBusy && !!data && (!n || n.joined) && !data.node_unsupported;
+    applyBtn.disabled = !canApply;
+    $<HTMLButtonElement>('ng-reconnect').disabled = greBusy;
+    $<HTMLButtonElement>('ng-disconnect').disabled = greBusy;
+    $<HTMLButtonElement>('ng-delete').disabled = greBusy;
+    $<HTMLButtonElement>('ng-refresh').disabled = greBusy;
+  }
+
+  function populateGREForm(data: GREGetResponse, preferredMode?: 'gre4' | 'gre6' | null) {
+    const cfg = data.config || {};
+    const cfgMode = isGREMode(cfg.mode) ? cfg.mode : null;
+    const activeMode = isGREMode(data.mgmt_mode) ? data.mgmt_mode : null;
+    const mode: 'gre4' | 'gre6' = preferredMode || activeMode || cfgMode || 'gre4';
+    const def = data.defaults?.[mode] || {};
+    const useCfg = isGREConfigured(cfg) && (!cfgMode || cfgMode === mode);
+
+    sel('ng-mode').value = mode;
+    inp('ng-panel-outer').value = (useCfg && cfg.panel_outer_ip) || def.panel_outer_ip || '';
+    inp('ng-node-outer').value = (useCfg && cfg.node_outer_ip) || def.node_outer_ip || '';
+    inp('ng-panel-inner').value = (useCfg && cfg.panel_inner_ip) || def.panel_inner_ip || '';
+    inp('ng-node-inner').value = (useCfg && cfg.node_inner_ip) || def.node_inner_ip || '';
+    inp('ng-prefix-len').value = String((useCfg && cfg.prefix_len) || def.prefix_len || (mode === 'gre6' ? 126 : 30));
+    inp('ng-iface').value = (useCfg && cfg.interface) || def.interface || ('dnsgre' + data.node_id);
+    inp('ng-mtu').value = String((useCfg && cfg.mtu) || def.mtu || (mode === 'gre6' ? 1380 : 1400));
+    inp('ng-ttl').value = String((useCfg && cfg.ttl) || def.ttl || 64);
+    inp('ng-key').value = String((useCfg && cfg.key) || 0);
+    inp('ng-mss').value = String((useCfg && cfg.mss) || 0);
+    const fb = (useCfg && cfg.fallback_mode) || def.fallback_mode || 'direct';
+    sel('ng-fallback').value = fb === 'xray' ? 'xray' : 'direct';
+    $<HTMLDetailsElement>('ng-adv').open = (useCfg && ((cfg.key || 0) > 0 || (cfg.mss || 0) > 0));
+
+    renderGREModeInfo(mode);
+    renderGREDetectedHints(data, mode);
+  }
+
+  function applyGREModeSwitch(newMode: 'gre4' | 'gre6') {
+    renderGREModeInfo(newMode);
+    if (!greData) return;
+    const def = greData.defaults?.[newMode] || {};
+    const wantV6 = newMode === 'gre6';
+    const familyMismatch = (v: string) => {
+      const s = v.trim();
+      if (!s) return true;
+      return wantV6 ? looksLikeIPv4(s) : looksLikeIPv6(s);
+    };
+    if (familyMismatch(inp('ng-panel-outer').value)) inp('ng-panel-outer').value = def.panel_outer_ip || '';
+    if (familyMismatch(inp('ng-node-outer').value)) inp('ng-node-outer').value = def.node_outer_ip || '';
+    if (familyMismatch(inp('ng-panel-inner').value)) inp('ng-panel-inner').value = def.panel_inner_ip || '';
+    if (familyMismatch(inp('ng-node-inner').value)) inp('ng-node-inner').value = def.node_inner_ip || '';
+    const pfx = parseInt(inp('ng-prefix-len').value, 10) || 0;
+    if (!pfx || (wantV6 && pfx <= 32) || (!wantV6 && pfx > 32)) {
+      inp('ng-prefix-len').value = String(def.prefix_len || (wantV6 ? 126 : 30));
+    }
+    const curMTU = parseInt(inp('ng-mtu').value, 10) || 0;
+    if (!curMTU || (wantV6 && curMTU === 1400) || (!wantV6 && curMTU === 1380) || (wantV6 && curMTU > 1448)) {
+      inp('ng-mtu').value = String(def.mtu || (wantV6 ? 1380 : 1400));
+    }
+    if (!inp('ng-iface').value.trim()) inp('ng-iface').value = def.interface || ('dnsgre' + greData.node_id);
+    if (!inp('ng-ttl').value.trim()) inp('ng-ttl').value = String(def.ttl || 64);
+
+    renderGREDetectedHints(greData, newMode);
+    renderGREBanners(greData, newMode);
+  }
+
+  function readGREFormConfig(): NodeGREConfig {
+    const mode = sel('ng-mode').value === 'gre6' ? 'gre6' : 'gre4';
+    return {
+      mode,
+      interface: inp('ng-iface').value.trim(),
+      panel_outer_ip: inp('ng-panel-outer').value.trim(),
+      node_outer_ip: inp('ng-node-outer').value.trim(),
+      panel_inner_ip: inp('ng-panel-inner').value.trim(),
+      node_inner_ip: inp('ng-node-inner').value.trim(),
+      prefix_len: parseInt(inp('ng-prefix-len').value, 10) || 0,
+      mtu: parseInt(inp('ng-mtu').value, 10) || 0,
+      ttl: parseInt(inp('ng-ttl').value, 10) || 64,
+      key: Math.max(0, parseInt(inp('ng-key').value, 10) || 0),
+      mss: Math.max(0, parseInt(inp('ng-mss').value, 10) || 0),
+      fallback_mode: sel('ng-fallback').value === 'xray' ? 'xray' : 'direct',
+    };
+  }
+
+  async function loadGREData(id: number, populateForm: boolean, preferredMode?: 'gre4' | 'gre6' | null, preserveReport = false) {
+    const seq = ++greReqSeq;
+    try {
+      const data = await get<GREGetResponse>('nodes/' + id + '/gre');
+      if (seq !== greReqSeq || greNodeId !== id) return;
+      greData = data;
+      $('ng-loading').hidden = true;
+      $('ng-content').hidden = false;
+      if (populateForm) {
+        populateGREForm(data, preferredMode);
+      }
+      const curMode: 'gre4' | 'gre6' = sel('ng-mode').value === 'gre6' ? 'gre6' : 'gre4';
+      renderGREOverview(data);
+      renderGREBanners(data, curMode);
+      renderGREInterfaces(data);
+      renderGREDetectedHints(data, curMode);
+      if (!preserveReport) {
+        const st = data.state || {};
+        const rolledBack = st.status === 'rolled_back' || !!(st.stages && st.stages.some(s => s.status === 'rolled_back'));
+        renderGREErrorBox(st.last_error, st.hint, rolledBack);
+        renderGREStages(st.stages);
+      }
+      updateGREActionButtons(data);
+    } catch (er) {
+      if (seq !== greReqSeq || greNodeId !== id) return;
+      $('ng-loading').hidden = true;
+      $('ng-content').hidden = false;
+      renderGREErrorBox(er instanceof Error ? er.message : String(er));
+      updateGREActionButtons(greData);
+    }
+  }
+
+  function openGREModal(n: Node, preferredMode?: 'gre4' | 'gre6') {
+    greNodeId = n.id;
+    greData = null;
+    greBusy = false;
+    $('ng-title').textContent = n.name + ' · ' + tr('nodes.gre_title', 'GRE Management Tunnel');
+    $('ng-loading').hidden = false;
+    $('ng-content').hidden = true;
+    $('ng-error-box').hidden = true;
+    $('ng-stages').hidden = true;
+    updateGREActionButtons(null);
+    openModal('m-node-gre');
+    void loadGREData(n.id, true, preferredMode || null);
+  }
+
+  sel('ng-mode').addEventListener('change', () => {
+    const next: 'gre4' | 'gre6' = sel('ng-mode').value === 'gre6' ? 'gre6' : 'gre4';
+    applyGREModeSwitch(next);
+  });
+
+  $('m-node-gre').addEventListener('click', e => {
+    const fillBtn = (e.target as HTMLElement).closest<HTMLElement>('[data-fill-target]');
+    if (!fillBtn) return;
+    const targetId = fillBtn.getAttribute('data-fill-target');
+    const val = fillBtn.getAttribute('data-fill-val') || '';
+    if (targetId && val) inp(targetId).value = val;
+  });
+
+  $('ng-refresh').addEventListener('click', e => {
+    if (!greNodeId) return;
+    const id = greNodeId;
+    busy(e.currentTarget as HTMLElement, () => loadGREData(id, false)).catch(fail);
+  });
+
+  $('ng-apply').addEventListener('click', async e => {
+    if (!greNodeId || greBusy) return;
+    const id = greNodeId;
+    const n = nodeById(id);
+    const cfg = readGREFormConfig();
+    greBusy = true;
+    updateGREActionButtons(greData);
+    renderGREErrorBox();
+    renderGREStages(GRE_PIPELINE_STAGES.map(s => ({ stage: s.stage, label: s.fallback, status: 'running' })));
+    try {
+      await busy(e.currentTarget as HTMLElement, async () => {
+        const res = await greRequest<GREApplyResponse>('POST', 'nodes/' + id + '/gre/apply', cfg);
+        const d = res.data;
+        const stages = d?.stages || d?.state?.stages;
+        const rolledBack = d?.state?.status === 'rolled_back' || !!(stages && stages.some(s => s.status === 'rolled_back'));
+        if (stages && stages.length) renderGREStages(stages);
+        else $('ng-stages').hidden = true;
+
+        if (res.ok && d?.ok) {
+          renderGREErrorBox();
+          toast(tr('nodes.gre_toast_applied', '{name}: GRE tunnel active ({mode})', { name: n ? n.name : '#' + id, mode: (d.mgmt_mode || cfg.mode || 'gre').toUpperCase() }));
+          await load();
+          await loadGREData(id, false, null, true);
+        } else {
+          const errMsg = d?.error || d?.state?.last_error || res.errorText || 'GRE apply failed';
+          const hint = d?.hint || d?.state?.hint || '';
+          renderGREErrorBox(errMsg, hint, rolledBack);
+          toast(errMsg, 'err');
+          await load().catch(() => { /* ignore */ });
+          await loadGREData(id, false, null, true);
+        }
+      });
+    } catch (er) {
+      $('ng-stages').hidden = true;
+      renderGREErrorBox(er instanceof Error ? er.message : String(er));
+      fail(er);
+    } finally {
+      greBusy = false;
+      updateGREActionButtons(greData);
+    }
+  });
+
+  $('ng-reconnect').addEventListener('click', async e => {
+    if (!greNodeId || greBusy) return;
+    const id = greNodeId;
+    const n = nodeById(id);
+    greBusy = true;
+    updateGREActionButtons(greData);
+    try {
+      await busy(e.currentTarget as HTMLElement, async () => {
+        const res = await greRequest<GREApplyResponse>('POST', 'nodes/' + id + '/gre/reconnect', {});
+        const d = res.data;
+        const stages = d?.stages || d?.state?.stages;
+        const rolledBack = d?.state?.status === 'rolled_back' || !!(stages && stages.some(s => s.status === 'rolled_back'));
+        if (stages && stages.length) renderGREStages(stages);
+        if (res.ok && d?.ok) {
+          renderGREErrorBox();
+          toast(tr('nodes.gre_toast_reconnected', '{name}: GRE tunnel reconnected', { name: n ? n.name : '#' + id }));
+        } else {
+          const errMsg = d?.error || d?.state?.last_error || res.errorText || 'GRE reconnect failed';
+          const hint = d?.hint || d?.state?.hint || '';
+          renderGREErrorBox(errMsg, hint, rolledBack);
+          toast(errMsg, 'err');
+        }
+        await load().catch(() => { /* ignore */ });
+        await loadGREData(id, false, null, true);
+      });
+    } catch (er) {
+      fail(er);
+    } finally {
+      greBusy = false;
+      updateGREActionButtons(greData);
+    }
+  });
+
+  $('ng-disconnect').addEventListener('click', async e => {
+    if (!greNodeId || greBusy) return;
+    const id = greNodeId;
+    const n = nodeById(id);
+    const fb = sel('ng-fallback').value === 'xray' ? 'xray' : 'direct';
+    greBusy = true;
+    updateGREActionButtons(greData);
+    try {
+      await busy(e.currentTarget as HTMLElement, async () => {
+        await post('nodes/' + id + '/gre/disconnect', { fallback_mode: fb });
+        toast(tr('nodes.gre_toast_disconnected', '{name}: GRE disconnected, switched to {mode}', { name: n ? n.name : '#' + id, mode: greModeDisplay(fb) }));
+        await load();
+        await loadGREData(id, false);
+      });
+    } catch (er) {
+      fail(er);
+    } finally {
+      greBusy = false;
+      updateGREActionButtons(greData);
+    }
+  });
+
+  $('ng-delete').addEventListener('click', async e => {
+    if (!greNodeId || greBusy) return;
+    const id = greNodeId;
+    const n = nodeById(id);
+    const fb = sel('ng-fallback').value === 'xray' ? 'xray' : 'direct';
+    const name = n ? n.name : '#' + id;
+    const ok = await confirmBox(
+      tr('nodes.gre_delete_title', 'Delete GRE tunnel for {name}?', { name }),
+      tr('nodes.gre_delete_body', 'Removes the GRE interface on both panel and node, clears the saved GRE configuration, and switches management to <b>{fallback}</b>.', { fallback: esc(greModeDisplay(fb)) }),
+      tr('nodes.gre_delete', 'Delete Tunnel'),
+      true,
+    );
+    if (!ok) return;
+    greBusy = true;
+    try {
+      await busy(e.currentTarget as HTMLElement, async () => {
+        await del('nodes/' + id + '/gre?fallback_mode=' + encodeURIComponent(fb));
+        toast(tr('nodes.gre_toast_deleted', '{name}: GRE tunnel deleted', { name }));
+        await load();
+      });
+    } catch (er) {
+      fail(er);
+    } finally {
+      greBusy = false;
+      updateGREActionButtons(greData);
+    }
+  });
+
   // ---- Global Click Actions (all indexed by data-id) ----
   document.addEventListener('click', async e => {
     const el = e.target as HTMLElement;
@@ -1053,6 +1724,12 @@ start(async () => {
     if (diagBtn) {
       const n = nodeById(Number(diagBtn.dataset.diag));
       if (n) openDiagnostics(n);
+      return;
+    }
+    const greBtn = el.closest<HTMLElement>('[data-gre]');
+    if (greBtn) {
+      const n = nodeById(+(greBtn.getAttribute('data-id') || greBtn.getAttribute('data-gre')!));
+      if (n) openGREModal(n);
       return;
     }
     const statsBtn = el.closest<HTMLElement>('[data-stats]');

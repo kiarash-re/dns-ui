@@ -149,6 +149,15 @@ starts when the request begins, so it already includes connection and TLS
 setup. If the test succeeds but `PUT /v1/config` times out, check the node
 logs for that request. The test does not upload or apply a configuration.
 
+### GRE4 & GRE6 management tunnels
+
+Remote nodes support four management transports: **Direct**, **Via Panel Xray**,
+**GRE4** (GRE over IPv4), and **GRE6** (GRE over IPv6). Open **Nodes → GRE Tunnel**
+on any remote node to configure, verify (mTLS + 4 KB MTU check), cut over,
+reconnect, disconnect to a fallback mode, or delete the tunnel from the Web UI
+with automatic lockout-proof rollback. See [docs/gre-management.md](docs/gre-management.md)
+for OS/firewall prerequisites, addressing limits, and recovery details.
+
 ## How it works
 
 Clients use DNS-UI as their DNS server. Names in your DNS groups are answered

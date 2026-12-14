@@ -149,6 +149,9 @@ type snapNode struct {
 	MgmtPort        int             `json:"mgmt_port,omitempty"`
 	MgmtMode        string          `json:"mgmt_mode,omitempty"`
 	MgmtXrayTag     string          `json:"mgmt_xray_tag,omitempty"`
+	MgmtSettings    json.RawMessage `json:"mgmt_settings,omitempty"`
+	MgmtGRE         json.RawMessage `json:"mgmt_gre,omitempty"`
+	MgmtGREState    json.RawMessage `json:"mgmt_gre_state,omitempty"`
 	L7              bool            `json:"l7"`
 	L4              bool            `json:"l4"`
 	DNS             bool            `json:"dns"`
@@ -357,18 +360,21 @@ func (p *Panel) exportSnapshot(ctx context.Context) (*backupSnapshot, error) {
 	rows.Close()
 
 	// nodes
-	rows, err = tx.Query(ctx, `SELECT id, name, local, enabled, addr, addr6, api_port, mgmt_addr, mgmt_port, mgmt_mode, mgmt_xray_tag, l7, l4, dns, xray, drain, pool::text, cert_serial, cert_expires, join_hash, join_expires, joined, info::text, created, preferred_edge_id, edge_overrides::text FROM nodes ORDER BY id`)
+	rows, err = tx.Query(ctx, `SELECT id, name, local, enabled, addr, addr6, api_port, mgmt_addr, mgmt_port, mgmt_mode, mgmt_xray_tag, l7, l4, dns, xray, drain, pool::text, cert_serial, cert_expires, join_hash, join_expires, joined, info::text, created, mgmt_settings::text, preferred_edge_id, edge_overrides::text, mgmt_gre::text, mgmt_gre_state::text FROM nodes ORDER BY id`)
 	if err != nil {
 		return nil, fmt.Errorf("nodes: %w", err)
 	}
 	for rows.Next() {
 		var r snapNode
-		var pool, info, overrides string
-		if err := rows.Scan(&r.ID, &r.Name, &r.Local, &r.Enabled, &r.Addr, &r.Addr6, &r.APIPort, &r.MgmtAddr, &r.MgmtPort, &r.MgmtMode, &r.MgmtXrayTag, &r.L7, &r.L4, &r.DNS, &r.Xray, &r.Drain, &pool, &r.CertSerial, &r.CertExpires, &r.JoinHash, &r.JoinExpires, &r.Joined, &info, &r.Created, &r.PreferredEdgeID, &overrides); err != nil {
+		var pool, info, mgmtSettings, overrides, mgmtGRE, mgmtGREState string
+		if err := rows.Scan(&r.ID, &r.Name, &r.Local, &r.Enabled, &r.Addr, &r.Addr6, &r.APIPort, &r.MgmtAddr, &r.MgmtPort, &r.MgmtMode, &r.MgmtXrayTag, &r.L7, &r.L4, &r.DNS, &r.Xray, &r.Drain, &pool, &r.CertSerial, &r.CertExpires, &r.JoinHash, &r.JoinExpires, &r.Joined, &info, &r.Created, &mgmtSettings, &r.PreferredEdgeID, &overrides, &mgmtGRE, &mgmtGREState); err != nil {
 			rows.Close()
 			return nil, err
 		}
+		r.MgmtSettings = json.RawMessage(mgmtSettings)
 		r.EdgeOverrides = json.RawMessage(overrides)
+		r.MgmtGRE = json.RawMessage(mgmtGRE)
+		r.MgmtGREState = json.RawMessage(mgmtGREState)
 		r.Pool = json.RawMessage(pool)
 		r.Info = json.RawMessage(info)
 		snap.Nodes = append(snap.Nodes, r)
@@ -683,6 +689,22 @@ func importSnapshotTx(ctx context.Context, tx pgx.Tx, snap *backupSnapshot) erro
 	if !hasClientStatus && len(status) > 0 && !bytes.Equal(status, []byte("null")) && !bytes.Equal(status, []byte("[]")) {
 		return errors.New("restoring client status statistics requires migration 14")
 	}
+	var hasGRE bool
+	if err := tx.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM pg_attribute WHERE attrelid = 'nodes'::regclass AND attname = 'mgmt_gre' AND NOT attisdropped) AND EXISTS (SELECT 1 FROM pg_attribute WHERE attrelid = 'nodes'::regclass AND attname = 'mgmt_gre_state' AND NOT attisdropped)`).Scan(&hasGRE); err != nil {
+		return err
+	}
+	if !hasGRE {
+		for _, node := range snap.Nodes {
+			gre := bytes.TrimSpace(node.MgmtGRE)
+			greState := bytes.TrimSpace(node.MgmtGREState)
+			mode := strings.ToLower(strings.TrimSpace(node.MgmtMode))
+			if mode == store.MgmtModeGRE4 || mode == store.MgmtModeGRE6 ||
+				(len(gre) > 0 && !bytes.Equal(gre, []byte("null")) && !bytes.Equal(gre, []byte("{}"))) ||
+				(len(greState) > 0 && !bytes.Equal(greState, []byte("null")) && !bytes.Equal(greState, []byte("{}"))) {
+				return errors.New("restoring node GRE configuration requires migration 15")
+			}
+		}
+	}
 	tables := `TRUNCATE settings, admins, sessions, api_tokens, nodes, groups, templates, webhooks, clients, public_usage, audit, roll_dns, roll_traffic, roll_outbound_traffic, roll_domain_traffic, node_sys_stats, domain_probes`
 	if hasClientStatus {
 		tables += ", client_status_stats"
@@ -732,17 +754,28 @@ func importSnapshotTx(ctx context.Context, tx pgx.Tx, snap *backupSnapshot) erro
 		}
 	}
 	for _, r := range snap.Nodes {
-		mgmtMode := r.MgmtMode
-		if mgmtMode != "xray" {
-			mgmtMode = "direct"
+		mgmtMode := strings.ToLower(strings.TrimSpace(r.MgmtMode))
+		switch mgmtMode {
+		case store.MgmtModeXray, store.MgmtModeGRE4, store.MgmtModeGRE6:
+		default:
+			mgmtMode = store.MgmtModeDirect
 		}
-		query := `INSERT INTO nodes(id, name, local, enabled, addr, addr6, api_port, mgmt_addr, mgmt_port, mgmt_mode, mgmt_xray_tag, l7, l4, dns, xray, drain, pool, cert_serial, cert_expires, join_hash, join_expires, joined, info, created`
-		values := ` VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17::jsonb,$18,$19,$20,$21,$22,$23::jsonb,$24`
-		args := []any{r.ID, r.Name, r.Local, r.Enabled, r.Addr, r.Addr6, r.APIPort, r.MgmtAddr, r.MgmtPort, mgmtMode, r.MgmtXrayTag, r.L7, r.L4, r.DNS, r.Xray, r.Drain, jsonOrDefault(r.Pool, "[]"), r.CertSerial, r.CertExpires, r.JoinHash, r.JoinExpires, r.Joined, jsonOrDefault(r.Info, "{}"), r.Created}
+		query := `INSERT INTO nodes(id, name, local, enabled, addr, addr6, api_port, mgmt_addr, mgmt_port, mgmt_mode, mgmt_xray_tag, l7, l4, dns, xray, drain, pool, cert_serial, cert_expires, join_hash, join_expires, joined, info, created, mgmt_settings`
+		values := ` VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17::jsonb,$18,$19,$20,$21,$22,$23::jsonb,$24,$25::jsonb`
+		args := []any{r.ID, r.Name, r.Local, r.Enabled, r.Addr, r.Addr6, r.APIPort, r.MgmtAddr, r.MgmtPort, mgmtMode, r.MgmtXrayTag, r.L7, r.L4, r.DNS, r.Xray, r.Drain, jsonOrDefault(r.Pool, "[]"), r.CertSerial, r.CertExpires, r.JoinHash, r.JoinExpires, r.Joined, jsonOrDefault(r.Info, "{}"), r.Created, jsonOrDefault(r.MgmtSettings, "{}")}
 		if hasAffinity {
+			p1 := len(args) + 1
+			p2 := len(args) + 2
 			query += ", preferred_edge_id, edge_overrides"
-			values += ",$25,$26::jsonb"
+			values += fmt.Sprintf(",$%d,$%d::jsonb", p1, p2)
 			args = append(args, r.PreferredEdgeID, jsonOrDefault(r.EdgeOverrides, "{}"))
+		}
+		if hasGRE {
+			p1 := len(args) + 1
+			p2 := len(args) + 2
+			query += ", mgmt_gre, mgmt_gre_state"
+			values += fmt.Sprintf(",$%d::jsonb,$%d::jsonb", p1, p2)
+			args = append(args, jsonOrDefault(r.MgmtGRE, "{}"), jsonOrDefault(r.MgmtGREState, "{}"))
 		}
 		if _, err := tx.Exec(ctx, query+")"+values+")", args...); err != nil {
 			return fmt.Errorf("nodes %d: %w", r.ID, err)

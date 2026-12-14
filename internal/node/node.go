@@ -37,6 +37,7 @@ import (
 	"github.com/Sir-MmD/dns-ui/internal/dnssrv"
 	"github.com/Sir-MmD/dns-ui/internal/engine"
 	"github.com/Sir-MmD/dns-ui/internal/geo"
+	"github.com/Sir-MmD/dns-ui/internal/gre"
 	"github.com/Sir-MmD/dns-ui/internal/logs"
 	"github.com/Sir-MmD/dns-ui/internal/match"
 	"github.com/Sir-MmD/dns-ui/internal/pki"
@@ -278,6 +279,7 @@ type Server struct {
 	xrayInstalling atomic.Bool
 	geo            *geo.Store
 	geoBusy        atomic.Bool
+	gre            *greController
 	started        time.Time
 
 	relayMu   sync.RWMutex
@@ -337,6 +339,10 @@ func Run(ctx context.Context, dir string, log *slog.Logger) error {
 		log.Warn("geo files unavailable", "err", err)
 	}
 	s.geo = gs
+	s.gre = newGREController(filepath.Join(nd, "gre.json"), gre.NewManager(nil), log.With("comp", "gre"))
+	if err := s.gre.LoadAndEnsure(ctx); err != nil {
+		log.Warn("saved GRE tunnel ensure failed", "err", err)
+	}
 	s.xray = xray.NewManager(dir, filepath.Join(dir, "geo"), log.With("comp", "xray"), nil)
 	s.eng = engine.New(engine.Options{StateDir: nd, Log: log, Geo: gs, Events: s.addEvent, XrayDial: s.xray.DialWithOutbound, XrayActiveTag: s.xray.ActiveTag})
 	s.dns = dnssrv.New(log, nil, s.country, nodeMapper{s}, s.dnsCert.Load)
@@ -352,6 +358,7 @@ func Run(ctx context.Context, dir string, log *slog.Logger) error {
 	defer s.dns.Stop()
 	defer s.eng.Close()
 	go s.xray.RunFailoverLoop(ctx)
+	go s.gre.Watchdog(ctx)
 	if gs != nil {
 		go geoLoop(ctx, gs, log)
 	}
@@ -409,6 +416,11 @@ func Run(ctx context.Context, dir string, log *slog.Logger) error {
 	mux.HandleFunc("POST /v1/geo/update", s.geoUpdate)
 	mux.HandleFunc("PATCH /v1/clients", s.patchClients)
 	mux.HandleFunc("POST /v1/clients/delta", s.clientDelta)
+	mux.HandleFunc("GET /v1/mgmt/gre", s.getMgmtGRE)
+	mux.HandleFunc("PUT /v1/mgmt/gre", s.putMgmtGRE)
+	mux.HandleFunc("POST /v1/mgmt/gre/commit", s.commitMgmtGRE)
+	mux.HandleFunc("POST /v1/mgmt/gre/rollback", s.rollbackMgmtGRE)
+	mux.HandleFunc("DELETE /v1/mgmt/gre", s.deleteMgmtGRE)
 	srv := &http.Server{
 		Addr: fmt.Sprintf(":%d", s.state.Port), Handler: gzipMiddleware(mux), TLSConfig: tc,
 		IdleTimeout: 2 * time.Minute, ReadHeaderTimeout: 10 * time.Second,

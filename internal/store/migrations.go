@@ -333,6 +333,13 @@ var schemaMigrations = []migration{
 		online BIGINT NOT NULL DEFAULT 0, active BIGINT NOT NULL DEFAULT 0,
 		limited BIGINT NOT NULL DEFAULT 0, expired BIGINT NOT NULL DEFAULT 0,
 		PRIMARY KEY (ts, node_id))`}},
+	{
+		version: 15,
+		stmts: []string{
+			`ALTER TABLE nodes ADD COLUMN IF NOT EXISTS mgmt_gre JSONB NOT NULL DEFAULT '{}'::jsonb`,
+			`ALTER TABLE nodes ADD COLUMN IF NOT EXISTS mgmt_gre_state JSONB NOT NULL DEFAULT '{}'::jsonb`,
+		},
+	},
 }
 
 // Non-blocking indexes on standard relational tables (executed outside any transaction).

@@ -445,14 +445,47 @@ func (w *webServer) saveNode(rw http.ResponseWriter, r *http.Request) {
 		n.MgmtPort = in.MgmtPort
 		mgmtMode := strings.ToLower(strings.TrimSpace(in.MgmtMode))
 		switch mgmtMode {
-		case "", "direct":
-			n.MgmtMode = "direct"
+		case "", store.MgmtModeDirect:
+			n.MgmtMode = store.MgmtModeDirect
 			n.MgmtXrayTag = ""
-		case "xray":
-			n.MgmtMode = "xray"
+		case store.MgmtModeXray:
+			n.MgmtMode = store.MgmtModeXray
 			n.MgmtXrayTag = strings.TrimSpace(in.MgmtXrayTag)
+		case store.MgmtModeGRE4, store.MgmtModeGRE6:
+			if in.MgmtGRE.IsConfigured() {
+				cfg := in.MgmtGRE.Normalize(n.ID)
+				if err := cfg.Validate(); err != nil {
+					writeErr(rw, 400, "invalid GRE configuration: "+err.Error())
+					return
+				}
+				n.MgmtGRE = cfg
+			}
+			if !n.MgmtGRE.IsConfigured() {
+				writeErr(rw, 400, "GRE management mode requires a configured GRE tunnel")
+				return
+			}
+			cfg := n.MgmtGRE.Normalize(n.ID)
+			if err := cfg.Validate(); err != nil {
+				writeErr(rw, 400, "invalid GRE configuration: "+err.Error())
+				return
+			}
+			if cfg.Mode != mgmtMode {
+				writeErr(rw, 400, fmt.Sprintf("management mode %q does not match GRE config mode %q", mgmtMode, cfg.Mode))
+				return
+			}
+			allNodes, err := w.p.DB.Nodes()
+			if err != nil {
+				writeErr(rw, 500, err.Error())
+				return
+			}
+			if err := checkNodeGRECollisions(n.ID, cfg, allNodes); err != nil {
+				writeErr(rw, 409, err.Error())
+				return
+			}
+			n.MgmtMode = mgmtMode
+			n.MgmtXrayTag = ""
 		default:
-			writeErr(rw, 400, "management mode must be direct or xray")
+			writeErr(rw, 400, "management mode must be direct, xray, gre4 or gre6")
 			return
 		}
 	}
@@ -620,6 +653,11 @@ func (w *webServer) deleteNode(rw http.ResponseWriter, r *http.Request) {
 	if err := w.p.DB.DeleteNode(n.ID); err != nil {
 		writeErr(rw, 400, err.Error())
 		return
+	}
+	if iface := strings.TrimSpace(n.MgmtGRE.Interface); iface != "" {
+		delCtx, cancelDel := context.WithTimeout(r.Context(), 5*time.Second)
+		_ = w.p.greManager().Delete(delCtx, iface)
+		cancelDel()
 	}
 	w.p.Rebuild()
 	w.audit(r, "node", "Node deleted", n.Name, "saved")
