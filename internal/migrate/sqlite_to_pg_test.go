@@ -3,6 +3,7 @@ package migrate
 import (
 	"context"
 	"database/sql"
+	"fmt"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -575,5 +576,32 @@ INSERT INTO domain_probe_history(domain,checked_at,status,ir_result,foreign_resu
 		if tc.Source != want || tc.Dest != want || tc.Inserted != want {
 			t.Errorf("retry table %s: source=%d dest=%d inserted=%d, want %d", tc.Table, tc.Source, tc.Dest, tc.Inserted, want)
 		}
+	}
+}
+
+func TestImportSQLiteReplaceClearsClientStatus(t *testing.T) {
+	ctx := context.Background()
+	for _, includeLogs := range []bool{false, true} {
+		t.Run(fmt.Sprintf("include_logs_%t", includeLogs), func(t *testing.T) {
+			path, _ := buildTestSQLite(t)
+			dst := store.OpenTestDB(t)
+			if _, err := dst.Pool.Exec(ctx, `INSERT INTO client_status_stats VALUES(now(), 1, 7, 6, 5, 4)`); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := ImportSQLiteIntoPG(ctx, path, dst, Options{IncludeLogs: includeLogs, LogsDays: 31, TruncateFirst: true}); err != nil {
+				t.Fatal(err)
+			}
+			var count int
+			if err := dst.Pool.QueryRow(ctx, `SELECT count(*) FROM client_status_stats`).Scan(&count); err != nil {
+				t.Fatal(err)
+			}
+			want := 1
+			if includeLogs {
+				want = 0
+			}
+			if count != want {
+				t.Fatalf("client status count=%d, want %d", count, want)
+			}
+		})
 	}
 }

@@ -1,5 +1,5 @@
 import { domainDetailButton, probeLabel } from '../domain-detail';
-import { $, busy, bytes, esc, fail, fmt, get, post, start, toast } from '../common';
+import { $, busy, bytes, download, esc, fail, fmt, get, post, start, toast } from '../common';
 import { AnalyticsChart, ChartSeries, chartColors } from '../analytics-chart';
 import { getLang, t } from '../i18n';
 import { openNodeStatsModal } from '../node-stats-modal';
@@ -343,18 +343,18 @@ start(() => {
       cells += `<button type="button" class="${cls}" data-cal-day="${day}"><bdi>${day}</bdi></button>`;
     }
 
-    pop.innerHTML = `<div class="analytics-cal-head">
-        <button type="button" class="btn" data-cal-nav="-1" aria-label="Previous month">&lsaquo;</button>
+    pop.innerHTML = `<div class="analytics-cal-head" dir="ltr">
+        <button type="button" class="btn" data-cal-nav="-1" aria-label="${esc(L('prev_month'))}">&lsaquo;</button>
         <span class="analytics-cal-title">${esc(monthNames[calMonth - 1])} <bdi>${calYear}</bdi></span>
-        <button type="button" class="btn" data-cal-nav="1" aria-label="Next month">&rsaquo;</button>
+        <button type="button" class="btn" data-cal-nav="1" aria-label="${esc(L('next_month'))}">&rsaquo;</button>
       </div>
       <div class="analytics-cal-grid">${cells}</div>
       <div class="analytics-cal-foot">
-        <div class="analytics-cal-time">
+        <div class="analytics-cal-time" dir="ltr">
           <span>${esc(L('time'))}</span>
-          <input type="number" id="analytics-cal-hh" min="0" max="23" value="${pad2(calHour)}" aria-label="Hour">
+          <input type="number" id="analytics-cal-hh" min="0" max="23" value="${pad2(calHour)}" aria-label="${esc(L('hour_label'))}">
           <span>:</span>
-          <input type="number" id="analytics-cal-mm" min="0" max="59" value="${pad2(calMin)}" aria-label="Minute">
+          <input type="number" id="analytics-cal-mm" min="0" max="59" value="${pad2(calMin)}" aria-label="${esc(L('minute_label'))}">
         </div>
         <button type="button" class="btn" data-cal-today>${esc(L('today'))}</button>
       </div>`;
@@ -362,10 +362,7 @@ start(() => {
 
   function applyCalSelection(year: number, month: number, day: number) {
     if (!calTarget) return;
-    const hhEl = document.getElementById('analytics-cal-hh') as HTMLInputElement | null;
-    const mmEl = document.getElementById('analytics-cal-mm') as HTMLInputElement | null;
-    calHour = Math.max(0, Math.min(23, Number(hhEl?.value ?? calHour) || 0));
-    calMin = Math.max(0, Math.min(59, Number(mmEl?.value ?? calMin) || 0));
+    readCalendarTime();
     calSelectedYear = year; calSelectedMonth = month; calSelectedDay = day;
     let ms = NaN;
     if (calMode === 'jalali') {
@@ -380,6 +377,13 @@ start(() => {
     if (Number.isFinite(ms)) setInputDate(calTarget, ms);
     elem('cal-pop').hidden = true;
     calTarget = null;
+  }
+
+  function readCalendarTime() {
+    const hhEl = document.getElementById('analytics-cal-hh') as HTMLInputElement | null;
+    const mmEl = document.getElementById('analytics-cal-mm') as HTMLInputElement | null;
+    calHour = Math.max(0, Math.min(23, Number(hhEl?.value ?? calHour) || 0));
+    calMin = Math.max(0, Math.min(59, Number(mmEl?.value ?? calMin) || 0));
   }
 
   const nodeName = (id: number) => {
@@ -924,7 +928,7 @@ start(() => {
     if (!spikes.length) {
       spkEl.innerHTML = `<p class="analytics-empty">${esc(L('no_abuse'))}</p>`;
     } else {
-      const fmtVal = (v: number, unit: string) => unit === 'bytes' ? bytes(v) : `${num(v, 1)}${unit ? ' ' + unit : ''}`;
+      const fmtVal = (v: number, unit: string) => unit === 'bytes' ? bytes(v) : `${num(v, 1)}${unit ? ' ' + (unit === 'queries' ? L('queries') : unit) : ''}`;
       spkEl.innerHTML = `<table class="analytics-table">
         <thead><tr>
           <th>${esc(L('spike_type'))}</th>
@@ -934,7 +938,7 @@ start(() => {
           <th>${esc(L('spike_ratio'))}</th>
         </tr></thead>
         <tbody>${spikes.map(s => `<tr>
-          <td><span class="analytics-badge analytics-badge--warn">${esc(s.kind)}</span></td>
+          <td><span class="analytics-badge analytics-badge--warn">${esc(L(s.kind))}</span></td>
           <td><bdi>${esc(s.label)}</bdi></td>
           <td class="mono money"><bdi>${esc(fmtVal(s.current_value, s.unit))}</bdi></td>
           <td class="mono money"><bdi>${esc(fmtVal(s.previous_value, s.unit))}</bdi></td>
@@ -1082,16 +1086,12 @@ start(() => {
         headers: { 'X-DNS-UI': '1' },
         credentials: 'same-origin',
       });
-      if (!res.ok) throw new Error(await res.text() || res.statusText);
-      const blob = await res.blob();
-      const url = URL.createObjectURL(blob);
-      const a = document.createElement('a');
-      a.href = url;
-      a.download = `analytics-${table}.csv`;
-      document.body.appendChild(a);
-      a.click();
-      a.remove();
-      URL.revokeObjectURL(url);
+      if (res.status === 401) { location.href = 'login'; return; }
+      if (!res.ok) {
+        const problem = await res.json().catch(() => null);
+        throw new Error(problem?.error || res.statusText);
+      }
+      download(`analytics-${table}.csv`, await res.blob(), 'text/csv;charset=utf-8');
     }).catch(fail);
   }
 
@@ -1133,6 +1133,7 @@ start(() => {
     const target = e.target as HTMLElement;
     const nav = target.closest<HTMLButtonElement>('[data-cal-nav]');
     if (nav) {
+      readCalendarTime();
       const delta = Number(nav.dataset.calNav);
       calMonth += delta;
       if (calMonth < 1) { calMonth = 12; calYear -= 1; }
@@ -1147,20 +1148,16 @@ start(() => {
     }
     if (target.closest('[data-cal-today]')) {
       const now = new Date();
-      calHour = now.getHours(); calMin = now.getMinutes();
-      if (calMode === 'jalali') {
-        const tp = dateParts(persianDateInput, now.getTime());
-        applyCalSelection(Number(tp.year), Number(tp.month), Number(tp.day));
-      } else {
-        applyCalSelection(now.getFullYear(), now.getMonth() + 1, now.getDate());
-      }
+      if (calTarget) setInputDate(calTarget, now.getTime());
+      elem('cal-pop').hidden = true;
+      calTarget = null;
     }
   });
   document.addEventListener('click', e => {
     const pop = elem('cal-pop');
     if (pop.hidden) return;
     const target = e.target as HTMLElement;
-    if (!pop.contains(target) && !target.closest('[data-cal-open]')) {
+    if (!e.composedPath().includes(pop) && !target.closest('[data-cal-open], [data-cal]')) {
       pop.hidden = true;
       calTarget = null;
     }

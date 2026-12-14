@@ -1,5 +1,14 @@
 // Persian (Farsi) translation dictionary for DNS-UI.
 export const fa: Record<string, string> = {
+  'nodes.waiting_join': 'در انتظار اتصال',
+  'nodes.runs_local': 'روی سرور پنل اجرا می‌شود',
+  'nodes.run_install': 'دستور نصب را روی سرور اجرا کنید',
+  'nodes.version': 'نسخه',
+  'nodes.uptime': 'مدت فعالیت',
+  'nodes.no_match': 'هیچ نودی با فیلترهای فعلی مطابقت ندارد.',
+  'nodes.update_all_title': 'همهٔ نودهای قدیمی به‌روزرسانی شوند؟',
+  'nodes.update_all_btn': 'به‌روزرسانی همه',
+  'nodes.update_all_body': 'به‌روزرسانی تدریجی {count} نود به نسخهٔ {version} در صف قرار می‌گیرد — <b>{names}</b>.',
   // Navigation
   'nav.overview': 'نمای کلی',
   'nav.dns': 'DNS',

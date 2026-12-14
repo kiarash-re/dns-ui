@@ -99,12 +99,12 @@ function ensureModal(): HTMLElement {
   m.innerHTML = `<div class="dialog" role="dialog" aria-modal="true" aria-labelledby="ans-title" style="max-width:560px">
     <div class="dialog-head">
       <h2 id="ans-title">${esc(tr('analytics.node_stats', 'Node stats'))}</h2>
-      <button type="button" class="icon-btn" data-close aria-label="${esc(tr('analytics.close', 'Close'))}">${icon('i-x', 'icon-16')}</button>
+      <button type="button" class="icon-btn" data-close data-i18n-aria="analytics.close" aria-label="${esc(tr('analytics.close', 'Close'))}">${icon('i-x', 'icon-16')}</button>
     </div>
     <div class="dialog-body" id="ans-body"></div>
     <div class="dialog-foot">
-      <button type="button" class="btn" id="ans-refresh">${icon('i-refresh', 'icon-14')}<span>${esc(tr('analytics.refresh', 'Refresh'))}</span></button>
-      <button type="button" class="btn btn--primary" data-close>${esc(tr('analytics.close', 'Close'))}</button>
+      <button type="button" class="btn" id="ans-refresh">${icon('i-refresh', 'icon-14')}<span data-i18n="analytics.refresh">${esc(tr('analytics.refresh', 'Refresh'))}</span></button>
+      <button type="button" class="btn btn--primary" data-close data-i18n="analytics.close">${esc(tr('analytics.close', 'Close'))}</button>
     </div>
   </div>`;
   document.body.appendChild(m);
@@ -159,13 +159,13 @@ function renderNodeStats(n: NodeDetail) {
   if (n.xray || l.xray) {
     const xr = l.xray;
     const stBadge = xr && xr.running
-      ? '<span class="badge ok">Running</span>'
+      ? '<span class="badge ok">' + esc(t('analytics.running')) + '</span>'
       : xr && xr.installed
-        ? '<span class="badge warn">Stopped</span>'
-        : '<span class="badge">Not installed</span>';
+        ? '<span class="badge warn">' + esc(t('analytics.stopped')) + '</span>'
+        : '<span class="badge">' + esc(t('analytics.not_installed')) + '</span>';
     xrayHtml = '<div class="ans-xray">'
       + `<div class="ans-xray-head">${icon('i-zap', 'icon-15')}<span>Xray-core</span>${stBadge}${xr && xr.tun_up ? '<span class="badge ok">TUN</span>' : ''}</div>`
-      + `<div class="mono" style="font-size:12px;color:var(--text-2)">${esc(tr('analytics.version', 'Version'))}: <b><bdi>${esc(xr && xr.version ? xr.version : '—')}</bdi></b> · Active outbound: <b><bdi>${esc(xr && xr.active_tag ? xr.active_tag : '—')}</bdi></b></div>`
+      + `<div class="mono" style="font-size:12px;color:var(--text-2)">${esc(tr('analytics.version', 'Version'))}: <b><bdi>${esc(xr && xr.version ? xr.version : '—')}</bdi></b> · ${esc(t('analytics.active_outbound'))}: <b><bdi>${esc(xr && xr.active_tag ? xr.active_tag : '—')}</bdi></b></div>`
       + (xr && xr.error ? `<div class="ans-err">${esc(xr.error)}</div>` : '')
       + '</div>';
   }

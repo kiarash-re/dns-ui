@@ -156,6 +156,7 @@ func seedBackupPanel(t *testing.T) *Panel {
 		`INSERT INTO roll_outbound_traffic VALUES(now(),1,'backup-outbound',true,1,2,3)`,
 		`INSERT INTO roll_domain_traffic VALUES(now(),1,1,'backup.example.org',true,4,5,6)`,
 		`INSERT INTO node_sys_stats VALUES(now(),1,10,20,30,1)`,
+		`INSERT INTO client_status_stats VALUES(now(),1,7,6,5,4)`,
 	} {
 		if _, err := p.DB.Pool.Exec(ctx, sql); err != nil {
 			t.Fatal(err)
@@ -207,11 +208,15 @@ func assertRestoredPanel(t *testing.T, dst *Panel, wantCAFP [32]byte, wantTLS bo
 	}
 
 	ctx := context.Background()
-	for _, table := range []string{"roll_outbound_traffic", "roll_domain_traffic", "node_sys_stats"} {
+	for _, table := range []string{"roll_outbound_traffic", "roll_domain_traffic", "node_sys_stats", "client_status_stats"} {
 		var count int
 		if err := dst.DB.Pool.QueryRow(ctx, `SELECT COUNT(*) FROM `+table).Scan(&count); err != nil || count != 1 {
 			t.Fatalf("analytics backup %s count=%d, error=%v", table, count, err)
 		}
+	}
+	var online, active, limited, expired int
+	if err := dst.DB.Pool.QueryRow(ctx, `SELECT online,active,limited,expired FROM client_status_stats`).Scan(&online, &active, &limited, &expired); err != nil || online != 7 || active != 6 || limited != 5 || expired != 4 {
+		t.Fatalf("client status backup values=%d,%d,%d,%d error=%v", online, active, limited, expired, err)
 	}
 	var doh, bucket int
 	if err := dst.DB.Pool.QueryRow(ctx, `SELECT doh,latency[1] FROM roll_dns`).Scan(&doh, &bucket); err != nil || doh != 8 || bucket != 8 {
@@ -843,5 +848,56 @@ func TestBackupAutomationRestoreFreezesOwnership(t *testing.T) {
 	err = dst.DB.Pool.QueryRow(ctx, `SELECT group_generation, (data->>'owned')::boolean FROM automation_records WHERE id='owned'`).Scan(&generation, &owned)
 	if err != nil || generation != -1 || !owned {
 		t.Fatalf("ownership restore: %d %v %v", generation, owned, err)
+	}
+}
+
+func TestLegacyBackupClearsClientStatus(t *testing.T) {
+	ctx := context.Background()
+	p := seedBackupPanel(t)
+	snap, err := p.exportSnapshot(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	snap.ClientStatus = nil
+	if err := p.importSnapshot(ctx, snap); err != nil {
+		t.Fatal(err)
+	}
+	var count int
+	if err := p.DB.Pool.QueryRow(ctx, `SELECT count(*) FROM client_status_stats`).Scan(&count); err != nil || count != 0 {
+		t.Fatalf("legacy restore client status count=%d error=%v", count, err)
+	}
+}
+
+func TestRestoreBeforeAffinityAndClientStatusMigrations(t *testing.T) {
+	ctx := context.Background()
+	p := seedBackupPanel(t)
+	snap, err := p.exportSnapshot(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	tx, err := p.DB.Pool.Begin(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer tx.Rollback(ctx)
+	if _, err := tx.Exec(ctx, `ALTER TABLE client_status_stats RENAME TO hidden_client_status_stats; ALTER TABLE nodes DROP COLUMN preferred_edge_id, DROP COLUMN edge_overrides`); err != nil {
+		t.Fatal(err)
+	}
+	if err := importSnapshotTx(ctx, tx, snap); err == nil || !strings.Contains(err.Error(), "migration 14") {
+		t.Fatalf("expected migration 14 error, got %v", err)
+	}
+	snap.ClientStatus = nil
+	snap.Nodes[0].PreferredEdgeID = 42
+	if err := importSnapshotTx(ctx, tx, snap); err == nil || !strings.Contains(err.Error(), "migration 13") {
+		t.Fatalf("expected migration 13 error, got %v", err)
+	}
+	snap.Nodes[0].PreferredEdgeID = 0
+	snap.Nodes[0].EdgeOverrides = json.RawMessage(`{"a":1}`)
+	if err := importSnapshotTx(ctx, tx, snap); err == nil || !strings.Contains(err.Error(), "migration 13") {
+		t.Fatalf("expected overrides migration error, got %v", err)
+	}
+	snap.Nodes[0].EdgeOverrides = nil
+	if err := importSnapshotTx(ctx, tx, snap); err != nil {
+		t.Fatalf("legacy restore: %v", err)
 	}
 }

@@ -1,5 +1,14 @@
 // English translation dictionary for DNS-UI.
 export const en: Record<string, string> = {
+  'nodes.waiting_join': 'Waiting to join',
+  'nodes.runs_local': 'Runs on the panel server',
+  'nodes.run_install': 'Run the install command on the server',
+  'nodes.version': 'Version',
+  'nodes.uptime': 'Uptime',
+  'nodes.no_match': 'No nodes match the current filters.',
+  'nodes.update_all_title': 'Update all outdated nodes?',
+  'nodes.update_all_btn': 'Update all',
+  'nodes.update_all_body': 'Queue a rolling update to {version} for {count} node(s) — <b>{names}</b>.',
   // Navigation
   'nav.overview': 'Overview',
   'nav.dns': 'DNS',

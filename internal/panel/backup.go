@@ -61,6 +61,7 @@ type backupSnapshot struct {
 	RollOutbound           json.RawMessage   `json:"roll_outbound_traffic,omitempty"`
 	RollDomain             json.RawMessage   `json:"roll_domain_traffic,omitempty"`
 	NodeSystems            json.RawMessage   `json:"node_sys_stats,omitempty"`
+	ClientStatus           json.RawMessage   `json:"client_status_stats,omitempty"`
 	DomainProbes           json.RawMessage   `json:"domain_probes,omitempty"`
 	PolicyReviews          json.RawMessage   `json:"policy_reviews,omitempty"`
 	AutomationConfig       json.RawMessage   `json:"automation_config,omitempty"`
@@ -593,6 +594,7 @@ func (snap *backupSnapshot) analyticsTables() []struct {
 		{"roll_outbound_traffic", &snap.RollOutbound},
 		{"roll_domain_traffic", &snap.RollDomain},
 		{"node_sys_stats", &snap.NodeSystems},
+		{"client_status_stats", &snap.ClientStatus},
 		{"domain_probes", &snap.DomainProbes},
 	}
 }
@@ -661,7 +663,30 @@ func importSnapshotTx(ctx context.Context, tx pgx.Tx, snap *backupSnapshot) erro
 			return errors.New("restoring automation history requires migration 12")
 		}
 	}
+	var hasAffinity bool
+	if err := tx.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM pg_attribute WHERE attrelid = 'nodes'::regclass AND attname = 'preferred_edge_id' AND NOT attisdropped) AND EXISTS (SELECT 1 FROM pg_attribute WHERE attrelid = 'nodes'::regclass AND attname = 'edge_overrides' AND NOT attisdropped)`).Scan(&hasAffinity); err != nil {
+		return err
+	}
+	if !hasAffinity {
+		for _, node := range snap.Nodes {
+			overrides := bytes.TrimSpace(node.EdgeOverrides)
+			if node.PreferredEdgeID != 0 || (len(overrides) > 0 && !bytes.Equal(overrides, []byte("null")) && !bytes.Equal(overrides, []byte("{}"))) {
+				return errors.New("restoring node affinity requires migration 13")
+			}
+		}
+	}
+	var hasClientStatus bool
+	if err := tx.QueryRow(ctx, `SELECT to_regclass('client_status_stats') IS NOT NULL`).Scan(&hasClientStatus); err != nil {
+		return err
+	}
+	status := bytes.TrimSpace(snap.ClientStatus)
+	if !hasClientStatus && len(status) > 0 && !bytes.Equal(status, []byte("null")) && !bytes.Equal(status, []byte("[]")) {
+		return errors.New("restoring client status statistics requires migration 14")
+	}
 	tables := `TRUNCATE settings, admins, sessions, api_tokens, nodes, groups, templates, webhooks, clients, public_usage, audit, roll_dns, roll_traffic, roll_outbound_traffic, roll_domain_traffic, node_sys_stats, domain_probes`
+	if hasClientStatus {
+		tables += ", client_status_stats"
+	}
 	if hasHistory {
 		tables += ", domain_probe_history"
 	}
@@ -711,8 +736,15 @@ func importSnapshotTx(ctx context.Context, tx pgx.Tx, snap *backupSnapshot) erro
 		if mgmtMode != "xray" {
 			mgmtMode = "direct"
 		}
-		if _, err := tx.Exec(ctx, `INSERT INTO nodes(id, name, local, enabled, addr, addr6, api_port, mgmt_addr, mgmt_port, mgmt_mode, mgmt_xray_tag, l7, l4, dns, xray, drain, pool, cert_serial, cert_expires, join_hash, join_expires, joined, info, created, preferred_edge_id, edge_overrides) VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17::jsonb,$18,$19,$20,$21,$22,$23::jsonb,$24,$25,$26::jsonb)`,
-			r.ID, r.Name, r.Local, r.Enabled, r.Addr, r.Addr6, r.APIPort, r.MgmtAddr, r.MgmtPort, mgmtMode, r.MgmtXrayTag, r.L7, r.L4, r.DNS, r.Xray, r.Drain, jsonOrDefault(r.Pool, "[]"), r.CertSerial, r.CertExpires, r.JoinHash, r.JoinExpires, r.Joined, jsonOrDefault(r.Info, "{}"), r.Created, r.PreferredEdgeID, jsonOrDefault(r.EdgeOverrides, "{}")); err != nil {
+		query := `INSERT INTO nodes(id, name, local, enabled, addr, addr6, api_port, mgmt_addr, mgmt_port, mgmt_mode, mgmt_xray_tag, l7, l4, dns, xray, drain, pool, cert_serial, cert_expires, join_hash, join_expires, joined, info, created`
+		values := ` VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17::jsonb,$18,$19,$20,$21,$22,$23::jsonb,$24`
+		args := []any{r.ID, r.Name, r.Local, r.Enabled, r.Addr, r.Addr6, r.APIPort, r.MgmtAddr, r.MgmtPort, mgmtMode, r.MgmtXrayTag, r.L7, r.L4, r.DNS, r.Xray, r.Drain, jsonOrDefault(r.Pool, "[]"), r.CertSerial, r.CertExpires, r.JoinHash, r.JoinExpires, r.Joined, jsonOrDefault(r.Info, "{}"), r.Created}
+		if hasAffinity {
+			query += ", preferred_edge_id, edge_overrides"
+			values += ",$25,$26::jsonb"
+			args = append(args, r.PreferredEdgeID, jsonOrDefault(r.EdgeOverrides, "{}"))
+		}
+		if _, err := tx.Exec(ctx, query+")"+values+")", args...); err != nil {
 			return fmt.Errorf("nodes %d: %w", r.ID, err)
 		}
 	}
@@ -791,7 +823,7 @@ func importSnapshotTx(ctx context.Context, tx pgx.Tx, snap *backupSnapshot) erro
 	}
 
 	for _, table := range snap.analyticsTables() {
-		if len(*table.data) == 0 {
+		if len(*table.data) == 0 || (table.name == "client_status_stats" && !hasClientStatus) {
 			continue
 		}
 		if _, err := tx.Exec(ctx, `INSERT INTO `+table.name+` SELECT * FROM jsonb_populate_recordset(NULL::`+table.name+`, $1::jsonb)`, jsonOrDefault(*table.data, "[]")); err != nil {

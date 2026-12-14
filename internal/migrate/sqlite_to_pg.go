@@ -255,6 +255,13 @@ func ImportSQLiteTx(ctx context.Context, sqlitePath string, tx pgx.Tx, opts Opti
 		}
 		if opts.IncludeLogs {
 			tables = append(tables, "roll_outbound_traffic", "roll_domain_traffic", "node_sys_stats")
+			var hasClientStatus bool
+			if err := tx.QueryRow(ctx, "SELECT to_regclass('client_status_stats') IS NOT NULL").Scan(&hasClientStatus); err != nil {
+				return nil, err
+			}
+			if hasClientStatus {
+				tables = append(tables, "client_status_stats")
+			}
 		}
 		if _, err := tx.Exec(ctx, "TRUNCATE TABLE "+strings.Join(tables, ", ")+" RESTART IDENTITY CASCADE"); err != nil {
 			return nil, fmt.Errorf("migrate: truncate destination: %w", err)

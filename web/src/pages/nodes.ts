@@ -200,7 +200,7 @@ start(async () => {
         });
         parts.push(
           '<span class="aff-badge warn" title="' + esc(tip) + '">'
-          + esc(label) + ': <bdi class="aff-name">' + esc(name) + '</bdi> → '
+          + esc(label) + ': <bdi class="aff-name">' + esc(name) + '</bdi> ' + (document.documentElement.dir === 'rtl' ? '←' : '→') + ' '
           + esc(tr('nodes.edge_affinity_failover', 'Failover'))
           + ' (<bdi class="aff-name">' + esc(fbName) + '</bdi>)</span>',
         );
@@ -460,7 +460,7 @@ start(async () => {
     const names = updatable.map(n => n.name).join(', ');
     const ok = await confirmBox(
       tr('nodes.update_all_title', 'Update all outdated nodes?'),
-      tr('nodes.update_all_body', 'This will queue a rolling binary update to ' + esc(status ? status.version : 'the panel version') + ' for ' + updatable.length + ' node(s): <b>' + esc(names) + '</b>.'),
+      t('nodes.update_all_body', { version: esc(status?.version || '—'), count: updatable.length, names: esc(names) }),
       tr('nodes.update_all_btn', 'Update all'),
     );
     if (!ok) return;

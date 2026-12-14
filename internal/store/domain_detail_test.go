@@ -134,7 +134,8 @@ func TestDomainEventsJSONMapping(t *testing.T) {
 func TestDomainEvidenceOverlappingConnections(t *testing.T) {
 	db := OpenTestDB(t)
 	ctx := context.Background()
-	now := time.Date(2026, 1, 2, 12, 0, 0, 0, time.UTC)
+	// Keep the fixture within the active TimescaleDB retention window.
+	now := time.Now().UTC().Truncate(time.Second)
 	dns := now.Add(-time.Hour)
 	_, err := db.Pool.Exec(ctx, `INSERT INTO dns_logs(id,ts,client,domain,qtype,group_id,node_id,layer,rcode,answer) VALUES
  (1,$1,'a','example.test',1,1,1,1,0,'1.2.3.4'),(2,$1,'a','example.test',1,2,1,1,0,'1.2.3.4'),(3,$2,'a','example.test',1,1,1,1,3,'')`, dns, dns.Add(-time.Hour))

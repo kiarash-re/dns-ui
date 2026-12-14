@@ -61,20 +61,20 @@ tr.dom-open-hi{ background:color-mix(in srgb,var(--ok, #16a34a) 6%,transparent);
           <button type="button" data-cal="gregorian" data-i18n="analytics.cal_gregorian">Gregorian</button>
           <button type="button" data-cal="jalali" data-i18n="analytics.cal_jalali">Jalali</button>
         </div>
-        <label>
-          <span data-i18n="analytics.from">From</span>
+        <div class="analytics-inline">
+          <label for="analytics-from" data-i18n="analytics.from">From</label>
           <div class="analytics-date-field">
             <input id="analytics-from" type="text" dir="ltr" required>
             <button type="button" class="btn" data-cal-open="from" data-i18n="analytics.pick_date">Calendar</button>
           </div>
-        </label>
-        <label>
-          <span data-i18n="analytics.to">To</span>
+        </div>
+        <div class="analytics-inline">
+          <label for="analytics-to" data-i18n="analytics.to">To</label>
           <div class="analytics-date-field">
             <input id="analytics-to" type="text" dir="ltr" required>
             <button type="button" class="btn" data-cal-open="to" data-i18n="analytics.pick_date">Calendar</button>
           </div>
-        </label>
+        </div>
         <button class="btn btn--primary" data-i18n="analytics.apply">Apply</button>
         <div id="analytics-cal-pop" class="analytics-cal-pop" hidden></div>
       </form>

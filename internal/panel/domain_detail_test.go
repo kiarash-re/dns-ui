@@ -136,7 +136,8 @@ func TestDomainDetailActiveOnlyExactScope(t *testing.T) {
 
 func TestDomainDetailCorrelatesOverlappingConnections(t *testing.T) {
 	p, node, g, other, _ := seedPolicyReviewFixture(t)
-	now := time.Date(2026, 1, 2, 12, 0, 0, 0, time.UTC)
+	// Keep the fixture within the active TimescaleDB retention window.
+	now := time.Now().UTC().Truncate(time.Second)
 	dns := now.Add(-time.Hour)
 	ctx := t.Context()
 	_, err := p.DB.Pool.Exec(ctx, `INSERT INTO dns_logs(id,ts,client,domain,qtype,group_id,node_id,layer,rcode,answer) VALUES

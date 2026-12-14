@@ -1,4 +1,15 @@
 export const analyticsEn: Record<string, string> = {
+  'analytics.prev_month': 'Previous month',
+  'analytics.next_month': 'Next month',
+  'analytics.hour_label': 'Hour',
+  'analytics.minute_label': 'Minute',
+  'analytics.running': 'Running',
+  'analytics.stopped': 'Stopped',
+  'analytics.not_installed': 'Not installed',
+  'analytics.active_outbound': 'Active outbound',
+  'analytics.client_traffic': 'Client traffic',
+  'analytics.domain_traffic': 'Domain traffic',
+  'analytics.client_dns': 'Client DNS queries',
   'nav.analytics': 'Analytics', 'analytics.title': 'Analytics', 'analytics.server': 'Server', 'analytics.all_fleet': 'All fleet',
   'analytics.range': 'Time range', 'analytics.period': 'Bucket size', 'analytics.all_time': 'All time', 'analytics.custom': 'Custom range',
   'analytics.auto': 'Auto', 'analytics.from': 'From', 'analytics.to': 'To', 'analytics.apply': 'Apply range',
@@ -109,6 +120,17 @@ export const analyticsEn: Record<string, string> = {
 };
 
 export const analyticsFa: Record<string, string> = {
+  'analytics.prev_month': 'ماه قبل',
+  'analytics.next_month': 'ماه بعد',
+  'analytics.hour_label': 'ساعت',
+  'analytics.minute_label': 'دقیقه',
+  'analytics.running': 'در حال اجرا',
+  'analytics.stopped': 'متوقف',
+  'analytics.not_installed': 'نصب نشده',
+  'analytics.active_outbound': 'مسیر خروجی فعال',
+  'analytics.client_traffic': 'ترافیک کاربر',
+  'analytics.domain_traffic': 'ترافیک دامنه',
+  'analytics.client_dns': 'درخواست‌های DNS کاربر',
   'nav.analytics': 'تحلیل ترافیک', 'analytics.title': 'تحلیل ترافیک', 'analytics.server': 'سرور', 'analytics.all_fleet': 'همه سرورها',
   'analytics.range': 'بازه زمانی', 'analytics.period': 'اندازه بازه نمونه', 'analytics.all_time': 'همه زمان‌ها', 'analytics.custom': 'بازه دلخواه',
   'analytics.auto': 'خودکار', 'analytics.from': 'از', 'analytics.to': 'تا', 'analytics.apply': 'اعمال بازه',
