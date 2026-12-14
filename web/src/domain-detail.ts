@@ -103,7 +103,7 @@ function render(r: DomainDetailResult) {
     const fields: (keyof DomainEvent)[] = ['client', 'group_id', 'node_id', 'layer', 'qtype', 'rcode', 'answer', 'result', 'up', 'down', 'actor', 'action', 'operation_id', 'pattern', 'status'];
     return `<li><b>${esc(dateTime(x.ts))} · ${esc(t(x.kind === 'decision' ? 'detail.historical_decision' : 'detail.kind_' + x.kind))}</b> ${fields.filter(k => x[k] !== undefined && x[k] !== '').map(k => `${esc(t('detail.field_' + k))}: ${esc(x[k])}`).join(' · ')}</li>`;
   }).join('');
-  el('content').innerHTML = section('route', route) + section('traffic', traffic && `<ul>${traffic}</ul>`) + section('diagnostics', diagnostics && `<ul>${diagnostics}</ul>`) + section('history', `<p>${esc(t('detail.history_hint'))}</p>` + (events ? `<ul>${events}</ul>` : `<p>${esc(t('detail.empty'))}</p>`));
+  el('content').innerHTML = (currentUser()?.role==='superadmin' ? `<a class="btn" href="automation?domain=${encodeURIComponent(r.domain)}">${esc(t('nav.automation'))}</a>` : '') + section('route', route) + section('traffic', traffic && `<ul>${traffic}</ul>`) + section('diagnostics', diagnostics && `<ul>${diagnostics}</ul>`) + section('history', `<p>${esc(t('detail.history_hint'))}</p>` + (events ? `<ul>${events}</ul>` : `<p>${esc(t('detail.empty'))}</p>`));
   el<HTMLButtonElement>('prev').disabled = offset === 0;
   el<HTMLButtonElement>('next').disabled = !r.has_more;
   el('page').textContent = `${offset + (r.events?.length ? 1 : 0)}–${offset + (r.events?.length || 0)}`;

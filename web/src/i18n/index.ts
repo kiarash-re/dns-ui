@@ -1,5 +1,6 @@
 // Lightweight zero-dependency i18n runtime (English + Persian RTL).
 import { en } from './en';
+import { automationEn, automationFa } from './automation';
 import { probesEn, probesFa } from './probes';
 import { fa } from './fa';
 import { analyticsEn, analyticsFa } from './analytics';
@@ -9,8 +10,8 @@ export type Lang = 'en' | 'fa';
 
 const STORE_KEY = 'dns-ui-lang';
 const dict: Record<Lang, Record<string, string>> = {
-  en: { ...en, ...analyticsEn, ...probesEn, ...commercialEn },
-  fa: { ...fa, ...analyticsFa, ...probesFa, ...commercialFa },
+  en: { ...en, ...analyticsEn, ...probesEn, ...commercialEn, ...automationEn },
+  fa: { ...fa, ...analyticsFa, ...probesFa, ...commercialFa, ...automationFa },
 };
 
 function readSavedLang(): Lang {

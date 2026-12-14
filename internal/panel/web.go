@@ -264,14 +264,15 @@ func (w *webServer) doh(rw http.ResponseWriter, r *http.Request) {
 	w.p.DNS.ServeDoHWithToken(rw, r, clientIP(r), r.PathValue("token"))
 }
 
-var pages = map[string]string{"/": "index.html", "/analytics": "analytics.html", "/dns": "dns.html", "/nodes": "nodes.html", "/xray": "xray.html", "/clients": "clients.html", "/settings": "settings.html", "/logs": "logs.html", "/api-docs": "api.html"}
+var pages = map[string]string{"/automation": "automation.html", "/": "index.html", "/analytics": "analytics.html", "/dns": "dns.html", "/nodes": "nodes.html", "/xray": "xray.html", "/clients": "clients.html", "/settings": "settings.html", "/logs": "logs.html", "/api-docs": "api.html"}
 
 var superadminPages = map[string]bool{
-	"/analytics": true,
-	"/dns":       true,
-	"/nodes":     true,
-	"/xray":      true,
-	"/logs":      true,
+	"/automation": true,
+	"/analytics":  true,
+	"/dns":        true,
+	"/nodes":      true,
+	"/xray":       true,
+	"/logs":       true,
 }
 
 func (w *webServer) sessionAdmin(r *http.Request) (*store.Admin, bool) {

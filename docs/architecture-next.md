@@ -41,3 +41,7 @@ Publication and acknowledgement follow commit. A retry checks the requested vers
 A single application service owns domain validation, event paging, current matcher evaluation and evidence classification. The timeline mixes historical observations with operator decisions, sorted by timestamp and stable tie breakers. The event-kind selector affects only this timeline. Its page never limits the evidence used for diagnostics. An exact traffic lookup normalizes case and the final DNS dot before aggregation.
 
 Local and remote active streams come from engine snapshots. The panel reads remote snapshots over the existing authenticated node connection. Opening an investigation never initiates a reachability probe against the destination. Missing group attribution can weaken a negative finding but cannot establish a successful connection for a selected group. Store at most 100 saved probe observations per domain and keep decisions separate so a dismissal cannot manufacture a probe.
+
+## Controlled automation
+
+The panel owns one cancellable scheduler and one service shared with REST and MCP. M4 classifies M6 evidence. M7 persists disjoint observation windows and versioned intents. Only M5 changes policy and reconciles runtime state. Migration 12 records group edit generations so expiry can detect intervening edits. Delivery leases belong to audit events and cannot update an in-flight policy intent. The [M7 operator guide](m7-controlled-automation.md) covers decision gates and failure recovery.

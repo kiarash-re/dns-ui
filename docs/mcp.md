@@ -102,3 +102,21 @@ Check `persisted`, `applied`, `partial`, `nodes` and `reconcile_error` even on H
 ### `get_domain_detail`
 
 Superadmin-only, read-only exact-hostname detail. Arguments are `domain` (required), `kind` (`all`, `dns`, `connection`, `probe`, or `decision`), optional nonnegative `group_id` and `node_id`, and timeline `limit` (default 25, maximum 100) and `offset`. An empty kind also selects all events. The seven-day timeline is paginated. Kind filters only the timeline. Each domain retains up to 100 saved probe observations. A partial warning appears when the window reaches this limit, even on later pages. Traffic and scoped diagnostics cover the same historical window, while the effective route is current. Global probe and decision events are excluded when a scope filter is set. `partial`, `stale`, and `warnings` identify incomplete or unavailable evidence. This tool never starts a probe.
+
+### Controlled automation
+
+Automation tools are available only to superadmins and share the same service as
+`/api/v1/automation/*`. The read-only tools are `automation_config`,
+`automation_status`, `automation_recommendations`, `automation_detail`,
+`automation_active`, `automation_history`, and `automation_preview`. The list
+tools accept flattened `domain`, `state`, `group_id`, `node_id`, `limit`, and
+`offset` filters; detail accepts `id`. Preview accepts `id` and `version`; for
+an owned applied or partial change it previews rollback.
+
+Mutating tools are `automation_configure`, `automation_disable`,
+`automation_evaluate`, `automation_approve`, `automation_reject`,
+`automation_dismiss`, `automation_restore`, `automation_retry`, and
+`automation_rollback`. Configuration is supplied as `config` with its version;
+evaluation accepts filters in `query`. Record actions accept `id`, `version`,
+`operation_id`, and `expected_revision` as applicable. Use the revision from
+preview for approval or rollback. The MCP read-only setting blocks mutating tools.

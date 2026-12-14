@@ -220,6 +220,10 @@ Update the panel from **Settings > Update** or by running the install command ag
 own, one at a time, including any that were offline once they are back. Nodes in
 Docker update by pulling their image.
 
+## Controlled automation
+
+Superadmins can inspect domain evidence, simulate exact changes and review temporary exclusions in **Automation**. The default is observation only. Read the [M7 operator guide](docs/m7-controlled-automation.md) before enabling writes. Isolated VM tests passed. Start with observation and validate each group before enabling automatic changes.
+
 ## API
 
 Create a token in **Settings > API** and send it as a bearer token:

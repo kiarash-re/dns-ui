@@ -194,6 +194,24 @@ func (w *webServer) routes() []route {
 			Body:    `{"domain":"example.com","node_id":0,"timeout_ms":5000,"tcp_only":false}`,
 			Returns: `{"domain":"example.com","tcp_443_ok":true,"tls_ok":true,"http_status":200}`, h: w.diagnosticsProbe},
 
+		// ---- controlled automation ----
+		{Method: "GET", Path: "/automation/config", Group: "Automation", Title: "Automation config", Auth: admin, h: w.automationAPI("config")},
+		{Method: "GET", Path: "/automation/status", Group: "Automation", Title: "Automation status", Auth: admin, h: w.automationAPI("status")},
+		{Method: "GET", Path: "/automation/recommendations", Group: "Automation", Title: "Automation recommendations", Auth: admin, h: w.automationAPI("recommendations")},
+		{Method: "GET", Path: "/automation/detail", Group: "Automation", Title: "Automation detail", Auth: admin, h: w.automationAPI("detail")},
+		{Method: "GET", Path: "/automation/active", Group: "Automation", Title: "Automation active", Auth: admin, h: w.automationAPI("active")},
+		{Method: "GET", Path: "/automation/history", Group: "Automation", Title: "Automation history", Auth: admin, h: w.automationAPI("history")},
+		{Method: "POST", Path: "/automation/configure", Group: "Automation", Title: "Automation configure", Auth: admin, h: w.automationAPI("configure")},
+		{Method: "POST", Path: "/automation/disable", Group: "Automation", Title: "Automation disable", Auth: admin, h: w.automationAPI("disable")},
+		{Method: "POST", Path: "/automation/evaluate", Group: "Automation", Title: "Automation evaluate", Auth: admin, h: w.automationAPI("evaluate")},
+		{Method: "POST", Path: "/automation/preview", Group: "Automation", Title: "Automation preview", Auth: admin, h: w.automationAPI("preview")},
+		{Method: "POST", Path: "/automation/approve", Group: "Automation", Title: "Automation approve", Auth: admin, h: w.automationAPI("approve")},
+		{Method: "POST", Path: "/automation/reject", Group: "Automation", Title: "Automation reject", Auth: admin, h: w.automationAPI("reject")},
+		{Method: "POST", Path: "/automation/dismiss", Group: "Automation", Title: "Automation dismiss", Auth: admin, h: w.automationAPI("dismiss")},
+		{Method: "POST", Path: "/automation/restore", Group: "Automation", Title: "Automation restore", Auth: admin, h: w.automationAPI("restore")},
+		{Method: "POST", Path: "/automation/retry", Group: "Automation", Title: "Automation retry", Auth: admin, h: w.automationAPI("retry")},
+		{Method: "POST", Path: "/automation/rollback", Group: "Automation", Title: "Automation rollback", Auth: admin, h: w.automationAPI("rollback")},
+
 		// ---- discovery ----
 		{Method: "GET", Path: "/discovery/domains", Group: "Discovery", Title: "List discovered domains", Auth: admin,
 			Desc: "Lists domains evaluated by dual-vantage discovery along with current discovery settings.",

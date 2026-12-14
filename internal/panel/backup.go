@@ -19,6 +19,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/Sir-MmD/dns-ui/internal/store"
 	"github.com/jackc/pgx/v5"
 	"github.com/klauspost/compress/zstd"
 	"golang.org/x/crypto/scrypt"
@@ -42,27 +43,32 @@ func BackupName(encrypted bool) string {
 // ---- v2 PostgreSQL snapshot schema ----
 
 type backupSnapshot struct {
-	Version       int               `json:"version"`
-	CreatedAt     time.Time         `json:"created_at"`
-	Settings      []snapSetting     `json:"settings"`
-	Admins        []snapAdmin       `json:"admins"`
-	Sessions      []snapSession     `json:"sessions"`
-	APITokens     []snapAPIToken    `json:"api_tokens"`
-	Nodes         []snapNode        `json:"nodes"`
-	Groups        []snapGroup       `json:"groups"`
-	Templates     []snapTemplate    `json:"templates,omitempty"`
-	Clients       []snapClient      `json:"clients"`
-	Webhooks      []snapWebhook     `json:"webhooks,omitempty"`
-	PublicUsage   []snapPublicUsage `json:"public_usage"`
-	Audit         []snapAudit       `json:"audit"`
-	RollDNS       []snapRollDNS     `json:"roll_dns"`
-	RollTraffic   []snapRollTraffic `json:"roll_traffic"`
-	RollOutbound  json.RawMessage   `json:"roll_outbound_traffic,omitempty"`
-	RollDomain    json.RawMessage   `json:"roll_domain_traffic,omitempty"`
-	NodeSystems   json.RawMessage   `json:"node_sys_stats,omitempty"`
-	DomainProbes  json.RawMessage   `json:"domain_probes,omitempty"`
-	PolicyReviews json.RawMessage   `json:"policy_reviews,omitempty"`
-	ProbeHistory  json.RawMessage   `json:"domain_probe_history,omitempty"`
+	Version                int               `json:"version"`
+	CreatedAt              time.Time         `json:"created_at"`
+	Settings               []snapSetting     `json:"settings"`
+	Admins                 []snapAdmin       `json:"admins"`
+	Sessions               []snapSession     `json:"sessions"`
+	APITokens              []snapAPIToken    `json:"api_tokens"`
+	Nodes                  []snapNode        `json:"nodes"`
+	Groups                 []snapGroup       `json:"groups"`
+	Templates              []snapTemplate    `json:"templates,omitempty"`
+	Clients                []snapClient      `json:"clients"`
+	Webhooks               []snapWebhook     `json:"webhooks,omitempty"`
+	PublicUsage            []snapPublicUsage `json:"public_usage"`
+	Audit                  []snapAudit       `json:"audit"`
+	RollDNS                []snapRollDNS     `json:"roll_dns"`
+	RollTraffic            []snapRollTraffic `json:"roll_traffic"`
+	RollOutbound           json.RawMessage   `json:"roll_outbound_traffic,omitempty"`
+	RollDomain             json.RawMessage   `json:"roll_domain_traffic,omitempty"`
+	NodeSystems            json.RawMessage   `json:"node_sys_stats,omitempty"`
+	DomainProbes           json.RawMessage   `json:"domain_probes,omitempty"`
+	PolicyReviews          json.RawMessage   `json:"policy_reviews,omitempty"`
+	AutomationConfig       json.RawMessage   `json:"automation_config,omitempty"`
+	AutomationRecords      json.RawMessage   `json:"automation_records,omitempty"`
+	AutomationObservations json.RawMessage   `json:"automation_observations,omitempty"`
+	AutomationAudit        json.RawMessage   `json:"automation_audit,omitempty"`
+	AutomationRuns         json.RawMessage   `json:"automation_runs,omitempty"`
+	ProbeHistory           json.RawMessage   `json:"domain_probe_history,omitempty"`
 }
 
 type snapSetting struct {
@@ -552,7 +558,25 @@ func (p *Panel) exportSnapshot(ctx context.Context) (*backupSnapshot, error) {
 	if err := tx.QueryRow(ctx, `SELECT COALESCE(jsonb_agg(t ORDER BY t.id), '[]'::jsonb) FROM domain_probe_history t`).Scan(&snap.ProbeHistory); err != nil {
 		return nil, fmt.Errorf("domain_probe_history: %w", err)
 	}
+	for _, table := range snap.automationTables() {
+		if err := tx.QueryRow(ctx, `SELECT COALESCE(jsonb_agg(t), '[]'::jsonb) FROM `+table.name+` t`).Scan(table.data); err != nil {
+			return nil, fmt.Errorf("%s: %w", table.name, err)
+		}
+	}
 	return snap, nil
+}
+
+func (snap *backupSnapshot) automationTables() []struct {
+	name string
+	data *json.RawMessage
+} {
+	return []struct {
+		name string
+		data *json.RawMessage
+	}{
+		{"automation_config", &snap.AutomationConfig}, {"automation_records", &snap.AutomationRecords},
+		{"automation_observations", &snap.AutomationObservations}, {"automation_audit", &snap.AutomationAudit}, {"automation_runs", &snap.AutomationRuns},
+	}
 }
 
 func (snap *backupSnapshot) analyticsTables() []struct {
@@ -624,12 +648,25 @@ func importSnapshotTx(ctx context.Context, tx pgx.Tx, snap *backupSnapshot) erro
 	if restoreHistory && !hasHistory {
 		return errors.New("restoring probe history requires migration 11")
 	}
+	var hasAutomation bool
+	if err := tx.QueryRow(ctx, `SELECT to_regclass('automation_config') IS NOT NULL`).Scan(&hasAutomation); err != nil {
+		return err
+	}
+	for _, table := range snap.automationTables() {
+		data := bytes.TrimSpace(*table.data)
+		if !hasAutomation && len(data) > 0 && !bytes.Equal(data, []byte("null")) && !bytes.Equal(data, []byte("[]")) {
+			return errors.New("restoring automation history requires migration 12")
+		}
+	}
 	tables := `TRUNCATE settings, admins, sessions, api_tokens, nodes, groups, templates, webhooks, clients, public_usage, audit, roll_dns, roll_traffic, roll_outbound_traffic, roll_domain_traffic, node_sys_stats, domain_probes`
 	if hasHistory {
 		tables += ", domain_probe_history"
 	}
 	if hasReviews {
 		tables += ", policy_reviews"
+	}
+	if hasAutomation {
+		tables += ", automation_config, automation_records, automation_observations, automation_audit, automation_runs, automation_group_generations"
 	}
 	if _, err := tx.Exec(ctx, tables+" RESTART IDENTITY CASCADE"); err != nil {
 		return fmt.Errorf("truncate: %w", err)
@@ -779,6 +816,40 @@ func importSnapshotTx(ctx context.Context, tx pgx.Tx, snap *backupSnapshot) erro
 			WHERE jsonb_typeof(result) = 'object' AND
 				(after_patch ? 'groups' OR after_patch ? 'bypass' OR result ? 'nodes')`); err != nil {
 			return fmt.Errorf("reset policy review runtime status: %w", err)
+		}
+	}
+
+	if hasAutomation {
+		for _, table := range snap.automationTables() {
+			data := bytes.TrimSpace(*table.data)
+			if len(data) == 0 || bytes.Equal(data, []byte("null")) {
+				continue
+			}
+			q := `INSERT INTO ` + table.name + ` OVERRIDING SYSTEM VALUE SELECT * FROM jsonb_populate_recordset(NULL::` + table.name + `, $1::jsonb)`
+			if _, err := tx.Exec(ctx, q, string(data)); err != nil {
+				return fmt.Errorf("restore %s: %w", table.name, err)
+			}
+		}
+		// A backup can contain work created under the implicit default config.
+		cfg := store.DefaultAutomationConfig()
+		cfg.Emergency = true
+		cfg.Version = 1
+		defaultConfig, err := json.Marshal(cfg)
+		if err != nil {
+			return err
+		}
+		if _, err := tx.Exec(ctx, `INSERT INTO automation_config(id,version,data) SELECT true,1,$1::jsonb WHERE EXISTS (SELECT 1 FROM automation_records) ON CONFLICT(id) DO NOTHING`, defaultConfig); err != nil {
+			return err
+		}
+		// Source runtime and group generations cannot establish ownership on the destination.
+		if _, err := tx.Exec(ctx, `UPDATE automation_config SET version=version+1, data=jsonb_set(jsonb_set(data, '{emergency}', 'true'::jsonb), '{version}', to_jsonb(version+1))`); err != nil {
+			return err
+		}
+		if _, err := tx.Exec(ctx, `UPDATE automation_records SET group_generation=-1, target_generation=-1`); err != nil {
+			return err
+		}
+		if _, err := tx.Exec(ctx, `SELECT setval(pg_get_serial_sequence('automation_audit','seq'), COALESCE((SELECT MAX(seq) FROM automation_audit),1), EXISTS(SELECT 1 FROM automation_audit))`); err != nil {
+			return err
 		}
 	}
 

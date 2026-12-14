@@ -138,6 +138,7 @@ export let status: Status | null = null;
 const NAV: [string, string, string, string][] = [
   ['overview', 'Overview', 'i-grid', './'],
   ['analytics', 'Analytics', 'i-activity', 'analytics'],
+  ['automation', 'Automation', 'i-activity', 'automation'],
   ['dns', 'DNS', 'i-globe', 'dns'],
   ['nodes', 'Nodes', 'i-server', 'nodes'],
   ['xray', 'Xray', 'i-zap', 'xray'],
@@ -160,7 +161,7 @@ export function renderRail() {
   let h = '<div class="brand"><svg class="logo" viewBox="0 0 48 48" aria-hidden="true"><use href="#logo"></use></svg><span>DNS-UI</span></div><nav class="rail-nav" aria-label="Primary">';
   const superAdmin = isSuperadmin();
   for (const n of NAV) {
-    if (!superAdmin && (n[0] === 'analytics' || n[0] === 'dns' || n[0] === 'nodes' || n[0] === 'xray' || n[0] === 'logs')) continue;
+    if (!superAdmin && (n[0] === 'analytics' || n[0] === 'automation' || n[0] === 'dns' || n[0] === 'nodes' || n[0] === 'xray' || n[0] === 'logs')) continue;
     h += '<a href="' + n[3] + '" class="rail-item' + (n[0] === active ? ' is-active" aria-current="page' : '') + '">' + icon(n[2], 'icon-20') + '<span>' + esc(t('nav.' + n[0])) + '</span></a>';
   }
   h += '</nav><div class="rail-spacer"></div>'

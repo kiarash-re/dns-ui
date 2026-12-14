@@ -715,7 +715,8 @@ func (p *Panel) commitReview(ctx context.Context, actor string, req DiscoveryRev
 		return DiscoveryReviewResult{}, err
 	}
 	op, err := p.DB.CommitReview(ctx, store.ReviewOperation{
-		ID: id, Actor: actor, Domain: res.Domain, Action: res.Action, Pattern: res.Pattern,
+		AutomationID: req.automationID,
+		ID:           id, Actor: actor, Domain: res.Domain, Action: res.Action, Pattern: res.Pattern,
 		Fingerprint: fingerprint, BeforeRevision: beforeRevision, Before: before, After: after, Result: plan,
 	})
 	if err != nil {

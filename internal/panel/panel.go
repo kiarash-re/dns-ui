@@ -55,6 +55,8 @@ type Panel struct {
 	mgmtXrayDial     func(ctx context.Context, tag, targetAddr string) (net.Conn, error) // optional override for tests
 	rebuildFn        func() (PolicyReconcileReport, error)                               // optional override for tests
 	localNodeID      atomic.Int64
+	automationCursor string
+	automationMu     sync.Mutex
 	buildMu          sync.Mutex
 	lastDNSKey       string
 	overviewCache    overviewCache
@@ -262,7 +264,11 @@ func (p *Panel) Run(ctx context.Context) error {
 	defer p.web.stop()
 	// after p.web is set: a certificate renewal restarts the web server, and a node update
 	// gives the node the panel's download address
-	workersWG.Add(2)
+	workersWG.Add(3)
+	go func() {
+		defer workersWG.Done()
+		p.automationLoop(workersCtx)
+	}()
 	go func() {
 		defer workersWG.Done()
 		p.nodes.run(workersCtx)

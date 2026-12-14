@@ -65,6 +65,19 @@ func TestPanelCallsExist(t *testing.T) {
 			path := m[2]
 			if m[3] != "" { // built from an id or a name: try a sample value
 				switch {
+				case path == "automation/":
+					commands := []string{"preview", "approve", "reject", "dismiss", "restore", "retry", "rollback"}
+					if m[1] == "get" {
+						commands = []string{"recommendations", "active", "history"}
+					}
+					for _, command := range commands {
+						r := httptest.NewRequest(method[m[1]], "/api/v1/"+path+command, nil)
+						if _, pat := mux.Handler(r); pat == "/api/" || pat == "" {
+							t.Errorf("%s %s%s has no route", method[m[1]], path, command)
+						}
+						n++
+					}
+					continue
 				case path == "logs/" && m[1] == "get":
 					path += "audit"
 				case path == "logs/":

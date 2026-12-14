@@ -309,6 +309,24 @@ var schemaMigrations = []migration{
 			`CREATE INDEX IF NOT EXISTS idx_domain_probe_history_domain_ts ON domain_probe_history (domain, checked_at DESC, id DESC)`,
 		},
 	},
+	{
+		version: 12,
+		stmts: []string{
+			`CREATE TABLE automation_config (id BOOLEAN PRIMARY KEY DEFAULT TRUE CHECK (id), version BIGINT NOT NULL, data JSONB NOT NULL)`,
+			`CREATE TABLE automation_records (id TEXT PRIMARY KEY, version BIGINT NOT NULL, data JSONB NOT NULL, group_generation BIGINT NOT NULL DEFAULT 0, target_generation BIGINT NOT NULL DEFAULT 0)`,
+			`CREATE INDEX automation_records_group ON automation_records (((data->>'group_id')::bigint), (data->>'domain'))`,
+			`CREATE UNIQUE INDEX automation_operation_id ON automation_records ((data->>'operation_id')) WHERE data->>'operation_id' <> ''`,
+			`CREATE TABLE automation_observations (id TEXT PRIMARY KEY, domain TEXT NOT NULL, group_id BIGINT NOT NULL, node_id BIGINT NOT NULL, client_hash TEXT NOT NULL, layer INT NOT NULL, revision TEXT NOT NULL, start_ms BIGINT NOT NULL, end_ms BIGINT NOT NULL, data JSONB NOT NULL)`,
+			`CREATE INDEX automation_observation_scope ON automation_observations (domain, group_id, node_id, client_hash, layer, revision, end_ms)`,
+			`CREATE TABLE automation_audit (seq BIGINT GENERATED ALWAYS AS IDENTITY PRIMARY KEY, record_id TEXT NOT NULL, at_ms BIGINT NOT NULL, actor TEXT NOT NULL, data JSONB NOT NULL)`,
+			`CREATE TABLE automation_runs (id BOOLEAN PRIMARY KEY DEFAULT TRUE CHECK (id), last_evaluation BIGINT NOT NULL DEFAULT 0, evaluations BIGINT NOT NULL DEFAULT 0, failed BOOLEAN NOT NULL DEFAULT FALSE)`,
+			`CREATE SEQUENCE automation_group_generation_seq`,
+			`CREATE TABLE automation_group_generations (group_id BIGINT PRIMARY KEY, generation BIGINT NOT NULL)`,
+			`CREATE FUNCTION automation_bump_group_generation() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN INSERT INTO automation_group_generations(group_id,generation) VALUES (COALESCE(NEW.id, OLD.id), nextval('automation_group_generation_seq')) ON CONFLICT(group_id) DO UPDATE SET generation=EXCLUDED.generation; RETURN COALESCE(NEW,OLD); END $$`,
+			`CREATE TRIGGER automation_group_generation AFTER INSERT OR UPDATE OR DELETE ON groups FOR EACH ROW EXECUTE FUNCTION automation_bump_group_generation()`,
+			`INSERT INTO automation_group_generations SELECT id, nextval('automation_group_generation_seq') FROM groups`,
+		},
+	},
 }
 
 // Non-blocking indexes on standard relational tables (executed outside any transaction).

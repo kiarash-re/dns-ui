@@ -810,3 +810,38 @@ func TestBackupProbeHistoryAndLegacyRestore(t *testing.T) {
 		t.Fatalf("expected migration error: %v", err)
 	}
 }
+
+func TestBackupAutomationRestoreFreezesOwnership(t *testing.T) {
+	ctx := context.Background()
+	src := seedBackupPanel(t)
+	cfg, err := src.DB.AutomationConfig(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg.Default.Mode = "auto"
+	if _, err = src.DB.SaveAutomationConfig(ctx, cfg, "admin:test"); err != nil {
+		t.Fatal(err)
+	}
+	_, err = src.DB.Pool.Exec(ctx, `INSERT INTO automation_records(id,version,data,group_generation) VALUES('owned',1,'{"id":"owned","version":1,"state":"applied","owned":true}',42)`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	snap, err := src.exportSnapshot(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	dst, _ := openTestPanel(t)
+	if err = dst.importSnapshot(ctx, snap); err != nil {
+		t.Fatal(err)
+	}
+	cfg, err = dst.DB.AutomationConfig(ctx)
+	if err != nil || !cfg.Emergency {
+		t.Fatalf("config not frozen: %+v %v", cfg, err)
+	}
+	var generation int64
+	var owned bool
+	err = dst.DB.Pool.QueryRow(ctx, `SELECT group_generation, (data->>'owned')::boolean FROM automation_records WHERE id='owned'`).Scan(&generation, &owned)
+	if err != nil || generation != -1 || !owned {
+		t.Fatalf("ownership restore: %d %v %v", generation, owned, err)
+	}
+}

@@ -123,6 +123,7 @@ type DualVantageProbeResult struct {
 
 // DiscoveryReviewRequest is the input for previewing, validating, applying, retrying, or rolling back a policy review action.
 type DiscoveryReviewRequest struct {
+	automationID     string // Set only by the internal M7 executor.
 	Domain           string `json:"domain"`
 	Action           string `json:"action"` // add_to_group | exclude_from_group | move_to_l4 | global_bypass | ignore | restore
 	GroupID          int64  `json:"group_id"`

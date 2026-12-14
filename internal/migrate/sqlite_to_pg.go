@@ -244,7 +244,7 @@ func ImportSQLiteTx(ctx context.Context, sqlitePath string, tx pgx.Tx, opts Opti
 		}
 		tables := append(importTables(opts.IncludeLogs), "templates", "webhooks")
 		// A staged restore may run before the newest migrations.
-		for _, name := range []string{"domain_probes", "policy_reviews", "domain_probe_history"} {
+		for _, name := range []string{"domain_probes", "policy_reviews", "domain_probe_history", "automation_config", "automation_records", "automation_observations", "automation_audit", "automation_runs", "automation_group_generations"} {
 			var present bool
 			if err := tx.QueryRow(ctx, "SELECT to_regclass($1) IS NOT NULL", name).Scan(&present); err != nil {
 				return nil, err

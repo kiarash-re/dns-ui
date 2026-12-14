@@ -58,3 +58,7 @@ The investigation dialog shares one read-only contract with REST and MCP. Histor
 Independent Terra High frontend and backend rechecks passed. The unfiltered view retains unattributed active and completed L7 observations even alongside a known group for the same client and node. Selecting a group excludes unattributed rows while retaining uncertainty. The shared M4 classifier preserves its previous defaults. Timeline and aggregate tests cover scope, time overlap, the retention warning and successful DNS response code zero.
 
 Against isolated PostgreSQL, the final normal and race runs each passed 304 top-level Go tests. Two TimescaleDB cases skipped because the extension was unavailable. Go vet, Go build, npm ci, TypeScript checks, the 11-page web build and 14 mocked installer cases passed. Interactive browser testing and production-load measurements remain outstanding. M7 and M8 were outside this delivery.
+
+## M7 isolated acceptance, 2026-12-14
+
+Controlled automation passed isolated verification with 562 unique tests including subtests in both normal (including a targeted rerun) and race configurations. The VM also passed both TimescaleDB checks, the 12-page build, 14 installer cases and Chromium runtime checks. See the [operator guide](m7-controlled-automation.md) for rollout limits. Live fleet validation remains pending. M8 is next.

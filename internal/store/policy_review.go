@@ -37,6 +37,7 @@ type ReviewPatch struct {
 }
 
 type ReviewOperation struct {
+	AutomationID   string          `json:"-"`
 	ID             string          `json:"id"`
 	Actor          string          `json:"actor"`
 	Domain         string          `json:"domain"`
@@ -377,6 +378,11 @@ func (d *DB) CommitReview(ctx context.Context, op ReviewOperation) (ReviewOperat
 
 	var committed ReviewOperation
 	err := RetryTx(ctx, d.Pool, 3, func(tx pgx.Tx) error {
+		if op.AutomationID != "" {
+			if err := automationLock(ctx, tx); err != nil {
+				return err
+			}
+		}
 		// Legacy writers do not take review advisory locks. Stabilize all revision
 		// inputs (including absent rows and group inserts) before the first read.
 		// Ordinary readers continue and reconciliation runs only after commit.
@@ -395,6 +401,66 @@ func (d *DB) CommitReview(ctx context.Context, op ReviewOperation) (ReviewOperat
 		}
 		if !errors.Is(err, pgx.ErrNoRows) {
 			return err
+		}
+
+		if op.AutomationID != "" {
+			var raw []byte
+			var generation, targetGeneration int64
+			err := tx.QueryRow(ctx, `SELECT data,group_generation,target_generation FROM automation_records WHERE id=$1 FOR UPDATE`, op.AutomationID).Scan(&raw, &generation, &targetGeneration)
+			if errors.Is(err, pgx.ErrNoRows) {
+				return ErrSettingConflict
+			}
+			if err != nil {
+				return err
+			}
+			var intent AutomationRecord
+			if err := json.Unmarshal(raw, &intent); err != nil {
+				return err
+			}
+			cfg, err := readAutomationConfig(ctx, tx)
+			if err != nil {
+				return err
+			}
+			rollback := intent.State == "rollback_pending" && intent.RollbackID == op.ID
+			if rollback && op.Actor != intent.Actor {
+				return ErrSettingConflict
+			}
+			if rollback && op.Actor == "automation" {
+				mode := cfg.Effective(intent.GroupID).Mode
+				if cfg.Emergency || (mode != "manual" && mode != "auto") || intent.Action != "exclude_from_group" || intent.ExpiresAt <= 0 || intent.ExpiresAt > time.Now().UnixMilli() {
+					return ErrSettingConflict
+				}
+			}
+			if !rollback && (intent.ValidUntil <= time.Now().UnixMilli() || intent.State != "applying" || intent.OperationID != op.ID || intent.ConfigVersion != cfg.Version || cfg.Emergency || (cfg.Effective(intent.GroupID).Mode != "manual" && cfg.Effective(intent.GroupID).Mode != "auto")) {
+				return ErrSettingConflict
+			}
+			if intent.Domain != op.Domain || op.After.Bypass != nil || len(op.After.Groups) == 0 || (!rollback && (op.Action != intent.Action || op.Actor != intent.Actor)) || (rollback && (!intent.Owned || op.Action != "rollback")) {
+				return ErrSettingConflict
+			}
+			for _, group := range op.After.Groups {
+				if group.GroupID != intent.GroupID && (intent.Action != "move_to_l4" || group.GroupID != intent.TargetGroupID) {
+					return ErrSettingConflict
+				}
+			}
+			if intent.TargetGroupID > 0 && intent.Action == "move_to_l4" {
+				var target int64
+				if err := tx.QueryRow(ctx, `SELECT generation FROM automation_group_generations WHERE group_id=$1`, intent.TargetGroupID).Scan(&target); err != nil {
+					return ErrSettingConflict
+				}
+				if target != targetGeneration {
+					return ErrSettingConflict
+				}
+			}
+			var currentGeneration int64
+			if err := tx.QueryRow(ctx, `SELECT generation FROM automation_group_generations WHERE group_id=$1`, intent.GroupID).Scan(&currentGeneration); err != nil {
+				if errors.Is(err, pgx.ErrNoRows) {
+					return ErrSettingConflict
+				}
+				return err
+			}
+			if currentGeneration != generation {
+				return ErrSettingConflict
+			}
 		}
 
 		current, err := readReviewSnapshotTx(ctx, tx, op.Domain, false)
@@ -427,6 +493,12 @@ func (d *DB) CommitReview(ctx context.Context, op ReviewOperation) (ReviewOperat
 			}
 			if tag.RowsAffected() == 0 {
 				return ErrNotFound
+			}
+		}
+
+		if op.AutomationID != "" {
+			if _, err := tx.Exec(ctx, `UPDATE automation_records SET group_generation=(SELECT generation FROM automation_group_generations WHERE group_id=(data->>'group_id')::bigint), target_generation=COALESCE((SELECT generation FROM automation_group_generations WHERE group_id=(data->>'target_group_id')::bigint),0) WHERE id=$1`, op.AutomationID); err != nil {
+				return err
 			}
 		}
 
