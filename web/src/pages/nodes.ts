@@ -562,6 +562,7 @@ start(async () => {
   let logsNodeId = 0;
   let logType: 'node' | 'xray' = 'node';
   let logsTimer: number | null = null;
+  let logsRev = 0;
 
   function stopLogsAuto() {
     if (logsTimer !== null) {
@@ -569,6 +570,12 @@ start(async () => {
       logsTimer = null;
     }
     inp('nl-auto').checked = false;
+  }
+
+  function closeLogsState() {
+    logsRev++;
+    logsNodeId = 0;
+    stopLogsAuto();
   }
 
   function syncLogTabs() {
@@ -593,9 +600,10 @@ start(async () => {
 
   async function fetchNodeLogs() {
     if (!logsNodeId || $('m-node-logs').hidden) {
-      stopLogsAuto();
+      closeLogsState();
       return;
     }
+    const rev = ++logsRev;
     const id = logsNodeId;
     const lines = sel('nl-lines').value || '200';
     const qs = new URLSearchParams();
@@ -607,19 +615,22 @@ start(async () => {
       const sinceSec = +sel('nl-since').value || 0;
       if (sinceSec > 0) qs.set('since', String(Date.now() - sinceSec * 1000));
     }
+    const isCurrent = () => rev === logsRev && logsNodeId === id && !$('m-node-logs').hidden;
     try {
       const r = await get<{ lines?: (NodeLogLine | string)[] }>('nodes/' + id + '/logs' + '?' + qs.toString());
-      if (logsNodeId !== id) return;
+      if (!isCurrent()) return;
       const out = $('nl-out');
       const arr = (r && r.lines) || [];
       out.textContent = arr.length ? arr.map(formatLogLine).join('\n') : '(no log entries)';
       out.scrollTop = out.scrollHeight;
     } catch (er) {
+      if (!isCurrent()) return;
       $('nl-out').textContent = 'Error: ' + (er instanceof Error ? er.message : String(er));
     }
   }
 
   function openLogsModal(n: Node) {
+    logsRev++;
     stopLogsAuto();
     logsNodeId = n.id;
     logType = 'node';
@@ -648,19 +659,19 @@ start(async () => {
     if (inp('nl-auto').checked) {
       if (logsTimer !== null) clearInterval(logsTimer);
       logsTimer = window.setInterval(() => {
-        if ($('m-node-logs').hidden) { stopLogsAuto(); return; }
+        if ($('m-node-logs').hidden) { closeLogsState(); return; }
         fetchNodeLogs();
       }, 3000);
     } else {
       stopLogsAuto();
     }
   });
-  // Stop polling whenever the logs modal closes (close button, backdrop click, Escape)
+  // Stop polling and invalidate in-flight requests whenever the logs modal closes
   $('m-node-logs').addEventListener('click', e => {
-    if (e.target === $('m-node-logs') || (e.target as HTMLElement).closest('[data-close]')) stopLogsAuto();
+    if (e.target === $('m-node-logs') || (e.target as HTMLElement).closest('[data-close]')) closeLogsState();
   });
   document.addEventListener('keydown', e => {
-    if (e.key === 'Escape' && !$('m-node-logs').hidden) stopLogsAuto();
+    if (e.key === 'Escape' && !$('m-node-logs').hidden) closeLogsState();
   });
 
   // ---- Xray Core Update & Restart Modal (#m-node-xray) ----

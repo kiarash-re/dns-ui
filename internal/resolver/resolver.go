@@ -146,11 +146,15 @@ func (r *Resolver) Exchange(ctx context.Context, q *dns.Msg) (resp *dns.Msg, cac
 	if len(q.Question) != 1 {
 		return nil, false, errors.New("one question expected")
 	}
-	key := cacheKey(q)
-	if r.cache != nil {
-		if m := r.cache.Get(key); m != nil {
-			m.Id = q.Id
-			return m, true, nil
+	cacheable := canCacheQuery(q)
+	var key string
+	if cacheable {
+		key = cacheKey(q)
+		if r.cache != nil {
+			if m := r.cache.Get(key); m != nil {
+				m.Id = q.Id
+				return m, true, nil
+			}
 		}
 	}
 	out := q.Copy()
@@ -184,7 +188,7 @@ func (r *Resolver) Exchange(ctx context.Context, q *dns.Msg) (resp *dns.Msg, cac
 		}
 		u.fails.Store(0)
 		m.Id = q.Id
-		if r.cache != nil && (m.Rcode == dns.RcodeSuccess || m.Rcode == dns.RcodeNameError) && !m.Truncated {
+		if cacheable && r.cache != nil && canCacheResponse(m) {
 			r.cache.Put(key, m)
 		}
 		return m, false, nil
@@ -307,6 +311,50 @@ func cacheKey(q *dns.Msg) string {
 		do = o.Do()
 	}
 	return fmt.Sprintf("%s|%d|%d|%t|%t", strings.ToLower(qq.Name), qq.Qtype, qq.Qclass, do, q.CheckingDisabled)
+}
+
+// canCacheQuery reports whether q can safely use the shared answer cache.
+// Queries carrying EDNS0 options (such as ECS or DNS Cookies), non-OPT extra
+// records (such as TSIG), non-zero EDNS versions, or non-standard opcodes
+// bypass the shared cache so request-specific answers and echoed options
+// never leak across clients.
+func canCacheQuery(q *dns.Msg) bool {
+	if q == nil || q.Opcode != dns.OpcodeQuery {
+		return false
+	}
+	opts := 0
+	for _, rr := range q.Extra {
+		opt, ok := rr.(*dns.OPT)
+		if !ok {
+			return false
+		}
+		opts++
+		if opts > 1 || opt.Version() != 0 || len(opt.Option) > 0 {
+			return false
+		}
+	}
+	return true
+}
+
+// canCacheResponse reports whether m is safe to store in the shared cache.
+func canCacheResponse(m *dns.Msg) bool {
+	if m == nil || m.Truncated || (m.Rcode != dns.RcodeSuccess && m.Rcode != dns.RcodeNameError) {
+		return false
+	}
+	for _, rr := range m.Extra {
+		switch x := rr.(type) {
+		case *dns.OPT:
+			for _, o := range x.Option {
+				switch o.Option() {
+				case dns.EDNS0SUBNET, dns.EDNS0COOKIE, dns.EDNS0NSID:
+					return false
+				}
+			}
+		case *dns.TSIG, *dns.SIG:
+			return false
+		}
+	}
+	return true
 }
 
 func minTTL(m *dns.Msg) uint32 {

@@ -123,7 +123,7 @@ func (e *Engine) ApplyClientDelta(delta ClientDelta) (Config, error) {
 	}
 	e.cfg.Store(next)
 	if len(delta.Throttle) != 0 {
-		e.buckets.Clear()
+		e.syncLimiters(next)
 	}
 	return cfg, nil
 }

@@ -98,17 +98,37 @@ const (
 
 // Logs is the log store.
 type Logs struct {
-	db            *store.DB
-	in            chan any
-	dns           *ring[Query]
-	conn          *ring[Conn]
-	lastID        atomic.Int64
-	dropped       atomic.Int64
-	lastErrLog    atomic.Int64
-	batchSize     int
-	flushInterval time.Duration
-	flushTimeout  time.Duration
-	log           *slog.Logger
+	db             *store.DB
+	in             chan any
+	dns            *ring[Query]
+	conn           *ring[Conn]
+	lastID         atomic.Int64
+	droppedQueue   atomic.Int64
+	droppedWrite   atomic.Int64
+	lastCommitUnix atomic.Int64
+	lastErrLog     atomic.Int64
+	batchSize      int
+	flushInterval  time.Duration
+	flushTimeout   time.Duration
+	log            *slog.Logger
+}
+
+// LogStats describes writer health, drop causes, and queue backlog.
+type LogStats struct {
+	Dropped        int64
+	DroppedQueue   int64
+	DroppedWrite   int64
+	QueueLen       int
+	QueueCap       int
+	LastCommitUnix int64
+}
+
+// RingSlice is the result of a cursor-based live ring read.
+type RingSlice[T any] struct {
+	Items     []T
+	Truncated bool  // true if requested history was overwritten (Gap) or capped by limit n
+	Gap       bool  // true if entries with id > after were overwritten before oldest retained entry
+	OldestID  int64 // oldest id currently retained in the ring (0 if empty)
 }
 
 func envInt(key string, def int) int {
@@ -140,8 +160,8 @@ func New(db *store.DB, ringSize int, log *slog.Logger) *Logs {
 	return &Logs{
 		db:            db,
 		in:            make(chan any, bufSize),
-		dns:           newRing[Query](ringSize),
-		conn:          newRing[Conn](ringSize / 4),
+		dns:           newRingWithID[Query](ringSize, func(q Query) int64 { return q.ID }),
+		conn:          newRingWithID[Conn](ringSize/4, func(c Conn) int64 { return c.ID }),
 		batchSize:     batchSize,
 		flushInterval: flushInterval,
 		flushTimeout:  defaultFlushTimeout,
@@ -165,12 +185,15 @@ func (l *Logs) NextID(ms int64) int64 {
 }
 
 // AddQuery records a DNS query.
+// ID assignment and ring publication are serialized under the ring lock so ring order
+// is strictly monotonic and concurrent publishers cannot cause live cursor scans to skip events.
 func (l *Logs) AddQuery(q Query) {
 	if q.TS == 0 {
 		q.TS = time.Now().UnixMilli()
 	}
-	q.ID = l.NextID(q.TS)
-	l.dns.push(q)
+	q = l.dns.pushAssign(q, func(v *Query) {
+		v.ID = l.NextID(v.TS)
+	})
 	l.send(q)
 }
 
@@ -180,8 +203,9 @@ func (l *Logs) AddConn(c Conn) {
 	if c.TS == 0 {
 		c.TS = ms
 	}
-	c.ID = l.NextID(ms)
-	l.conn.push(c)
+	c = l.conn.pushAssign(c, func(v *Conn) {
+		v.ID = l.NextID(ms)
+	})
 	l.send(c)
 }
 
@@ -192,7 +216,7 @@ func (l *Logs) send(v any) {
 	select {
 	case l.in <- v:
 	default:
-		l.dropped.Add(1)
+		l.droppedQueue.Add(1)
 	}
 }
 
@@ -201,9 +225,21 @@ func (l *Logs) RecentQueries(after int64, n int) []Query {
 	return l.dns.after(after, n, func(q Query) int64 { return q.ID })
 }
 
+// RecentQueriesMeta returns queries newer than id from memory (oldest first), at most n,
+// along with explicit gap/truncation metadata when history was overwritten or capped.
+func (l *Logs) RecentQueriesMeta(after int64, n int) RingSlice[Query] {
+	return l.dns.afterMeta(after, n, func(q Query) int64 { return q.ID })
+}
+
 // RecentConns returns connections newer than id from memory (oldest first).
 func (l *Logs) RecentConns(after int64, n int) []Conn {
 	return l.conn.after(after, n, func(c Conn) int64 { return c.ID })
+}
+
+// RecentConnsMeta returns connections newer than id from memory (oldest first),
+// along with explicit gap/truncation metadata when history was overwritten or capped.
+func (l *Logs) RecentConnsMeta(after int64, n int) RingSlice[Conn] {
+	return l.conn.afterMeta(after, n, func(c Conn) int64 { return c.ID })
 }
 
 // LastQueries returns the newest n queries in memory, newest first.
@@ -537,10 +573,11 @@ func (l *Logs) write(ctx context.Context, batch []any) error {
 		})
 	})
 	if err != nil {
-		l.dropped.Add(int64(len(batch)))
+		l.droppedWrite.Add(int64(len(batch)))
 		l.logWriteErr(err, len(batch))
 		return err
 	}
+	l.lastCommitUnix.Store(time.Now().Unix())
 	return nil
 }
 
@@ -605,33 +642,70 @@ func (l *Logs) Prune(keepDays int) (int, error) {
 }
 
 // Dropped is the number of events lost because the writer fell behind or a write failed.
-func (l *Logs) Dropped() int64 { return l.dropped.Load() }
+func (l *Logs) Dropped() int64 { return l.droppedQueue.Load() + l.droppedWrite.Load() }
+
+// Stats returns a snapshot of writer health, drop causes, queue depth, and last commit time.
+func (l *Logs) Stats() LogStats {
+	dq := l.droppedQueue.Load()
+	dw := l.droppedWrite.Load()
+	return LogStats{
+		Dropped:        dq + dw,
+		DroppedQueue:   dq,
+		DroppedWrite:   dw,
+		QueueLen:       len(l.in),
+		QueueCap:       cap(l.in),
+		LastCommitUnix: l.lastCommitUnix.Load(),
+	}
+}
 
 // ---- ring buffer ----
 
 type ring[T any] struct {
-	mu   sync.RWMutex
-	buf  []T
-	next int
-	full bool
+	mu           sync.RWMutex
+	buf          []T
+	next         int
+	full         bool
+	evictedMaxID int64
+	idFn         func(T) int64
 }
 
 func newRing[T any](n int) *ring[T] {
+	return newRingWithID[T](n, nil)
+}
+
+func newRingWithID[T any](n int, idFn func(T) int64) *ring[T] {
 	if n < 16 {
 		n = 16
 	}
-	return &ring[T]{buf: make([]T, n)}
+	return &ring[T]{buf: make([]T, n), idFn: idFn}
 }
 
-func (r *ring[T]) push(v T) {
-	r.mu.Lock()
+func (r *ring[T]) pushLocked(v T) {
+	if r.full && r.idFn != nil {
+		if evicted := r.idFn(r.buf[r.next]); evicted > r.evictedMaxID {
+			r.evictedMaxID = evicted
+		}
+	}
 	r.buf[r.next] = v
 	r.next++
 	if r.next == len(r.buf) {
 		r.next = 0
 		r.full = true
 	}
+}
+
+func (r *ring[T]) push(v T) {
+	r.mu.Lock()
+	r.pushLocked(v)
 	r.mu.Unlock()
+}
+
+func (r *ring[T]) pushAssign(v T, assign func(*T)) T {
+	r.mu.Lock()
+	assign(&v)
+	r.pushLocked(v)
+	r.mu.Unlock()
+	return v
 }
 
 // last returns up to n items, newest first.
@@ -658,20 +732,36 @@ func (r *ring[T]) last(n int) []T {
 
 // after returns items with id > after, oldest first, at most n (the newest n when more).
 func (r *ring[T]) after(after int64, n int, id func(T) int64) []T {
+	return r.afterMeta(after, n, id).Items
+}
+
+// afterMeta returns items with id > after, oldest first, at most n (the newest n when more),
+// plus explicit gap/truncation indicators when history was overwritten or capped.
+func (r *ring[T]) afterMeta(after int64, n int, id func(T) int64) RingSlice[T] {
 	if n <= 0 {
-		return nil
+		return RingSlice[T]{}
 	}
 	r.mu.RLock()
 	size := r.next
 	if r.full {
 		size = len(r.buf)
 	}
+	var oldestID int64
+	if size > 0 {
+		oldestIdx := 0
+		if r.full {
+			oldestIdx = r.next
+		}
+		oldestID = id(r.buf[oldestIdx])
+	}
+	gap := after > 0 && r.evictedMaxID > after
 	capOut := n
 	if capOut > size {
 		capOut = size
 	}
 	out := make([]T, 0, capOut)
-	for i := 0; i < size && len(out) < n; i++ {
+	capped := false
+	for i := 0; i < size; i++ {
 		j := r.next - 1 - i
 		if j < 0 {
 			j += len(r.buf)
@@ -680,11 +770,20 @@ func (r *ring[T]) after(after int64, n int, id func(T) int64) []T {
 		if id(v) <= after {
 			break
 		}
+		if len(out) >= n {
+			capped = true
+			break
+		}
 		out = append(out, v)
 	}
 	r.mu.RUnlock()
 	for i, j := 0, len(out)-1; i < j; i, j = i+1, j-1 {
 		out[i], out[j] = out[j], out[i]
 	}
-	return out
+	return RingSlice[T]{
+		Items:     out,
+		Truncated: gap || capped,
+		Gap:       gap,
+		OldestID:  oldestID,
+	}
 }

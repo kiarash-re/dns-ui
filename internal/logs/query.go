@@ -23,11 +23,15 @@ type Cond struct {
 }
 
 // Filter is what the Logs page sends: chips, free text and a time range (unix ms, 0 = open).
+// By default From/To filter on the event start timestamp (ts) as [From, To).
+// When Overlap is true for connection queries, connections whose active interval
+// [ts, end_ts] overlaps [From, To) are returned.
 type Filter struct {
-	F    []Cond `json:"f"`
-	Text string `json:"text"`
-	From int64  `json:"from"`
-	To   int64  `json:"to"`
+	F       []Cond `json:"f"`
+	Text    string `json:"text"`
+	From    int64  `json:"from"`
+	To      int64  `json:"to"`
+	Overlap bool   `json:"overlap,omitempty"`
 }
 
 // kind describes one log table family.
@@ -187,14 +191,25 @@ func (a *pgArgs) add(v any) string {
 
 // where builds the WHERE clause with positional $1..$N placeholders;
 // skip leaves out the conditions on one field (value counts).
+// Time bounds filter strictly on event timestamps (never t.id) so rows whose ID is assigned
+// at ingestion time after a window boundary are never lost between adjacent windows.
 func (k kind) where(f Filter, skip string) (string, *pgArgs, error) {
 	var parts []string
 	a := &pgArgs{}
-	if f.From > 0 {
-		parts = append(parts, "t.ts>="+a.add(time.UnixMilli(f.From).UTC())+" AND t.id>="+a.add(f.From*1000))
-	}
-	if f.To > 0 {
-		parts = append(parts, "t.ts<"+a.add(time.UnixMilli(f.To).UTC())+" AND t.id<"+a.add(f.To*1000))
+	if k.prefix == "conn" && f.Overlap {
+		if f.From > 0 {
+			parts = append(parts, "((t.end_ts IS NULL AND t.result='open') OR COALESCE(t.end_ts,t.ts)>="+a.add(time.UnixMilli(f.From).UTC())+")")
+		}
+		if f.To > 0 {
+			parts = append(parts, "t.ts<"+a.add(time.UnixMilli(f.To).UTC()))
+		}
+	} else {
+		if f.From > 0 {
+			parts = append(parts, "t.ts>="+a.add(time.UnixMilli(f.From).UTC()))
+		}
+		if f.To > 0 {
+			parts = append(parts, "t.ts<"+a.add(time.UnixMilli(f.To).UTC()))
+		}
 	}
 	for _, c := range f.F {
 		if c.K == skip {
@@ -328,7 +343,7 @@ func (l *Logs) list(k kind, f Filter, before int64, offset, limit int, row func(
 	}
 	cond := w
 	if before > 0 {
-		cond += " AND t.id<" + a.add(before) + " AND t.ts<=" + a.add(time.UnixMilli(before/1000).UTC().Add(5*time.Minute))
+		cond += " AND t.id<" + a.add(before)
 	}
 	q := "SELECT " + k.cols + " FROM " + k.table + " t WHERE " + cond + " ORDER BY t.id DESC LIMIT " + a.add(limit+1) + " OFFSET " + a.add(offset)
 	rows, err := l.db.Pool.Query(context.Background(), q, a.args...)

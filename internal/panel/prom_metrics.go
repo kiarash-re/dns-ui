@@ -13,6 +13,7 @@ import (
 
 	"github.com/Sir-MmD/dns-ui/internal/config"
 	"github.com/Sir-MmD/dns-ui/internal/logs"
+	"github.com/Sir-MmD/dns-ui/internal/store"
 )
 
 func promEsc(s string) string {
@@ -160,14 +161,12 @@ func (w *webServer) prometheusMetrics(rw http.ResponseWriter, r *http.Request) {
 	line("# TYPE dnsui_dns_cache_hit_ratio gauge")
 	line("dnsui_dns_cache_hit_ratio %.4f", cacheRatio)
 
-	// 3. Dropped logs counter
-	var dropped int64
+	// 3. Dropped logs counter, drop causes, queue depth, and last commit timestamp
+	var logStats logs.LogStats
 	if w.p.Logs != nil {
-		dropped = w.p.Logs.Dropped()
+		logStats = w.p.Logs.Stats()
 	}
-	line("# HELP dnsui_logs_dropped_total Total log entries dropped due to DB backpressure.")
-	line("# TYPE dnsui_logs_dropped_total counter")
-	line("dnsui_logs_dropped_total %d", dropped)
+	writeLogHealthMetrics(&buf, logStats)
 
 	// 4. pgxpool stats
 	if w.p.DB != nil && w.p.DB.Pool != nil {
@@ -270,59 +269,14 @@ func (w *webServer) prometheusMetrics(rw http.ResponseWriter, r *http.Request) {
 		line("%s", s)
 	}
 
-	// 6. Node traffic bytes (direct vs xray) from roll_outbound_traffic (monotonic high-water mark)
-	line("# HELP dnsui_node_traffic_bytes_total Cumulative traffic bytes by node, direction, and route_type (direct vs xray).")
-	line("# TYPE dnsui_node_traffic_bytes_total counter")
+	// 6. Node traffic bytes (direct vs xray) from persistent cumulative node_traffic_totals
+	var trafficTotals []store.NodeTrafficTotal
 	if w.p.DB != nil && w.p.DB.Pool != nil {
-		rows, err := w.p.DB.Pool.Query(ctx, `SELECT node_id, via_xray, COALESCE(SUM(up),0)::bigint, COALESCE(SUM(down),0)::bigint
-			FROM roll_outbound_traffic GROUP BY node_id, via_xray ORDER BY node_id, via_xray`)
-		if err == nil {
-			type trafficRow struct {
-				nm, rt    string
-				upB, dnB  int64
-			}
-			var trows []trafficRow
-			for rows.Next() {
-				var nid, upB, downB int64
-				var viaXray bool
-				if rows.Scan(&nid, &viaXray, &upB, &downB) == nil {
-					nm := nodeNames[nid]
-					if nm == "" {
-						nm = fmt.Sprintf("node-%d", nid)
-					}
-					rt := "direct"
-					if viaXray {
-						rt = "xray"
-					}
-					trows = append(trows, trafficRow{nm: nm, rt: rt, upB: upB, dnB: downB})
-				}
-			}
-			if rows.Err() == nil {
-				w.metricsTrafficMu.Lock()
-				if w.metricsTrafficHigh == nil {
-					w.metricsTrafficHigh = map[string]int64{}
-				}
-				for _, tr := range trows {
-					ku := tr.nm + "|up|" + tr.rt
-					if tr.upB < w.metricsTrafficHigh[ku] {
-						tr.upB = w.metricsTrafficHigh[ku]
-					} else {
-						w.metricsTrafficHigh[ku] = tr.upB
-					}
-					kd := tr.nm + "|down|" + tr.rt
-					if tr.dnB < w.metricsTrafficHigh[kd] {
-						tr.dnB = w.metricsTrafficHigh[kd]
-					} else {
-						w.metricsTrafficHigh[kd] = tr.dnB
-					}
-					line(`dnsui_node_traffic_bytes_total{node="%s",direction="up",route_type="%s"} %d`, promEsc(tr.nm), tr.rt, tr.upB)
-					line(`dnsui_node_traffic_bytes_total{node="%s",direction="down",route_type="%s"} %d`, promEsc(tr.nm), tr.rt, tr.dnB)
-				}
-				w.metricsTrafficMu.Unlock()
-			}
-			rows.Close()
+		if rows, err := w.p.DB.NodeTrafficTotals(ctx); err == nil {
+			trafficTotals = rows
 		}
 	}
+	writeNodeTrafficMetrics(&buf, trafficTotals, nodeNames)
 
 	// 7. Client lifecycle status counts (single SQL GROUP BY query)
 	counts := map[string]int{"active": 0, "on_hold": 0, "disabled": 0, "expired": 0, "limited": 0}
@@ -344,4 +298,37 @@ func (w *webServer) prometheusMetrics(rw http.ResponseWriter, r *http.Request) {
 		return
 	}
 	_, _ = rw.Write(buf.Bytes())
+}
+
+func writeLogHealthMetrics(buf *bytes.Buffer, st logs.LogStats) {
+	fmt.Fprintf(buf, "# HELP dnsui_logs_dropped_total Total log entries dropped due to DB backpressure.\n")
+	fmt.Fprintf(buf, "# TYPE dnsui_logs_dropped_total counter\n")
+	fmt.Fprintf(buf, "dnsui_logs_dropped_total %d\n", st.Dropped)
+	fmt.Fprintf(buf, "# HELP dnsui_logs_dropped_by_cause_total Total log entries dropped by cause.\n")
+	fmt.Fprintf(buf, "# TYPE dnsui_logs_dropped_by_cause_total counter\n")
+	fmt.Fprintf(buf, "dnsui_logs_dropped_by_cause_total{cause=\"queue_full\"} %d\n", st.DroppedQueue)
+	fmt.Fprintf(buf, "dnsui_logs_dropped_by_cause_total{cause=\"write_error\"} %d\n", st.DroppedWrite)
+	fmt.Fprintf(buf, "# HELP dnsui_logs_queue_length Current number of buffered log events waiting for DB commit.\n")
+	fmt.Fprintf(buf, "# TYPE dnsui_logs_queue_length gauge\n")
+	fmt.Fprintf(buf, "dnsui_logs_queue_length %d\n", st.QueueLen)
+	fmt.Fprintf(buf, "# HELP dnsui_logs_last_commit_timestamp_seconds Unix timestamp of the last successful log batch commit.\n")
+	fmt.Fprintf(buf, "# TYPE dnsui_logs_last_commit_timestamp_seconds gauge\n")
+	fmt.Fprintf(buf, "dnsui_logs_last_commit_timestamp_seconds %d\n", st.LastCommitUnix)
+}
+
+func writeNodeTrafficMetrics(buf *bytes.Buffer, totals []store.NodeTrafficTotal, nodeNames map[int64]string) {
+	fmt.Fprintf(buf, "# HELP dnsui_node_traffic_bytes_total Cumulative traffic bytes by node, direction, and route_type (direct vs xray).\n")
+	fmt.Fprintf(buf, "# TYPE dnsui_node_traffic_bytes_total counter\n")
+	for _, t := range totals {
+		nm := nodeNames[t.NodeID]
+		if nm == "" {
+			nm = fmt.Sprintf("node-%d", t.NodeID)
+		}
+		rt := "direct"
+		if t.ViaXray {
+			rt = "xray"
+		}
+		fmt.Fprintf(buf, "dnsui_node_traffic_bytes_total{node=\"%s\",direction=\"up\",route_type=\"%s\"} %d\n", promEsc(nm), rt, t.Up)
+		fmt.Fprintf(buf, "dnsui_node_traffic_bytes_total{node=\"%s\",direction=\"down\",route_type=\"%s\"} %d\n", promEsc(nm), rt, t.Down)
+	}
 }

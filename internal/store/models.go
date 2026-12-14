@@ -536,6 +536,47 @@ func (d *DB) DeleteGroup(id int64) error {
 	return err
 }
 
+// DeleteGroupAndCleanupClients deletes the group and removes its ID from every
+// client's group_ids array in a single database transaction. It returns
+// ErrNotFound if no group with the given ID exists, or the count of updated
+// client rows on success.
+func (d *DB) DeleteGroupAndCleanupClients(groupID int64) (int, error) {
+	ctx, cancel := d.queryCtx()
+	defer cancel()
+
+	var updatedClients int
+	err := RetryTx(ctx, d.Pool, 3, func(tx pgx.Tx) error {
+		updatedClients = 0
+		tag, err := tx.Exec(ctx, `DELETE FROM groups WHERE id = $1`, groupID)
+		if err != nil {
+			return err
+		}
+		if tag.RowsAffected() == 0 {
+			return ErrNotFound
+		}
+		ctag, err := tx.Exec(ctx, `
+			UPDATE clients
+			SET group_ids = COALESCE(
+				(SELECT jsonb_agg(elem ORDER BY ord)
+				 FROM jsonb_array_elements(group_ids) WITH ORDINALITY AS t(elem, ord)
+				 WHERE elem <> to_jsonb($1::bigint)),
+				'[]'::jsonb
+			)
+			WHERE jsonb_typeof(group_ids) = 'array'
+			  AND group_ids @> jsonb_build_array($1::bigint)
+		`, groupID)
+		if err != nil {
+			return err
+		}
+		updatedClients = int(ctag.RowsAffected())
+		return nil
+	})
+	if err != nil {
+		return 0, err
+	}
+	return updatedClients, nil
+}
+
 // ---- clients ----
 
 const clientCols = `id,name,enabled,status,on_hold_days,first_seen_at,next_plan,owner_id,ips,all_groups,group_ids,limit_gb,speed_mbps,reset,expires,used_bytes,period_start,auth_key,auth_ip,max_devices,created`

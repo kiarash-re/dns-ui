@@ -2,8 +2,7 @@
 #   docker compose up -d && docker logs -f dns-ui
 #
 # Optional PgBouncer transaction pooler:
-#   DNS_UI_DATABASE_URL="postgres://dnsui:change_me_dns_ui@127.0.0.1:6432/dnsui?sslmode=disable" \
-#   DNS_UI_DB_PGBOUNCER=true \
+#   DNS_UI_DB_PORT=6432 DNS_UI_DB_PGBOUNCER=true \
 #   docker compose --profile pgbouncer up -d
 #
 # dns-ui uses the host's network, like the installer's service: DNS on 53, Layer 7 on 80 and 443,
@@ -91,8 +90,10 @@ services:
     volumes:
       - dns-ui:/etc/dns-ui
     environment:
-      # PostgreSQL / TimescaleDB connection (uses 127.0.0.1 because network_mode is host)
-      DNS_UI_DATABASE_URL: ${DNS_UI_DATABASE_URL:-postgres://dnsui:change_me_dns_ui@127.0.0.1:5432/dnsui?sslmode=disable}
+      # PostgreSQL / TimescaleDB connection (uses 127.0.0.1 because network_mode is host).
+      # Inherits POSTGRES_USER, POSTGRES_PASSWORD, POSTGRES_DB, and DNS_UI_DB_PORT (5432 or 6432 for PgBouncer).
+      # If POSTGRES_PASSWORD contains URL-reserved characters (@, :, /, #, ?, %), set DNS_UI_DATABASE_URL explicitly with URL-encoded credentials.
+      DNS_UI_DATABASE_URL: ${DNS_UI_DATABASE_URL:-postgres://${POSTGRES_USER:-dnsui}:${POSTGRES_PASSWORD:-change_me_dns_ui}@127.0.0.1:${DNS_UI_DB_PORT:-5432}/${POSTGRES_DB:-dnsui}?sslmode=disable}
       DNS_UI_DB_MAX_CONNS: ${DNS_UI_DB_MAX_CONNS:-25}
       DNS_UI_DB_MIN_CONNS: ${DNS_UI_DB_MIN_CONNS:-5}
       DNS_UI_DB_MAX_CONN_LIFETIME: ${DNS_UI_DB_MAX_CONN_LIFETIME:-30m}

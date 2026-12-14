@@ -114,16 +114,23 @@ func (w *webServer) logSummary(rw http.ResponseWriter, r *http.Request) {
 }
 
 // logLive returns queries newer than after from memory, oldest first.
+// Overwritten history or limit truncation is reported via X-Logs-Truncated, X-Logs-Gap,
+// and X-Logs-Oldest-ID headers, and also in the JSON body when ?meta=1 or ?envelope=1 is set.
 func (w *webServer) logLive(rw http.ResponseWriter, r *http.Request) {
 	after, _ := strconv.ParseInt(r.URL.Query().Get("after"), 10, 64)
 	n, _ := strconv.Atoi(r.URL.Query().Get("n"))
 	if n <= 0 || n > 2000 {
 		n = 500
 	}
-	var list []queryOut
+	var (
+		list      []queryOut
+		truncated bool
+		gap       bool
+		oldestID  int64
+	)
 	if after == 0 {
 		qs := w.p.Logs.LastQueries(n)
-		if len(qs) < n {
+		if len(qs) < n && w.p.DB != nil && w.p.DB.Pool != nil {
 			// right after a restart the memory is empty: fill from the database
 			if db, _, err := w.p.Logs.ListDNS(logs.Filter{}, 0, 0, n); err == nil && len(db) > len(qs) {
 				qs = db
@@ -133,12 +140,34 @@ func (w *webServer) logLive(rw http.ResponseWriter, r *http.Request) {
 			list = append(list, qOut(qs[i]))
 		}
 	} else {
-		for _, q := range w.p.Logs.RecentQueries(after, n) {
+		res := w.p.Logs.RecentQueriesMeta(after, n)
+		truncated = res.Truncated
+		gap = res.Gap
+		oldestID = res.OldestID
+		for _, q := range res.Items {
 			list = append(list, qOut(q))
 		}
 	}
 	if list == nil {
 		list = []queryOut{}
+	}
+	if truncated {
+		rw.Header().Set("X-Logs-Truncated", "true")
+	}
+	if gap {
+		rw.Header().Set("X-Logs-Gap", "true")
+	}
+	if oldestID > 0 {
+		rw.Header().Set("X-Logs-Oldest-ID", strconv.FormatInt(oldestID, 10))
+	}
+	if r.URL.Query().Get("meta") == "1" || r.URL.Query().Get("envelope") == "1" {
+		writeJSON(rw, map[string]any{
+			"rows":      list,
+			"truncated": truncated,
+			"gap":       gap,
+			"oldest_id": oldestID,
+		})
+		return
 	}
 	writeJSON(rw, list)
 }
@@ -289,6 +318,7 @@ func (w *webServer) logInfo(rw http.ResponseWriter, r *http.Request) {
 	audit, _ := w.p.DB.AuditCount(ctx)
 	warn, _ := w.p.DB.SyslogWarnCountSince(ctx, time.Now().Add(-24*time.Hour))
 	dbStats := w.p.DB.Stats(ctx)
+	logStats := w.p.Logs.Stats()
 	writeJSON(rw, map[string]any{
 		"retention":                gen.Retention,
 		"size":                     size,
@@ -298,7 +328,11 @@ func (w *webServer) logInfo(rw http.ResponseWriter, r *http.Request) {
 		"conn":                     counts["conn"],
 		"audit":                    audit,
 		"sys_warn":                 warn,
-		"dropped":                  w.p.Logs.Dropped(),
+		"dropped":                  logStats.Dropped,
+		"dropped_queue":            logStats.DroppedQueue,
+		"dropped_write":            logStats.DroppedWrite,
+		"queue_len":                logStats.QueueLen,
+		"last_commit_ts":           logStats.LastCommitUnix,
 		"db_engine":                dbStats.Engine,
 		"pgbouncer":                dbStats.PgBouncer,
 		"hypertables":              dbStats.Hypertables,

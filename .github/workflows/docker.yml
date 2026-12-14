@@ -35,9 +35,33 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
+          set -euo pipefail
           mkdir -p dist
           gh release download "$TAG" --repo "$GITHUB_REPOSITORY" --dir dist \
             --pattern 'dns-ui-linux-*' --pattern sha256sums.txt
+          if [ ! -f dist/sha256sums.txt ]; then
+            echo "::error::Release $TAG is missing sha256sums.txt" >&2
+            exit 1
+          fi
+          required_assets=(dns-ui-linux-amd64 dns-ui-linux-arm64)
+          missing_files=()
+          missing_sums=()
+          for asset in "${required_assets[@]}"; do
+            if [ ! -f "dist/$asset" ]; then
+              missing_files+=("$asset")
+            fi
+            if ! awk -v f="$asset" '$2 == f || $2 == ("*" f) { found = 1 } END { exit !found }' dist/sha256sums.txt; then
+              missing_sums+=("$asset")
+            fi
+          done
+          if [ ${#missing_files[@]} -gt 0 ]; then
+            echo "::error::Release $TAG is missing required platform binaries: ${missing_files[*]} (required: ${required_assets[*]})" >&2
+            exit 1
+          fi
+          if [ ${#missing_sums[@]} -gt 0 ]; then
+            echo "::error::Release $TAG sha256sums.txt is missing entries for: ${missing_sums[*]}" >&2
+            exit 1
+          fi
           (cd dist && sha256sum -c sha256sums.txt)
 
       - name: Tags

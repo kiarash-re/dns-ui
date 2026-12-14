@@ -37,7 +37,13 @@ human() {
     printf (i == 1 ? "%d %s" : "%.1f %s"), b, u[i] }'
 }
 
-fsize() { if [ -f "$1" ]; then stat -c %s "$1"; else echo 0; fi; }
+fsize() {
+  if [ -f "$1" ]; then
+    stat -c %s "$1" 2>/dev/null || stat -f %z "$1"
+  else
+    echo 0
+  fi
+}
 
 now() { printf '%s' "${EPOCHREALTIME:-$(date +%s.%N)}"; } # EPOCHREALTIME needs bash 5
 
@@ -129,9 +135,21 @@ choose() {
   done
 }
 
+missing_release_arches() {
+  local req t found
+  for req in "${ARCHES[@]}"; do
+    found=0
+    for t in "${TARGETS[@]}"; do
+      if [ "$t" = "$req" ]; then found=1; break; fi
+    done
+    [ "$found" = 1 ] || printf '%s\n' "$req"
+  done
+}
+
 confirm() {
-  local a names=() joined
+  local a names=() joined missing_arches=()
   for a in "${TARGETS[@]}"; do names+=("dns-ui-linux-$a"); done
+  while IFS= read -r a; do [ -n "$a" ] && missing_arches+=("$a"); done < <(missing_release_arches)
   printf -v joined '%s  ' "${names[@]}"
   echo
   printf '%sTargets (%d)%s %s\n\n' "$BOLD" ${#names[@]} "$OFF" "${joined%  }"
@@ -139,6 +157,10 @@ confirm() {
   printf '%s%-11s%s %s\n' "$BOLD" "Commit:" "$OFF" "$COMMIT"
   printf '%s%-11s%s %s\n' "$BOLD" "Geo files:" "$OFF" "newest Loyalsoldier/v2ray-rules-dat release"
   printf '%s%-11s%s %s\n' "$BOLD" "Output:" "$OFF" "dist/ (old builds there are removed)"
+  if [ ${#missing_arches[@]} -gt 0 ]; then
+    echo
+    warn "partial build: omitting release architecture(s): ${missing_arches[*]} (multi-arch Docker releases require: ${ARCHES[*]})"
+  fi
   if [ -n "$DIRTY" ]; then
     echo
     warn "there are uncommitted changes, so the build is not exactly commit ${COMMIT%-dirty}"
@@ -287,7 +309,14 @@ build_binaries() {
     printf "%${w}s\n" "$right"
   done
   msg "Writing checksums..."
-  (cd dist && sha256sum dns-ui-linux-* >sha256sums.txt)
+  local bins=() missing_arches=() a
+  for arch in "${TARGETS[@]}"; do bins+=("dns-ui-linux-$arch"); done
+  (cd dist && sha256sum "${bins[@]}" >sha256sums.txt && sha256sum -c sha256sums.txt >/dev/null) ||
+    die "checksum generation or verification failed"
+  while IFS= read -r a; do [ -n "$a" ] && missing_arches+=("$a"); done < <(missing_release_arches)
+  if [ ${#missing_arches[@]} -gt 0 ]; then
+    warn "dist/ is a partial build (missing ${missing_arches[*]}). Build all architectures (${ARCHES[*]}) before publishing a GitHub release."
+  fi
 }
 
 # --- main ----------------------------------------------------------------------------------

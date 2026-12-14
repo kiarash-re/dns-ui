@@ -31,7 +31,19 @@ function tr(key: string, fallback: string, vars?: Record<string, string | number
   return v && v !== key ? v : fallback;
 }
 const portText = (r: Port) => PNAME[r.proto] + ' ' + r.from + (r.to && r.to !== r.from ? '-' + r.to : '');
-const portOk = (r: Port) => { const a = +r.from, b = r.to ? +r.to : a; return a >= 1 && a <= 65535 && b >= a && b <= 65535; };
+const isPortBlank = (r: Port) => (r.from === '' || r.from == null) && (r.to === '' || r.to == null);
+const portOk = (r: Port) => {
+  if (r.from === '' || r.from == null) return false;
+  const a = Number(r.from);
+  const hasTo = r.to !== '' && r.to != null;
+  const b = hasTo ? Number(r.to) : a;
+  return Number.isInteger(a) && Number.isInteger(b) && a >= 1 && a <= 65535 && b >= a && b <= 65535;
+};
+const invalidPortRows = (list: Port[]): number[] => {
+  const bad: number[] = [];
+  list.forEach((r, i) => { if (!isPortBlank(r) && !portOk(r)) bad.push(i); });
+  return bad;
+};
 const kind = (d: string) => d.indexOf('regexp:') === 0 ? 're' : d.indexOf('*') > -1 ? 'wild' : 'exact';
 
 start(async () => {
@@ -264,10 +276,14 @@ start(async () => {
   }
   function drawPorts(bad: Record<number, string> = {}) {
     $('f-ports').innerHTML = ports.map((r, i) => {
-      const ok = portOk(r), fromBad = !(+r.from >= 1 && +r.from <= 65535), toBad = r.to !== '' && r.to != null && !ok && !fromBad;
+      const ok = portOk(r);
+      const fromSet = r.from !== '' && r.from != null;
+      const fromVal = Number(r.from);
+      const fromBad = fromSet && !(Number.isInteger(fromVal) && fromVal >= 1 && fromVal <= 65535);
+      const toBad = r.to !== '' && r.to != null && !ok && !fromBad;
       return '<div class="prow' + (bad[i] ? ' clash' : '') + '" data-i="' + i + '">'
         + '<div class="radios">' + ['tcp', 'udp', 'both'].map(p => '<button type="button" data-proto="' + p + '"' + (r.proto === p ? ' class="on"' : '') + '>' + (p === 'both' ? 'Both' : p.toUpperCase()) + '</button>').join('') + '</div>'
-        + '<input class="input mono' + (fromBad && r.from !== '' ? ' bad' : '') + '" type="number" min="1" max="65535" placeholder="Port" value="' + (r.from ?? '') + '" data-f="from" aria-label="Port">'
+        + '<input class="input mono' + (fromBad ? ' bad' : '') + '" type="number" min="1" max="65535" placeholder="Port" value="' + (r.from ?? '') + '" data-f="from" aria-label="Port">'
         + '<span class="dash">to</span>'
         + '<input class="input mono' + (toBad ? ' bad' : '') + '" type="number" min="1" max="65535" placeholder="optional" value="' + (r.to ?? '') + '" data-f="to" aria-label="Up to port">'
         + '<button type="button" class="icon-btn danger" data-rmp="' + i + '" aria-label="Remove port">' + icon('i-x', 'icon-14') + '</button>'
@@ -286,18 +302,34 @@ start(async () => {
   $('f-port-add').addEventListener('click', () => { ports.push({ proto: 'udp', from: '', to: '' }); checkL4(); const ins = $('f-ports').querySelectorAll<HTMLInputElement>('[data-f="from"]'); ins[ins.length - 1].focus(); });
 
   let checkSeq = 0;
+  let checkPending = false;
+  function invalidateL4Check() {
+    checkSeq++;
+    checkPending = false;
+  }
   async function checkL4() {
+    const seq = ++checkSeq;
+    checkPending = false;
     const save = $<HTMLButtonElement>('f-save');
     if (layer !== 'L4') { save.disabled = false; $('f-check').innerHTML = ''; return; }
     const n = nodeOf(+sel('f-fwd').value);
     if (!n) { save.disabled = true; drawPorts(); $('f-check').innerHTML = '<div class="check err">' + icon('i-alert', 'icon-16') + '<div>No server forwards Layer 4 yet. Turn on Layer 4 and add a pool IP on the <a href="nodes">Nodes</a> page.</div></div>'; return; }
     const valid = ports.filter(portOk);
-    const seq = ++checkSeq;
+    const badIdxs = invalidPortRows(ports);
+    checkPending = true;
+    save.disabled = true;
     let c: Check;
     try {
       c = await post<Check>('groups/check', { id: self ? self.id : 0, layer: 'L4', node_id: n.id, pool_auto: poolPick === 'auto', pool_ip: poolPick === 'auto' ? '' : poolPick, ports: ports.map(p => ({ proto: p.proto, from: +p.from || 0, to: +(p.to || 0) })) });
-    } catch (er) { fail(er); return; }
-    if (seq !== checkSeq) return;
+    } catch (er) {
+      if (seq !== checkSeq || layer !== 'L4' || $('m-group').hidden) return;
+      checkPending = false;
+      save.disabled = true;
+      fail(er);
+      return;
+    }
+    if (seq !== checkSeq || layer !== 'L4' || $('m-group').hidden) return;
+    checkPending = false;
     const auto = c.ok && poolPick === 'auto' ? c.pool : (c.pools.find(p => !(p.clashes && p.clashes.length)) || { ip: '' }).ip;
     if (poolPick !== 'auto' && n.pool.indexOf(poolPick) < 0) poolPick = 'auto';
     sel('f-pool').innerHTML = '<option value="auto">Auto' + (auto ? ' (' + esc(auto) + ')' : '') + '</option>' + c.pools.map(p => {
@@ -306,7 +338,13 @@ start(async () => {
     }).join('');
     sel('f-pool').value = poolPick;
     let html: string;
-    if (!valid.length || (c.invalid && c.invalid.length)) {
+    if (badIdxs.length > 0) {
+      const bad: Record<number, string> = {};
+      badIdxs.forEach(i => { bad[i] = 'Enter a valid port or range (1–65535)'; });
+      drawPorts(bad);
+      const rowsLabel = badIdxs.map(i => i + 1).join(', ');
+      html = '<div class="check err">' + icon('i-alert', 'icon-16') + '<div>Invalid port ' + (badIdxs.length === 1 ? 'row ' : 'rows ') + esc(rowsLabel) + ': enter integer ports between 1 and 65535 with end ≥ start.</div></div>';
+    } else if (!valid.length || (c.invalid && c.invalid.length)) {
       drawPorts();
       html = '<div class="check err">' + icon('i-alert', 'icon-16') + '<div>' + esc(c.error || 'Enter a port between 1 and 65535.') + '</div></div>';
     } else if (c.ok) {
@@ -325,10 +363,16 @@ start(async () => {
       html = '<div class="check err">' + icon('i-alert', 'icon-16') + '<div>' + esc(c.error || 'Cannot use these ports.') + (n.pool.length ? '' : ' <a href="nodes">Add a pool IP</a>.') + '</div></div>';
     }
     $('f-check').innerHTML = html;
-    save.disabled = !c.ok;
+    save.disabled = !c.ok || badIdxs.length > 0;
   }
   sel('f-fwd').addEventListener('change', () => { poolPick = 'auto'; drawXraySelect(); checkL4(); });
   sel('f-pool').addEventListener('change', () => { poolPick = sel('f-pool').value; checkL4(); });
+  $('m-group').addEventListener('click', e => {
+    if (e.target === $('m-group') || (e.target as HTMLElement).closest('[data-close]')) invalidateL4Check();
+  });
+  document.addEventListener('keydown', e => {
+    if (e.key === 'Escape' && !$('m-group').hidden) invalidateL4Check();
+  });
 
   function fill(g: Group | null) {
     self = g;
@@ -365,6 +409,27 @@ start(async () => {
       fail('Choose at least one Layer 7 node or enable All L7 nodes');
       return;
     }
+    let validPorts: { proto: string; from: number; to: number }[] = [];
+    if (layer === 'L4') {
+      if (checkPending) {
+        fail('Layer 4 port check is still in progress');
+        return;
+      }
+      const badIdxs = invalidPortRows(ports);
+      if (badIdxs.length > 0) {
+        const bad: Record<number, string> = {};
+        badIdxs.forEach(i => { bad[i] = 'Enter a valid port or range (1–65535)'; });
+        drawPorts(bad);
+        const rowsLabel = badIdxs.map(i => i + 1).join(', ');
+        fail('Invalid port ' + (badIdxs.length === 1 ? 'row ' : 'rows ') + rowsLabel + ': ports must be integers between 1 and 65535 with end >= start');
+        return;
+      }
+      validPorts = ports.filter(p => !isPortBlank(p)).map(p => ({ proto: p.proto, from: +p.from, to: p.to === '' || p.to == null ? 0 : +p.to }));
+      if (validPorts.length === 0) {
+        fail('Enter at least one valid Layer 4 port between 1 and 65535');
+        return;
+      }
+    }
     const xrayAllowed = hasXrayTarget() && (xrayEnabled || xrayOutbounds.some(o => o.enabled));
     const body = {
       name: $<HTMLInputElement>('f-name').value, enabled: $<HTMLInputElement>('f-on').checked, domains: doms, geosite: geo, exclude_domains: excl, layer,
@@ -372,11 +437,12 @@ start(async () => {
       node_ids: layer === 'L7' && !allNodes ? selectedNodes : [],
       all_nodes: layer === 'L7' ? allNodes : false,
       pool_auto: poolPick === 'auto', pool_ip: poolPick === 'auto' ? '' : poolPick,
-      ports: layer === 'L4' ? ports.filter(portOk).map(p => ({ proto: p.proto, from: +p.from, to: +(p.to || 0) })) : [],
+      ports: layer === 'L4' ? validPorts : [],
       xray_outbound: xrayAllowed ? sel('f-xray').value : '',
     };
     busy(e.currentTarget as HTMLElement, async () => {
       await (self ? put('groups/' + self.id, body) : post('groups', body));
+      invalidateL4Check();
       closeModals(); toast(body.name + ' saved'); await load();
     }).catch(fail);
   });

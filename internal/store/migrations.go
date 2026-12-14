@@ -243,6 +243,23 @@ var schemaMigrations = []migration{
 	},
 	{version: 6, stmts: []string{`ALTER TABLE nodes ADD COLUMN IF NOT EXISTS mgmt_settings JSONB NOT NULL DEFAULT '{}'::jsonb`}},
 	{version: 7, stmts: clientIntegrity},
+	{
+		version: 8,
+		stmts: []string{
+			`CREATE TABLE IF NOT EXISTS node_traffic_totals (
+				node_id BIGINT NOT NULL,
+				via_xray BOOLEAN NOT NULL,
+				up BIGINT NOT NULL DEFAULT 0,
+				down BIGINT NOT NULL DEFAULT 0,
+				PRIMARY KEY (node_id, via_xray)
+			)`,
+			`INSERT INTO node_traffic_totals (node_id, via_xray, up, down)
+			SELECT node_id, via_xray, COALESCE(SUM(GREATEST(up, 0)), 0)::bigint, COALESCE(SUM(GREATEST(down, 0)), 0)::bigint
+			FROM roll_outbound_traffic
+			GROUP BY node_id, via_xray
+			ON CONFLICT (node_id, via_xray) DO NOTHING`,
+		},
+	},
 }
 
 // Non-blocking indexes on standard relational tables (executed outside any transaction).

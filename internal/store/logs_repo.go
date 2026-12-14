@@ -299,6 +299,34 @@ func (d *DB) Traffic24h(ctx context.Context, since time.Time) (map[int64]int64, 
 	return out, rows.Err()
 }
 
+// NodeTrafficTotal holds cumulative monotonic traffic counters for one node and route type.
+type NodeTrafficTotal struct {
+	NodeID  int64
+	ViaXray bool
+	Up      int64
+	Down    int64
+}
+
+// NodeTrafficTotals returns cumulative monotonic traffic counters per (node_id, via_xray)
+// maintained independently of time-series log retention and pruning.
+func (d *DB) NodeTrafficTotals(ctx context.Context) ([]NodeTrafficTotal, error) {
+	rows, err := d.Pool.Query(ctx, `SELECT node_id, via_xray, up, down FROM node_traffic_totals ORDER BY node_id, via_xray`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	var out []NodeTrafficTotal
+	for rows.Next() {
+		var t NodeTrafficTotal
+		if err := rows.Scan(&t.NodeID, &t.ViaXray, &t.Up, &t.Down); err != nil {
+			return nil, err
+		}
+		out = append(out, t)
+	}
+	return out, rows.Err()
+}
+
 // GroupDNS24h returns total DNS query counts per non-zero group_id since the given timestamp.
 func (d *DB) GroupDNS24h(ctx context.Context, since time.Time) (map[int64]int64, error) {
 	rows, err := d.Pool.Query(ctx, `SELECT group_id, COALESCE(SUM(n), 0) FROM roll_dns WHERE bucket >= $1 AND group_id <> 0 GROUP BY group_id`, since.UTC())

@@ -46,14 +46,17 @@ Copy the snippet from **Settings > API > Client config**:
 
 ### Read-Only Tools
 - `get_status` — Version, whitelist mode, DNS server state, node health counts
-- `list_nodes` — Forwarding servers, live status, pool IPs, 24h traffic
-- `list_groups` — DNS groups in priority order with 24h query counts
+- `get_node_diagnostics` — Management health and sanitized production traces for one or all remote nodes
+- `run_node_diagnostics` — Run bounded non-destructive tests (`single`, `repeated`, `persistent`, `protocol_compare`, `payload`, `config_dryrun`) against a saved, joined remote node
+- `list_nodes` — Forwarding servers (including local panel), live status, roles (`L7`/`L4`/`DNS`/`Xray`), pool IPs, 24h traffic
+- `list_groups` — DNS groups in priority order with domains, geosite categories, layer, routing targets, and 24h query counts
+- `list_templates` — Reusable commercial plan templates available to the account
 - `search_geosite` — Search `geosite.dat` categories
-- `list_clients` — Whitelisted clients, limits, usage, expiry
-- `get_dns_status` — DNS listeners, upstreams, cache, TTL
-- `search_dns_logs` — Search DNS query logs by text, client IP, or mode (`L7`/`L4`/`DIRECT`)
+- `list_clients` — Whitelisted clients, IP ranges, allowed groups, limits, usage, expiry
+- `get_dns_status` — DNS listeners, `panel_dns` mode, upstreams, cache, TTL
+- `search_dns_logs` — Search DNS query logs by text, client IP, mode (`L7`/`L4`/`DIRECT`), group, or time window
 - `get_live_dns_logs` — Newest in-memory DNS queries
-- `search_conn_logs` — Search L7/L4 connection logs
+- `search_conn_logs` — Search L7/L4 connection logs by destination, client IP, or result
 - `check_l4_ports` — Check Layer 4 port collisions before saving
 - `get_settings` — Redacted panel settings
 

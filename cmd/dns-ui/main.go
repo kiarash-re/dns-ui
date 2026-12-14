@@ -209,6 +209,7 @@ func firstStartEnv(db *store.DB) error {
 			return errors.New("DNS_UI_PORT is not a number")
 		}
 		in.port = n
+		in.portSet = true
 	}
 	if in == (settingsIn{}) {
 		return nil
@@ -242,6 +243,7 @@ func openDB() (*store.DB, error) {
 type settingsIn struct {
 	user, pass, path, domain, ssl, email string
 	port                                 int
+	portSet                              bool
 	reset2fa, show                       bool
 	first                                bool // the first start: applied before DNS-UI runs, so quiet
 }
@@ -258,7 +260,13 @@ func setting(args []string) error {
 	email := fs.String("email", "", "email for Let's Encrypt (optional)")
 	show := fs.Bool("show", false, "print the current settings")
 	fs.Parse(args)
-	in := settingsIn{user: *user, pass: *pass, port: *port, path: *path, domain: *domain, ssl: *sslMethod, email: *email, reset2fa: *reset2fa, show: *show}
+	portSet := false
+	fs.Visit(func(f *flag.Flag) {
+		if f.Name == "port" {
+			portSet = true
+		}
+	})
+	in := settingsIn{user: *user, pass: *pass, port: *port, portSet: portSet, path: *path, domain: *domain, ssl: *sslMethod, email: *email, reset2fa: *reset2fa, show: *show}
 	// install.sh passes the password in the environment, which ps does not show. A container
 	// keeps its first start DNS_UI_PASSWORD for good, so there it would undo later changes.
 	if in.pass == "" && !version.Docker() {
@@ -274,115 +282,6 @@ func applySettings(in settingsIn) error {
 	}
 	defer db.Close()
 	return applySettingsDB(db, in)
-}
-
-func applySettingsDB(db *store.DB, in settingsIn) error {
-	user, pass, port, path, domain, sslMethod, email, reset2fa, show := &in.user, &in.pass, &in.port, &in.path, &in.domain, &in.ssl, &in.email, &in.reset2fa, &in.show
-	gen, rev, err := config.ReadGeneralRevision(db)
-	if err != nil {
-		return err
-	}
-	if *user != "" || *pass != "" {
-		a, err := db.FirstAdmin()
-		u, pw := *user, *pass
-		if err == nil {
-			if u == "" {
-				u = a.Username
-			}
-			if pw == "" {
-				return errors.New("give --password too")
-			}
-		} else if u == "" || pw == "" {
-			return errors.New("give --username and --password")
-		}
-		if err := db.SetAdmin(u, pw); err != nil {
-			return err
-		}
-		if !in.first {
-			fmt.Println("Sign-in changed.")
-		}
-	}
-	if *port != 0 {
-		if *port < 1 || *port > 65535 {
-			return errors.New("the port must be between 1 and 65535")
-		}
-		gen.Port = *port
-	}
-	if *path != "" {
-		p := *path
-		if !strings.HasPrefix(p, "/") {
-			p = "/" + p
-		}
-		if !strings.HasSuffix(p, "/") {
-			p += "/"
-		}
-		if !config.ValidPath(p) {
-			return errors.New("the path may only have letters, digits and . _ ~ - /")
-		}
-		gen.Path = p
-	}
-	if *domain != "" {
-		d := strings.ToLower(strings.TrimSpace(*domain))
-		if !config.ValidHost(d) {
-			return errors.New("the address must be a domain like panel.example.com or an IP address")
-		}
-		gen.Domain = d
-	}
-	if *port != 0 || *path != "" || *domain != "" {
-		if _, err := db.PutVersionedJSON(config.KeyGeneral, gen, rev); err != nil {
-			return err
-		}
-		switch {
-		case in.first:
-		case version.Docker():
-			fmt.Println("Panel address changed. Restart the container to apply: docker restart dns-ui")
-		default:
-			fmt.Println("Panel address changed. Restart to apply: systemctl restart dns-ui")
-		}
-	}
-	if *sslMethod != "" || *email != "" {
-		ssl, err := config.ReadSSL(db)
-		if err != nil {
-			return err
-		}
-		switch *sslMethod {
-		case "":
-		case "none", "http":
-			ssl.Method = *sslMethod
-		default:
-			return errors.New("--ssl is none or http")
-		}
-		if *email != "" {
-			ssl.Email = strings.TrimSpace(*email)
-		}
-		if ssl.Method == "http" && gen.Domain == "" {
-			return errors.New("Let's Encrypt needs the panel address: give --domain too")
-		}
-		if err := db.PutJSON(config.KeySSL, ssl); err != nil {
-			return err
-		}
-		if !in.first {
-			fmt.Println("SSL changed.")
-		}
-	}
-	if *reset2fa {
-		a, err := db.FirstAdmin()
-		if err != nil {
-			return err
-		}
-		a.TOTPSecret = ""
-		db.UpdateAdmin(a)
-		fmt.Println("Two-factor sign-in is off.")
-	}
-	if *show {
-		a, _ := db.FirstAdmin()
-		name := ""
-		if a != nil {
-			name = a.Username
-		}
-		fmt.Printf("Username: %s\nPort: %d\nPath: %s\nDomain: %s\nSSL: %s\n", name, gen.Port, gen.Path, gen.Domain, config.LoadSSL(db).Method)
-	}
-	return nil
 }
 
 func panelURI(db *store.DB) string {
@@ -467,7 +366,7 @@ func runMigrateDB(args []string) error {
 var color = os.Getenv("NO_COLOR") == "" && isTerminal(os.Stdout)
 
 func isTerminal(f *os.File) bool {
-	_, err := unix.IoctlGetTermios(int(f.Fd()), unix.TCGETS)
+	_, err := termiosGet(int(f.Fd()))
 	return err == nil
 }
 
@@ -503,10 +402,10 @@ func (p prompter) ask(q string) string {
 func (p prompter) secret(q string) string {
 	fmt.Print(q)
 	fd := int(os.Stdin.Fd())
-	if old, err := unix.IoctlGetTermios(fd, unix.TCGETS); err == nil {
+	if old, err := termiosGet(fd); err == nil {
 		hidden := *old
 		hidden.Lflag &^= unix.ECHO
-		unix.IoctlSetTermios(fd, unix.TCSETS, &hidden)
+		termiosSet(fd, &hidden)
 		// Ctrl-C must not leave the terminal without echo
 		sig := make(chan os.Signal, 1)
 		signal.Notify(sig, os.Interrupt, syscall.SIGTERM, syscall.SIGQUIT, syscall.SIGHUP)
@@ -514,7 +413,7 @@ func (p prompter) secret(q string) string {
 		go func() {
 			select {
 			case <-sig:
-				unix.IoctlSetTermios(fd, unix.TCSETS, old)
+				termiosSet(fd, old)
 				fmt.Println()
 				os.Exit(130)
 			case <-done:
@@ -523,7 +422,7 @@ func (p prompter) secret(q string) string {
 		defer func() {
 			close(done)
 			signal.Stop(sig)
-			unix.IoctlSetTermios(fd, unix.TCSETS, old)
+			termiosSet(fd, old)
 		}()
 	}
 	s, _ := p.r.ReadString('\n')

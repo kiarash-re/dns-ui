@@ -11,6 +11,8 @@ import (
 	"time"
 
 	"github.com/Sir-MmD/dns-ui/internal/config"
+	"github.com/Sir-MmD/dns-ui/internal/node"
+	"github.com/Sir-MmD/dns-ui/internal/probe"
 	"github.com/Sir-MmD/dns-ui/internal/store"
 )
 
@@ -204,5 +206,234 @@ func TestMonitorDriftCDNAndSubscriptionDatabase(t *testing.T) {
 	}
 	if err := p.saveSubscription(ctx, g, dns.GlobalBypassDomains, nil, data); err != errMonitorChanged {
 		t.Fatalf("stale subscription write should conflict, got %v", err)
+	}
+}
+
+func TestMonitorRotationPreservesHistoryAndPrioritizesDegraded(t *testing.T) {
+	const totalJobs = 640
+	s := monitorSettings{Enabled: true, Minutes: 10, Revision: 1}
+	interval := s.interval()
+	base := time.Unix(0, 0).UTC()
+
+	jobs := make([]monitorJob, totalJobs)
+	for i := range jobs {
+		jobs[i] = monitorJob{sourceID: 1, targetID: int64(i + 1), exclude: true}
+	}
+
+	t.Run("640 stable jobs across 4 rotations preserve history past freshness TTL", func(t *testing.T) {
+		p := &Panel{nodes: &nodeManager{}}
+		seen := make(map[int64]int, totalJobs)
+		for cycle := 0; cycle < 4; cycle++ {
+			now := base.Add(time.Duration(cycle) * interval)
+			cov := p.executeProbeCycle(context.Background(), s, time.Second, jobs, now, nil, nil, func(_ context.Context, j monitorJob) (monitorResult, bool) {
+				return monitorResult{
+					Source: j.sourceID,
+					Target: j.targetID,
+					Status: probe.Healthy,
+					At:     now,
+					Path:   &node.EdgeProbeResult{Sent: 3, Received: 3, TCPMS: 10, TLSMS: 20, ReplyMS: 5},
+				}, true
+			})
+			if cov.Partial || cov.Total != totalJobs || cov.Scheduled != maxMonitorJobs || cov.Completed != maxMonitorJobs {
+				t.Fatalf("cycle %d unexpected coverage: %+v", cycle, cov)
+			}
+			p.monitor.mu.RLock()
+			for k, r := range p.monitor.paths {
+				if r.At.Equal(now) {
+					seen[k.second]++
+				}
+			}
+			p.monitor.mu.RUnlock()
+		}
+		if len(seen) != totalJobs {
+			t.Fatalf("expected all %d jobs to be probed across 4 rotations, got %d", totalJobs, len(seen))
+		}
+		p.monitor.mu.RLock()
+		retained := len(p.monitor.paths)
+		first := p.monitor.paths[monitorKeyPair{1, 1}]
+		p.monitor.mu.RUnlock()
+		if retained != totalJobs {
+			t.Fatalf("expected all %d results retained across 4 rotations, got %d", totalJobs, retained)
+		}
+		if !first.Stale {
+			t.Fatalf("expected cycle-0 result to be marked stale at cycle 3 (age >= 3*interval), got %+v", first)
+		}
+
+		// Cycle 4 refreshes job #1 and clears staleness.
+		now4 := base.Add(4 * interval)
+		p.executeProbeCycle(context.Background(), s, time.Second, jobs, now4, nil, nil, func(_ context.Context, j monitorJob) (monitorResult, bool) {
+			return monitorResult{
+				Source: j.sourceID,
+				Target: j.targetID,
+				Status: probe.Healthy,
+				At:     now4,
+				Path:   &node.EdgeProbeResult{Sent: 3, Received: 3, TCPMS: 10, TLSMS: 20, ReplyMS: 5},
+			}, true
+		})
+		p.monitor.mu.RLock()
+		refreshed := p.monitor.paths[monitorKeyPair{1, 1}]
+		p.monitor.mu.RUnlock()
+		if refreshed.Stale || !refreshed.At.Equal(now4) {
+			t.Fatalf("expected job #1 refreshed on cycle 4, got %+v", refreshed)
+		}
+	})
+
+	t.Run("degraded failover job gets reserved priority capacity in next cycle", func(t *testing.T) {
+		p := &Panel{nodes: &nodeManager{}}
+		// Cycle 0: target 1 degrades once (failures=1).
+		now0 := base
+		p.executeProbeCycle(context.Background(), s, time.Second, jobs, now0, nil, nil, func(_ context.Context, j monitorJob) (monitorResult, bool) {
+			status := probe.Healthy
+			recv := 3
+			if j.targetID == 1 {
+				status = "degraded"
+				recv = 1
+			}
+			return monitorResult{
+				Source: j.sourceID,
+				Target: j.targetID,
+				Status: status,
+				At:     now0,
+				Path:   &node.EdgeProbeResult{Sent: 3, Received: recv, TCPMS: 10, TLSMS: 20, ReplyMS: 5},
+			}, true
+		})
+
+		p.monitor.mu.RLock()
+		r0 := p.monitor.paths[monitorKeyPair{1, 1}]
+		p.monitor.mu.RUnlock()
+		if r0.failures != 1 || r0.Excluded {
+			t.Fatalf("expected 1 failure and not yet excluded after cycle 0, got %+v", r0)
+		}
+
+		// Cycle 1: without priority, target 1 would wait until cycle 4.
+		// With reserved failover capacity, target 1 is probed immediately in cycle 1.
+		now1 := base.Add(interval)
+		p.executeProbeCycle(context.Background(), s, time.Second, jobs, now1, nil, nil, func(_ context.Context, j monitorJob) (monitorResult, bool) {
+			status := probe.Healthy
+			recv := 3
+			if j.targetID == 1 {
+				status = "degraded"
+				recv = 1
+			}
+			return monitorResult{
+				Source: j.sourceID,
+				Target: j.targetID,
+				Status: status,
+				At:     now1,
+				Path:   &node.EdgeProbeResult{Sent: 3, Received: recv, TCPMS: 10, TLSMS: 20, ReplyMS: 5},
+			}, true
+		})
+
+		p.monitor.mu.RLock()
+		r1 := p.monitor.paths[monitorKeyPair{1, 1}]
+		p.monitor.mu.RUnlock()
+		if !r1.At.Equal(now1) || r1.failures != 2 || !r1.Excluded {
+			t.Fatalf("expected target 1 prioritized in cycle 1 and excluded on 2nd failure, got %+v", r1)
+		}
+	})
+
+	t.Run("failure history survives 4-rotation gap before second degraded sample", func(t *testing.T) {
+		p := &Panel{nodes: &nodeManager{}}
+		// Seed target 1 with 1 degraded sample at cycle 0, then run 4 rotations where
+		// target 1 is not re-probed until cycle 4 (e.g., if it rotated with regular jobs).
+		p.monitor.revision = s.Revision
+		p.monitor.services = make(map[monitorKeyPair]monitorResult)
+		p.monitor.paths = map[monitorKeyPair]monitorResult{
+			{1, 1}: {
+				Source:   1,
+				Target:   1,
+				Status:   "degraded",
+				At:       base,
+				Path:     &node.EdgeProbeResult{Sent: 3, Received: 1},
+				failures: 1,
+			},
+		}
+		retentionTTL := monitorHistoryTTL(s, totalJobs, maxMonitorJobs, totalJobs, maxMonitorJobs)
+		// Apply empty cycle at 3*interval: target 1 becomes stale but failure history is preserved.
+		t3 := base.Add(3 * interval)
+		p.applyProbeResults(context.Background(), s, nil, nil, monitorCycleCoverage{StartedAt: t3, FinishedAt: t3, Total: totalJobs, Scheduled: maxMonitorJobs, Completed: maxMonitorJobs}, retentionTTL, t3, nil, nil)
+		p.monitor.mu.RLock()
+		at3, ok := p.monitor.paths[monitorKeyPair{1, 1}]
+		p.monitor.mu.RUnlock()
+		if !ok || at3.failures != 1 || !at3.Stale {
+			t.Fatalf("expected failure history preserved at 3*interval, ok=%v result=%+v", ok, at3)
+		}
+
+		// At 4*interval, target 1 gets its 2nd degraded sample and transitions to Excluded.
+		t4 := base.Add(4 * interval)
+		job1 := monitorJob{sourceID: 1, targetID: 1, exclude: true}
+		res1 := monitorResult{
+			Source: 1,
+			Target: 1,
+			Status: "degraded",
+			At:     t4,
+			Path:   &node.EdgeProbeResult{Sent: 3, Received: 1},
+		}
+		p.applyProbeResults(context.Background(), s, []monitorJob{job1}, []monitorResult{res1}, monitorCycleCoverage{StartedAt: t4, FinishedAt: t4, Total: totalJobs, Scheduled: maxMonitorJobs, Completed: maxMonitorJobs}, retentionTTL, t4, nil, nil)
+		p.monitor.mu.RLock()
+		at4 := p.monitor.paths[monitorKeyPair{1, 1}]
+		p.monitor.mu.RUnlock()
+		if at4.failures != 2 || !at4.Excluded || at4.Stale {
+			t.Fatalf("expected 2nd failure at 4*interval to exclude target 1, got %+v", at4)
+		}
+	})
+}
+
+func TestMonitorCycleTimeoutPublishesPartialResults(t *testing.T) {
+	s := monitorSettings{Enabled: true, Minutes: 10, Revision: 3}
+	p := &Panel{nodes: &nodeManager{}}
+	base := time.Date(2026, 12, 14, 12, 0, 0, 0, time.UTC)
+
+	const totalJobs = 20
+	const fastJobs = 6
+	jobs := make([]monitorJob, totalJobs)
+	for i := range jobs {
+		jobs[i] = monitorJob{sourceID: 1, targetID: int64(i + 1), exclude: true}
+	}
+
+	cov := p.executeProbeCycle(context.Background(), s, 80*time.Millisecond, jobs, base, nil, nil, func(ctx context.Context, j monitorJob) (monitorResult, bool) {
+		if j.targetID <= fastJobs {
+			return monitorResult{
+				Source: j.sourceID,
+				Target: j.targetID,
+				Status: probe.Healthy,
+				At:     base.Add(time.Duration(j.targetID) * time.Millisecond),
+				Path:   &node.EdgeProbeResult{Sent: 3, Received: 3, TCPMS: 5, TLSMS: 10, ReplyMS: 2},
+			}, true
+		}
+		<-ctx.Done()
+		return monitorResult{}, false
+	})
+
+	if !cov.Partial {
+		t.Fatalf("expected partial coverage on timeout, got %+v", cov)
+	}
+	if cov.Total != totalJobs || cov.Scheduled != totalJobs || cov.Completed != fastJobs {
+		t.Fatalf("unexpected coverage counts: got %+v, want total=%d scheduled=%d completed=%d", cov, totalJobs, totalJobs, fastJobs)
+	}
+	if cov.StartedAt.IsZero() || cov.FinishedAt.IsZero() || cov.FinishedAt.Before(cov.StartedAt) {
+		t.Fatalf("expected valid coverage timestamps, got %+v", cov)
+	}
+
+	p.monitor.mu.RLock()
+	storedCov := p.monitor.coverage
+	storedCount := len(p.monitor.paths)
+	for id := int64(1); id <= fastJobs; id++ {
+		r, ok := p.monitor.paths[monitorKeyPair{1, id}]
+		if !ok || r.Status != probe.Healthy || r.At.IsZero() {
+			p.monitor.mu.RUnlock()
+			t.Fatalf("expected completed target %d to be published with timestamp, ok=%v result=%+v", id, ok, r)
+		}
+	}
+	for id := int64(fastJobs + 1); id <= totalJobs; id++ {
+		if r, ok := p.monitor.paths[monitorKeyPair{1, id}]; ok {
+			p.monitor.mu.RUnlock()
+			t.Fatalf("aborted target %d should not be recorded as a result, got %+v", id, r)
+		}
+	}
+	p.monitor.mu.RUnlock()
+
+	if storedCov != cov || storedCount != fastJobs {
+		t.Fatalf("stored state mismatch: storedCov=%+v storedCount=%d", storedCov, storedCount)
 	}
 }

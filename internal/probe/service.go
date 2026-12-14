@@ -3,21 +3,26 @@ package probe
 import (
 	"bufio"
 	"context"
+	"crypto/tls"
 	"crypto/x509"
 	"errors"
 	"fmt"
 	"io"
 	"net/http"
+	"net/http/httptrace"
 	"slices"
 	"strings"
+	"sync"
 	"time"
 )
 
 // ServiceResult is a synthetic HTTPS response summary without response bodies or credentials.
 type ServiceResult struct {
-	Status string `json:"status"`
-	Code   int    `json:"code,omitempty"`
-	MS     int64  `json:"ms"`
+	Status  string `json:"status"`
+	Code    int    `json:"code,omitempty"`
+	MS      int64  `json:"ms"`
+	TLSMS   int64  `json:"tls_ms,omitempty"`
+	ReplyMS int64  `json:"reply_ms,omitempty"`
 }
 
 const (
@@ -34,12 +39,64 @@ func (r ServiceResult) Banned() bool {
 	return r.Status == Forbidden || r.Status == Blocked || r.Status == Challenge
 }
 
+type serviceTimings struct {
+	mu        sync.Mutex
+	tlsStart  time.Time
+	tlsDone   time.Time
+	wroteReq  time.Time
+	firstByte time.Time
+}
+
+func (t *serviceTimings) trace() *httptrace.ClientTrace {
+	return &httptrace.ClientTrace{
+		TLSHandshakeStart: func() {
+			t.mu.Lock()
+			t.tlsStart = time.Now()
+			t.mu.Unlock()
+		},
+		TLSHandshakeDone: func(_ tls.ConnectionState, _ error) {
+			t.mu.Lock()
+			t.tlsDone = time.Now()
+			t.mu.Unlock()
+		},
+		WroteRequest: func(_ httptrace.WroteRequestInfo) {
+			t.mu.Lock()
+			t.wroteReq = time.Now()
+			t.mu.Unlock()
+		},
+		GotFirstResponseByte: func() {
+			t.mu.Lock()
+			t.firstByte = time.Now()
+			t.mu.Unlock()
+		},
+	}
+}
+
+func (t *serviceTimings) durations() (tlsMS, replyMS int64) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if !t.tlsStart.IsZero() && !t.tlsDone.IsZero() && !t.tlsDone.Before(t.tlsStart) {
+		tlsMS = t.tlsDone.Sub(t.tlsStart).Milliseconds()
+	}
+	replyOrigin := t.wroteReq
+	if replyOrigin.IsZero() {
+		replyOrigin = t.tlsDone
+	}
+	if !replyOrigin.IsZero() && !t.firstByte.IsZero() && !t.firstByte.Before(replyOrigin) {
+		replyMS = t.firstByte.Sub(replyOrigin).Milliseconds()
+	}
+	return tlsMS, replyMS
+}
+
 // Service retrieves a page from the node's actual HTTPS egress. Redirects are reported as
 // successful reachability at the original domain, with no request to their destinations.
 func Service(ctx context.Context, raw string) ServiceResult {
+	var timings serviceTimings
+	tracedCtx := httptrace.WithClientTrace(ctx, timings.trace())
 	start := time.Now()
-	resp, err := httpsRequest(ctx, raw, "text/html,application/json;q=0.9,*/*;q=0.5", false)
-	r := ServiceResult{Status: Network, MS: time.Since(start).Milliseconds()}
+	resp, err := httpsRequest(tracedCtx, raw, "text/html,application/json;q=0.9,*/*;q=0.5", false)
+	tlsMS, replyMS := timings.durations()
+	r := ServiceResult{Status: Network, MS: time.Since(start).Milliseconds(), TLSMS: tlsMS, ReplyMS: replyMS}
 	if err != nil {
 		var certErr x509.CertificateInvalidError
 		var unknown x509.UnknownAuthorityError

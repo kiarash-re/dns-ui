@@ -192,11 +192,8 @@ func (e *Engine) handle(c net.Conn, tlsPort bool) {
 	e.counters.open.Add(1)
 	defer e.counters.open.Add(-1)
 
-	var b *bucket
-	if bps := cfg.rate(client); bps > 0 {
-		v, _ := e.buckets.LoadOrStore(client, newBucket(bps))
-		b = v.(*bucket)
-	}
+	b := e.acquireBucket(client)
+	defer e.releaseBucket(client, b)
 	ev.Up = int64(len(head))
 	var wg sync.WaitGroup
 	wg.Add(1)
@@ -270,33 +267,158 @@ func (e *Engine) pipe(dst, src net.Conn, b *bucket, client netip.Addr, upstream 
 	}
 }
 
-// bucket is a token bucket shared by every connection of one throttled client.
+func (e *Engine) acquireBucket(client netip.Addr) *bucket {
+	e.bucketsMu.Lock()
+	if e.buckets == nil {
+		e.buckets = map[netip.Addr]*bucket{}
+	}
+	b, ok := e.buckets[client]
+	if !ok {
+		var bps int64
+		if cfg := e.cfg.Load(); cfg != nil {
+			bps = cfg.rate(client)
+		}
+		b = newBucket(bps)
+		e.buckets[client] = b
+	}
+	b.refs++
+	e.bucketsMu.Unlock()
+	return b
+}
+
+func (e *Engine) releaseBucket(client netip.Addr, b *bucket) {
+	if b == nil {
+		return
+	}
+	e.bucketsMu.Lock()
+	b.refs--
+	if b.refs <= 0 && e.buckets[client] == b && b.currentRate() <= 0 {
+		delete(e.buckets, client)
+	}
+	e.bucketsMu.Unlock()
+}
+
+func (e *Engine) syncLimiters(cfg *compiled) {
+	e.bucketsMu.Lock()
+	for client, b := range e.buckets {
+		bps := cfg.rate(client)
+		b.setRate(bps)
+		if b.refs <= 0 && bps <= 0 {
+			delete(e.buckets, client)
+		}
+	}
+	e.bucketsMu.Unlock()
+}
+
+// bucket is a dynamic token bucket shared by every connection of one client.
+// A rate <= 0 means unlimited. Rate changes take effect immediately on active
+// streams, including waking goroutines waiting under an older rate.
 type bucket struct {
-	mu     sync.Mutex
-	rate   float64 // bytes per second
-	tokens float64
-	last   time.Time
+	mu      sync.Mutex
+	rate    float64 // bytes per second; <= 0 means unlimited
+	tokens  float64
+	last    time.Time
+	changed chan struct{}
+	refs    int // guarded by Engine.bucketsMu
 }
 
 func newBucket(bps int64) *bucket {
-	return &bucket{rate: float64(bps), tokens: float64(bps), last: time.Now()}
+	r := float64(bps)
+	if r < 0 {
+		r = 0
+	}
+	return &bucket{
+		rate:    r,
+		tokens:  r,
+		last:    time.Now(),
+		changed: make(chan struct{}),
+	}
+}
+
+func (b *bucket) currentRate() float64 {
+	b.mu.Lock()
+	r := b.rate
+	b.mu.Unlock()
+	return r
+}
+
+func (b *bucket) setRate(bps int64) {
+	b.mu.Lock()
+	newRate := float64(bps)
+	if newRate < 0 {
+		newRate = 0
+	}
+	if b.rate == newRate {
+		b.mu.Unlock()
+		return
+	}
+	now := time.Now()
+	if b.rate > 0 {
+		b.tokens += now.Sub(b.last).Seconds() * b.rate
+		if b.tokens > b.rate {
+			b.tokens = b.rate
+		}
+	}
+	b.last = now
+	oldRate := b.rate
+	b.rate = newRate
+	if newRate == 0 || oldRate == 0 {
+		b.tokens = 0
+	} else if b.tokens > newRate {
+		b.tokens = newRate
+	}
+	close(b.changed)
+	b.changed = make(chan struct{})
+	b.mu.Unlock()
 }
 
 func (b *bucket) wait(n int) {
-	b.mu.Lock()
-	now := time.Now()
-	b.tokens += now.Sub(b.last).Seconds() * b.rate
-	if b.tokens > b.rate {
-		b.tokens = b.rate
+	if n <= 0 {
+		return
 	}
-	b.last = now
-	b.tokens -= float64(n)
-	var sleep time.Duration
-	if b.tokens < 0 {
-		sleep = time.Duration(-b.tokens / b.rate * float64(time.Second))
-	}
-	b.mu.Unlock()
-	if sleep > 0 {
-		time.Sleep(sleep)
+	need := float64(n)
+	for {
+		b.mu.Lock()
+		if b.rate <= 0 {
+			b.mu.Unlock()
+			return
+		}
+		now := time.Now()
+		b.tokens += now.Sub(b.last).Seconds() * b.rate
+		if b.tokens > b.rate {
+			b.tokens = b.rate
+		}
+		b.last = now
+		if b.tokens >= need {
+			b.tokens -= need
+			b.mu.Unlock()
+			return
+		}
+		if b.tokens > 0 {
+			need -= b.tokens
+			b.tokens = 0
+		}
+		take := need
+		if take > b.rate {
+			take = b.rate
+		}
+		sleep := time.Duration(take / b.rate * float64(time.Second))
+		if sleep <= 0 {
+			sleep = time.Microsecond
+		}
+		ch := b.changed
+		b.mu.Unlock()
+
+		timer := time.NewTimer(sleep)
+		select {
+		case <-timer.C:
+		case <-ch:
+			if !timer.Stop() {
+				select {
+				case <-timer.C:
+				default:
+				}
+			}
+		}
 	}
 }

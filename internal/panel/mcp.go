@@ -560,28 +560,19 @@ func (w *webServer) registerMCPTools(s *mcp.Server, admin *store.Admin) {
 			if err := json.Unmarshal(raw, &in); err != nil {
 				return nil, err
 			}
-			if _, err := w.p.DB.Group(in.ID); err != nil {
-				return nil, errors.New("group not found")
-			}
-			if err := w.p.DB.DeleteGroup(in.ID); err != nil {
+			status, err := deleteGroupWithCleanup(
+				in.ID,
+				nil,
+				w.p.DB.DeleteGroupAndCleanupClients,
+				w.p.Rebuild,
+				nil,
+			)
+			if err != nil {
+				if status == http.StatusNotFound {
+					return nil, errors.New("group not found")
+				}
 				return nil, err
 			}
-			// clients that listed this group no longer need it
-			if cs, err := w.p.DB.Clients(); err == nil {
-				for _, c := range cs {
-					keep := c.Groups[:0]
-					for _, id := range c.Groups {
-						if id != in.ID {
-							keep = append(keep, id)
-						}
-					}
-					if len(keep) != len(c.Groups) {
-						c.Groups = keep
-						w.p.DB.SaveClient(c)
-					}
-				}
-			}
-			w.p.Rebuild()
 			return map[string]bool{"ok": true}, nil
 		},
 	})

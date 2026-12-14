@@ -164,7 +164,8 @@ type Engine struct {
 	selfIPs  map[netip.Addr]bool
 	usageMu  sync.Mutex
 	usage    map[string]int64
-	buckets  sync.Map // client ip -> *bucket
+	bucketsMu sync.Mutex
+	buckets   map[netip.Addr]*bucket // client ip -> stable dynamic limiter
 	counters struct {
 		l7up, l7down, l7conns atomic.Int64
 		open                  atomic.Int64
@@ -203,7 +204,7 @@ type Options struct {
 
 // New creates an engine with nothing running.
 func New(o Options) *Engine {
-	e := &Engine{log: o.Log, geo: o.Geo, events: o.Events, acme: o.ACME, xrayDial: o.XrayDial, xrayActiveTag: o.XrayActiveTag, usage: map[string]int64{}}
+	e := &Engine{log: o.Log, geo: o.Geo, events: o.Events, acme: o.ACME, xrayDial: o.XrayDial, xrayActiveTag: o.XrayActiveTag, usage: map[string]int64{}, buckets: map[netip.Addr]*bucket{}}
 	e.l7Ports = [2]int{443, 80}
 	if o.HTTPSPort > 0 {
 		e.l7Ports[0] = o.HTTPSPort
@@ -272,7 +273,7 @@ func (e *Engine) apply(cfg Config) error {
 		}
 	}
 	e.cfg.Store(c)
-	e.buckets.Clear()
+	e.syncLimiters(c)
 
 	var errs []error
 	if err := e.setL7(cfg.L7); err != nil {

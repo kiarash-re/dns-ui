@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -416,8 +417,10 @@ func TestDBOutageNonBlocking(t *testing.T) {
 	}
 	wg.Wait()
 	elapsed := time.Since(start)
-	if elapsed >= 200*time.Millisecond {
-		t.Fatalf("100k AddQuery calls took %v, want < 200ms (must never block DNS hot path)", elapsed)
+	// Under -race with 10 contending goroutines, 100k locked ring insertions take ~150-300ms;
+	// any DB-outage blocking on the DNS hot path would stall for seconds.
+	if elapsed >= 2*time.Second {
+		t.Fatalf("100k AddQuery calls took %v, want < 2s (must never block DNS hot path)", elapsed)
 	}
 
 	cancel()
@@ -600,5 +603,360 @@ func TestRingAfterReturnsNewestInOldestFirstOrder(t *testing.T) {
 	got2 := r.after(23, 10, func(q Query) int64 { return q.ID })
 	if len(got2) != 2 || got2[0].ID != 24 || got2[1].ID != 25 {
 		t.Fatalf("after(23, 10) = %+v, want IDs [24,25]", got2)
+	}
+}
+
+func TestWhereTimeWindowFiltersOnTimestampOnly(t *testing.T) {
+	t0 := time.Date(2026, 5, 1, 0, 0, 0, 0, time.UTC).UnixMilli()
+	t1 := time.Date(2026, 5, 2, 0, 0, 0, 0, time.UTC).UnixMilli()
+	t2 := time.Date(2026, 5, 3, 0, 0, 0, 0, time.UTC).UnixMilli()
+
+	// Default mode: filters strictly on t.ts, never t.id, so a connection starting before midnight
+	// and ingested after midnight is never dropped between [t0, t1) and [t1, t2).
+	w1, a1, err := connKind.where(Filter{From: t0, To: t1}, "")
+	if err != nil {
+		t.Fatalf("connKind.where [t0,t1): %v", err)
+	}
+	if strings.Contains(w1, "t.id") {
+		t.Fatalf("where clause must not filter on t.id, got: %s", w1)
+	}
+	if !strings.Contains(w1, "t.ts>=$1") || !strings.Contains(w1, "t.ts<$2") {
+		t.Fatalf("unexpected where clause for [t0,t1): %s", w1)
+	}
+	if len(a1.args) != 2 {
+		t.Fatalf("got %d args, want 2", len(a1.args))
+	}
+
+	// Verify a late-ingested connection spanning midnight matches [t0, t1) and not [t1, t2).
+	l := New(nil, 32, testLogger())
+	startMS := t1 - 5*60*1000
+	endMS := t1 + 5*60*1000
+	spanning := Conn{
+		ID:  l.NextID(endMS),
+		TS:  startMS,
+		End: endMS,
+	}
+	inWindow := func(c Conn, from, to int64) bool {
+		return c.TS >= from && c.TS < to
+	}
+	if !inWindow(spanning, t0, t1) {
+		t.Fatal("spanning connection must belong to [t0, t1)")
+	}
+	if inWindow(spanning, t1, t2) {
+		t.Fatal("spanning connection must not belong to [t1, t2) in default start-time mode")
+	}
+
+	// Overlap mode for connKind: includes connections whose [ts, end_ts] overlaps [t1, t2).
+	wOverlap, aOverlap, err := connKind.where(Filter{From: t1, To: t2, Overlap: true}, "")
+	if err != nil {
+		t.Fatalf("connKind.where overlap: %v", err)
+	}
+	if strings.Contains(wOverlap, "t.id") {
+		t.Fatalf("overlap where clause must not filter on t.id, got: %s", wOverlap)
+	}
+	if !strings.Contains(wOverlap, "COALESCE(t.end_ts,t.ts)>=$1") || !strings.Contains(wOverlap, "t.ts<$2") {
+		t.Fatalf("unexpected overlap where clause: %s", wOverlap)
+	}
+	if len(aOverlap.args) != 2 {
+		t.Fatalf("overlap args = %d, want 2", len(aOverlap.args))
+	}
+
+	// DNS queries also filter strictly on t.ts (never t.id).
+	wDNS, _, err := dnsKind.where(Filter{From: t0, To: t1}, "")
+	if err != nil {
+		t.Fatalf("dnsKind.where: %v", err)
+	}
+	if strings.Contains(wDNS, "t.id") {
+		t.Fatalf("dns where clause must not filter on t.id, got: %s", wDNS)
+	}
+}
+
+func TestWindowBoundarySpanningConnectionDB(t *testing.T) {
+	db := store.OpenTestDB(t)
+	l := New(db, 1024, testLogger())
+
+	t1 := time.Now().UTC().Truncate(time.Hour)
+	t0 := t1.Add(-12 * time.Hour)
+	t2 := t1.Add(12 * time.Hour)
+
+	startMS := t1.Add(-5 * time.Minute).UnixMilli()
+	endMS := t1.Add(5 * time.Minute).UnixMilli()
+	// ID is assigned at ingestion time (after t1), while TS is the start time (before t1).
+	spanning := Conn{
+		ID:     l.NextID(endMS),
+		TS:     startMS,
+		End:    endMS,
+		Layer:  L7,
+		Client: "10.0.0.9",
+		CC:     "US",
+		Dest:   "spanning.example.com",
+		Port:   443,
+		Proto:  "tcp",
+		NodeID: 1,
+		Result: "closed",
+	}
+	if err := l.write(context.Background(), []any{spanning}); err != nil {
+		t.Fatalf("write spanning conn: %v", err)
+	}
+
+	earlier, _, err := l.ListConns(Filter{From: t0.UnixMilli(), To: t1.UnixMilli()}, 0, 0, 10)
+	if err != nil {
+		t.Fatalf("ListConns earlier window: %v", err)
+	}
+	if len(earlier) != 1 || earlier[0].ID != spanning.ID {
+		t.Fatalf("earlier window = %+v, want spanning conn %d", earlier, spanning.ID)
+	}
+
+	later, _, err := l.ListConns(Filter{From: t1.UnixMilli(), To: t2.UnixMilli()}, 0, 0, 10)
+	if err != nil {
+		t.Fatalf("ListConns later window: %v", err)
+	}
+	if len(later) != 0 {
+		t.Fatalf("later window (default mode) = %+v, want 0", later)
+	}
+
+	laterOverlap, _, err := l.ListConns(Filter{From: t1.UnixMilli(), To: t2.UnixMilli(), Overlap: true}, 0, 0, 10)
+	if err != nil {
+		t.Fatalf("ListConns later overlap window: %v", err)
+	}
+	if len(laterOverlap) != 1 || laterOverlap[0].ID != spanning.ID {
+		t.Fatalf("later overlap window = %+v, want spanning conn %d", laterOverlap, spanning.ID)
+	}
+}
+
+func TestLiveCursorConcurrentPublishersNeverSkipEvents(t *testing.T) {
+	const (
+		publishers = 8
+		perPub     = 400
+		total      = publishers * perPub
+	)
+	l := New(nil, total+64, testLogger())
+
+	seenDNS := make(map[int64]struct{}, total)
+	seenConn := make(map[int64]struct{}, total)
+	stopReaders := make(chan struct{})
+	var readerWG sync.WaitGroup
+
+	readerWG.Add(2)
+	go func() {
+		defer readerWG.Done()
+		var cursor int64
+		for {
+			res := l.RecentQueriesMeta(cursor, 5000)
+			if res.Gap {
+				t.Errorf("unexpected DNS ring gap with capacity > total")
+				return
+			}
+			for _, q := range res.Items {
+				if q.ID <= cursor {
+					t.Errorf("non-monotonic DNS cursor progression: %d <= %d", q.ID, cursor)
+					return
+				}
+				if _, dup := seenDNS[q.ID]; dup {
+					t.Errorf("duplicate DNS id observed: %d", q.ID)
+					return
+				}
+				seenDNS[q.ID] = struct{}{}
+				cursor = q.ID
+			}
+			select {
+			case <-stopReaders:
+				// Final drain after all publishers finished.
+				for _, q := range l.RecentQueriesMeta(cursor, 5000).Items {
+					if q.ID <= cursor {
+						t.Errorf("non-monotonic DNS id on final drain: %d <= %d", q.ID, cursor)
+						return
+					}
+					seenDNS[q.ID] = struct{}{}
+					cursor = q.ID
+				}
+				return
+			default:
+			}
+		}
+	}()
+
+	go func() {
+		defer readerWG.Done()
+		var cursor int64
+		for {
+			res := l.RecentConnsMeta(cursor, 5000)
+			if res.Gap {
+				t.Errorf("unexpected conn ring gap with capacity > total")
+				return
+			}
+			for _, c := range res.Items {
+				if c.ID <= cursor {
+					t.Errorf("non-monotonic conn cursor progression: %d <= %d", c.ID, cursor)
+					return
+				}
+				if _, dup := seenConn[c.ID]; dup {
+					t.Errorf("duplicate conn id observed: %d", c.ID)
+					return
+				}
+				seenConn[c.ID] = struct{}{}
+				cursor = c.ID
+			}
+			select {
+			case <-stopReaders:
+				for _, c := range l.RecentConnsMeta(cursor, 5000).Items {
+					if c.ID <= cursor {
+						t.Errorf("non-monotonic conn id on final drain: %d <= %d", c.ID, cursor)
+						return
+					}
+					seenConn[c.ID] = struct{}{}
+					cursor = c.ID
+				}
+				return
+			default:
+			}
+		}
+	}()
+
+	var pubWG sync.WaitGroup
+	pubWG.Add(publishers)
+	for p := 0; p < publishers; p++ {
+		go func(pid int) {
+			defer pubWG.Done()
+			for i := 0; i < perPub; i++ {
+				l.AddQuery(Query{
+					Client: "10.0.0.1",
+					Name:   fmt.Sprintf("p%d-%d.example.com", pid, i),
+					Type:   dns.TypeA,
+					Proto:  "udp",
+				})
+				l.AddConn(Conn{
+					Client: "10.0.0.1",
+					Dest:   fmt.Sprintf("c%d-%d.example.com", pid, i),
+					Port:   443,
+					Proto:  "tcp",
+					Result: "closed",
+				})
+			}
+		}(p)
+	}
+	pubWG.Wait()
+	close(stopReaders)
+	readerWG.Wait()
+
+	if len(seenDNS) != total {
+		t.Fatalf("DNS reader saw %d events, want %d (skipped %d)", len(seenDNS), total, total-len(seenDNS))
+	}
+	if len(seenConn) != total {
+		t.Fatalf("conn reader saw %d events, want %d (skipped %d)", len(seenConn), total, total-len(seenConn))
+	}
+}
+
+func TestLiveCursorReportsOverwrittenHistoryAndTruncation(t *testing.T) {
+	l := New(nil, 16, testLogger())
+	ids := make([]int64, 40)
+	for i := 0; i < 40; i++ {
+		l.AddQuery(Query{Name: fmt.Sprintf("q%d.example.com", i), Type: dns.TypeA})
+		last := l.LastQueries(1)
+		ids[i] = last[0].ID
+	}
+
+	// Ring holds the last 16 entries: ids[24]..ids[39]. ids[0]..ids[23] were overwritten.
+	// Cursor older than evicted max (ids[10]) must report Gap=true and Truncated=true.
+	gapRes := l.RecentQueriesMeta(ids[10], 100)
+	if !gapRes.Gap || !gapRes.Truncated {
+		t.Fatalf("after evicted cursor: Gap=%v Truncated=%v, want true/true", gapRes.Gap, gapRes.Truncated)
+	}
+	if gapRes.OldestID != ids[24] {
+		t.Fatalf("OldestID = %d, want %d", gapRes.OldestID, ids[24])
+	}
+	if len(gapRes.Items) != 16 || gapRes.Items[0].ID != ids[24] || gapRes.Items[15].ID != ids[39] {
+		t.Fatalf("gapRes items len=%d range=[%d..%d], want 16 [%d..%d]", len(gapRes.Items), gapRes.Items[0].ID, gapRes.Items[len(gapRes.Items)-1].ID, ids[24], ids[39])
+	}
+
+	// Cursor equal to the last evicted entry (ids[23]): all subsequent entries (ids[24]..ids[39])
+	// are still in the ring, so Gap=false and Truncated=false.
+	exactRes := l.RecentQueriesMeta(ids[23], 100)
+	if exactRes.Gap || exactRes.Truncated {
+		t.Fatalf("after exact eviction boundary: Gap=%v Truncated=%v, want false/false", exactRes.Gap, exactRes.Truncated)
+	}
+	if len(exactRes.Items) != 16 {
+		t.Fatalf("exactRes len = %d, want 16", len(exactRes.Items))
+	}
+
+	// Limit smaller than available new entries: Gap=false, Truncated=true, returns newest n.
+	cappedRes := l.RecentQueriesMeta(ids[23], 5)
+	if cappedRes.Gap || !cappedRes.Truncated {
+		t.Fatalf("capped read: Gap=%v Truncated=%v, want false/true", cappedRes.Gap, cappedRes.Truncated)
+	}
+	if len(cappedRes.Items) != 5 || cappedRes.Items[0].ID != ids[35] || cappedRes.Items[4].ID != ids[39] {
+		t.Fatalf("cappedRes = %+v, want ids[35..39]", cappedRes.Items)
+	}
+}
+
+func TestLogStatsDropCausesAndQueueDepth(t *testing.T) {
+	l := New(nil, 16, testLogger())
+	l.in = make(chan any, 2)
+
+	for i := 0; i < 5; i++ {
+		l.AddQuery(Query{Name: fmt.Sprintf("q%d.example.com", i)})
+	}
+	st := l.Stats()
+	if st.QueueCap != 2 || st.QueueLen != 2 {
+		t.Fatalf("queue cap/len = %d/%d, want 2/2", st.QueueCap, st.QueueLen)
+	}
+	if st.DroppedQueue != 3 || st.DroppedWrite != 0 || st.Dropped != 3 {
+		t.Fatalf("drop stats = %+v, want queue=3 write=0 total=3", st)
+	}
+	if l.Dropped() != 3 {
+		t.Fatalf("Dropped() = %d, want 3", l.Dropped())
+	}
+}
+
+func TestTrafficCountersSurvivePruneAndRestartDB(t *testing.T) {
+	db := store.OpenTestDB(t, func(cfg *store.Config) {
+		cfg.DisableTimescale = true
+	})
+	l := New(db, 1024, testLogger())
+	ctx := context.Background()
+
+	oldTS := time.Now().UTC().AddDate(0, 0, -45).Truncate(time.Minute).UnixMilli()
+	newTS := time.Now().UTC().AddDate(0, 0, -1).Truncate(time.Minute).UnixMilli()
+
+	// Ingest old traffic (will be pruned) + recent traffic.
+	batch1 := []any{
+		Conn{ID: l.NextID(oldTS), TS: oldTS, End: oldTS + 1000, Layer: L7, Client: "10.0.0.1", Dest: "old.example.com", Port: 443, Proto: "tcp", NodeID: 1, ViaXray: false, Up: 1000, Down: 2000, Result: "closed"},
+		Conn{ID: l.NextID(newTS), TS: newTS, End: newTS + 1000, Layer: L7, Client: "10.0.0.1", Dest: "new.example.com", Port: 443, Proto: "tcp", NodeID: 1, ViaXray: false, Up: 300, Down: 400, Result: "closed"},
+	}
+	if err := l.write(ctx, batch1); err != nil {
+		t.Fatalf("write batch1: %v", err)
+	}
+
+	totals1, err := db.NodeTrafficTotals(ctx)
+	if err != nil || len(totals1) != 1 || totals1[0].Up != 1300 || totals1[0].Down != 2400 {
+		t.Fatalf("totals1 = %+v err=%v, want up=1300 down=2400", totals1, err)
+	}
+
+	// Prune old rows (>31 days). roll_outbound_traffic loses the old row, but node_traffic_totals must not.
+	if _, err := l.Prune(31); err != nil {
+		t.Fatalf("Prune(31): %v", err)
+	}
+
+	totalsAfterPrune, err := db.NodeTrafficTotals(ctx)
+	if err != nil || len(totalsAfterPrune) != 1 || totalsAfterPrune[0].Up != 1300 || totalsAfterPrune[0].Down != 2400 {
+		t.Fatalf("totals after prune = %+v err=%v, want unchanged up=1300 down=2400", totalsAfterPrune, err)
+	}
+
+	// Simulate restart with a brand new Logs instance and ingest new traffic.
+	l2 := New(db, 1024, testLogger())
+	nowTS := time.Now().UTC().UnixMilli()
+	batch2 := []any{
+		Conn{ID: l2.NextID(nowTS), TS: nowTS, End: nowTS + 500, Layer: L7, Client: "10.0.0.2", Dest: "after.example.com", Port: 443, Proto: "tcp", NodeID: 1, ViaXray: false, Up: 500, Down: 900, Result: "closed"},
+	}
+	if err := l2.write(ctx, batch2); err != nil {
+		t.Fatalf("write batch2: %v", err)
+	}
+
+	totals2, err := db.NodeTrafficTotals(ctx)
+	if err != nil || len(totals2) != 1 || totals2[0].Up != 1800 || totals2[0].Down != 3300 {
+		t.Fatalf("totals2 = %+v err=%v, want up=1800 down=3300 (strictly increased after prune + restart)", totals2, err)
+	}
+	if l2.Stats().LastCommitUnix == 0 {
+		t.Fatal("expected LastCommitUnix > 0 after successful write")
 	}
 }

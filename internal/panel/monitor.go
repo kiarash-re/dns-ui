@@ -18,9 +18,10 @@ import (
 )
 
 const (
-	monitorKey      = "probe_monitor"
-	monitorStateKey = "probe_monitor_state"
-	maxMonitorJobs  = 160
+	monitorKey          = "probe_monitor"
+	monitorStateKey     = "probe_monitor_state"
+	maxMonitorJobs      = 160
+	monitorCycleTimeout = 3 * time.Minute
 )
 
 type monitorSettings struct {
@@ -57,7 +58,17 @@ type monitorResult struct {
 	Service  *probe.ServiceResult  `json:"service,omitempty"`
 	Path     *node.EdgeProbeResult `json:"path,omitempty"`
 	Excluded bool                  `json:"excluded"`
+	Stale    bool                  `json:"stale,omitempty"`
 	failures int
+}
+
+type monitorCycleCoverage struct {
+	StartedAt  time.Time `json:"started_at"`
+	FinishedAt time.Time `json:"finished_at"`
+	Total      int       `json:"total"`
+	Scheduled  int       `json:"scheduled"`
+	Completed  int       `json:"completed"`
+	Partial    bool      `json:"partial"`
 }
 
 type monitorState struct {
@@ -66,6 +77,8 @@ type monitorState struct {
 	revision    int64
 	services    map[monitorKeyPair]monitorResult
 	paths       map[monitorKeyPair]monitorResult
+	coverage    monitorCycleCoverage
+	historyTTL  time.Duration
 	suggestions []monitorSuggestion
 	alerts      map[string]time.Time
 	alertBudget time.Time
@@ -180,7 +193,28 @@ func (p *Panel) monitorPeers(s monitorSettings, id int64, nodes map[int64]*store
 	return peers
 }
 
+func monitorFreshnessTTL(s monitorSettings) time.Duration {
+	return 3 * s.interval()
+}
+
+func monitorHistoryTTL(s monitorSettings, totalJobs, cap, regularTotal, regularScheduled int) time.Duration {
+	rotations := 1
+	if totalJobs > cap && cap > 0 {
+		rotations = (totalJobs + cap - 1) / cap
+	}
+	if regularTotal > regularScheduled && regularScheduled > 0 {
+		if regularRotations := (regularTotal + regularScheduled - 1) / regularScheduled; regularRotations > rotations {
+			rotations = regularRotations
+		}
+	}
+	return time.Duration(max(3, rotations+2)) * s.interval()
+}
+
 func (p *Panel) monitorTargets(s monitorSettings, source, group int64, ids []int64, nodes map[int64]*store.Node) []int64 {
+	return p.monitorTargetsAt(s, source, group, ids, nodes, time.Now())
+}
+
+func (p *Panel) monitorTargetsAt(s monitorSettings, source, group int64, ids []int64, nodes map[int64]*store.Node, now time.Time) []int64 {
 	if !s.Enabled || len(ids) < 2 {
 		return ids
 	}
@@ -189,7 +223,10 @@ func (p *Panel) monitorTargets(s monitorSettings, source, group int64, ids []int
 	if p.monitor.revision != s.Revision {
 		return ids
 	}
-	fresh := func(r monitorResult) bool { return r.Excluded && time.Since(r.At) < 3*s.interval() }
+	freshTTL := monitorFreshnessTTL(s)
+	fresh := func(r monitorResult) bool {
+		return r.Excluded && !r.Stale && !r.At.IsZero() && now.Sub(r.At) < freshTTL
+	}
 	var preferred []int64
 	spare := false
 	for _, id := range ids {
@@ -233,9 +270,76 @@ type monitorJob struct {
 	exclude  bool
 }
 
+func isPriorityMonitorResult(r monitorResult, ok bool) bool {
+	if !ok {
+		return false
+	}
+	if r.Excluded || r.failures > 0 {
+		return true
+	}
+	return r.Status != "" && r.Status != probe.Healthy && r.Status != "unsupported"
+}
+
+func rotateSlice[T any](items []T, limit int, cycle int64) []T {
+	if limit <= 0 || len(items) == 0 {
+		return nil
+	}
+	if len(items) <= limit {
+		return append([]T(nil), items...)
+	}
+	n := int64(len(items))
+	c := ((cycle % n) + n) % n
+	offset := int((c * int64(limit)) % n)
+	out := make([]T, 0, limit)
+	if offset+limit <= len(items) {
+		return append(out, items[offset:offset+limit]...)
+	}
+	out = append(out, items[offset:]...)
+	out = append(out, items[:limit-len(out)]...)
+	return out
+}
+
+func selectMonitorJobs(jobs []monitorJob, cap int, now time.Time, interval time.Duration, services, paths map[monitorKeyPair]monitorResult) (selected []monitorJob, regularTotal, regularScheduled int) {
+	if cap <= 0 || len(jobs) <= cap {
+		return append([]monitorJob(nil), jobs...), len(jobs), len(jobs)
+	}
+	var failoverPriority, otherPriority, regular []monitorJob
+	for _, job := range jobs {
+		var prev monitorResult
+		var ok bool
+		if job.groupID != 0 {
+			prev, ok = services[monitorKeyPair{job.groupID, job.targetID}]
+		} else {
+			prev, ok = paths[monitorKeyPair{job.sourceID, job.targetID}]
+		}
+		if isPriorityMonitorResult(prev, ok) {
+			if job.exclude {
+				failoverPriority = append(failoverPriority, job)
+			} else {
+				otherPriority = append(otherPriority, job)
+			}
+		} else {
+			regular = append(regular, job)
+		}
+	}
+	priority := append(failoverPriority, otherPriority...)
+	intervalSec := int64(interval.Seconds())
+	if intervalSec <= 0 {
+		intervalSec = 1
+	}
+	cycle := now.Unix() / intervalSec
+	priorityReserve := max(1, cap/2)
+	priorityCap := max(priorityReserve, cap-len(regular))
+	selectedPriority := rotateSlice(priority, min(len(priority), priorityCap), cycle)
+	regularSlots := cap - len(selectedPriority)
+	selectedRegular := rotateSlice(regular, min(len(regular), regularSlots), cycle)
+	selected = make([]monitorJob, 0, len(selectedPriority)+len(selectedRegular))
+	selected = append(selected, selectedPriority...)
+	selected = append(selected, selectedRegular...)
+	return selected, len(regular), len(selectedRegular)
+}
+
 func (p *Panel) runProbeCycle(ctx context.Context, s monitorSettings) {
-	probeCtx, cancel := context.WithTimeout(ctx, 3*time.Minute)
-	defer cancel()
 	nodes, err := p.DB.Nodes()
 	if err != nil {
 		return
@@ -287,44 +391,88 @@ func (p *Panel) runProbeCycle(ctx context.Context, s monitorSettings) {
 			}
 		}
 	}
-	if len(jobs) > maxMonitorJobs {
-		// Cycle the bounded window, so large fleets still test all group/node combinations.
-		offset := (time.Now().Unix() / int64(s.interval().Seconds()) * maxMonitorJobs) % int64(len(jobs))
-		rotated := append(append([]monitorJob(nil), jobs[offset:]...), jobs[:offset]...)
-		jobs = rotated[:maxMonitorJobs]
+	p.executeProbeCycle(ctx, s, monitorCycleTimeout, jobs, time.Now().UTC(), byID, groups, p.runMonitorJob)
+}
+
+func (p *Panel) executeProbeCycle(ctx context.Context, s monitorSettings, timeout time.Duration, allJobs []monitorJob, now time.Time, nodes map[int64]*store.Node, groups []*store.Group, runner func(context.Context, monitorJob) (monitorResult, bool)) monitorCycleCoverage {
+	startedAt := now.UTC()
+	wallStart := time.Now()
+	p.monitor.mu.RLock()
+	var servicesSnap, pathsSnap map[monitorKeyPair]monitorResult
+	if p.monitor.revision == s.Revision {
+		servicesSnap = p.monitor.services
+		pathsSnap = p.monitor.paths
 	}
+	jobs, regularTotal, regularScheduled := selectMonitorJobs(allJobs, maxMonitorJobs, startedAt, s.interval(), servicesSnap, pathsSnap)
+	p.monitor.mu.RUnlock()
+
+	retentionTTL := monitorHistoryTTL(s, len(allJobs), maxMonitorJobs, regularTotal, regularScheduled)
+	probeCtx, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
+
 	results := make([]monitorResult, len(jobs))
+	completed := make([]bool, len(jobs))
 	wait := sync.WaitGroup{}
 	parallel := make(chan struct{}, 10)
+dispatch:
 	for i, job := range jobs {
 		select {
 		case <-probeCtx.Done():
-			wait.Wait()
-			return
+			break dispatch
 		case parallel <- struct{}{}:
 			wait.Add(1)
-			go func() {
+			go func(idx int, j monitorJob) {
 				defer wait.Done()
 				defer func() { <-parallel }()
-				results[i] = p.runMonitorJob(probeCtx, job)
-			}()
+				if r, ok := runner(probeCtx, j); ok {
+					results[idx] = r
+					completed[idx] = true
+				}
+			}(i, job)
 		}
 	}
 	wait.Wait()
-	if probeCtx.Err() != nil {
-		return
-	}
+	timedOut := probeCtx.Err() != nil
 	// Cancel the completed probe work before applying results. Notifications use
 	// the monitoring service context and can finish after this cycle returns.
 	cancel()
-	p.applyProbeResults(ctx, s, jobs, results, byID, groups)
+	if ctx.Err() != nil {
+		return monitorCycleCoverage{}
+	}
+
+	finishedAt := startedAt.Add(time.Since(wallStart))
+	doneJobs := make([]monitorJob, 0, len(jobs))
+	doneResults := make([]monitorResult, 0, len(jobs))
+	for i := range jobs {
+		if !completed[i] {
+			continue
+		}
+		if results[i].At.IsZero() {
+			results[i].At = finishedAt
+		}
+		doneJobs = append(doneJobs, jobs[i])
+		doneResults = append(doneResults, results[i])
+	}
+	coverage := monitorCycleCoverage{
+		StartedAt:  startedAt,
+		FinishedAt: finishedAt,
+		Total:      len(allJobs),
+		Scheduled:  len(jobs),
+		Completed:  len(doneResults),
+		Partial:    timedOut || len(doneResults) < len(jobs),
+	}
+	p.applyProbeResults(ctx, s, doneJobs, doneResults, coverage, retentionTTL, finishedAt, nodes, groups)
+	return coverage
 }
 
-func (p *Panel) runMonitorJob(ctx context.Context, job monitorJob) monitorResult {
+func (p *Panel) runMonitorJob(ctx context.Context, job monitorJob) (monitorResult, bool) {
 	r := monitorResult{GroupID: job.groupID, Source: job.sourceID, Target: job.targetID, At: time.Now().UTC()}
 	if job.groupID != 0 {
 		r.Service = &probe.ServiceResult{}
 		service, err := job.client.ServiceProbe(ctx, job.url)
+		if err != nil && ctx.Err() != nil && (errors.Is(err, context.DeadlineExceeded) || errors.Is(err, context.Canceled)) {
+			return monitorResult{}, false
+		}
 		*r.Service, r.Status = service, service.Status
 		if err != nil {
 			r.Service = nil
@@ -333,9 +481,14 @@ func (p *Panel) runMonitorJob(ctx context.Context, job monitorJob) monitorResult
 				r.Status = "unsupported"
 			}
 		}
-		return r
+		r.At = time.Now().UTC()
+		return r, true
 	}
 	path, err := job.client.EdgeProbe(ctx, job.targetID)
+	if err != nil && ctx.Err() != nil && (errors.Is(err, context.DeadlineExceeded) || errors.Is(err, context.Canceled)) {
+		return monitorResult{}, false
+	}
+	r.At = time.Now().UTC()
 	switch {
 	case errors.Is(err, node.ErrUnsupported) || path.Unsupported:
 		r.Status = "unsupported"
@@ -344,25 +497,38 @@ func (p *Panel) runMonitorJob(ctx context.Context, job monitorJob) monitorResult
 	default:
 		r.Path = &path
 		r.Status = probe.Healthy
-		if path.Received < path.Sent || path.TLSMS+path.TCPMS > 1500 {
+		if path.Sent == 0 || path.EnrollmentError != "" || path.Received < path.Sent || path.TCPMS+path.TLSMS+path.ReplyMS > 1500 {
 			r.Status = "degraded"
 		}
 	}
-	return r
+	return r, true
 }
 
-func (p *Panel) applyProbeResults(ctx context.Context, s monitorSettings, jobs []monitorJob, results []monitorResult, nodes map[int64]*store.Node, groups []*store.Group) {
+func monitorNodeName(nodes map[int64]*store.Node, id int64) string {
+	if n := nodes[id]; n != nil && n.Name != "" {
+		return n.Name
+	}
+	return fmt.Sprintf("node %d", id)
+}
+
+func (p *Panel) applyProbeResults(ctx context.Context, s monitorSettings, jobs []monitorJob, results []monitorResult, coverage monitorCycleCoverage, retentionTTL time.Duration, now time.Time, nodes map[int64]*store.Node, groups []*store.Group) {
 	p.monitor.ops.Lock()
 	defer p.monitor.ops.Unlock()
-	current, err := p.monitoring()
-	if err != nil || !current.Enabled || current.Revision != s.Revision {
-		return
+	if p.DB != nil {
+		current, err := p.monitoring()
+		if err != nil || !current.Enabled || current.Revision != s.Revision {
+			return
+		}
+	}
+	freshTTL := monitorFreshnessTTL(s)
+	if retentionTTL < freshTTL {
+		retentionTTL = freshTTL
 	}
 	groupNames := make(map[int64]string, len(groups))
 	for _, g := range groups {
 		groupNames[g.ID] = g.Name
 	}
-	var notifications map[string]string = make(map[string]string)
+	notifications := make(map[string]string)
 	changed := false
 	p.monitor.mu.Lock()
 	if p.monitor.revision != s.Revision || p.monitor.services == nil {
@@ -370,6 +536,8 @@ func (p *Panel) applyProbeResults(ctx context.Context, s monitorSettings, jobs [
 		p.monitor.paths = make(map[monitorKeyPair]monitorResult)
 		p.monitor.revision = s.Revision
 	}
+	p.monitor.coverage = coverage
+	p.monitor.historyTTL = retentionTTL
 	for i, r := range results {
 		j := jobs[i]
 		key, entries := monitorKeyPair{r.GroupID, r.Target}, p.monitor.services
@@ -377,9 +545,12 @@ func (p *Panel) applyProbeResults(ctx context.Context, s monitorSettings, jobs [
 			key, entries = monitorKeyPair{r.Source, r.Target}, p.monitor.paths
 		}
 		old := entries[key]
+		hasHistory := !old.At.IsZero() && now.Sub(old.At) < retentionTTL
 		if j.exclude && r.Status != "unsupported" {
-			r.failures = old.failures
-			r.Excluded = old.Excluded
+			if hasHistory {
+				r.failures = old.failures
+				r.Excluded = old.Excluded
+			}
 			if r.Status == probe.Healthy {
 				r.failures, r.Excluded = 0, false
 			}
@@ -391,31 +562,45 @@ func (p *Panel) applyProbeResults(ctx context.Context, s monitorSettings, jobs [
 				r.Excluded = r.failures >= 2
 			}
 		}
+		r.Stale = false
 		if r.Service != nil && r.Service.Banned() {
 			key := fmt.Sprintf("service/%d/%d", r.GroupID, r.Target)
-			notifications[key] = fmt.Sprintf("HTTPS probe %s (%d) for %s on %s", r.Status, r.Service.Code, groupNames[r.GroupID], nodes[r.Target].Name)
+			notifications[key] = fmt.Sprintf("HTTPS probe %s (%d) for %s on %s", r.Status, r.Service.Code, groupNames[r.GroupID], monitorNodeName(nodes, r.Target))
 		}
 		if r.Path != nil && r.Status == "degraded" {
 			key := fmt.Sprintf("path/%d/%d", r.Source, r.Target)
-			notifications[key] = fmt.Sprintf("Edge path %s to %s degraded (%d/%d TLS replies, %d ms)", nodes[r.Source].Name, nodes[r.Target].Name, r.Path.Received, r.Path.Sent, r.Path.TCPMS+r.Path.TLSMS)
+			notifications[key] = fmt.Sprintf("Edge path %s to %s degraded (%d/%d TLS replies, %d ms)", monitorNodeName(nodes, r.Source), monitorNodeName(nodes, r.Target), r.Path.Received, r.Path.Sent, r.Path.TCPMS+r.Path.TLSMS+r.Path.ReplyMS)
 		}
-		changed = changed || old.Excluded != r.Excluded
+		wasActiveExclusion := old.Excluded && !old.Stale
+		changed = changed || wasActiveExclusion != r.Excluded
 		entries[key] = r
 	}
 	for _, entries := range []map[monitorKeyPair]monitorResult{p.monitor.services, p.monitor.paths} {
 		for key, r := range entries {
-			if time.Since(r.At) >= 3*s.interval() {
-				changed = changed || r.Excluded
+			age := now.Sub(r.At)
+			if age >= retentionTTL {
+				changed = changed || (r.Excluded && !r.Stale)
 				delete(entries, key)
+				continue
+			}
+			stale := age >= freshTTL
+			if r.Stale != stale {
+				r.Stale = stale
+				entries[key] = r
+				if r.Excluded {
+					changed = true
+				}
 			}
 		}
 	}
 	p.monitor.mu.Unlock()
-	if changed {
+	if changed && p.DB != nil {
 		p.Rebuild()
 	}
-	for key, message := range notifications {
-		p.monitorAlert(ctx, key, message)
+	if p.DB != nil {
+		for key, message := range notifications {
+			p.monitorAlert(ctx, key, message)
+		}
 	}
 }
 

@@ -602,33 +602,53 @@ func (w *webServer) toggleGroup(rw http.ResponseWriter, r *http.Request) {
 	writeJSON(rw, g)
 }
 
-func (w *webServer) deleteGroup(rw http.ResponseWriter, r *http.Request) {
-	g, err := w.p.DB.Group(pathID(r))
-	if err != nil {
-		writeErr(rw, 404, "no such group")
-		return
-	}
-	if err := w.p.DB.DeleteGroup(g.ID); err != nil {
-		writeErr(rw, 500, err.Error())
-		return
-	}
-	// clients that listed this group no longer need it
-	if cs, err := w.p.DB.Clients(); err == nil {
-		for _, c := range cs {
-			keep := c.Groups[:0]
-			for _, id := range c.Groups {
-				if id != g.ID {
-					keep = append(keep, id)
-				}
+func deleteGroupWithCleanup(
+	id int64,
+	getGroup func(int64) (*store.Group, error),
+	deleteAndCleanup func(int64) (int, error),
+	rebuild func(),
+	audit func(name string),
+) (int, error) {
+	var name string
+	if getGroup != nil {
+		g, err := getGroup(id)
+		if err != nil {
+			if errors.Is(err, store.ErrNotFound) {
+				return http.StatusNotFound, errors.New("no such group")
 			}
-			if len(keep) != len(c.Groups) {
-				c.Groups = keep
-				w.p.DB.SaveClient(c)
-			}
+			return http.StatusInternalServerError, err
 		}
+		name = g.Name
 	}
-	w.p.Rebuild()
-	w.audit(r, "change", "DNS group deleted", g.Name, "saved")
+	if _, err := deleteAndCleanup(id); err != nil {
+		if errors.Is(err, store.ErrNotFound) {
+			return http.StatusNotFound, errors.New("no such group")
+		}
+		return http.StatusInternalServerError, err
+	}
+	if rebuild != nil {
+		rebuild()
+	}
+	if audit != nil {
+		audit(name)
+	}
+	return http.StatusOK, nil
+}
+
+func (w *webServer) deleteGroup(rw http.ResponseWriter, r *http.Request) {
+	status, err := deleteGroupWithCleanup(
+		pathID(r),
+		w.p.DB.Group,
+		w.p.DB.DeleteGroupAndCleanupClients,
+		w.p.Rebuild,
+		func(name string) {
+			w.audit(r, "change", "DNS group deleted", name, "saved")
+		},
+	)
+	if err != nil {
+		writeErr(rw, status, err.Error())
+		return
+	}
 	writeJSON(rw, map[string]bool{"ok": true})
 }
 

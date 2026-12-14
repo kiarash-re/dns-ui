@@ -2,13 +2,17 @@ package probe
 
 import (
 	"context"
+	"crypto/tls"
 	"errors"
 	"net"
 	"net/http"
+	"net/http/httptest"
+	"net/http/httptrace"
 	"net/netip"
 	"slices"
 	"strings"
 	"testing"
+	"time"
 )
 
 func TestServiceStatus(t *testing.T) {
@@ -88,5 +92,35 @@ func TestParseSubscriptionDomains(t *testing.T) {
 		if _, err := ParseDomains(strings.NewReader(bad)); err == nil {
 			t.Errorf("accepted invalid list %q", bad)
 		}
+	}
+}
+
+func TestServiceTimingsSeparatesTLSAndReply(t *testing.T) {
+	const replyDelay = 120 * time.Millisecond
+	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		time.Sleep(replyDelay)
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer srv.Close()
+
+	var timings serviceTimings
+	req, err := http.NewRequestWithContext(httptrace.WithClientTrace(context.Background(), timings.trace()), http.MethodGet, srv.URL, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	client := srv.Client()
+	client.Transport.(*http.Transport).TLSClientConfig.MinVersion = tls.VersionTLS12
+	resp, err := client.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp.Body.Close()
+
+	tlsMS, replyMS := timings.durations()
+	if replyMS < 100 {
+		t.Fatalf("expected replyMS >= 100ms for %v delayed handler, got tlsMS=%d replyMS=%d", replyDelay, tlsMS, replyMS)
+	}
+	if tlsMS >= 100 {
+		t.Fatalf("expected tlsMS < 100ms (handshake only), got tlsMS=%d replyMS=%d", tlsMS, replyMS)
 	}
 }

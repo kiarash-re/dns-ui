@@ -121,14 +121,14 @@ To migrate an existing SQLite database into PostgreSQL / TimescaleDB, run `dns-u
 ```sh
 # Preview row counts without writing to PostgreSQL
 dns-ui migrate-db \
-  --from /etc/dns-ui/dns-ui.db \
-  --to "$DNS_UI_DATABASE_URL" \
+  --sqlite /etc/dns-ui/dns-ui.db \
+  --dsn "$DNS_UI_DATABASE_URL" \
   --dry-run
 
 # Run the migration (imports config, state, and the last 31 days of logs by default; use --logs-days=0 for all)
 dns-ui migrate-db \
-  --from /etc/dns-ui/dns-ui.db \
-  --to "$DNS_UI_DATABASE_URL"
+  --sqlite /etc/dns-ui/dns-ui.db \
+  --dsn "$DNS_UI_DATABASE_URL"
 ```
 
 ## Adding a node

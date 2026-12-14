@@ -14,9 +14,19 @@ import (
 	"time"
 )
 
+const maxBridgeRespBytes = 4 << 20 // 4 MiB
+
 // RunStdioBridge forwards newline-delimited JSON-RPC 2.0 messages from stdin to a remote
 // DNS-UI MCP HTTP endpoint and writes responses to stdout.
 func RunStdioBridge(ctx context.Context, endpointURL, token string, insecure bool, in io.Reader, out io.Writer) error {
+	tr := &http.Transport{
+		TLSClientConfig: &tls.Config{InsecureSkipVerify: insecure},
+	}
+	client := &http.Client{Transport: tr, Timeout: 60 * time.Second}
+	return runStdioBridge(ctx, client, endpointURL, token, in, out)
+}
+
+func runStdioBridge(ctx context.Context, client *http.Client, endpointURL, token string, in io.Reader, out io.Writer) error {
 	endpointURL = strings.TrimSpace(endpointURL)
 	token = strings.TrimSpace(token)
 	if endpointURL == "" {
@@ -28,11 +38,6 @@ func RunStdioBridge(ctx context.Context, endpointURL, token string, insecure boo
 	if !strings.HasSuffix(endpointURL, "/mcp") {
 		endpointURL = strings.TrimRight(endpointURL, "/") + "/api/v1/mcp"
 	}
-
-	tr := &http.Transport{
-		TLSClientConfig: &tls.Config{InsecureSkipVerify: insecure},
-	}
-	client := &http.Client{Transport: tr, Timeout: 60 * time.Second}
 
 	sc := bufio.NewScanner(in)
 	sc.Buffer(make([]byte, 0, 64*1024), MaxBodyBytes)
@@ -48,6 +53,18 @@ func RunStdioBridge(ctx context.Context, endpointURL, token string, insecure boo
 		if len(line) == 0 {
 			continue
 		}
+
+		var parsed Request
+		_ = json.Unmarshal(line, &parsed)
+		notify := isNotification(parsed.ID)
+
+		emitErr := func(code int, msg string) error {
+			if notify {
+				return nil
+			}
+			return enc.Encode(errResp(parsed.ID, code, msg))
+		}
+
 		req, err := http.NewRequestWithContext(ctx, http.MethodPost, endpointURL, bytes.NewReader(line))
 		if err != nil {
 			return err
@@ -57,28 +74,69 @@ func RunStdioBridge(ctx context.Context, endpointURL, token string, insecure boo
 
 		resp, err := client.Do(req)
 		if err != nil {
-			var parsed Request
-			_ = json.Unmarshal(line, &parsed)
-			if !isNotification(parsed.ID) {
-				_ = enc.Encode(errResp(parsed.ID, CodeInternalError, "bridge transport error: "+err.Error()))
+			if err := emitErr(CodeInternalError, "bridge transport error: "+err.Error()); err != nil {
+				return err
 			}
 			continue
 		}
-		body, _ := io.ReadAll(io.LimitReader(resp.Body, 4<<20))
+
+		body, readErr := io.ReadAll(io.LimitReader(resp.Body, maxBridgeRespBytes+1))
 		resp.Body.Close()
 
-		if resp.StatusCode == http.StatusAccepted || len(bytes.TrimSpace(body)) == 0 {
-			continue
-		}
-		if resp.StatusCode >= 400 && !json.Valid(body) {
-			var parsed Request
-			_ = json.Unmarshal(line, &parsed)
-			if !isNotification(parsed.ID) {
-				_ = enc.Encode(errResp(parsed.ID, CodeInternalError, fmt.Sprintf("HTTP %d: %s", resp.StatusCode, strings.TrimSpace(string(body)))))
+		if readErr != nil {
+			if err := emitErr(CodeInternalError, "bridge read error: "+readErr.Error()); err != nil {
+				return err
 			}
 			continue
 		}
-		if _, err := out.Write(append(bytes.TrimSpace(body), '\n')); err != nil {
+		if len(body) > maxBridgeRespBytes {
+			if err := emitErr(CodeInternalError, fmt.Sprintf("upstream response exceeded %d bytes", maxBridgeRespBytes)); err != nil {
+				return err
+			}
+			continue
+		}
+
+		if notify {
+			continue
+		}
+
+		trimmed := bytes.TrimSpace(body)
+		if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+			if len(trimmed) == 0 {
+				if err := emitErr(CodeInternalError, fmt.Sprintf("HTTP %d: %s", resp.StatusCode, http.StatusText(resp.StatusCode))); err != nil {
+					return err
+				}
+				continue
+			}
+			var rpcResp Response
+			if json.Unmarshal(trimmed, &rpcResp) == nil && rpcResp.JSONRPC == "2.0" && rpcResp.Error != nil {
+				if err := emitErr(rpcResp.Error.Code, rpcResp.Error.Message); err != nil {
+					return err
+				}
+				continue
+			}
+			if err := emitErr(CodeInternalError, fmt.Sprintf("HTTP %d: %s", resp.StatusCode, string(trimmed))); err != nil {
+				return err
+			}
+			continue
+		}
+
+		if len(trimmed) == 0 {
+			if err := emitErr(CodeInternalError, fmt.Sprintf("empty upstream response (HTTP %d)", resp.StatusCode)); err != nil {
+				return err
+			}
+			continue
+		}
+
+		var compacted bytes.Buffer
+		if err := json.Compact(&compacted, trimmed); err != nil {
+			if err := emitErr(CodeInternalError, "invalid JSON in upstream response"); err != nil {
+				return err
+			}
+			continue
+		}
+		compacted.WriteByte('\n')
+		if _, err := out.Write(compacted.Bytes()); err != nil {
 			return err
 		}
 	}
