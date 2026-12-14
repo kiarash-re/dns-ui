@@ -299,7 +299,8 @@ function setMode(v: string) {
 /** loads the admin's profile and theme from the database (after sign-in on a new browser) */
 async function loadTheme() {
   try {
-    const res = await get<Me>('me');
+    const profile = document.querySelector<HTMLMetaElement>('meta[name="dns-ui-profile"]');
+    const res: Me = profile ? JSON.parse(profile.content) : await get<Me>('me');
     me = res;
     renderRail();
     renderTopbar();

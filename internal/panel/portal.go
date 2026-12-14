@@ -111,7 +111,7 @@ func (w *webServer) portalHandler(base string) http.Handler {
 		p := r.URL.Path
 		switch {
 		case p == "/" || p == "":
-			w.page(rw, r, "portal.html")
+			w.page(rw, nil, "portal.html")
 		case p == "/manifest.json":
 			rw.Header().Set("Content-Type", "application/manifest+json")
 			rw.Header().Set("Cache-Control", "no-cache")

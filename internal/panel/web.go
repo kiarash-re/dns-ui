@@ -1,6 +1,7 @@
 package panel
 
 import (
+	"bytes"
 	"context"
 	"crypto/sha256"
 	"crypto/tls"
@@ -8,6 +9,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"html"
 	"io"
 	"io/fs"
 	"net"
@@ -306,7 +308,7 @@ func (w *webServer) app() http.Handler {
 				http.Redirect(rw, r, w.base, http.StatusFound)
 				return
 			}
-			w.page(rw, r, "login.html")
+			w.page(rw, nil, "login.html")
 		case p == "/node.sh":
 			w.nodeScript(rw, r)
 		case strings.HasPrefix(p, "/dl/dns-ui-linux-"):
@@ -327,7 +329,7 @@ func (w *webServer) app() http.Handler {
 				http.Redirect(rw, r, w.base+"clients", http.StatusFound)
 				return
 			}
-			w.page(rw, r, file)
+			w.page(rw, a, file)
 		}
 	})
 }
@@ -348,15 +350,26 @@ func (w *webServer) asset(rw http.ResponseWriter, r *http.Request, name string) 
 	case ".woff2":
 		rw.Header().Set("Content-Type", "font/woff2")
 	}
-	rw.Header().Set("Cache-Control", "no-cache")
+	if strings.HasPrefix(name, "assets/versioned/") {
+		rw.Header().Set("Cache-Control", "public, max-age=31536000, immutable")
+	} else {
+		rw.Header().Set("Cache-Control", "no-cache")
+	}
 	rw.Write(b)
 }
 
-func (w *webServer) page(rw http.ResponseWriter, r *http.Request, name string) {
+func (w *webServer) page(rw http.ResponseWriter, admin *store.Admin, name string) {
 	b, err := fs.ReadFile(w.static, name)
 	if err != nil {
 		http.Error(rw, "the web panel was not built into this binary (run build.sh)", 500)
 		return
+	}
+	// Reuse the authenticated profile already read for this request.
+	if admin != nil {
+		if profile, err := json.Marshal(adminProfile(admin)); err == nil {
+			meta := `<meta name="dns-ui-profile" content="` + html.EscapeString(string(profile)) + `"></head>`
+			b = bytes.Replace(b, []byte("</head>"), []byte(meta), 1)
+		}
 	}
 	rw.Header().Set("Content-Type", "text/html; charset=utf-8")
 	rw.Header().Set("Cache-Control", "no-store")

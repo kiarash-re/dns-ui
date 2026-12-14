@@ -130,7 +130,11 @@ func (w *webServer) me(rw http.ResponseWriter, r *http.Request) {
 		writeErr(rw, 401, "sign in first")
 		return
 	}
-	writeJSON(rw, map[string]any{
+	writeJSON(rw, adminProfile(a))
+}
+
+func adminProfile(a *store.Admin) map[string]any {
+	return map[string]any{
 		"id":                a.ID,
 		"username":          a.Username,
 		"role":              a.Role,
@@ -140,7 +144,7 @@ func (w *webServer) me(rw http.ResponseWriter, r *http.Request) {
 		"allowed_group_ids": a.AllowedGroupIDs,
 		"totp":              a.TOTPSecret != "",
 		"theme":             rawJSON(a.Theme),
-	})
+	}
 }
 
 type rawJSON string
