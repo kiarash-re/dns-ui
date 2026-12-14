@@ -164,9 +164,12 @@ type Engine struct {
 	selfIPs  map[netip.Addr]bool
 	usageMu  sync.Mutex
 	usage    map[string]int64
-	bucketsMu sync.Mutex
-	buckets   map[netip.Addr]*bucket // client ip -> stable dynamic limiter
-	counters struct {
+	bucketsMu   sync.Mutex
+	buckets     map[netip.Addr]*bucket // client ip -> stable dynamic limiter
+	activeL7Mu  sync.Mutex
+	activeL7Seq uint64
+	activeL7    map[uint64]activeL7Entry
+	counters    struct {
 		l7up, l7down, l7conns atomic.Int64
 		open                  atomic.Int64
 	}

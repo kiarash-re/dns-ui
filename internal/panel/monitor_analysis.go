@@ -3,9 +3,12 @@ package panel
 import (
 	"context"
 	"fmt"
+	"strings"
+	"sync"
 	"time"
 
 	"github.com/Sir-MmD/dns-ui/internal/config"
+	"github.com/Sir-MmD/dns-ui/internal/match"
 	"github.com/Sir-MmD/dns-ui/internal/probe"
 	"github.com/Sir-MmD/dns-ui/internal/store"
 )
@@ -215,6 +218,22 @@ func (p *Panel) analyzeMonitoring(ctx context.Context, s monitorSettings) {
 			}
 			return err
 		},
+		func(c context.Context) error {
+			findings, err := p.l7Blackholes(c, now, groups)
+			seen := make(map[string]bool, len(findings))
+			for _, f := range findings {
+				key := f.FoldedPattern
+				if key == "" {
+					key = f.Domain
+				}
+				if seen[key] {
+					continue
+				}
+				seen[key] = true
+				p.monitorAlert(ctx, "l7-blackhole/"+key, fmt.Sprintf("Possible L7 blackhole: %s (%d DNS queries, 0 L7 connections, ports 80/443 unreachable; consider excluding or routing via L4)", key, f.Queries))
+			}
+			return err
+		},
 	}
 	for _, check := range checks {
 		c, cancel := context.WithTimeout(ctx, 10*time.Second)
@@ -265,4 +284,327 @@ func (p *Panel) reserveMonitorAlert(key string, now time.Time) bool {
 	p.monitor.alerts[key] = now
 	p.monitor.alertCount++
 	return true
+}
+
+var twoPartPublicSuffixes = map[string]bool{
+	"co.uk": true, "org.uk": true, "ac.uk": true, "gov.uk": true,
+	"com.au": true, "net.au": true, "org.au": true,
+	"com.br": true, "net.br": true, "org.br": true,
+	"co.jp": true, "ne.jp": true, "or.jp": true,
+	"com.tr": true, "co.ir": true, "ac.ir": true, "org.ir": true,
+	"com.cn": true, "net.cn": true, "org.cn": true,
+	"co.nz": true, "co.kr": true, "co.in": true, "com.mx": true,
+	"com.tw": true, "com.sg": true, "com.hk": true, "com.ua": true,
+	"com.ar": true, "com.sa": true, "com.eg": true, "co.za": true,
+}
+
+// FoldWildcardDomain collapses rotating IP-like or numeric-prefix/suffix subdomains
+// (e.g., ext-3-40-128-89.blaze.ea.com -> *.blaze.ea.com, s123.cdn.example.com -> *.cdn.example.com)
+// while never folding bare eTLD+1 domains (ea.com -> "").
+func FoldWildcardDomain(domain string) string {
+	d := strings.TrimRight(strings.ToLower(strings.TrimSpace(domain)), ".")
+	if d == "" {
+		return ""
+	}
+	labels := strings.Split(d, ".")
+	if len(labels) < 3 {
+		return ""
+	}
+	suffix := labels[len(labels)-2] + "." + labels[len(labels)-1]
+	if len(labels) == 3 && twoPartPublicSuffixes[suffix] {
+		return ""
+	}
+	if !isRotatingSubdomainLabel(labels[0], len(labels)) {
+		return ""
+	}
+	return "*." + strings.Join(labels[1:], ".")
+}
+
+func isRotatingSubdomainLabel(label string, totalLabels int) bool {
+	if label == "" {
+		return false
+	}
+	var digits, letters, numGroups int
+	inDigit := false
+	for i := 0; i < len(label); i++ {
+		c := label[i]
+		if c >= '0' && c <= '9' {
+			digits++
+			if !inDigit {
+				numGroups++
+				inDigit = true
+			}
+		} else {
+			inDigit = false
+			if c >= 'a' && c <= 'z' {
+				letters++
+			}
+		}
+	}
+	if digits == 0 {
+		return false
+	}
+	// Purely numeric label (e.g. 1234.example.com)
+	if letters == 0 {
+		return true
+	}
+	// IP-like or multi-numeric-segment label (e.g. ext-3-40-128-89, 10-0-0-1, us-east-1-2)
+	if numGroups >= 2 {
+		return true
+	}
+	// Long random/hash-like alphanumeric token (e.g. a1b2c3d4e5f6)
+	if len(label) >= 12 {
+		return true
+	}
+	// Starts with digits (e.g. 01-edge, 123abc)
+	if label[0] >= '0' && label[0] <= '9' {
+		if digits >= 2 || strings.ContainsAny(label, "-_") || totalLabels >= 4 {
+			return true
+		}
+		return false
+	}
+	// Ends with digits (e.g. s123, edge01, node-12, s1.cdn.example.com)
+	if label[len(label)-1] >= '0' && label[len(label)-1] <= '9' {
+		if digits >= 2 || totalLabels >= 4 {
+			return true
+		}
+	}
+	return false
+}
+
+var downloadCDNHostnameHints = []string{
+	"cdn",
+	"dl.",
+	"download",
+	"assets",
+	"akamai",
+	"fastly",
+	"steamcontent",
+	"patch",
+	"cache",
+	"edgecast",
+	"cloudfront",
+	"gvt1",
+	"gvt2",
+	"epicgames.download",
+}
+
+// ClassifyDownloadCDN flags high-volume download CDNs using transfer ratios,
+// average bytes per connection, and hostname hints.
+func ClassifyDownloadCDN(domain string, up, down, conns int64) (bool, []string) {
+	var reasons []string
+	const (
+		minRatioDownBytes = 50 * 1024 * 1024 // 50 MiB
+		minAvgConnBytes   = 5 * 1024 * 1024  // 5 MiB
+		minHintDownBytes  = 10 * 1024 * 1024 // 10 MiB
+	)
+	if down >= minRatioDownBytes && (up <= 0 || float64(down)/float64(up) > 50) {
+		reasons = append(reasons, "down/up > 50")
+	}
+	if conns > 0 && float64(down)/float64(conns) >= minAvgConnBytes {
+		reasons = append(reasons, "high avg bytes/conn")
+	}
+	if down >= minHintDownBytes {
+		d := strings.ToLower(strings.TrimSpace(domain))
+		for _, kw := range downloadCDNHostnameHints {
+			if strings.Contains(d, kw) {
+				reasons = append(reasons, "hostname hint: "+kw)
+				break
+			}
+		}
+	}
+	return len(reasons) > 0, reasons
+}
+
+type l7BlackholeFinding struct {
+	Domain        string
+	FoldedPattern string
+	GroupID       int64
+	Queries       int64
+	Clients       int64
+}
+
+type blackholeProbeCacheEntry struct {
+	checkedAt time.Time
+	result    probe.DomainProbeResult
+}
+
+var (
+	blackholeProbeCacheMu sync.Mutex
+	blackholeProbeCache   = map[string]blackholeProbeCacheEntry{}
+)
+
+const blackholeProbeCacheTTL = 6 * time.Hour
+
+func getCachedBlackholeProbe(domain string, now time.Time) (probe.DomainProbeResult, bool) {
+	blackholeProbeCacheMu.Lock()
+	defer blackholeProbeCacheMu.Unlock()
+	e, ok := blackholeProbeCache[domain]
+	if !ok || now.Sub(e.checkedAt) >= blackholeProbeCacheTTL {
+		return probe.DomainProbeResult{}, false
+	}
+	return e.result, true
+}
+
+func setCachedBlackholeProbe(domain string, now time.Time, res probe.DomainProbeResult) {
+	blackholeProbeCacheMu.Lock()
+	defer blackholeProbeCacheMu.Unlock()
+	if len(blackholeProbeCache) > 2000 {
+		for k, v := range blackholeProbeCache {
+			if now.Sub(v.checkedAt) >= blackholeProbeCacheTTL {
+				delete(blackholeProbeCache, k)
+			}
+		}
+	}
+	blackholeProbeCache[domain] = blackholeProbeCacheEntry{checkedAt: now, result: res}
+}
+
+const l7BlackholeSQL = `
+WITH l7_dns AS (
+    SELECT LOWER(domain) AS domain,
+           MAX(group_id) AS group_id,
+           COUNT(*) AS queries,
+           COUNT(DISTINCT client) AS clients
+    FROM dns_logs
+    WHERE ts >= $1::timestamptz - INTERVAL '60 minutes' AND ts <= $1::timestamptz
+      AND layer = 1 AND rcode = 0 AND domain <> ''
+    GROUP BY LOWER(domain)
+    HAVING COUNT(*) >= 2
+    ORDER BY COUNT(*) DESC
+    LIMIT 60
+),
+recent_conn AS (
+    SELECT DISTINCT LOWER(dest) AS dest
+    FROM conn_logs
+    WHERE ts >= $1::timestamptz - INTERVAL '65 minutes'
+      AND COALESCE(end_ts, ts) >= $1::timestamptz - INTERVAL '60 minutes'
+      AND dest <> ''
+)
+SELECT d.domain, d.group_id, d.queries, d.clients
+FROM l7_dns d
+LEFT JOIN recent_conn c ON c.dest = d.domain
+WHERE c.dest IS NULL
+ORDER BY d.queries DESC
+LIMIT 20`
+
+func (p *Panel) l7Blackholes(ctx context.Context, now time.Time, groups []*store.Group) ([]l7BlackholeFinding, error) {
+	rows, err := p.DB.Pool.Query(ctx, l7BlackholeSQL, now)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	type candidate struct {
+		domain  string
+		groupID int64
+		queries int64
+		clients int64
+	}
+	var candidates []candidate
+	for rows.Next() {
+		var c candidate
+		if err := rows.Scan(&c.domain, &c.groupID, &c.queries, &c.clients); err != nil {
+			return nil, err
+		}
+		name := strings.TrimRight(strings.ToLower(strings.TrimSpace(c.domain)), ".")
+		if name == "" {
+			continue
+		}
+		c.domain = name
+		candidates = append(candidates, c)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	if len(candidates) == 0 {
+		return nil, nil
+	}
+
+	// Exclude already-bypassed domains.
+	var bypass *match.Matcher
+	if cfg := config.LoadDNS(p.DB); len(cfg.GlobalBypassDomains) > 0 {
+		bypass = match.Build([]match.Group{{ID: 1, Domains: cfg.GlobalBypassDomains}}, p.geoSite())
+	}
+
+	// Exclude domains with currently active L7 connections on local or remote L7 nodes.
+	nodes, _ := p.DB.Nodes()
+	activeByDomain, _ := p.collectActiveL7(ctx, nodes, "")
+
+	var filtered []candidate
+	for _, c := range candidates {
+		if bypass != nil && bypass.Match(c.domain) != 0 {
+			continue
+		}
+		if activeByDomain[c.domain] > 0 {
+			continue
+		}
+		filtered = append(filtered, c)
+	}
+	if len(filtered) == 0 {
+		return nil, nil
+	}
+
+	// Bounded concurrent TCP-only probing with 6h in-memory cache.
+	results := make([]probe.DomainProbeResult, len(filtered))
+	probed := make([]bool, len(filtered))
+	var uncached []int
+	for i, c := range filtered {
+		if cached, ok := getCachedBlackholeProbe(c.domain, now); ok {
+			results[i] = cached
+			probed[i] = true
+		} else if len(uncached) < 8 {
+			uncached = append(uncached, i)
+		}
+	}
+
+	if len(uncached) > 0 {
+		sem := make(chan struct{}, 4)
+		var wg sync.WaitGroup
+		for _, idx := range uncached {
+			idx := idx
+			dom := filtered[idx].domain
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				select {
+				case sem <- struct{}{}:
+					defer func() { <-sem }()
+				case <-ctx.Done():
+					return
+				}
+				pctx, cancel := context.WithTimeout(ctx, 3*time.Second)
+				defer cancel()
+				res := probe.ProbeDomain(pctx, dom, probe.DomainProbeOptions{
+					Timeout: 3 * time.Second,
+					TCPOnly: true,
+				})
+				setCachedBlackholeProbe(dom, now, res)
+				results[idx] = res
+				probed[idx] = true
+			}()
+		}
+		wg.Wait()
+	}
+
+	var findings []l7BlackholeFinding
+	for i, c := range filtered {
+		if !probed[i] {
+			continue
+		}
+		res := results[i]
+		if !res.TCP443OK && !res.TCP80OK && !res.DNSPoisoned && res.DNSErr == "" {
+			pattern := FoldWildcardDomain(c.domain)
+			if pattern == "" {
+				pattern = c.domain
+			}
+			findings = append(findings, l7BlackholeFinding{
+				Domain:        c.domain,
+				FoldedPattern: pattern,
+				GroupID:       c.groupID,
+				Queries:       c.queries,
+				Clients:       c.clients,
+			})
+		}
+	}
+	return findings, nil
 }

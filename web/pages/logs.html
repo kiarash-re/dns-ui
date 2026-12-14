@@ -35,6 +35,23 @@
 .syslog .ln{ display:grid; grid-template-columns:150px 58px 90px minmax(0,1fr); gap:10px; padding:5px 4px; border-bottom:1px dashed var(--border); align-items:baseline; }
 .syslog .ln:last-child{ border-bottom:0; }
 .syslog .ts{ color:var(--text-3); } .syslog .cmp{ color:var(--accent); } .syslog .msg{ word-break:break-word; }
+.diag-bar{ display:flex; flex-wrap:wrap; gap:8px; align-items:center; margin-bottom:12px; }
+.diag-bar .input,.diag-bar .select{ width:auto; min-height:34px; }
+.diag-timer{ font-family:var(--font-mono); font-size:calc(12.5px*var(--fs)); font-weight:700; padding:4px 10px; border-radius:999px; background:var(--accent-weak); color:var(--accent); display:inline-flex; align-items:center; gap:6px; }
+.diag-warn{ display:flex; gap:10px; align-items:flex-start; padding:10px 12px; border-radius:10px; background:var(--warn-weak); border:1px solid color-mix(in srgb,var(--warn) 35%,transparent); color:var(--text); font-size:calc(12.5px*var(--fs)); margin-bottom:12px; }
+.diag-warn .icon{ color:var(--warn); flex-shrink:0; margin-top:2px; }
+.diag-pills{ display:flex; flex-wrap:wrap; gap:6px; margin-bottom:12px; align-items:center; }
+.diag-pills .chip-f{ font-size:calc(12px*var(--fs)); }
+.diag-sub{ font-family:var(--font-mono); font-size:calc(11px*var(--fs)); color:var(--text-3); margin-top:2px; }
+.diag-probe{ font-family:var(--font-mono); font-size:calc(11px*var(--fs)); margin-top:4px; padding:3px 7px; border-radius:6px; background:var(--surface-2); border:1px solid var(--border); display:inline-block; white-space:normal; }
+.diag-acts{ display:flex; flex-wrap:wrap; gap:5px; align-items:center; }
+.diag-acts .btn{ padding:3px 8px; font-size:calc(11.5px*var(--fs)); min-height:26px; }
+.pill--l7ok{ background:var(--ok-weak); color:var(--ok, #16a34a); }
+.pill--l7act{ background:var(--info-weak); color:var(--info); }
+.pill--l7no{ background:var(--error-weak); color:var(--error); }
+.pill--l4{ background:color-mix(in srgb,var(--s3) 16%,transparent); color:var(--s3); }
+.pill--direct{ background:var(--off-weak); color:var(--text-2); }
+.pill--inc{ background:var(--warn-weak); color:var(--warn); }
 @media (max-width:760px){
   .log-head{ display:none; }
   .log-row{ grid-template-columns:auto auto minmax(0,1fr) auto; grid-template-areas:"t cc cl ms" "q q q an"; gap:3px 10px; padding:8px 2px; border-bottom:1px solid var(--border); border-radius:0; }
@@ -68,6 +85,7 @@
       <div class="tabs top-tabs" role="tablist" id="tabs">
         <button class="tab on" data-t="dns"><svg class="icon icon-14"><use href="#i-globe"></use></svg><span data-i18n="logs.tab_dns">DNS queries</span> <b id="n-dns"></b></button>
         <button class="tab" data-t="conn"><svg class="icon icon-14"><use href="#i-route"></use></svg><span data-i18n="logs.tab_conn">Connections</span> <b id="n-conn"></b></button>
+        <button class="tab" data-t="diag"><svg class="icon icon-14"><use href="#i-activity"></use></svg><span>60s Troubleshooter</span> <b id="n-diag"></b></button>
         <button class="tab" data-t="audit"><svg class="icon icon-14"><use href="#i-shield"></use></svg><span data-i18n="logs.tab_audit">Panel audit</span> <b id="n-audit"></b></button>
         <button class="tab" data-t="sys"><svg class="icon icon-14"><use href="#i-terminal"></use></svg><span data-i18n="logs.tab_sys">System</span> <b id="n-sys"></b></button>
       </div>
@@ -96,6 +114,36 @@
             <tbody id="conn-rows"></tbody>
           </table></div>
           <div id="conn-pg"></div>
+        </section>
+      </div>
+
+      <!-- 60s Client Troubleshooter -->
+      <div class="pane" data-p="diag">
+        <section class="c-card">
+          <div class="diag-bar">
+            <input class="input mono" id="diag-client" list="diag-clients-list" placeholder="Client IP (e.g. 203.0.113.5)" autocomplete="off" spellcheck="false" style="min-width:200px">
+            <datalist id="diag-clients-list"></datalist>
+            <select class="select" id="diag-client-pick" aria-label="Pick client" style="max-width:190px"><option value="">Pick client…</option></select>
+            <button type="button" class="btn" id="diag-autofill" title="Fill from recent DNS client or current IP">Auto-fill IP</button>
+            <select class="select" id="diag-since" aria-label="Time window">
+              <option value="5m">Last 5m</option>
+              <option value="10m" selected>Last 10m</option>
+              <option value="30m">Last 30m</option>
+            </select>
+            <select class="select" id="diag-target-group" aria-label="Target group for Add to Group" title="Default group used by Add to Group action" style="max-width:190px"></select>
+            <button type="button" class="btn btn--primary" id="diag-toggle"><svg class="icon icon-14"><use href="#i-activity"></use></svg><span>Start 60s Capture</span></button>
+            <button type="button" class="btn" id="diag-refresh"><svg class="icon icon-14"><use href="#i-refresh"></use></svg><span>Refresh</span></button>
+            <span class="diag-timer" id="diag-timer" hidden><span class="dot dot--ok dot--live"></span><span id="diag-sec">60s</span></span>
+          </div>
+          <div class="diag-warn" id="diag-warn" hidden>
+            <svg class="icon icon-16"><use href="#i-alert"></use></svg>
+            <div id="diag-warn-text"></div>
+          </div>
+          <div class="diag-pills" id="diag-summary"></div>
+          <div class="tscroll"><table class="dt static">
+            <thead><tr><th>Domain</th><th>Status</th><th>Group</th><th>Node</th><th class="r">DNS Queries</th><th class="r">Conns</th><th class="r">Traffic</th><th>Actions</th></tr></thead>
+            <tbody id="diag-rows"><tr><td colspan="8" class="log-empty">Enter a client IP and click <b>Start 60s Capture</b> or <b>Refresh</b> to inspect live DNS and connection behavior.</td></tr></tbody>
+          </table></div>
         </section>
       </div>
 

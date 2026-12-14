@@ -56,6 +56,7 @@ func (p *Panel) jobs(ctx context.Context) {
 			p.updateJob(ctx)
 			p.backupJob(ctx)
 			p.xraySubJob(ctx)
+			p.discoveryJob(ctx)
 			if now.Sub(lastRenew) >= time.Hour { // short-lived IP certificates last about 6 days
 				lastRenew = now
 				go p.acme.renew(ctx)
@@ -129,4 +130,21 @@ func (p *Panel) xraySubJob(ctx context.Context) {
 			}
 		}()
 	}
+}
+
+func (p *Panel) discoveryJob(ctx context.Context) {
+	s := p.loadDiscoverySettings()
+	if !s.Enabled || s.IntervalHours <= 0 {
+		return
+	}
+	if s.LastRun > 0 && time.Since(time.Unix(s.LastRun, 0)) < time.Duration(s.IntervalHours)*time.Hour {
+		return
+	}
+	s.LastRun = time.Now().Unix()
+	_ = p.DB.PutJSON(discoverySettingsKey, s)
+	go func() {
+		if _, _, err := p.RunDiscoverySweep(ctx, false); err != nil {
+			p.Log.Warn("scheduled domain discovery failed", "comp", "discovery", "err", err)
+		}
+	}()
 }

@@ -1,9 +1,50 @@
-import { $, bytes, clock, country, dateTime, downloadPost, esc, fail, fmt, get, pager, post, short, start, toast, download } from '../common';
+import { $, busy, bytes, clock, country, dateTime, downloadPost, esc, fail, fmt, get, icon, pager, post, short, start, toast, download } from '../common';
 import { filters, Cond } from '../filters';
 
 interface Q { id: number; ts: number; client: string; cc: string; name: string; type_name: string; group_id: number; node_id: number; layer_name: string; rcode_name: string; cache: boolean; answer: string; ms: number; proto: string }
 interface C { id: number; ts: number; end: number; layer: number; client: string; cc: string; dest: string; port: number; proto: string; node_id: number; group_id: number; pool: string; up: number; down: number; result: string }
 interface ListRes<T> { rows: T[]; next: number; total?: number; capped?: boolean }
+interface DiagDomain {
+  domain: string;
+  folded_pattern?: string;
+  category?: string;
+  status?: string;
+  group_id?: number;
+  group_name?: string;
+  node_id?: number;
+  node_name?: string;
+  dns_queries?: number;
+  l7_conns?: number;
+  l7_failed?: number;
+  l7_active_conns?: number;
+  l4_conns?: number;
+  bytes_up?: number;
+  bytes_down?: number;
+  cdn_suspect?: boolean;
+  probe_status?: string;
+  note?: string;
+}
+interface DiagResponse {
+  client?: string;
+  client_name?: string;
+  window_minutes?: number;
+  incomplete_nodes?: string[];
+  summary?: Record<string, number>;
+  domains?: DiagDomain[];
+}
+interface DiagProbeResponse {
+  domain?: string;
+  dns_ips?: string[];
+  dns_poisoned?: boolean;
+  dns_err?: string;
+  tcp_443_ok?: boolean;
+  tcp_80_ok?: boolean;
+  tls_ok?: boolean;
+  tls_err?: string;
+  http_status?: number;
+  latency_ms?: number;
+  err?: string;
+}
 
 const RANGES: [string, number][] = [['Live', 0], ['Last 15 min', 15 * 60e3], ['Last 1 h', 3600e3], ['Last 24 h', 86400e3], ['Last 7 days', 7 * 86400e3], ['Last 30 days', 30 * 86400e3], ['Everything kept', -1]];
 
@@ -176,6 +217,264 @@ start(async () => {
     });
   };
 
+  // ---------- 60s Client Troubleshooter ----------
+  const DIAG_STATUSES: [string, string, string][] = [
+    ['l7_ok', 'L7 OK', 'pill--l7ok'],
+    ['l7_active', 'L7 Active', 'pill--l7act'],
+    ['l7_no_conn', 'L7 No-Conn', 'pill--l7no'],
+    ['l4', 'L4', 'pill--l4'],
+    ['direct', 'DIRECT', 'pill--direct'],
+    ['incomplete_data', 'Incomplete', 'pill--inc'],
+  ];
+  let diagRows: DiagDomain[] = [];
+  let diagFilter = '';
+  let diagProbes: Record<string, string> = {};
+  let diagRunning = false;
+  let diagRemaining = 0;
+  let diagTickTimer = 0;
+  let diagPollTimer = 0;
+  let diagSeq = 0;
+
+  const diagCat = (r: DiagDomain) => (r.category || r.status || '').toLowerCase();
+  function diagStatusMeta(st: string): [string, string] {
+    const k = (st || '').toLowerCase();
+    const hit = DIAG_STATUSES.find(x => x[0] === k);
+    return hit ? [hit[1], hit[2]] : [st || 'Unknown', 'pill--off'];
+  }
+  function formatDiagProbe(r: DiagProbeResponse): string {
+    const parts: string[] = [];
+    parts.push('443: ' + (r.tcp_443_ok ? 'OK' : 'fail'));
+    parts.push('80: ' + (r.tcp_80_ok ? 'OK' : 'fail'));
+    if (r.dns_poisoned) parts.push('DNS POISONED');
+    else if (r.dns_err) parts.push('DNS: ' + r.dns_err);
+    else if (r.dns_ips && r.dns_ips.length) parts.push('IP: ' + r.dns_ips[0]);
+    if (r.latency_ms) parts.push(Math.round(r.latency_ms) + 'ms');
+    if (r.err) parts.push(r.err);
+    return parts.join(' · ');
+  }
+  function renderDiagSummary(summary?: Record<string, number>) {
+    const counts: Record<string, number> = {};
+    for (const r of diagRows) {
+      const k = diagCat(r);
+      counts[k] = (counts[k] || 0) + 1;
+    }
+    if (summary) {
+      for (const [k, v] of Object.entries(summary)) {
+        if (typeof v === 'number') counts[k.toLowerCase()] = v;
+      }
+    }
+    const total = diagRows.length;
+    $('n-diag').textContent = total ? short(total) : '';
+    const pills = [['', 'All', ''] as [string, string, string]].concat(DIAG_STATUSES);
+    $('diag-summary').innerHTML = pills.map(([key, label]) => {
+      const n = key ? (counts[key] || 0) : total;
+      return '<button type="button" class="chip-f' + (diagFilter === key ? ' on' : '') + '" data-diag-f="' + key + '">' + esc(label) + ' <b>' + fmt(n) + '</b></button>';
+    }).join('');
+  }
+  function renderDiagTable() {
+    const list = diagFilter ? diagRows.filter(r => diagCat(r) === diagFilter) : diagRows;
+    if (!list.length) {
+      $('diag-rows').innerHTML = '<tr><td colspan="8" class="log-empty">' + (diagRows.length ? 'No domains match the selected status filter.' : 'No domain activity recorded for this client in the selected window.') + '</td></tr>';
+      return;
+    }
+    $('diag-rows').innerHTML = list.map((r, idx) => {
+      const st = diagCat(r);
+      const [stLabel, stCls] = diagStatusMeta(st);
+      const grp = r.group_name || (r.group_id ? gName(r.group_id) : '—');
+      const nd = r.node_name || (r.node_id ? nName(r.node_id) : '—');
+      const queries = r.dns_queries ?? 0;
+      const closed = (r.l7_conns ?? 0) + (r.l4_conns ?? 0);
+      const active = r.l7_active_conns ?? 0;
+      const connText = active > 0 ? fmt(closed) + ' (+' + fmt(active) + ' active)' : fmt(closed);
+      const traffic = (r.bytes_up || 0) + (r.bytes_down || 0);
+      const probeHtml = diagProbes[r.domain] ? '<div class="diag-probe">' + esc(diagProbes[r.domain]) + '</div>' : '';
+      const pattern = r.folded_pattern || r.domain;
+      let actHtml = '<button type="button" class="btn" data-diag-probe="' + esc(r.domain) + '">Probe 443/80</button>';
+      if (st === 'l7_no_conn' && r.group_id) {
+        actHtml += '<button type="button" class="btn" data-diag-exclude="' + idx + '" data-dom="' + esc(r.domain) + '" data-pat="' + esc(pattern) + '" data-gid="' + r.group_id + '" title="Exclude ' + esc(pattern) + ' from ' + esc(grp) + '">Exclude from Group</button>';
+      }
+      if (st === 'direct') {
+        actHtml += '<button type="button" class="btn btn--primary" data-diag-add="' + idx + '" data-dom="' + esc(r.domain) + '" data-pat="' + esc(pattern) + '">Add to Group</button>';
+      }
+      return '<tr>'
+        + '<td class="m wrap"><b>' + esc(r.domain) + '</b>'
+        + (r.folded_pattern && r.folded_pattern !== r.domain ? '<div class="diag-sub">pattern: ' + esc(r.folded_pattern) + '</div>' : '')
+        + (r.note ? '<div class="diag-sub">' + esc(r.note) + '</div>' : '')
+        + probeHtml + '</td>'
+        + '<td><span class="pill ' + stCls + '">' + esc(stLabel) + '</span></td>'
+        + '<td>' + esc(grp) + '</td>'
+        + '<td class="m dim">' + esc(nd) + '</td>'
+        + '<td class="m r">' + fmt(queries) + '</td>'
+        + '<td class="m r">' + esc(connText) + '</td>'
+        + '<td class="m r">' + (traffic > 0 ? bytes(traffic) : '—') + '</td>'
+        + '<td><div class="diag-acts">' + actHtml + '</div></td>'
+        + '</tr>';
+    }).join('');
+  }
+  function stopDiagCapture() {
+    diagRunning = false;
+    clearInterval(diagTickTimer);
+    clearInterval(diagPollTimer);
+    diagTickTimer = 0;
+    diagPollTimer = 0;
+    $('diag-timer').hidden = true;
+    const btn = $('diag-toggle');
+    btn.classList.remove('btn--danger-solid');
+    btn.classList.add('btn--primary');
+    btn.innerHTML = icon('i-activity', 'icon-14') + '<span>Start 60s Capture</span>';
+  }
+  async function fetchDiag(silent = false) {
+    const client = $<HTMLInputElement>('diag-client').value.trim();
+    const rawWin = $<HTMLSelectElement>('diag-since').value || '10m';
+    const minutes = String(parseInt(rawWin, 10) || 10);
+    const my = ++diagSeq;
+    try {
+      const qs = new URLSearchParams({ minutes });
+      if (client) qs.set('client', client);
+      const res = await get<DiagResponse>('diagnostics/client?' + qs.toString());
+      if (my !== diagSeq) return;
+      if (!client && res.client) $<HTMLInputElement>('diag-client').value = res.client;
+      diagRows = res.domains || [];
+      const inc = res.incomplete_nodes || [];
+      if (inc.length) {
+        $('diag-warn-text').innerHTML = '<b>Incomplete diagnostics:</b> Could not reach edge node(s): <span class="mono">' + esc(inc.join(', ')) + '</span>. Active connection counts may be partial.';
+        $('diag-warn').hidden = false;
+      } else {
+        $('diag-warn').hidden = true;
+      }
+      renderDiagSummary(res.summary);
+      renderDiagTable();
+    } catch (e) {
+      if (!silent) fail(e);
+    }
+  }
+  function startDiagCapture() {
+    stopDiagCapture();
+    diagRunning = true;
+    diagRemaining = 60;
+    $('diag-sec').textContent = '60s';
+    $('diag-timer').hidden = false;
+    const btn = $('diag-toggle');
+    btn.classList.remove('btn--primary');
+    btn.classList.add('btn--danger-solid');
+    btn.innerHTML = icon('i-stop', 'icon-14') + '<span>Stop</span>';
+    void fetchDiag(false);
+    diagTickTimer = window.setInterval(() => {
+      diagRemaining -= 1;
+      if (diagRemaining <= 0) {
+        stopDiagCapture();
+        toast('60s diagnostic capture completed');
+        return;
+      }
+      $('diag-sec').textContent = diagRemaining + 's';
+    }, 1000);
+    diagPollTimer = window.setInterval(() => {
+      if (diagRunning && !document.hidden) void fetchDiag(true);
+    }, 3000);
+  }
+  loaders.diag = () => {
+    const grpSel = $<HTMLSelectElement>('diag-target-group');
+    grpSel.innerHTML = '<option value="">Target group…</option>' + groups.map(g => '<option value="' + g.id + '">' + esc(g.name) + '</option>').join('');
+    if (groups.length === 1) grpSel.value = String(groups[0].id);
+
+    // Populate known clients dropdown & datalist (best-effort)
+    get<{ ip?: string; name?: string; address?: string }[]>('clients').then(list => {
+      const ips: { ip: string; label: string }[] = [];
+      for (const c of list || []) {
+        const ip = (c.ip || c.address || '').trim();
+        if (ip) ips.push({ ip, label: c.name ? c.name + ' (' + ip + ')' : ip });
+      }
+      $('diag-clients-list').innerHTML = ips.map(x => '<option value="' + esc(x.ip) + '">' + esc(x.label) + '</option>').join('');
+      const pick = $<HTMLSelectElement>('diag-client-pick');
+      pick.innerHTML = '<option value="">Pick client…</option>' + ips.map(x => '<option value="' + esc(x.ip) + '">' + esc(x.label) + '</option>').join('');
+    }).catch(() => { /* optional */ });
+
+    $<HTMLSelectElement>('diag-client-pick').addEventListener('change', e => {
+      const v = (e.target as HTMLSelectElement).value;
+      if (v) $<HTMLInputElement>('diag-client').value = v;
+    });
+    $('diag-autofill').addEventListener('click', async e => {
+      await busy(e.currentTarget as HTMLElement, async () => {
+        const recent = dns.rows();
+        if (recent.length && recent[0].client) {
+          $<HTMLInputElement>('diag-client').value = recent[0].client;
+          toast('Filled recent DNS client IP: ' + recent[0].client);
+          return;
+        }
+        try {
+          const r = await get<{ rows?: { ip?: string }[] }>('logs/audit?kind=login&limit=1');
+          const ip = r.rows && r.rows[0] && r.rows[0].ip;
+          if (ip) {
+            $<HTMLInputElement>('diag-client').value = ip;
+            toast('Filled admin IP: ' + ip);
+            return;
+          }
+        } catch { /* ignore */ }
+        fail('No recent client IP found — enter one manually');
+      });
+    });
+    $('diag-toggle').addEventListener('click', () => {
+      if (diagRunning) stopDiagCapture();
+      else startDiagCapture();
+    });
+    $('diag-refresh').addEventListener('click', e => busy(e.currentTarget as HTMLElement, () => fetchDiag(false)));
+    $('diag-since').addEventListener('change', () => {
+      if ($<HTMLInputElement>('diag-client').value.trim()) void fetchDiag(false);
+    });
+    $('diag-client').addEventListener('keydown', e => {
+      if (e.key === 'Enter') { e.preventDefault(); void fetchDiag(false); }
+    });
+    $('diag-summary').addEventListener('click', e => {
+      const b = (e.target as HTMLElement).closest<HTMLElement>('[data-diag-f]');
+      if (!b) return;
+      diagFilter = b.getAttribute('data-diag-f') || '';
+      renderDiagSummary();
+      renderDiagTable();
+    });
+    $('diag-rows').addEventListener('click', async e => {
+      const t = e.target as HTMLElement;
+      const pb = t.closest<HTMLElement>('[data-diag-probe]');
+      if (pb) {
+        const domain = pb.getAttribute('data-diag-probe')!;
+        await busy(pb, async () => {
+          const r = await post<DiagProbeResponse>('diagnostics/probe', { domain, tcp_only: true });
+          diagProbes[domain] = formatDiagProbe(r);
+          renderDiagTable();
+        }).catch(fail);
+        return;
+      }
+      const ex = t.closest<HTMLElement>('[data-diag-exclude]');
+      if (ex) {
+        const domain = ex.getAttribute('data-dom')!;
+        const pattern = ex.getAttribute('data-pat') || domain;
+        const group_id = +ex.getAttribute('data-gid')!;
+        await busy(ex, async () => {
+          await post('discovery/review', { action: 'exclude_from_group', group_id, domain, pattern });
+          toast('Excluded ' + pattern + ' from ' + gName(group_id));
+          await fetchDiag(true);
+        }).catch(fail);
+        return;
+      }
+      const ad = t.closest<HTMLElement>('[data-diag-add]');
+      if (ad) {
+        const domain = ad.getAttribute('data-dom')!;
+        const pattern = ad.getAttribute('data-pat') || domain;
+        const gid = +$<HTMLSelectElement>('diag-target-group').value;
+        if (!gid) {
+          $<HTMLSelectElement>('diag-target-group').focus();
+          fail('Select a target group in the toolbar first');
+          return;
+        }
+        await busy(ad, async () => {
+          await post('discovery/review', { action: 'add_to_group', group_id: gid, domain, pattern });
+          toast('Added ' + pattern + ' to ' + gName(gid));
+          await fetchDiag(true);
+        }).catch(fail);
+      }
+    });
+    renderDiagSummary();
+  };
+
   // ---------- audit and system ----------
   function simpleList(o: { path: string; body: HTMLElement; bar: HTMLElement; q: HTMLInputElement; chips: HTMLElement; chipKey: string; chipNames: [string, string][]; render: (r: any) => string; empty: string; extra?: () => Record<string, string>; onCounts?: (r: any) => void }) {
     let page = 1, size = 20, chip = '', cursors: number[] = [0], rows: any[] = [];
@@ -232,14 +531,14 @@ start(async () => {
   };
 
   // ---------- export ----------
-  const NAMES: Record<string, string> = { dns: 'DNS queries', conn: 'Connections', audit: 'Panel audit', sys: 'System' };
+  const NAMES: Record<string, string> = { dns: 'DNS queries', conn: 'Connections', diag: '60s Troubleshooter', audit: 'Panel audit', sys: 'System' };
   const activeTab = () => { const t = document.querySelector('#tabs .tab.on'); return t ? t.getAttribute('data-t')! : 'dns'; };
   const btn = $('exp-btn'), menu = $('exp-menu');
   btn.addEventListener('click', e => {
     e.stopPropagation(); const open = menu.hidden; menu.hidden = !open; btn.setAttribute('aria-expanded', String(open));
     if (open) {
       const tab = activeTab(); $('exp-lbl').textContent = NAMES[tab];
-      const n = tab === 'dns' ? dns.total() : tab === 'conn' && conn ? conn.total() : 0;
+      const n = tab === 'dns' ? dns.total() : tab === 'conn' && conn ? conn.total() : tab === 'diag' ? diagRows.length : 0;
       $('exp-n1').textContent = $('exp-n2').textContent = n ? fmt(n) + ' rows' : '';
     }
   });
@@ -253,6 +552,15 @@ start(async () => {
         const f = tab === 'dns' ? dns.filter() : conn!.filter();
         toast('Preparing the file…');
         await downloadPost('logs/' + tab + '/export', { filter: f, format }, 'dns-ui-' + tab + '.' + format);
+      } else if (tab === 'diag') {
+        const stamp = new Date().toISOString().slice(0, 16).replace(/[-:T]/g, '');
+        if (format === 'csv') {
+          const cols = ['domain', 'folded_pattern', 'category', 'group_id', 'node_id', 'dns_queries', 'l7_conns', 'l7_active_conns', 'l4_conns', 'bytes_up', 'bytes_down'];
+          const q = (v: unknown) => { const s = v == null ? '' : String(v); return /[",\n]/.test(s) ? '"' + s.replace(/"/g, '""') + '"' : s; };
+          download('dns-ui-diag-' + stamp + '.csv', cols.join(',') + '\n' + diagRows.map(rw => cols.map(c => q((rw as any)[c])).join(',')).join('\n') + '\n', 'text/csv');
+        } else {
+          download('dns-ui-diag-' + stamp + '.json', JSON.stringify(diagRows, null, 2), 'application/json');
+        }
       } else {
         const src = tab === 'audit' ? audit : sys;
         const qs = src ? src.params(5000).toString() : 'limit=5000';

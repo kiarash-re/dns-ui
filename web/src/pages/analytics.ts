@@ -1,4 +1,4 @@
-import { $, bytes, confirmBox, esc, get, post, start, toast } from '../common';
+import { $, busy, bytes, confirmBox, esc, fail, fmt, get, post, start, toast } from '../common';
 import { AnalyticsChart, ChartSeries, chartColors } from '../analytics-chart';
 import { getLang, t } from '../i18n';
 
@@ -13,7 +13,33 @@ interface DNS {
   ts: number; qps: number; p50: number; p95: number; hits: number; misses: number;
   direct: number; l7: number; l4: number; udp: number; tcp: number; dot: number; doh: number;
 }
-interface Domain extends Volume { dest: string; node_id: number; group_id: number; via_xray: boolean; bypassed: boolean }
+interface Domain extends Volume {
+  dest?: string;
+  domain?: string;
+  node_id: number;
+  node_name?: string;
+  group_id: number;
+  group_name?: string;
+  layer?: string;
+  via_xray?: boolean;
+  bypassed?: boolean;
+  conns?: number;
+  l7_conns?: number;
+  l4_samples?: number;
+  avg_bytes_per_conn?: number | null;
+  cdn_suspect?: boolean;
+  cdn_reasons?: string[];
+  cdn_reason?: string;
+  probe_status?: string;
+}
+interface DomainsResponse {
+  rows?: Domain[];
+  domains?: Domain[];
+  items?: Domain[];
+  total?: number;
+  page?: number;
+  limit?: number;
+}
 interface History { ts: number; node_id: number; cpu_pct: number; mem_pct: number }
 interface Analytics extends Live {
   from: number; to: number; period: string; nodes: Node[];
@@ -133,11 +159,141 @@ start(() => {
   let refreshing = false;
   let refreshingLive = false;
   let message = 'loading';
+  let allGroups: { id: number; name: string }[] = [];
+  let domPage = 1;
+  let domSize = 20;
+  let domTotal = 0;
+  let domRows: Domain[] = [];
+  let domGen = 0;
 
   const nodeName = (id: number) => {
     const node = current?.nodes.find(node => node.id === id);
-    return node?.local ? L('panel') : node?.name || '#' + id;
+    return node?.local ? L('panel') : node?.name || (id ? '#' + id : '—');
   };
+  const groupName = (id: number, fallback?: string) => {
+    if (fallback) return fallback;
+    if (!id) return '—';
+    const g = allGroups.find(x => x.id === id) || current?.groups.find(x => x.group_id === id);
+    return g?.name || '#' + id;
+  };
+  const domName = (row: Domain) => row.domain || row.dest || '';
+  const probeBadge = (status?: string): string => {
+    const s = (status || '').toLowerCase();
+    if (!s) return '';
+    const map: Record<string, [string, string]> = {
+      open: ['Open', 'dom-b--open'],
+      sanctioned: ['Sanctioned', 'dom-b--sanctioned'],
+      filtered: ['Filtered', 'dom-b--filtered'],
+      non_http: ['Non-HTTP', 'dom-b--non_http'],
+      inconclusive: ['Inconclusive', 'dom-b--inconclusive'],
+    };
+    const [label, cls] = map[s] || [status!, 'dom-b--inconclusive'];
+    return `<span class="dom-b ${cls}">${esc(label)}</span>`;
+  };
+  function drawGroupFilterOptions() {
+    const sel = select('dom-group');
+    const prev = sel.value;
+    const map = new Map<number, string>();
+    for (const g of allGroups) map.set(g.id, g.name);
+    for (const g of current?.groups || []) if (g.group_id && !map.has(g.group_id)) map.set(g.group_id, g.name || '#' + g.group_id);
+    const opts = [...map.entries()].sort((a, b) => a[1].localeCompare(b[1]));
+    sel.replaceChildren(new Option('All groups', ''), ...opts.map(([id, name]) => new Option(name, String(id))));
+    sel.value = opts.some(([id]) => String(id) === prev) ? prev : '';
+  }
+  get<{ id: number; name: string }[]>('groups').then(list => {
+    allGroups = list || [];
+    drawGroupFilterOptions();
+    drawDomainsTable();
+  }).catch(() => { /* optional */ });
+
+  function drawDomainsTable() {
+    const list = domRows;
+    if (!list.length) {
+      elem('domains').innerHTML = '<tr><td colspan="9" class="analytics-empty">' + esc(L('empty')) + '</td></tr>';
+    } else {
+      elem('domains').innerHTML = list.map((row, idx) => {
+        const dest = domName(row);
+        const isRule = domainRule(dest);
+        const status = (row.probe_status || '').toLowerCase();
+        const highBwOpen = status === 'open' && !row.bypassed && row.total >= 50 * 1000 * 1000;
+        const cdnTip = (row.cdn_reasons && row.cdn_reasons.length ? row.cdn_reasons.join('; ') : row.cdn_reason) || 'High average bytes per connection or download CDN pattern — bypassing saves proxy bandwidth.';
+        const cdnBadge = row.cdn_suspect ? `<span class="dom-b dom-b--cdn" title="${esc(cdnTip)}">CDN</span>` : '';
+        const pBadge = probeBadge(row.probe_status);
+        const badges = (cdnBadge || pBadge) ? `<span class="dom-badges">${cdnBadge}${pBadge}</span>` : '';
+        const openHint = highBwOpen ? '<span class="dom-hint">Open from Iran — safe to bypass</span>' : '';
+        const layerLabel = row.layer ? row.layer.toUpperCase() : (row.via_xray ? 'XRAY' : 'DIRECT');
+        const routeBadge = `<span class="analytics-badge">${esc(layerLabel)}</span>` + (row.via_xray && row.layer && row.layer.toLowerCase() !== 'xray' ? ` <span class="analytics-badge">${esc(L('via_xray'))}</span>` : '');
+        const l7Conns = row.l7_conns ?? row.conns ?? 0;
+        const l4Samples = row.l4_samples ?? 0;
+        const connsCell = fmt(l7Conns) + (l4Samples > 0 ? `<span class="dom-sub">L4: ${fmt(l4Samples)}</span>` : '');
+        const avgCell = row.avg_bytes_per_conn != null ? bytes(row.avg_bytes_per_conn) : '—';
+        const actions = isRule
+          ? `<div class="dom-acts">`
+            + `<button type="button" class="btn" data-recheck="${idx}" data-domain="${esc(dest)}">Re-check</button>`
+            + `<button type="button" class="btn" data-bypass="${esc(dest)}"${row.bypassed ? ' disabled' : ''}>${esc(L(row.bypassed ? 'bypassed' : 'bypass'))}</button>`
+            + (row.group_id > 0 ? `<button type="button" class="btn" data-exclude="${esc(dest)}" data-gid="${row.group_id}">Exclude</button>` : '')
+            + `</div>`
+          : '—';
+        return `<tr class="${highBwOpen ? 'dom-open-hi' : ''}">`
+          + `<td class="mono" dir="ltr"><span>${esc(dest)}</span>${badges}${openHint}</td>`
+          + `<td>${esc(groupName(row.group_id, row.group_name))}</td>`
+          + `<td><div>${esc(row.node_name || nodeName(row.node_id))}</div><div>${routeBadge}</div></td>`
+          + `<td class="mono money"><bdi>${esc(bytes(row.down))}</bdi></td>`
+          + `<td class="mono money"><bdi>${esc(bytes(row.up))}</bdi></td>`
+          + `<td class="mono money"><bdi>${esc(bytes(row.total))}</bdi></td>`
+          + `<td class="mono money">${connsCell}</td>`
+          + `<td class="mono money"><bdi>${esc(avgCell)}</bdi></td>`
+          + `<td>${actions}</td>`
+          + `</tr>`;
+      }).join('');
+    }
+    const pages = Math.max(1, Math.ceil(domTotal / domSize));
+    const from = domTotal ? (domPage - 1) * domSize + 1 : 0;
+    const to = Math.min(domTotal, domPage * domSize);
+    elem('dom-info').textContent = domTotal ? `${fmt(from)}–${fmt(to)} of ${fmt(domTotal)} domains` : '0 domains';
+    elem('dom-page').textContent = `${domPage} / ${pages}`;
+    $<HTMLButtonElement>('analytics-dom-prev').disabled = domPage <= 1;
+    $<HTMLButtonElement>('analytics-dom-next').disabled = domPage >= pages;
+  }
+
+  async function loadDomains(resetPage = false) {
+    if (resetPage) domPage = 1;
+    const params = query();
+    const selected = select('range').value;
+    const fixed = activeRange();
+    if (selected === 'custom' && !fixed) return;
+    if (fixed) { params.set('from', String(fixed[0])); params.set('to', String(fixed[1])); }
+    else params.set('range', selected);
+    const q = input('dom-q').value.trim();
+    const gid = select('dom-group').value;
+    const layer = select('dom-layer').value;
+    if (q) params.set('q', q);
+    if (gid) params.set('group_id', gid);
+    if (layer) params.set('layer', layer);
+    params.set('page', String(domPage));
+    params.set('limit', String(domSize));
+    params.set('offset', String((domPage - 1) * domSize));
+    const stamp = ++domGen;
+    try {
+      const res = await get<DomainsResponse>('analytics/domains?' + params);
+      if (stamp !== domGen) return;
+      domRows = res.rows || res.domains || res.items || [];
+      domTotal = res.total ?? domRows.length;
+      if (domPage === 1 && !q && !gid && !layer) {
+        elem('domain-chart').innerHTML = bars(domRows.slice(0, 8).map(item => ({ label: domName(item), value: item.total })), gb);
+      }
+      drawDomainsTable();
+    } catch {
+      if (stamp !== domGen) return;
+      // Fallback to analytics.domains if /analytics/domains is unavailable
+      if (current?.domains) {
+        domRows = current.domains;
+        domTotal = current.domains.length;
+        elem('domain-chart').innerHTML = bars(domRows.slice(0, 8).map(item => ({ label: domName(item), value: item.total })), gb);
+        drawDomainsTable();
+      }
+    }
+  }
   const activeRange = () => zoomed || (select('range').value === 'custom' ? custom : undefined);
   const query = () => {
     const params = new URLSearchParams();
@@ -210,11 +366,10 @@ start(() => {
     const costStrip = costTotal ? '<div class="analytics-cost-strip" aria-hidden="true">' + cost.map((item, i) =>
       `<i style="flex:${item.value};background:${chartColors[i % chartColors.length]}"></i>`).join('') + '</div>' : '';
     elem('cost').innerHTML = costStrip + bars(cost, bytes, costTotal);
-    elem('domain-chart').innerHTML = bars(a.domains.slice(0, 8).map(item => ({ label: item.dest, value: item.total })), gb);
-    elem('domains').innerHTML = a.domains.map(row => `<tr><td class="mono" dir="ltr">${esc(row.dest)}</td><td>${esc(nodeName(row.node_id))}</td>
-      <td class="mono money"><bdi>${esc(gb(row.up))}</bdi></td><td class="mono money"><bdi>${esc(gb(row.down))}</bdi></td><td class="mono money"><bdi>${esc(gb(row.total))}</bdi></td>
-      <td><span class="analytics-badge">${esc(L(row.via_xray ? 'via_xray' : 'direct'))}</span></td>
-      <td>${domainRule(row.dest) ? `<button type="button" class="btn" data-bypass="${esc(row.dest)}"${row.bypassed ? ' disabled' : ''}>${esc(L(row.bypassed ? 'bypassed' : 'bypass'))}</button>` : '—'}</td></tr>`).join('');
+    drawGroupFilterOptions();
+    if (!domRows.length && a.domains.length) {
+      elem('domain-chart').innerHTML = bars(a.domains.slice(0, 8).map(item => ({ label: domName(item), value: item.total })), gb);
+    }
     const d = a.dns;
     qps.render({ title: L('qps'), series: series([L('qps')]), points: d.map(p => ({ ts: p.ts, values: [p.qps] })), mode: 'area', format: v => num(v) + ' q/s', time: formatTime, empty: L('empty') });
     latency.render({ title: L('latency'), series: series(['p50', 'p95']), points: d.map(p => ({ ts: p.ts, values: [p.p50, p.p95] })), mode: 'area', format: v => num(v) + ' ms', time: formatTime, empty: L('empty') });
@@ -262,6 +417,7 @@ start(() => {
       drawNodeOptions();
       message = '';
       draw();
+      void loadDomains(false);
     } catch (error) {
       if (stamp !== generation) return;
       message = 'error'; showMessage();
@@ -299,14 +455,68 @@ start(() => {
   select('mode').addEventListener('change', draw);
   select('history-mode').addEventListener('change', drawResources);
   elem('reset').addEventListener('click', () => { unzoom(); void load(); });
+  let domSearchTimer = 0;
+  input('dom-q').addEventListener('input', () => {
+    clearTimeout(domSearchTimer);
+    domSearchTimer = window.setTimeout(() => { void loadDomains(true); }, 250);
+  });
+  select('dom-group').addEventListener('change', () => { void loadDomains(true); });
+  select('dom-layer').addEventListener('change', () => { void loadDomains(true); });
+  select('dom-size').addEventListener('change', () => {
+    domSize = +select('dom-size').value || 20;
+    void loadDomains(true);
+  });
+  elem('dom-prev').addEventListener('click', () => {
+    if (domPage > 1) { domPage -= 1; void loadDomains(false); }
+  });
+  elem('dom-next').addEventListener('click', () => {
+    const pages = Math.max(1, Math.ceil(domTotal / domSize));
+    if (domPage < pages) { domPage += 1; void loadDomains(false); }
+  });
   elem('domains').addEventListener('click', async event => {
-    const button = (event.target as HTMLElement).closest<HTMLButtonElement>('[data-bypass]');
+    const target = event.target as HTMLElement;
+    const recheckBtn = target.closest<HTMLButtonElement>('[data-recheck]');
+    if (recheckBtn) {
+      const idx = +(recheckBtn.dataset.recheck || -1);
+      const domain = recheckBtn.dataset.domain;
+      if (!domain) return;
+      await busy(recheckBtn, async () => {
+        const res = await post<{ classification?: string; probe_status?: string; status?: string }>('discovery/probe', { domain, save: true });
+        const st = res.classification || res.probe_status || res.status || '';
+        if (idx >= 0 && domRows[idx]) {
+          domRows[idx].probe_status = st || domRows[idx].probe_status;
+          drawDomainsTable();
+        }
+        toast(domain + (st ? ': ' + st : ' probed'));
+      }).catch(fail);
+      return;
+    }
+    const excludeBtn = target.closest<HTMLButtonElement>('[data-exclude]');
+    if (excludeBtn) {
+      const domain = excludeBtn.dataset.exclude;
+      const group_id = +(excludeBtn.dataset.gid || 0);
+      if (!domain || !group_id) return;
+      if (!await confirmBox('Exclude ' + domain + '?', 'Add ' + domain + ' to the exclusion list of ' + groupName(group_id) + ' so it resolves DIRECT.', 'Exclude', false)) return;
+      await busy(excludeBtn, async () => {
+        await post('discovery/review', { action: 'exclude_from_group', group_id, domain });
+        toast('Excluded ' + domain + ' from ' + groupName(group_id));
+        await loadDomains(false);
+      }).catch(fail);
+      return;
+    }
+    const button = target.closest<HTMLButtonElement>('[data-bypass]');
     const domain = button?.dataset.bypass;
     if (!button || !domain || button.disabled) return;
     if (!await confirmBox(t('analytics.bypass_confirm', { domain }), L('bypass_desc'), L('bypass'), false)) return;
     button.disabled = true;
-    try { await post('analytics/bypass', { domain }); toast(L('bypass_done')); await load(); }
-    catch (error) { button.disabled = false; toast(String((error as Error).message), 'err'); }
+    try {
+      await post('discovery/review', { action: 'global_bypass', domain });
+      toast(L('bypass_done'));
+      await loadDomains(false);
+    } catch (error) {
+      button.disabled = false;
+      fail(error);
+    }
   });
   window.addEventListener('dns-ui:lang', () => {
     configureDateInputs();

@@ -34,8 +34,38 @@
 .dtag.bad{ background:var(--error-weak); color:var(--error); }
 .dtag.clash{ background:var(--error-weak); color:var(--error); box-shadow:inset 0 0 0 1px var(--error); }
 .dtag.bypass{ background:var(--ok-weak); color:var(--text-2); border-color:color-mix(in srgb,var(--ok, #16a34a) 30%,transparent); }
-.cdn-presets{ display:flex; gap:5px; flex-wrap:wrap; margin-top:7px; }
+.cdn-presets{ display:flex; flex-direction:column; gap:10px; margin-top:8px; }
 .cdn-presets .chip-f{ padding:3px 9px; font-size:calc(11.5px*var(--fs)); }
+.dns-tabs{ margin-bottom:14px; }
+.disc-bar{ display:flex; flex-wrap:wrap; gap:8px; align-items:center; margin-bottom:12px; }
+.disc-bar .input,.disc-bar .select{ width:auto; min-height:34px; }
+.disc-probe-box{ display:inline-flex; gap:6px; align-items:center; }
+.disc-settings{ margin-bottom:14px; }
+.disc-settings summary{ cursor:pointer; font-weight:650; }
+.disc-sgrid{ display:grid; grid-template-columns:repeat(auto-fit, minmax(min(100%, 190px), 1fr)); gap:12px; margin-top:14px; align-items:end; }
+.disc-sgrid label{ display:grid; gap:5px; font-size:calc(12.5px*var(--fs)); color:var(--text-2); }
+.disc-sgrid .input,.disc-sgrid .select{ width:100%; min-width:0; }
+.disc-checks{ display:flex; flex-wrap:wrap; gap:16px; margin-top:12px; align-items:center; }
+.disc-check{ display:inline-flex; gap:8px; align-items:center; font-size:calc(13px*var(--fs)); }
+.disc-check input{ accent-color:var(--accent); }
+.disc-cmp{ display:grid; grid-template-columns:1fr 1fr; gap:8px; min-width:290px; font-family:var(--font-mono); font-size:calc(11px*var(--fs)); }
+.disc-vantage{ background:var(--surface-2); border:1px solid var(--border); border-radius:7px; padding:5px 7px; line-height:1.45; }
+.disc-vantage b{ display:block; font-family:var(--font-sans); font-size:calc(10.5px*var(--fs)); text-transform:uppercase; letter-spacing:.04em; color:var(--text-3); margin-bottom:2px; }
+.disc-poison{ color:var(--error); font-weight:700; }
+.disc-ok{ color:var(--ok, #16a34a); }
+.disc-err{ color:var(--error); }
+.disc-acts{ display:flex; flex-wrap:wrap; gap:4px; align-items:center; }
+.disc-acts .btn{ padding:3px 8px; font-size:calc(11.5px*var(--fs)); min-height:26px; }
+.disc-sub{ font-family:var(--font-mono); font-size:calc(11px*var(--fs)); color:var(--text-3); margin-top:2px; }
+.disc-pager{ display:flex; flex-wrap:wrap; gap:10px; align-items:center; justify-content:space-between; padding:10px 14px; border-top:1px solid var(--border); font-size:calc(12.5px*var(--fs)); color:var(--text-2); }
+.pill--filtered{ background:var(--error-weak); color:var(--error); }
+.pill--sanctioned{ background:var(--warn-weak); color:var(--warn); }
+.pill--non_http{ background:var(--info-weak); color:var(--info); }
+.pill--open{ background:var(--ok-weak); color:var(--ok, #16a34a); }
+.pill--inconclusive{ background:var(--off-weak); color:var(--text-3); }
+@media (max-width:760px){
+  .disc-cmp{ grid-template-columns:1fr; min-width:0; }
+}
 .check{ margin-top:8px; font-size:calc(12.5px*var(--fs)); line-height:1.5; border-radius:10px; padding:10px 12px; display:flex; gap:10px; }
 .check .icon{ margin-top:2px; flex-shrink:0; }
 .check.ok{ background:var(--ok-weak); color:var(--text); } .check.ok .icon{ color:var(--text-2); }
@@ -97,6 +127,12 @@
         </div>
       </div>
 
+      <div class="tabs dns-tabs" role="tablist" id="dns-tabs">
+        <button class="tab on" data-t="groups"><svg class="icon icon-14"><use href="#i-globe"></use></svg><span>DNS Groups</span> <b id="n-groups"></b></button>
+        <button class="tab" data-t="discovery"><svg class="icon icon-14"><use href="#i-search"></use></svg><span>Discovery / Suggested Domains</span> <b id="n-disc"></b></button>
+      </div>
+
+      <div class="pane on" data-p="groups">
       <section class="c-card flush">
         <table class="lt">
           <thead><tr><th style="width:56px"></th><th data-i18n="common.name">Name</th><th data-i18n="dns.domains">Domains</th><th data-i18n="dns.layer">Layer</th><th data-i18n="dns.forward_to">Forward to</th><th class="r" data-i18n="dns.queries_24h">Queries · 24h</th><th style="width:136px"></th></tr></thead>
@@ -141,6 +177,66 @@
           <ul class="probe-list" id="probe-results"></ul>
         </div>
       </details>
+      </div>
+
+      <div class="pane" data-p="discovery">
+        <details class="c-card disc-settings" id="disc-settings">
+          <summary>Discovery Settings</summary>
+          <div class="disc-checks">
+            <label class="disc-check"><input type="checkbox" id="ds-enabled"><span>Enable scheduled dual-vantage discovery</span></label>
+            <label class="disc-check"><input type="checkbox" id="ds-tg"><span>Notify Telegram on newly flagged domains</span></label>
+          </div>
+          <div class="disc-sgrid">
+            <label><span>Interval (hours)</span><input type="number" class="input mono" id="ds-interval" min="1" max="24" value="6"></label>
+            <label><span>Min 24h hits</span><input type="number" class="input mono" id="ds-min-hits" min="1" max="1000" value="5"></label>
+            <label><span>Max probes / hour</span><input type="number" class="input mono" id="ds-max-hour" min="1" max="100" value="100"></label>
+            <label><span>Concurrency</span><input type="number" class="input mono" id="ds-concurrency" min="1" max="4" value="4"></label>
+            <label><span>Iran vantage node</span><select class="select" id="ds-ir-node"></select></label>
+            <label><span>Foreign vantage node</span><select class="select" id="ds-foreign-node"></select></label>
+          </div>
+          <div class="btn-row" style="margin-top:12px">
+            <button type="button" class="btn btn--primary" id="ds-save">Save settings</button>
+          </div>
+        </details>
+
+        <section class="c-card">
+          <div class="disc-bar">
+            <select class="select" id="disc-status" aria-label="Filter by status">
+              <option value="">All statuses</option>
+              <option value="filtered">Filtered</option>
+              <option value="sanctioned">Sanctioned</option>
+              <option value="non_http">Non-HTTP</option>
+              <option value="open">Open</option>
+              <option value="inconclusive">Inconclusive</option>
+            </select>
+            <select class="select" id="disc-state" aria-label="Filter by state">
+              <option value="pending" selected>Pending</option>
+              <option value="approved">Approved</option>
+              <option value="ignored">Ignored</option>
+              <option value="">All states</option>
+            </select>
+            <label class="search"><svg class="icon icon-16"><use href="#i-search"></use></svg><input id="disc-q" placeholder="Search domains…" aria-label="Search discovered domains"></label>
+            <button type="button" class="btn btn--primary" id="disc-run"><svg class="icon icon-14"><use href="#i-refresh"></use></svg><span>Run Discovery Now</span></button>
+            <span style="flex:1"></span>
+            <div class="disc-probe-box">
+              <input class="input mono" id="disc-probe-domain" placeholder="Manual probe (e.g. api.example.com)" autocomplete="off" spellcheck="false" style="min-width:210px">
+              <button type="button" class="btn" id="disc-probe-btn">Probe</button>
+            </div>
+          </div>
+          <div class="tscroll"><table class="dt static">
+            <thead><tr><th>Domain</th><th>Classification</th><th>Source</th><th class="r">24h Hits / Bytes</th><th>Iran vs Foreign</th><th>Actions</th></tr></thead>
+            <tbody id="disc-rows"><tr><td colspan="6" class="empty">Loading…</td></tr></tbody>
+          </table></div>
+          <div class="disc-pager">
+            <span id="disc-info">0 domains</span>
+            <div class="btn-row">
+              <button type="button" class="btn" id="disc-prev" disabled>Prev</button>
+              <span class="mono" id="disc-page">1 / 1</span>
+              <button type="button" class="btn" id="disc-next" disabled>Next</button>
+            </div>
+          </div>
+        </section>
+      </div>
           </main>
   </div>
 </div>
@@ -161,15 +257,7 @@
       </div></div>
       <div class="frow"><label for="f-excl-q" data-i18n="dns.exclude_domains">Exclude / Bypass Download CDNs</label><div>
         <div class="picker-box" id="exclbox"><span id="f-excl" style="display:contents"></span><input id="f-excl-q" placeholder="*.steamcontent.com, *.dl.playstation.net ..." autocomplete="off" spellcheck="false"></div>
-        <div class="cdn-presets" id="f-excl-presets">
-          <button type="button" class="chip-f" data-cdn="steam">Steam</button>
-          <button type="button" class="chip-f" data-cdn="xbox">Xbox</button>
-          <button type="button" class="chip-f" data-cdn="playstation">PlayStation</button>
-          <button type="button" class="chip-f" data-cdn="epic">Epic</button>
-          <button type="button" class="chip-f" data-cdn="battlenet">Battle.net</button>
-          <button type="button" class="chip-f" data-cdn="riot">Riot</button>
-          <button type="button" class="chip-f" data-cdn="ea">EA</button>
-        </div>
+        <div class="cdn-presets" id="f-excl-presets"></div>
         <div class="hint" data-i18n="dns.exclude_hint">These domains ALWAYS resolve DIRECT (bypassing this group), with higher priority than geosite: categories and wildcard rules. Ideal for heavy game download CDNs.</div>
       </div></div>
       <div class="frow"><label class="mid">Layer</label><div>
@@ -222,6 +310,19 @@
       <div id="lk-res" hidden></div>
     </div>
     <div class="dialog-foot"><button class="btn" data-close>Close</button><button class="btn btn--primary" id="lk-run"><svg class="icon icon-14"><use href="#i-terminal"></use></svg>Run lookup</button></div>
+  </div>
+</div>
+
+<!-- Add Discovered Domain to Group Modal -->
+<div class="modal" id="m-disc-add" hidden>
+  <div class="dialog" role="dialog" aria-modal="true" aria-labelledby="da-title" style="max-width:460px">
+    <div class="dialog-head"><h2 id="da-title">Add Domain to Group</h2><button class="icon-btn" data-close aria-label="Close"><svg class="icon icon-16"><use href="#i-x"></use></svg></button></div>
+    <div class="dialog-body">
+      <div class="frow"><label for="da-domain">Domain</label><div><input class="input mono" id="da-domain" readonly></div></div>
+      <div class="frow"><label for="da-pattern">Pattern</label><div><input class="input mono" id="da-pattern" autocomplete="off" spellcheck="false"><div class="hint">Exact domain or wildcard (e.g. *.example.com or domain:example.com).</div></div></div>
+      <div class="frow"><label for="da-group">DNS Group</label><div><select class="select" id="da-group"></select></div></div>
+    </div>
+    <div class="dialog-foot"><button class="btn" data-close>Cancel</button><button class="btn btn--primary" id="da-confirm">Add to Group</button></div>
   </div>
 </div>
 

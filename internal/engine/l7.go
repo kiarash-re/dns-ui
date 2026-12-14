@@ -1,12 +1,14 @@
 package engine
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
 	"io"
 	"net"
 	"net/netip"
+	"slices"
 	"strconv"
 	"sync"
 	"syscall"
@@ -16,6 +18,110 @@ import (
 
 	"github.com/Sir-MmD/dns-ui/internal/logs"
 )
+
+// ActiveL7Conn summarizes currently open Layer 7 connections for one client/host/port/group tuple.
+type ActiveL7Conn struct {
+	Client  string `json:"client"`
+	Host    string `json:"host"`
+	Port    int    `json:"port"`
+	GroupID int64  `json:"group_id,omitempty"`
+	Started int64  `json:"started"` // unix ms (earliest open conn for this key)
+	Count   int    `json:"count"`
+}
+
+type activeL7Entry struct {
+	client  string
+	host    string
+	port    int
+	groupID int64
+	started int64
+}
+
+type activeL7Key struct {
+	client  string
+	host    string
+	port    int
+	groupID int64
+}
+
+func (e *Engine) trackActiveL7(client, host string, port int, groupID int64) func() {
+	now := time.Now().UnixMilli()
+	e.activeL7Mu.Lock()
+	if e.activeL7 == nil {
+		e.activeL7 = make(map[uint64]activeL7Entry)
+	}
+	e.activeL7Seq++
+	id := e.activeL7Seq
+	e.activeL7[id] = activeL7Entry{
+		client:  client,
+		host:    host,
+		port:    port,
+		groupID: groupID,
+		started: now,
+	}
+	e.activeL7Mu.Unlock()
+
+	var once sync.Once
+	return func() {
+		once.Do(func() {
+			e.activeL7Mu.Lock()
+			delete(e.activeL7, id)
+			e.activeL7Mu.Unlock()
+		})
+	}
+}
+
+// ActiveL7Snapshot returns a sorted snapshot of currently open Layer 7 connections.
+// If clientFilter is non-empty, only connections from that client IP are returned.
+func (e *Engine) ActiveL7Snapshot(clientFilter string) []ActiveL7Conn {
+	e.activeL7Mu.Lock()
+	agg := make(map[activeL7Key]*ActiveL7Conn, len(e.activeL7))
+	for _, entry := range e.activeL7 {
+		if clientFilter != "" && entry.client != clientFilter {
+			continue
+		}
+		k := activeL7Key{
+			client:  entry.client,
+			host:    entry.host,
+			port:    entry.port,
+			groupID: entry.groupID,
+		}
+		if cur, ok := agg[k]; ok {
+			cur.Count++
+			if entry.started < cur.Started {
+				cur.Started = entry.started
+			}
+		} else {
+			agg[k] = &ActiveL7Conn{
+				Client:  entry.client,
+				Host:    entry.host,
+				Port:    entry.port,
+				GroupID: entry.groupID,
+				Started: entry.started,
+				Count:   1,
+			}
+		}
+	}
+	e.activeL7Mu.Unlock()
+
+	out := make([]ActiveL7Conn, 0, len(agg))
+	for _, item := range agg {
+		out = append(out, *item)
+	}
+	slices.SortFunc(out, func(a, b ActiveL7Conn) int {
+		if c := cmp.Compare(a.Client, b.Client); c != 0 {
+			return c
+		}
+		if c := cmp.Compare(a.Host, b.Host); c != 0 {
+			return c
+		}
+		if c := cmp.Compare(a.Port, b.Port); c != 0 {
+			return c
+		}
+		return cmp.Compare(a.GroupID, b.GroupID)
+	})
+	return out
+}
 
 var copyBufPool = sync.Pool{
 	New: func() any {
@@ -191,6 +297,8 @@ func (e *Engine) handle(c net.Conn, tlsPort bool) {
 	e.counters.l7conns.Add(1)
 	e.counters.open.Add(1)
 	defer e.counters.open.Add(-1)
+	untrackActive := e.trackActiveL7(ev.Client, name, port, gid)
+	defer untrackActive()
 
 	b := e.acquireBucket(client)
 	defer e.releaseBucket(client, b)

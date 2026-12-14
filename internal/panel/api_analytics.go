@@ -2,6 +2,7 @@ package panel
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"net/http"
 	"net/netip"
@@ -14,6 +15,7 @@ import (
 
 	"github.com/Sir-MmD/dns-ui/internal/config"
 	"github.com/Sir-MmD/dns-ui/internal/match"
+	"github.com/Sir-MmD/dns-ui/internal/probe"
 	"github.com/Sir-MmD/dns-ui/internal/store"
 )
 
@@ -309,4 +311,252 @@ func (w *webServer) analyticsBypass(rw http.ResponseWriter, r *http.Request) {
 		w.audit(r, "change", "Analytics domain bypass added", name, "saved")
 	}
 	writeJSON(rw, map[string]any{"ok": true, "domain": name, "changed": changed})
+}
+
+type analyticsDomainTrafficItem struct {
+	store.DomainTrafficRow
+	NodeName   string   `json:"node_name,omitempty"`
+	CDNSuspect bool     `json:"cdn_suspect,omitempty"`
+	CDNReasons []string `json:"cdn_reasons,omitempty"`
+}
+
+type analyticsDomainTrafficResponse struct {
+	Items  []analyticsDomainTrafficItem `json:"items"`
+	Total  int                          `json:"total"`
+	Limit  int                          `json:"limit"`
+	Offset int                          `json:"offset"`
+	From   int64                        `json:"from"`
+	To     int64                        `json:"to"`
+}
+
+func analyticsDomainRangeDuration(name string) (time.Duration, bool) {
+	if d, ok := analyticsRanges[name]; ok {
+		return d, true
+	}
+	switch name {
+	case "7d":
+		return 7 * 24 * time.Hour, true
+	case "30d":
+		return 30 * 24 * time.Hour, true
+	default:
+		return 0, false
+	}
+}
+
+func (w *webServer) analyticsDomains(rw http.ResponseWriter, r *http.Request) {
+	q := r.URL.Query()
+	now := time.Now().UTC()
+	f := store.DomainTrafficFilter{
+		To:     now,
+		Layer:  strings.ToLower(strings.TrimSpace(q.Get("layer"))),
+		Search: strings.TrimSpace(q.Get("q")),
+	}
+	var err error
+	if f.NodeID, err = analyticsNodeID(q.Get("node_id")); err != nil {
+		writeErr(rw, http.StatusBadRequest, err.Error())
+		return
+	}
+	if raw := strings.TrimSpace(q.Get("group_id")); raw != "" && raw != "0" {
+		id, err := strconv.ParseInt(raw, 10, 64)
+		if err != nil || id < 1 {
+			writeErr(rw, http.StatusBadRequest, "invalid group_id")
+			return
+		}
+		f.GroupID = id
+	}
+	if raw := strings.TrimSpace(q.Get("limit")); raw != "" {
+		v, err := strconv.Atoi(raw)
+		if err != nil || v < 1 {
+			writeErr(rw, http.StatusBadRequest, "invalid limit")
+			return
+		}
+		f.Limit = v
+	}
+	if raw := strings.TrimSpace(q.Get("offset")); raw != "" {
+		v, err := strconv.Atoi(raw)
+		if err != nil || v < 0 {
+			writeErr(rw, http.StatusBadRequest, "invalid offset")
+			return
+		}
+		f.Offset = v
+	}
+	switch f.Layer {
+	case "", "l7", "l4", "xray", "direct":
+	default:
+		writeErr(rw, http.StatusBadRequest, "invalid layer")
+		return
+	}
+
+	if from, to := q.Get("from"), q.Get("to"); from != "" || to != "" {
+		if f.From, err = analyticsTime(from); err != nil {
+			writeErr(rw, http.StatusBadRequest, "invalid from")
+			return
+		}
+		if f.To, err = analyticsTime(to); err != nil {
+			writeErr(rw, http.StatusBadRequest, "invalid to")
+			return
+		}
+		if !f.From.Before(f.To) || f.From.Year() < 1 || f.To.Year() > 9999 {
+			writeErr(rw, http.StatusBadRequest, "invalid analytics time range")
+			return
+		}
+	} else {
+		name := q.Get("range")
+		if name == "" {
+			name = "24h"
+		}
+		if name != "all" {
+			d, ok := analyticsDomainRangeDuration(name)
+			if !ok {
+				writeErr(rw, http.StatusBadRequest, "invalid range")
+				return
+			}
+			f.From = f.To.Add(-d)
+		}
+	}
+
+	ctx, cancel := context.WithTimeout(r.Context(), 15*time.Second)
+	defer cancel()
+	if f.From.IsZero() {
+		f.From, err = w.p.DB.AnalyticsStart(ctx, f.NodeID)
+		if err != nil {
+			w.p.Log.Warn("analytics domains time range", "comp", "analytics", "err", err)
+			writeErr(rw, http.StatusInternalServerError, "could not load domain analytics")
+			return
+		}
+		if f.From.IsZero() || !f.From.Before(f.To) {
+			f.From = f.To.Add(-24 * time.Hour)
+		}
+	}
+
+	page, err := w.p.DB.DomainTraffic(ctx, f)
+	if err != nil {
+		w.p.Log.Warn("read domain analytics", "comp", "analytics", "err", err)
+		writeErr(rw, http.StatusInternalServerError, "could not load domain analytics")
+		return
+	}
+
+	nodes, _ := w.p.DB.Nodes()
+	nodeNames := make(map[int64]string, len(nodes))
+	for _, n := range nodes {
+		nodeNames[n.ID] = nodeDisplayName(n)
+	}
+
+	var bypass *match.Matcher
+	if cfg := config.LoadDNS(w.p.DB); len(cfg.GlobalBypassDomains) != 0 {
+		bypass = match.Build([]match.Group{{ID: 1, Domains: cfg.GlobalBypassDomains}}, w.p.geoSite())
+	}
+
+	items := make([]analyticsDomainTrafficItem, 0, len(page.Items))
+	for _, row := range page.Items {
+		if bypass != nil {
+			row.Bypassed = bypass.Match(row.Dest) != 0
+		}
+		suspect, reasons := ClassifyDownloadCDN(row.Dest, row.Up, row.Down, row.Conns)
+		items = append(items, analyticsDomainTrafficItem{
+			DomainTrafficRow: row,
+			NodeName:         nodeNames[row.NodeID],
+			CDNSuspect:       suspect,
+			CDNReasons:       reasons,
+		})
+	}
+
+	writeJSON(rw, analyticsDomainTrafficResponse{
+		Items:  items,
+		Total:  page.Total,
+		Limit:  page.Limit,
+		Offset: page.Offset,
+		From:   f.From.UnixMilli(),
+		To:     f.To.UnixMilli(),
+	})
+}
+
+func (w *webServer) clientDiagnostics(rw http.ResponseWriter, r *http.Request) {
+	admin := reqAdmin(r)
+	q := r.URL.Query()
+
+	client := strings.TrimSpace(q.Get("client"))
+	if client == "" {
+		if ip := clientIP(r); ip.IsValid() {
+			client = ip.Unmap().String()
+		}
+	}
+	if client == "" {
+		writeErr(rw, http.StatusBadRequest, "client IP is required")
+		return
+	}
+
+	minutes := 10
+	if raw := strings.TrimSpace(q.Get("minutes")); raw != "" {
+		v, err := strconv.Atoi(raw)
+		if err != nil || v < 1 {
+			writeErr(rw, http.StatusBadRequest, "invalid minutes")
+			return
+		}
+		minutes = v
+	}
+
+	var sinceMS int64
+	if raw := strings.TrimSpace(q.Get("since")); raw != "" {
+		v, err := strconv.ParseInt(raw, 10, 64)
+		if err != nil || v < 0 {
+			writeErr(rw, http.StatusBadRequest, "invalid since")
+			return
+		}
+		sinceMS = v
+	}
+
+	ctx, cancel := context.WithTimeout(r.Context(), 15*time.Second)
+	defer cancel()
+
+	report, err := w.p.DiagnoseClientDomains(ctx, admin, client, minutes, sinceMS)
+	if err != nil {
+		if errors.Is(err, errClientForbidden) {
+			writeErr(rw, http.StatusForbidden, "access denied for this client")
+			return
+		}
+		if strings.Contains(err.Error(), "invalid client IP") {
+			writeErr(rw, http.StatusBadRequest, err.Error())
+			return
+		}
+		w.p.Log.Warn("client diagnostics failed", "comp", "diagnostics", "client", client, "err", err)
+		writeErr(rw, http.StatusInternalServerError, "could not run client diagnostics")
+		return
+	}
+	writeJSON(rw, report)
+}
+
+func (w *webServer) diagnosticsProbe(rw http.ResponseWriter, r *http.Request) {
+	var req struct {
+		Domain  string `json:"domain"`
+		TCPOnly bool   `json:"tcp_only"`
+	}
+	if err := readJSON(r, &req); err != nil {
+		writeErr(rw, http.StatusBadRequest, err.Error())
+		return
+	}
+	domain := strings.TrimSpace(req.Domain)
+	if domain == "" {
+		writeErr(rw, http.StatusBadRequest, "domain is required")
+		return
+	}
+
+	ctx, cancel := context.WithTimeout(r.Context(), 15*time.Second)
+	defer cancel()
+
+	if req.TCPOnly {
+		res := probe.ProbeDomain(ctx, domain, probe.DomainProbeOptions{
+			Timeout: 4 * time.Second,
+			TCPOnly: true,
+		})
+		writeJSON(rw, res)
+		return
+	}
+
+	res, err := w.p.ProbeDomainDualVantage(ctx, domain, false)
+	if err != nil {
+		writeErr(rw, http.StatusBadRequest, err.Error())
+		return
+	}
+	writeJSON(rw, res)
 }

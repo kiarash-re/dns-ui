@@ -14,6 +14,7 @@ import (
 
 	"github.com/Sir-MmD/dns-ui/internal/config"
 	"github.com/Sir-MmD/dns-ui/internal/logs"
+	"github.com/Sir-MmD/dns-ui/internal/match"
 	"github.com/Sir-MmD/dns-ui/internal/mcp"
 	"github.com/Sir-MmD/dns-ui/internal/store"
 	"github.com/Sir-MmD/dns-ui/internal/version"
@@ -427,6 +428,170 @@ func (w *webServer) registerMCPTools(s *mcp.Server, admin *store.Admin) {
 				"api":      config.LoadAPI(w.p.DB),
 				"update":   config.LoadUpdate(w.p.DB),
 			}, nil
+		},
+	})
+
+	s.RegisterTool(mcp.Tool{
+		Name:        "diagnose_client_domains",
+		Description: "Correlate a client's recent DNS queries and L7/L4 connections to diagnose routing misses, direct fallbacks, and heavy download CDNs. Resellers may only inspect clients they own.",
+		ReadOnly:    true, Annotations: ro,
+		InputSchema: schema(map[string]any{
+			"client":  map[string]any{"type": "string", "description": "Client IP address to diagnose"},
+			"minutes": map[string]any{"type": "integer", "description": "Lookback window in minutes (default 10)"},
+		}, "client"),
+		Handler: func(ctx context.Context, raw json.RawMessage) (any, error) {
+			var in struct {
+				Client  string `json:"client"`
+				Minutes int    `json:"minutes"`
+			}
+			if err := json.Unmarshal(raw, &in); err != nil {
+				return nil, err
+			}
+			if in.Minutes <= 0 {
+				in.Minutes = 10
+			}
+			return w.p.DiagnoseClientDomains(ctx, admin, strings.TrimSpace(in.Client), in.Minutes, 0)
+		},
+	})
+
+	regSuper(mcp.Tool{
+		Name:        "list_domain_traffic",
+		Description: "List per-domain traffic analytics (bytes, connections, group, Xray usage, bypass and probe status) filtered by time range, node, group, layer, or search query.",
+		ReadOnly:    true, Annotations: ro,
+		InputSchema: schema(map[string]any{
+			"range":    map[string]any{"type": "string", "description": "Time range: 1h, 2h, 4h, 6h, 12h, 24h (default), 2d, 3d, 5d, 1w, 2w, 1m, or all"},
+			"node_id":  map[string]any{"type": "integer", "description": "Optional node ID filter"},
+			"group_id": map[string]any{"type": "integer", "description": "Optional DNS group ID filter"},
+			"layer":    map[string]any{"type": "string", "description": "Optional layer filter: l7, l4, xray, or direct"},
+			"q":        map[string]any{"type": "string", "description": "Optional domain substring filter"},
+			"limit":    map[string]any{"type": "integer", "description": "Max rows (default 50, max 500)"},
+			"offset":   map[string]any{"type": "integer", "description": "Pagination offset"},
+		}),
+		Handler: func(ctx context.Context, raw json.RawMessage) (any, error) {
+			var in struct {
+				Range   string `json:"range"`
+				NodeID  int64  `json:"node_id"`
+				GroupID int64  `json:"group_id"`
+				Layer   string `json:"layer"`
+				Q       string `json:"q"`
+				Limit   int    `json:"limit"`
+				Offset  int    `json:"offset"`
+			}
+			if len(raw) > 0 {
+				if err := json.Unmarshal(raw, &in); err != nil {
+					return nil, err
+				}
+			}
+			now := time.Now().UTC()
+			rng := strings.TrimSpace(in.Range)
+			if rng == "" {
+				rng = "24h"
+			}
+			f := store.DomainTrafficFilter{
+				To:      now,
+				NodeID:  in.NodeID,
+				GroupID: in.GroupID,
+				Layer:   strings.TrimSpace(in.Layer),
+				Search:  strings.TrimSpace(in.Q),
+				Limit:   in.Limit,
+				Offset:  in.Offset,
+			}
+			if rng == "all" {
+				start, err := w.p.DB.AnalyticsStart(ctx, in.NodeID)
+				if err != nil {
+					return nil, err
+				}
+				if start.IsZero() || !start.Before(now) {
+					start = now.Add(-24 * time.Hour)
+				}
+				f.From = start
+			} else {
+				d, ok := analyticsRanges[rng]
+				if !ok {
+					return nil, fmt.Errorf("invalid range %q", rng)
+				}
+				f.From = now.Add(-d)
+			}
+			page, err := w.p.DB.DomainTraffic(ctx, f)
+			if err != nil {
+				return nil, err
+			}
+			cfg := config.LoadDNS(w.p.DB)
+			if len(page.Items) > 0 && len(cfg.GlobalBypassDomains) > 0 {
+				bypass := match.Build([]match.Group{{ID: 1, Domains: cfg.GlobalBypassDomains}}, w.p.geoSite())
+				for i := range page.Items {
+					page.Items[i].Bypassed = bypass.Match(page.Items[i].Dest) != 0
+				}
+			}
+			return page, nil
+		},
+	})
+
+	regSuper(mcp.Tool{
+		Name:        "list_discovered_domains",
+		Description: "List domains evaluated by dual-vantage discovery, filtered by classification status, review state, source, or search substring.",
+		ReadOnly:    true, Annotations: ro,
+		InputSchema: schema(map[string]any{
+			"status": map[string]any{"type": "string", "description": "Classification status: open, filtered, sanctioned, non_http, or inconclusive"},
+			"state":  map[string]any{"type": "string", "description": "Review state: pending, approved, or ignored"},
+			"source": map[string]any{"type": "string", "description": "Discovery source: direct_dns, l7_no_conn, analytics, or manual"},
+			"q":      map[string]any{"type": "string", "description": "Domain substring filter"},
+			"limit":  map[string]any{"type": "integer", "description": "Max rows (default 50, max 500)"},
+			"offset": map[string]any{"type": "integer", "description": "Pagination offset"},
+		}),
+		Handler: func(ctx context.Context, raw json.RawMessage) (any, error) {
+			var in struct {
+				Status string `json:"status"`
+				State  string `json:"state"`
+				Source string `json:"source"`
+				Q      string `json:"q"`
+				Limit  int    `json:"limit"`
+				Offset int    `json:"offset"`
+			}
+			if len(raw) > 0 {
+				if err := json.Unmarshal(raw, &in); err != nil {
+					return nil, err
+				}
+			}
+			items, total, err := w.p.DB.ListDomainProbes(ctx, store.DomainProbeFilter{
+				Status: strings.TrimSpace(in.Status),
+				State:  strings.TrimSpace(in.State),
+				Source: strings.TrimSpace(in.Source),
+				Search: strings.TrimSpace(in.Q),
+				Limit:  in.Limit,
+				Offset: in.Offset,
+			})
+			if err != nil {
+				return nil, err
+			}
+			if items == nil {
+				items = []store.DomainProbe{}
+			}
+			return map[string]any{
+				"items":    items,
+				"total":    total,
+				"settings": w.p.loadDiscoverySettings(),
+			}, nil
+		},
+	})
+
+	regSuper(mcp.Tool{
+		Name:        "probe_domain",
+		Description: "Run a live dual-vantage (Iran vs Foreign) DNS/TCP/TLS/HTTP probe for a domain and classify whether it is open, filtered, sanctioned, non_http, or inconclusive.",
+		ReadOnly:    true, Annotations: ro,
+		InputSchema: schema(map[string]any{
+			"domain": map[string]any{"type": "string", "description": "Domain name to probe"},
+			"save":   map[string]any{"type": "boolean", "description": "Optionally save the probe result to domain_probes"},
+		}, "domain"),
+		Handler: func(ctx context.Context, raw json.RawMessage) (any, error) {
+			var in struct {
+				Domain string `json:"domain"`
+				Save   bool   `json:"save"`
+			}
+			if err := json.Unmarshal(raw, &in); err != nil {
+				return nil, err
+			}
+			return w.p.ProbeDomainDualVantage(ctx, in.Domain, in.Save)
 		},
 	})
 
@@ -1222,6 +1387,29 @@ func (w *webServer) registerMCPTools(s *mcp.Server, admin *store.Admin) {
 				out["warning"] = warn
 			}
 			return out, nil
+		},
+	})
+
+	regSuper(mcp.Tool{
+		Name:        "review_discovered_domain",
+		Description: "Apply an explicit review action to a discovered domain: add_to_group, exclude_from_group, global_bypass, or ignore. Rebuilds routing when changed and records an audit entry.",
+		ReadOnly:    false, Annotations: wr,
+		InputSchema: schema(map[string]any{
+			"domain":   map[string]any{"type": "string", "description": "Discovered domain name"},
+			"action":   map[string]any{"type": "string", "enum": []string{"add_to_group", "exclude_from_group", "global_bypass", "ignore"}, "description": "Review action to apply"},
+			"group_id": map[string]any{"type": "integer", "description": "Target DNS group ID (required for add_to_group and exclude_from_group)"},
+			"pattern":  map[string]any{"type": "string", "description": "Optional domain rule pattern (defaults to domain)"},
+		}, "domain", "action"),
+		Handler: func(ctx context.Context, raw json.RawMessage) (any, error) {
+			var req DiscoveryReviewRequest
+			if err := json.Unmarshal(raw, &req); err != nil {
+				return nil, err
+			}
+			actor := "mcp"
+			if admin != nil && admin.Username != "" {
+				actor = admin.Username
+			}
+			return w.p.ReviewDiscoveredDomain(ctx, actor, req)
 		},
 	})
 }

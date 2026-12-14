@@ -1,5 +1,6 @@
-import { $, busy, closeModals, confirmBox, del, esc, fail, flag, get, icon, openModal, patch, post, put, short, start, toast } from '../common';
+import { $, busy, bytes, closeModals, confirmBox, del, esc, fail, flag, fmt, get, icon, openModal, patch, post, put, short, start, toast } from '../common';
 import { t } from '../i18n';
+import { renderPresetGroups, togglePresetDomains } from '../presets';
 import { mountProbes } from '../probes';
 
 interface Port { proto: string; from: number | ''; to?: number | '' }
@@ -16,16 +17,54 @@ interface LookupResult {
   group?: string; group_id?: number; node_id?: number; layer?: string; ms: number; error?: string;
 }
 
+interface DomainProbeResult {
+  domain?: string;
+  dns_ips?: string[];
+  dns_poisoned?: boolean;
+  dns_err?: string;
+  tcp_443_ok?: boolean;
+  tcp_80_ok?: boolean;
+  tls_ok?: boolean;
+  tls_err?: string;
+  http_status?: number;
+  geo_blocked?: boolean;
+  geo_hint?: string;
+  challenge?: boolean;
+  latency_ms?: number;
+  err?: string;
+}
+interface DiscoveryItem {
+  domain: string;
+  root_domain?: string;
+  status: string;
+  ir_result?: DomainProbeResult | string | null;
+  foreign_result?: DomainProbeResult | string | null;
+  hits_24h?: number;
+  bytes_24h?: number;
+  source?: string;
+  checked_at?: number;
+  state?: string;
+}
+interface DiscoverySettings {
+  enabled: boolean;
+  interval_hours: number;
+  min_hits: number;
+  max_per_hour: number;
+  concurrency: number;
+  ir_node_id: number;
+  foreign_node_id: number;
+  notify_telegram: boolean;
+  last_run?: number;
+}
+interface DiscoveryListRes {
+  items: DiscoveryItem[];
+  total: number;
+  limit: number;
+  offset: number;
+  settings?: DiscoverySettings;
+}
+
 const PNAME: Record<string, string> = { tcp: 'TCP', udp: 'UDP', both: 'TCP+UDP' };
-const CDN_PRESETS: Record<string, string[]> = {
-  steam: ['*.steamcontent.com', '*.akamai.steamstatic.com', '*.cdn.steampipe.steamcontent.com'],
-  xbox: ['assets1.xboxlive.com', 'assets2.xboxlive.com', 'dlassets.xboxlive.com', 'xvcf1.xboxlive.com', 'xvcf2.xboxlive.com'],
-  playstation: ['gst.prod.dl.playstation.net', 'gs2.ww.prod.dl.playstation.net', '*.dl.playstation.net'],
-  epic: ['fastly-download.epicgames.com', 'cloudflare.epicgamescdn.com', 'download.epicgames.com', 'download2.epicgames.com', 'download3.epicgames.com', 'download4.epicgames.com'],
-  battlenet: ['level3.blizzard.com', 'blzddist1-a.akamaihd.net', 'blzddist2-a.akamaihd.net', '*.cdn.blizzard.com'],
-  riot: ['l3cdn.riotgames.com', 'riotgamespatcher-a.akamaihd.net', '*.dyn.riotcdn.net'],
-  ea: ['akamai.cdn.ea.com', 'lvlt.cdn.ea.com', 'eaassets-a.akamaihd.net', 'origin-a.akamaihd.net', 'blaze.ea.com', '*.blaze.ea.com', 'qoscoordinator.gameservices.ea.com'],
-};
 function tr(key: string, fallback: string, vars?: Record<string, string | number>): string {
   const v = t(key, vars);
   return v && v !== key ? v : fallback;
@@ -97,10 +136,280 @@ start(async () => {
   }
   async function load() {
     [groups, nodes] = await Promise.all([get<Group[]>('groups'), get<Node[]>('nodes')]);
+    $('n-groups').textContent = groups.length ? short(groups.length) : '';
     draw();
+    populateDiscNodeSelects();
   }
   await load();
   mountProbes(load);
+
+  // ---- tabs (DNS Groups / Discovery) ----
+  const dnsTabs = $('dns-tabs');
+  let discLoaded = false;
+  function showDnsTab(tab: string) {
+    dnsTabs.querySelectorAll('.tab').forEach(b => b.classList.toggle('on', b.getAttribute('data-t') === tab));
+    document.querySelectorAll('.content > .pane').forEach(p => p.classList.toggle('on', p.getAttribute('data-p') === tab));
+    if (tab === 'discovery' && !discLoaded) { discLoaded = true; void loadDiscovery(true); }
+    history.replaceState(null, '', tab === 'groups' ? location.pathname + location.search : '#' + tab);
+  }
+  dnsTabs.addEventListener('click', e => {
+    const b = (e.target as HTMLElement).closest('.tab');
+    if (b) showDnsTab(b.getAttribute('data-t')!);
+  });
+
+  // ---- Discovery / Suggested Domains ----
+  let discItems: DiscoveryItem[] = [];
+  let discTotal = 0;
+  let discPage = 1;
+  const discLimit = 50;
+  let discSeq = 0;
+  let discSettingsFilled = false;
+
+  function parseProbe(raw: DomainProbeResult | string | null | undefined): DomainProbeResult | null {
+    if (!raw) return null;
+    if (typeof raw === 'string') {
+      try { return JSON.parse(raw) as DomainProbeResult; } catch { return null; }
+    }
+    return raw;
+  }
+  function renderVantage(title: string, raw: DomainProbeResult | string | null | undefined): string {
+    const p = parseProbe(raw);
+    if (!p) return '<div class="disc-vantage"><b>' + esc(title) + '</b><span class="dim">—</span></div>';
+    const ipLine = p.dns_poisoned
+      ? '<span class="disc-poison">DNS POISONED' + (p.dns_ips && p.dns_ips.length ? ' (' + esc(p.dns_ips[0]) + ')' : '') + '</span>'
+      : p.dns_err
+        ? '<span class="disc-err">DNS: ' + esc(p.dns_err) + '</span>'
+        : 'DNS: ' + esc(p.dns_ips && p.dns_ips.length ? p.dns_ips[0] : '—');
+    const tlsLine = p.tls_ok
+      ? '<span class="disc-ok">TLS: OK</span>'
+      : p.tls_err
+        ? '<span class="disc-err">TLS: ' + esc(p.tls_err.slice(0, 48)) + '</span>'
+        : (p.tcp_443_ok ? 'TCP 443: OK' : '<span class="disc-err">TCP 443: fail</span>');
+    const httpParts: string[] = [];
+    if (p.http_status) httpParts.push('HTTP ' + p.http_status);
+    if (p.geo_blocked) httpParts.push('Geo-blocked');
+    if (p.challenge) httpParts.push('Challenge');
+    if (p.latency_ms) httpParts.push(Math.round(p.latency_ms) + 'ms');
+    const thirdLine = httpParts.length ? esc(httpParts.join(' · ')) : (p.err ? '<span class="disc-err">' + esc(p.err.slice(0, 48)) + '</span>' : '');
+    return '<div class="disc-vantage"><b>' + esc(title) + '</b><div>' + ipLine + '</div><div>' + tlsLine + '</div>' + (thirdLine ? '<div>' + thirdLine + '</div>' : '') + '</div>';
+  }
+  function discStatusBadge(status: string): string {
+    const k = (status || '').toLowerCase();
+    const labels: Record<string, string> = {
+      filtered: 'Filtered',
+      sanctioned: 'Sanctioned',
+      non_http: 'Non-HTTP',
+      open: 'Open',
+      inconclusive: 'Inconclusive',
+    };
+    return '<span class="pill pill--' + esc(k || 'inconclusive') + '">' + esc(labels[k] || status || 'Inconclusive') + '</span>';
+  }
+  function discSourceBadge(source?: string): string {
+    const k = (source || '').toLowerCase();
+    const labels: Record<string, string> = {
+      direct_dns: 'DIRECT DNS',
+      l7_no_conn: 'L7 No-Conn',
+      analytics: 'Analytics',
+      conn: 'Analytics',
+      manual: 'Manual',
+    };
+    return '<span class="dtag sm">' + esc(labels[k] || source || 'Manual') + '</span>';
+  }
+  function populateDiscNodeSelects() {
+    const irSel = $<HTMLSelectElement>('ds-ir-node');
+    const frSel = $<HTMLSelectElement>('ds-foreign-node');
+    if (!irSel || !frSel) return;
+    const prevIr = irSel.value, prevFr = frSel.value;
+    const opts = '<option value="0">Auto</option>' + nodes.map(n => {
+      const lbl = (n.local ? 'This server (panel)' : n.name) + (n.cc ? ' [' + n.cc + ']' : '');
+      return '<option value="' + n.id + '">' + esc(lbl) + '</option>';
+    }).join('');
+    irSel.innerHTML = opts;
+    frSel.innerHTML = opts;
+    if (prevIr) irSel.value = prevIr;
+    if (prevFr) frSel.value = prevFr;
+  }
+  function fillDiscSettings(s?: DiscoverySettings) {
+    if (!s) return;
+    populateDiscNodeSelects();
+    $<HTMLInputElement>('ds-enabled').checked = !!s.enabled;
+    $<HTMLInputElement>('ds-tg').checked = !!s.notify_telegram;
+    $<HTMLInputElement>('ds-interval').value = String(s.interval_hours ?? 6);
+    $<HTMLInputElement>('ds-min-hits').value = String(s.min_hits ?? 5);
+    $<HTMLInputElement>('ds-max-hour').value = String(s.max_per_hour ?? 100);
+    $<HTMLInputElement>('ds-concurrency').value = String(s.concurrency ?? 4);
+    $<HTMLSelectElement>('ds-ir-node').value = String(s.ir_node_id || 0);
+    $<HTMLSelectElement>('ds-foreign-node').value = String(s.foreign_node_id || 0);
+    discSettingsFilled = true;
+  }
+  function drawDiscovery() {
+    const tbody = $('disc-rows');
+    if (!discItems.length) {
+      tbody.innerHTML = '<tr><td colspan="6" class="empty">No discovered domains match these filters. Click <b>Run Discovery Now</b> or enter a domain to probe.</td></tr>';
+    } else {
+      tbody.innerHTML = discItems.map(item => {
+        const hitsText = fmt(item.hits_24h || 0) + ' hits' + (item.bytes_24h && item.bytes_24h > 0 ? '<div class="disc-sub">' + bytes(item.bytes_24h) + '</div>' : '');
+        const stateTag = item.state && item.state !== 'pending' ? ' <span class="dtag sm">' + esc(item.state) + '</span>' : '';
+        return '<tr>'
+          + '<td class="mono wrap"><b>' + esc(item.domain) + '</b>' + stateTag
+          + (item.root_domain && item.root_domain !== item.domain ? '<div class="disc-sub">root: ' + esc(item.root_domain) + '</div>' : '')
+          + '</td>'
+          + '<td>' + discStatusBadge(item.status) + '</td>'
+          + '<td>' + discSourceBadge(item.source) + '</td>'
+          + '<td class="mono r">' + hitsText + '</td>'
+          + '<td><div class="disc-cmp">' + renderVantage('Iran', item.ir_result) + renderVantage('Foreign', item.foreign_result) + '</div></td>'
+          + '<td><div class="disc-acts">'
+          + '<button type="button" class="btn btn--primary" data-disc-add="' + esc(item.domain) + '" data-disc-root="' + esc(item.root_domain || item.domain) + '">Add to Group</button>'
+          + '<button type="button" class="btn" data-disc-bypass="' + esc(item.domain) + '">Bypass</button>'
+          + '<button type="button" class="btn" data-disc-ignore="' + esc(item.domain) + '">Ignore</button>'
+          + '<button type="button" class="btn" data-disc-recheck="' + esc(item.domain) + '">Re-check</button>'
+          + '</div></td>'
+          + '</tr>';
+      }).join('');
+    }
+    const pages = Math.max(1, Math.ceil(discTotal / discLimit));
+    const from = discTotal ? (discPage - 1) * discLimit + 1 : 0;
+    const to = Math.min(discTotal, discPage * discLimit);
+    $('disc-info').textContent = discTotal ? fmt(from) + '–' + fmt(to) + ' of ' + fmt(discTotal) + ' domains' : '0 domains';
+    $('disc-page').textContent = discPage + ' / ' + pages;
+    $<HTMLButtonElement>('disc-prev').disabled = discPage <= 1;
+    $<HTMLButtonElement>('disc-next').disabled = discPage >= pages;
+  }
+  async function loadDiscovery(resetPage = false) {
+    if (resetPage) discPage = 1;
+    const qs = new URLSearchParams();
+    const st = $<HTMLSelectElement>('disc-status').value;
+    const state = $<HTMLSelectElement>('disc-state').value;
+    const q = $<HTMLInputElement>('disc-q').value.trim();
+    if (st) qs.set('status', st);
+    if (state) qs.set('state', state);
+    if (q) qs.set('q', q);
+    qs.set('limit', String(discLimit));
+    qs.set('offset', String((discPage - 1) * discLimit));
+    const my = ++discSeq;
+    try {
+      const res = await get<DiscoveryListRes>('discovery/domains?' + qs.toString());
+      if (my !== discSeq) return;
+      discItems = res.items || [];
+      discTotal = res.total ?? discItems.length;
+      if (state === 'pending' && !st && !q) {
+        $('n-disc').textContent = discTotal ? short(discTotal) : '';
+      }
+      if (!discSettingsFilled && res.settings) fillDiscSettings(res.settings);
+      drawDiscovery();
+    } catch (e) {
+      if (my === discSeq) fail(e);
+    }
+  }
+  // Fetch pending count badge in background on initial load
+  get<DiscoveryListRes>('discovery/domains?state=pending&limit=1').then(r => {
+    if (r && r.total > 0) $('n-disc').textContent = short(r.total);
+    if (r && r.settings && !discSettingsFilled) fillDiscSettings(r.settings);
+  }).catch(() => { /* optional */ });
+
+  $<HTMLSelectElement>('disc-status').addEventListener('change', () => { void loadDiscovery(true); });
+  $<HTMLSelectElement>('disc-state').addEventListener('change', () => { void loadDiscovery(true); });
+  let discSearchTimer = 0;
+  $<HTMLInputElement>('disc-q').addEventListener('input', () => {
+    clearTimeout(discSearchTimer);
+    discSearchTimer = window.setTimeout(() => { void loadDiscovery(true); }, 250);
+  });
+  $('disc-prev').addEventListener('click', () => { if (discPage > 1) { discPage -= 1; void loadDiscovery(false); } });
+  $('disc-next').addEventListener('click', () => {
+    const pages = Math.max(1, Math.ceil(discTotal / discLimit));
+    if (discPage < pages) { discPage += 1; void loadDiscovery(false); }
+  });
+  $('disc-run').addEventListener('click', e => busy(e.currentTarget as HTMLElement, async () => {
+    const r = await post<{ ok: boolean; probed: number; flagged: number }>('discovery/run');
+    toast('Discovery sweep done: ' + fmt(r.probed) + ' probed, ' + fmt(r.flagged) + ' flagged');
+    await loadDiscovery(true);
+  }).catch(fail));
+  async function runManualProbe(btn: HTMLElement) {
+    const domain = $<HTMLInputElement>('disc-probe-domain').value.trim();
+    if (!domain) { fail('Enter a domain to probe'); return; }
+    await busy(btn, async () => {
+      const r = await post<{ domain: string; status: string; reason?: string }>('discovery/probe', { domain, save: true });
+      toast(r.domain + ': ' + r.status + (r.reason ? ' — ' + r.reason : ''));
+      $<HTMLInputElement>('disc-probe-domain').value = '';
+      await loadDiscovery(true);
+    }).catch(fail);
+  }
+  $('disc-probe-btn').addEventListener('click', e => { void runManualProbe(e.currentTarget as HTMLElement); });
+  $('disc-probe-domain').addEventListener('keydown', e => {
+    if (e.key === 'Enter') { e.preventDefault(); void runManualProbe($('disc-probe-btn')); }
+  });
+  $('ds-save').addEventListener('click', e => busy(e.currentTarget as HTMLElement, async () => {
+    const body = {
+      enabled: $<HTMLInputElement>('ds-enabled').checked,
+      interval_hours: +$<HTMLInputElement>('ds-interval').value || 6,
+      min_hits: +$<HTMLInputElement>('ds-min-hits').value || 5,
+      max_per_hour: +$<HTMLInputElement>('ds-max-hour').value || 100,
+      concurrency: +$<HTMLInputElement>('ds-concurrency').value || 4,
+      ir_node_id: +$<HTMLSelectElement>('ds-ir-node').value || 0,
+      foreign_node_id: +$<HTMLSelectElement>('ds-foreign-node').value || 0,
+      notify_telegram: $<HTMLInputElement>('ds-tg').checked,
+    };
+    const saved = await put<DiscoverySettings>('discovery/settings', body);
+    fillDiscSettings(saved);
+    toast('Discovery settings saved');
+  }).catch(fail));
+
+  $('disc-rows').addEventListener('click', async e => {
+    const el = e.target as HTMLElement;
+    const addBtn = el.closest<HTMLElement>('[data-disc-add]');
+    if (addBtn) {
+      const domain = addBtn.getAttribute('data-disc-add')!;
+      $<HTMLInputElement>('da-domain').value = domain;
+      $<HTMLInputElement>('da-pattern').value = domain;
+      const gsel = $<HTMLSelectElement>('da-group');
+      gsel.innerHTML = groups.length
+        ? groups.map(g => '<option value="' + g.id + '">' + esc(g.name) + ' (' + esc(g.layer) + ')</option>').join('')
+        : '<option value="">No DNS groups available</option>';
+      openModal('m-disc-add');
+      return;
+    }
+    const bypBtn = el.closest<HTMLElement>('[data-disc-bypass]');
+    if (bypBtn) {
+      const domain = bypBtn.getAttribute('data-disc-bypass')!;
+      await busy(bypBtn, async () => {
+        await post('discovery/review', { domain, action: 'global_bypass' });
+        toast(domain + ' added to global bypass');
+        await loadDiscovery(false);
+      }).catch(fail);
+      return;
+    }
+    const ignBtn = el.closest<HTMLElement>('[data-disc-ignore]');
+    if (ignBtn) {
+      const domain = ignBtn.getAttribute('data-disc-ignore')!;
+      await busy(ignBtn, async () => {
+        await post('discovery/review', { domain, action: 'ignore' });
+        toast(domain + ' ignored');
+        await loadDiscovery(false);
+      }).catch(fail);
+      return;
+    }
+    const recBtn = el.closest<HTMLElement>('[data-disc-recheck]');
+    if (recBtn) {
+      const domain = recBtn.getAttribute('data-disc-recheck')!;
+      await busy(recBtn, async () => {
+        const r = await post<{ domain: string; status: string; reason?: string }>('discovery/probe', { domain, save: true });
+        toast(r.domain + ': ' + r.status + (r.reason ? ' — ' + r.reason : ''));
+        await loadDiscovery(false);
+      }).catch(fail);
+    }
+  });
+  $('da-confirm').addEventListener('click', e => busy(e.currentTarget as HTMLElement, async () => {
+    const domain = $<HTMLInputElement>('da-domain').value.trim();
+    const pattern = $<HTMLInputElement>('da-pattern').value.trim() || domain;
+    const group_id = +$<HTMLSelectElement>('da-group').value;
+    if (!group_id) { fail('Select a DNS group first'); return; }
+    await post('discovery/review', { domain, action: 'add_to_group', group_id, pattern });
+    closeModals();
+    toast('Added ' + pattern + ' to group');
+    await Promise.all([load(), loadDiscovery(false)]);
+  }).catch(fail));
+
+  if (location.hash === '#discovery') showDnsTab('discovery');
   get<{ sites: { name: string; rules: number }[] }>('geo/sites').then(r => { sites = r.sites; }).catch(fail);
   get<{ settings: { enabled?: boolean; outbounds: { tag: string; name: string; enabled: boolean }[] } }>('xray').then(r => {
     xrayEnabled = !!(r.settings && r.settings.enabled);
@@ -136,12 +445,7 @@ start(async () => {
   $('dombox').addEventListener('click', e => { if (!(e.target as HTMLElement).closest('button')) $('f-dom-q').focus(); });
 
   function syncExclPresets() {
-    $('f-excl-presets').querySelectorAll<HTMLButtonElement>('[data-cdn]').forEach(btn => {
-      const key = btn.getAttribute('data-cdn')!;
-      const preset = CDN_PRESETS[key] || [];
-      const active = preset.length > 0 && preset.every(d => excl.indexOf(d) > -1);
-      btn.classList.toggle('on', active);
-    });
+    $('f-excl-presets').innerHTML = renderPresetGroups('cdn', excl);
   }
   function drawExcl() {
     $('f-excl').innerHTML = excl.map((d, i) => '<span class="dtag ' + kind(d) + '">' + esc(d) + '<button type="button" data-rme="' + i + '" aria-label="Remove">' + icon('i-x', 'icon-14') + '</button></span>').join('');
@@ -167,15 +471,7 @@ start(async () => {
   $('f-excl-presets').addEventListener('click', e => {
     const btn = (e.target as HTMLElement).closest<HTMLButtonElement>('[data-cdn]');
     if (!btn) return;
-    const preset = CDN_PRESETS[btn.getAttribute('data-cdn')!] || [];
-    const allIn = preset.length > 0 && preset.every(d => excl.indexOf(d) > -1);
-    if (allIn) {
-      excl = excl.filter(d => preset.indexOf(d) < 0);
-    } else {
-      for (const d of preset) {
-        if (excl.indexOf(d) < 0) excl.push(d);
-      }
-    }
+    excl = togglePresetDomains(excl, btn.getAttribute('data-cdn')!);
     drawExcl();
   });
 

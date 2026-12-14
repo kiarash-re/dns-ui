@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"math"
+	"strings"
 	"time"
 
 	"github.com/jackc/pgx/v5"
@@ -245,7 +246,7 @@ func (d *DB) Analytics(ctx context.Context, f AnalyticsFilter) (AnalyticsReport,
 	domain, domainArgs := d.analyticsSource("roll_domain_traffic", "bucket,node_id,group_id,dest,via_xray,up,down", f)
 	queries.Queue(`SELECT dest,node_id,group_id,via_xray,SUM(up)::bigint,SUM(down)::bigint
 		FROM (`+domain+`) d WHERE dest<>'' GROUP BY 1,2,3,4
-		HAVING SUM(up)+SUM(down)>0 ORDER BY SUM(up)+SUM(down) DESC,dest,node_id,group_id,via_xray LIMIT 50`, domainArgs...)
+		HAVING SUM(up)+SUM(down)>0 ORDER BY SUM(up)+SUM(down) DESC,dest,node_id,group_id,via_xray LIMIT 200`, domainArgs...)
 
 	dns, args := d.analyticsSource("roll_dns", "bucket,node_id,layer,n,hits,udp,tcp,dot,doh,latency", f)
 	queries.Queue(`SELECT `+analyticsBucket("bucket", f.Period)+`,SUM(n)::bigint,SUM(hits)::bigint,
@@ -382,4 +383,244 @@ func (d *DB) Analytics(ctx context.Context, f AnalyticsFilter) (AnalyticsReport,
 		return report, fmt.Errorf("system history: %w", err)
 	}
 	return report, batch.Close()
+}
+
+type DomainTrafficFilter struct {
+	From, To time.Time
+	NodeID   int64
+	GroupID  int64
+	Layer    string // "", "l7", "l4", "xray", "direct"
+	Search   string
+	Limit    int // default 50, max 500
+	Offset   int
+}
+
+type DomainTrafficRow struct {
+	Dest            string   `json:"dest"`
+	NodeID          int64    `json:"node_id"`
+	GroupID         int64    `json:"group_id"`
+	GroupName       string   `json:"group_name,omitempty"`
+	ViaXray         bool     `json:"via_xray"`
+	Bypassed        bool     `json:"bypassed"`
+	Up              int64    `json:"up"`
+	Down            int64    `json:"down"`
+	Total           int64    `json:"total"`
+	Conns           int64    `json:"conns"`
+	L4Samples       int64    `json:"l4_samples"`
+	AvgBytesPerConn *float64 `json:"avg_bytes_per_conn"`
+	ProbeStatus     string   `json:"probe_status,omitempty"`
+	ProbeCheckedAt  int64    `json:"probe_checked_at,omitempty"`
+}
+
+type DomainTrafficPage struct {
+	Items  []DomainTrafficRow `json:"items"`
+	Total  int                `json:"total"`
+	Limit  int                `json:"limit"`
+	Offset int                `json:"offset"`
+}
+
+func normalizeDomainTrafficFilter(f DomainTrafficFilter) (int, int, string) {
+	limit := f.Limit
+	if limit <= 0 {
+		limit = 50
+	}
+	if limit > 500 {
+		limit = 500
+	}
+	offset := f.Offset
+	if offset < 0 {
+		offset = 0
+	}
+	layer := strings.ToLower(strings.TrimSpace(f.Layer))
+	return limit, offset, layer
+}
+
+func computeAvgBytesPerConn(total, conns int64) *float64 {
+	if conns <= 0 {
+		return nil
+	}
+	v := float64(total) / float64(conns)
+	return &v
+}
+
+// DomainTraffic returns paginated per-domain traffic enriched with group names,
+// separate closed L7 connection and L4 sample counts, and domain probe status.
+func (d *DB) DomainTraffic(ctx context.Context, f DomainTrafficFilter) (DomainTrafficPage, error) {
+	limit, offset, layer := normalizeDomainTrafficFilter(f)
+	page := DomainTrafficPage{
+		Items:  []DomainTrafficRow{},
+		Limit:  limit,
+		Offset: offset,
+	}
+
+	to := f.To.UTC()
+	if to.IsZero() {
+		to = time.Now().UTC()
+	}
+	from := f.From.UTC()
+	if from.IsZero() {
+		from = to.Add(-24 * time.Hour)
+	}
+
+	period := 5 * time.Minute
+	span := to.Sub(from)
+	if span >= 7*24*time.Hour {
+		period = 24 * time.Hour
+	} else if span >= 6*time.Hour {
+		period = time.Hour
+	}
+
+	domainSrc, args := d.analyticsSource("roll_domain_traffic", "bucket,node_id,group_id,dest,via_xray,up,down", AnalyticsFilter{
+		From:   from,
+		To:     to,
+		NodeID: f.NodeID,
+		Period: period,
+	})
+	bind := func(v any) string {
+		args = append(args, v)
+		return fmt.Sprintf("$%d", len(args))
+	}
+
+	aggConds := []string{"dest <> ''"}
+	connConds := []string{
+		"dest <> ''",
+		"($3::bigint = 0 OR node_id = $3)",
+	}
+	connFromPH := bind(from)
+	connToPH := bind(to)
+	connConds = append(connConds,
+		fmt.Sprintf("ts < %s", connToPH),
+		fmt.Sprintf("COALESCE(end_ts, ts) >= %s", connFromPH),
+		fmt.Sprintf("COALESCE(end_ts, ts) < %s", connToPH),
+	)
+
+	if f.GroupID > 0 {
+		groupPH := bind(f.GroupID)
+		aggConds = append(aggConds, "group_id = "+groupPH)
+		connConds = append(connConds, "group_id = "+groupPH)
+	}
+	if s := strings.TrimSpace(f.Search); s != "" {
+		searchPH := bind("%" + escapeLikePattern(s) + "%")
+		aggConds = append(aggConds, fmt.Sprintf(`dest ILIKE %s ESCAPE '\'`, searchPH))
+		connConds = append(connConds, fmt.Sprintf(`dest ILIKE %s ESCAPE '\'`, searchPH))
+	}
+	switch layer {
+	case "xray":
+		aggConds = append(aggConds, "via_xray = TRUE")
+		connConds = append(connConds, "via_xray = TRUE")
+	case "direct":
+		aggConds = append(aggConds, "via_xray = FALSE")
+		connConds = append(connConds, "via_xray = FALSE")
+	}
+
+	layerWhere := ""
+	switch layer {
+	case "l7":
+		layerWhere = " WHERE (COALESCE(cs.conns, 0) > 0 OR (COALESCE(cs.l4_samples, 0) = 0 AND UPPER(COALESCE(g.layer, '')) <> 'L4'))"
+	case "l4":
+		layerWhere = " WHERE (COALESCE(cs.l4_samples, 0) > 0 OR UPPER(COALESCE(g.layer, '')) = 'L4')"
+	}
+
+	cte := `WITH raw_domain AS (` + domainSrc + `),
+		agg AS (
+			SELECT
+				dest,
+				node_id,
+				group_id,
+				via_xray,
+				SUM(up)::bigint AS up,
+				SUM(down)::bigint AS down
+			FROM raw_domain
+			WHERE ` + strings.Join(aggConds, " AND ") + `
+			GROUP BY 1, 2, 3, 4
+			HAVING SUM(up) + SUM(down) > 0
+		),
+		conn_stats AS (
+			SELECT
+				dest,
+				node_id,
+				group_id,
+				via_xray,
+				COUNT(*) FILTER (WHERE layer = 1 AND result = 'closed')::bigint AS conns,
+				COUNT(*) FILTER (WHERE layer = 2 AND result = 'traffic')::bigint AS l4_samples
+			FROM conn_logs
+			WHERE ` + strings.Join(connConds, " AND ") + `
+			GROUP BY 1, 2, 3, 4
+		),
+		enriched AS (
+			SELECT
+				a.dest,
+				a.node_id,
+				a.group_id,
+				COALESCE(g.name, '') AS group_name,
+				a.via_xray,
+				a.up,
+				a.down,
+				(a.up + a.down)::bigint AS total,
+				COALESCE(cs.conns, 0)::bigint AS conns,
+				COALESCE(cs.l4_samples, 0)::bigint AS l4_samples,
+				COALESCE(dp.status, '') AS probe_status,
+				dp.checked_at AS probe_checked_at
+			FROM agg a
+			LEFT JOIN groups g ON g.id = a.group_id
+			LEFT JOIN conn_stats cs
+				ON cs.dest = a.dest
+				AND cs.node_id = a.node_id
+				AND cs.group_id = a.group_id
+				AND cs.via_xray = a.via_xray
+			LEFT JOIN domain_probes dp
+				ON dp.domain = LOWER(RTRIM(TRIM(a.dest), '.'))` + layerWhere + `
+		)`
+
+	countArgs := append([]any(nil), args...)
+	limitPH := fmt.Sprintf("$%d", len(args)+1)
+	offsetPH := fmt.Sprintf("$%d", len(args)+2)
+	pageArgs := append(append([]any(nil), args...), limit, offset)
+
+	var queries pgx.Batch
+	queries.Queue(cte+` SELECT COUNT(*)::int FROM enriched`, countArgs...)
+	queries.Queue(cte+` SELECT dest, node_id, group_id, group_name, via_xray, up, down, total, conns, l4_samples, probe_status, probe_checked_at
+		FROM enriched
+		ORDER BY total DESC, dest ASC, node_id ASC, group_id ASC, via_xray ASC
+		LIMIT `+limitPH+` OFFSET `+offsetPH, pageArgs...)
+
+	batch := d.Pool.SendBatch(ctx, &queries)
+	defer batch.Close()
+
+	if err := batch.QueryRow().Scan(&page.Total); err != nil {
+		return page, fmt.Errorf("domain traffic count: %w", err)
+	}
+	rows, err := analyticsRows(batch, func(rows pgx.Rows) (DomainTrafficRow, error) {
+		var (
+			r         DomainTrafficRow
+			checkedAt *time.Time
+		)
+		err := rows.Scan(
+			&r.Dest,
+			&r.NodeID,
+			&r.GroupID,
+			&r.GroupName,
+			&r.ViaXray,
+			&r.Up,
+			&r.Down,
+			&r.Total,
+			&r.Conns,
+			&r.L4Samples,
+			&r.ProbeStatus,
+			&checkedAt,
+		)
+		if err != nil {
+			return r, err
+		}
+		r.AvgBytesPerConn = computeAvgBytesPerConn(r.Total, r.Conns)
+		if checkedAt != nil {
+			r.ProbeCheckedAt = checkedAt.UTC().UnixMilli()
+		}
+		return r, nil
+	})
+	if err != nil {
+		return page, fmt.Errorf("domain traffic rows: %w", err)
+	}
+	page.Items = rows
+	return page, batch.Close()
 }

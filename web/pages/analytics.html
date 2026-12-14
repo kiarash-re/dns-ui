@@ -8,6 +8,25 @@
 <link rel="stylesheet" href="assets/console.css">
 <link rel="stylesheet" href="assets/app.css">
 <link rel="stylesheet" href="assets/analytics.css">
+<style>
+.dom-toolbar{ display:flex; flex-wrap:wrap; gap:8px; align-items:center; margin:12px 0 8px; }
+.dom-toolbar .input,.dom-toolbar .select{ width:auto; min-height:32px; padding:4px 9px; }
+.dom-badges{ display:inline-flex; gap:4px; flex-wrap:wrap; align-items:center; margin-inline-start:6px; vertical-align:middle; }
+.dom-b{ font-size:calc(10.5px*var(--fs)); font-weight:650; padding:1px 6px; border-radius:6px; display:inline-block; }
+.dom-b--cdn{ background:var(--warn-weak); color:var(--warn); }
+.dom-b--open{ background:var(--ok-weak); color:var(--ok, #16a34a); }
+.dom-b--sanctioned{ background:var(--warn-weak); color:var(--warn); }
+.dom-b--filtered{ background:var(--error-weak); color:var(--error); }
+.dom-b--non_http{ background:var(--info-weak); color:var(--info); }
+.dom-b--inconclusive{ background:var(--off-weak); color:var(--text-3); }
+.dom-hint{ display:block; font-size:calc(11px*var(--fs)); color:var(--ok, #16a34a); margin-top:2px; font-family:var(--font-sans); }
+tr.dom-open-hi{ background:color-mix(in srgb,var(--ok, #16a34a) 6%,transparent); }
+.dom-acts{ display:flex; flex-wrap:wrap; gap:4px; align-items:center; }
+.dom-acts .btn{ padding:3px 7px; font-size:calc(11.5px*var(--fs)); min-height:26px; }
+.dom-sub{ display:block; font-size:calc(11px*var(--fs)); color:var(--text-3); }
+.dom-pager{ display:flex; flex-wrap:wrap; gap:10px; align-items:center; justify-content:space-between; margin-top:10px; font-size:var(--fs-sm); color:var(--text-2); }
+.dom-pager-nav{ display:flex; gap:6px; align-items:center; }
+</style>
 </head>
 <body>
 <div class="app">
@@ -54,12 +73,45 @@
         </section>
       </div>
       <section class="c-card analytics-card" aria-labelledby="analytics-domains-title">
-        <h2 id="analytics-domains-title" data-i18n="analytics.domains">Top domains by bandwidth</h2>
+        <header class="analytics-section-head">
+          <h2 id="analytics-domains-title" data-i18n="analytics.domains">Top domains by bandwidth</h2>
+        </header>
         <div id="analytics-domain-chart"></div>
+        <div class="dom-toolbar">
+          <label class="search"><svg class="icon icon-16"><use href="#i-search"></use></svg><input id="analytics-dom-q" placeholder="Search domain…" aria-label="Search domains"></label>
+          <select class="select" id="analytics-dom-group" aria-label="Filter by group"><option value="">All groups</option></select>
+          <select class="select" id="analytics-dom-layer" aria-label="Filter by layer">
+            <option value="">All layers</option>
+            <option value="L7">L7</option>
+            <option value="L4">L4</option>
+            <option value="xray">Xray</option>
+            <option value="direct">Direct</option>
+          </select>
+          <span style="flex:1"></span>
+          <label class="analytics-inline"><span>Per page</span><select class="select" id="analytics-dom-size" aria-label="Rows per page"><option value="20" selected>20</option><option value="50">50</option><option value="100">100</option></select></label>
+        </div>
         <div class="analytics-table-wrap"><table class="analytics-table">
-          <thead><tr><th data-i18n="analytics.domain">Domain / SNI</th><th data-i18n="analytics.server">Server</th><th data-i18n="analytics.up">Upload</th><th data-i18n="analytics.down">Download</th><th data-i18n="analytics.total">Total</th><th data-i18n="analytics.route">Route</th><th data-i18n="analytics.action">Action</th></tr></thead>
+          <thead><tr>
+            <th data-i18n="analytics.domain">Domain / SNI</th>
+            <th>Group</th>
+            <th>Node / Route</th>
+            <th data-i18n="analytics.down">Down</th>
+            <th data-i18n="analytics.up">Up</th>
+            <th data-i18n="analytics.total">Total</th>
+            <th>Conns</th>
+            <th>Avg/Conn</th>
+            <th data-i18n="analytics.action">Actions</th>
+          </tr></thead>
           <tbody id="analytics-domains"></tbody>
         </table></div>
+        <div class="dom-pager" id="analytics-dom-pager">
+          <span id="analytics-dom-info"></span>
+          <div class="dom-pager-nav">
+            <button type="button" class="btn" id="analytics-dom-prev" disabled>Prev</button>
+            <span class="mono" id="analytics-dom-page">1 / 1</span>
+            <button type="button" class="btn" id="analytics-dom-next" disabled>Next</button>
+          </div>
+        </div>
       </section>
       <section class="c-card analytics-card" aria-labelledby="analytics-dns-title">
         <h2 id="analytics-dns-title" data-i18n="analytics.dns">DNS performance</h2>

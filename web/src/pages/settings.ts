@@ -1,5 +1,6 @@
 import { $, ago, busy, bytes, closeModals, confirmBox, copyText, currentUser, dateOnly, del, esc, fail, get, icon, openModal, post, put, refreshStatus, start, toast } from '../common';
 import { t } from '../i18n';
+import { renderPresetGroups, togglePresetDomains } from '../presets';
 import { bindSvc, refresh as refreshDns } from '../svc';
 
 interface Listener { proto: string; ip: string; port: number; path?: string; enabled: boolean }
@@ -16,16 +17,6 @@ interface Settings {
   account: { username: string; totp: boolean };
   base_url: string; server_ip: string; version: string; built: string;
 }
-
-const BYPASS_PRESETS: Record<string, string[]> = {
-  steam: ['*.steamcontent.com', '*.akamai.steamstatic.com', '*.cdn.steampipe.steamcontent.com'],
-  xbox: ['assets1.xboxlive.com', 'assets2.xboxlive.com', 'dlassets.xboxlive.com', 'xvcf1.xboxlive.com', 'xvcf2.xboxlive.com'],
-  playstation: ['gst.prod.dl.playstation.net', 'gs2.ww.prod.dl.playstation.net', '*.dl.playstation.net'],
-  epic: ['fastly-download.epicgames.com', 'cloudflare.epicgamescdn.com', 'download.epicgames.com', 'download2.epicgames.com', 'download3.epicgames.com', 'download4.epicgames.com'],
-  battlenet: ['level3.blizzard.com', 'blzddist1-a.akamaihd.net', 'blzddist2-a.akamaihd.net', '*.cdn.blizzard.com'],
-  riot: ['l3cdn.riotgames.com', 'riotgamespatcher-a.akamaihd.net', '*.dyn.riotcdn.net'],
-  ea: ['akamai.cdn.ea.com', 'lvlt.cdn.ea.com', 'eaassets-a.akamaihd.net', 'origin-a.akamaihd.net', 'blaze.ea.com', '*.blaze.ea.com', 'qoscoordinator.gameservices.ea.com'],
-};
 
 const inp = (id: string) => $<HTMLInputElement>(id);
 const sel = (id: string) => $<HTMLSelectElement>(id);
@@ -280,26 +271,16 @@ start(async () => {
     return $<HTMLTextAreaElement>('d-bypass').value.split('\n').map(x => x.trim()).filter(Boolean);
   }
   function syncBypassChips() {
-    const set = new Set(bypassLines().map(x => x.toLowerCase()));
-    document.querySelectorAll<HTMLElement>('[data-bypass-preset]').forEach(btn => {
-      const k = btn.getAttribute('data-bypass-preset')!;
-      const doms = BYPASS_PRESETS[k] || [];
-      btn.classList.toggle('on', doms.length > 0 && doms.every(d => set.has(d.toLowerCase())));
-    });
+    const box = $('d-bypass-presets');
+    box.style.flexDirection = 'column';
+    box.style.gap = '10px';
+    box.innerHTML = renderPresetGroups('bypass-preset', bypassLines());
   }
   $('d-bypass').addEventListener('input', syncBypassChips);
   $('d-bypass-presets').addEventListener('click', e => {
     const btn = (e.target as HTMLElement).closest<HTMLElement>('[data-bypass-preset]');
     if (!btn) return;
-    const doms = BYPASS_PRESETS[btn.getAttribute('data-bypass-preset')!] || [];
-    if (!doms.length) return;
-    const cur = bypassLines();
-    const curLower = new Set(cur.map(x => x.toLowerCase()));
-    const allPresent = doms.every(d => curLower.has(d.toLowerCase()));
-    const domLower = new Set(doms.map(d => d.toLowerCase()));
-    const next = allPresent
-      ? cur.filter(x => !domLower.has(x.toLowerCase()))
-      : cur.concat(doms.filter(d => !curLower.has(d.toLowerCase())));
+    const next = togglePresetDomains(bypassLines(), btn.getAttribute('data-bypass-preset')!);
     $<HTMLTextAreaElement>('d-bypass').value = next.join('\n');
     syncBypassChips();
   });

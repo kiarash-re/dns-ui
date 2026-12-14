@@ -260,6 +260,24 @@ var schemaMigrations = []migration{
 			ON CONFLICT (node_id, via_xray) DO NOTHING`,
 		},
 	},
+	{
+		version: 9,
+		stmts: []string{
+			`CREATE TABLE IF NOT EXISTS domain_probes (
+				domain TEXT PRIMARY KEY,
+				root_domain TEXT NOT NULL DEFAULT '',
+				status TEXT NOT NULL DEFAULT 'inconclusive',
+				ir_result JSONB NOT NULL DEFAULT '{}'::jsonb,
+				foreign_result JSONB NOT NULL DEFAULT '{}'::jsonb,
+				hits_24h BIGINT NOT NULL DEFAULT 0,
+				bytes_24h BIGINT NOT NULL DEFAULT 0,
+				source TEXT NOT NULL DEFAULT 'direct_dns',
+				checked_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+				next_check_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+				state TEXT NOT NULL DEFAULT 'pending'
+			)`,
+		},
+	},
 }
 
 // Non-blocking indexes on standard relational tables (executed outside any transaction).
@@ -275,6 +293,8 @@ var concurrentRelationalIndexes = []string{
 	`CREATE INDEX CONCURRENTLY IF NOT EXISTS idx_clients_owner_id ON clients (owner_id)`,
 	`CREATE INDEX CONCURRENTLY IF NOT EXISTS idx_clients_lifecycle_status ON clients (status)`,
 	`CREATE INDEX CONCURRENTLY IF NOT EXISTS idx_api_tokens_admin_id ON api_tokens (admin_id)`,
+	`CREATE INDEX CONCURRENTLY IF NOT EXISTS idx_domain_probes_state_status ON domain_probes (state, status, hits_24h DESC)`,
+	`CREATE INDEX CONCURRENTLY IF NOT EXISTS idx_domain_probes_next_check ON domain_probes (next_check_at)`,
 }
 
 // Composite hot-path indexes for time-series tables (compatible with both TimescaleDB hypertables and plain PG).

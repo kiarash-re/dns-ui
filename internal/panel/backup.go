@@ -60,6 +60,7 @@ type backupSnapshot struct {
 	RollOutbound json.RawMessage   `json:"roll_outbound_traffic,omitempty"`
 	RollDomain   json.RawMessage   `json:"roll_domain_traffic,omitempty"`
 	NodeSystems  json.RawMessage   `json:"node_sys_stats,omitempty"`
+	DomainProbes json.RawMessage   `json:"domain_probes,omitempty"`
 }
 
 type snapSetting struct {
@@ -557,6 +558,7 @@ func (snap *backupSnapshot) analyticsTables() []struct {
 		{"roll_outbound_traffic", &snap.RollOutbound},
 		{"roll_domain_traffic", &snap.RollDomain},
 		{"node_sys_stats", &snap.NodeSystems},
+		{"domain_probes", &snap.DomainProbes},
 	}
 }
 
@@ -573,7 +575,7 @@ func (p *Panel) importSnapshot(ctx context.Context, snap *backupSnapshot) error 
 }
 
 func importSnapshotTx(ctx context.Context, tx pgx.Tx, snap *backupSnapshot) error {
-	if _, err := tx.Exec(ctx, `TRUNCATE settings, admins, sessions, api_tokens, nodes, groups, templates, webhooks, clients, public_usage, audit, roll_dns, roll_traffic, roll_outbound_traffic, roll_domain_traffic, node_sys_stats RESTART IDENTITY CASCADE`); err != nil {
+	if _, err := tx.Exec(ctx, `TRUNCATE settings, admins, sessions, api_tokens, nodes, groups, templates, webhooks, clients, public_usage, audit, roll_dns, roll_traffic, roll_outbound_traffic, roll_domain_traffic, node_sys_stats, domain_probes RESTART IDENTITY CASCADE`); err != nil {
 		return fmt.Errorf("truncate: %w", err)
 	}
 

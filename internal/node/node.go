@@ -40,6 +40,7 @@ import (
 	"github.com/Sir-MmD/dns-ui/internal/logs"
 	"github.com/Sir-MmD/dns-ui/internal/match"
 	"github.com/Sir-MmD/dns-ui/internal/pki"
+	"github.com/Sir-MmD/dns-ui/internal/probe"
 	"github.com/Sir-MmD/dns-ui/internal/resolver"
 	"github.com/Sir-MmD/dns-ui/internal/store"
 	"github.com/Sir-MmD/dns-ui/internal/version"
@@ -175,6 +176,18 @@ type MapRequest struct {
 	Group  int64  `json:"group"`
 	Client string `json:"client"`
 	Name   string `json:"name"`
+}
+
+// ActiveL7Response lists currently open Layer 7 connections on a node.
+type ActiveL7Response struct {
+	Connections []engine.ActiveL7Conn `json:"connections"`
+}
+
+// DomainProbeRequest asks a node to run an SSRF-safe domain reachability probe.
+type DomainProbeRequest struct {
+	Domain    string `json:"domain"`
+	TimeoutMS int    `json:"timeout_ms,omitempty"`
+	TCPOnly   bool   `json:"tcp_only,omitempty"`
 }
 
 // IsJoined reports whether dir holds a node identity.
@@ -393,8 +406,10 @@ func Run(ctx context.Context, dir string, log *slog.Logger) error {
 	mux.HandleFunc("POST /v1/dns/lookup", s.dnsLookup)
 	mux.HandleFunc("POST /v1/dns/flush", s.dnsFlush)
 	mux.HandleFunc("GET /v1/logs", s.nodeLogs)
+	mux.HandleFunc("GET /v1/l7/active", s.activeL7)
 	mux.HandleFunc("POST /v1/probe", s.serviceProbe)
 	mux.HandleFunc("POST /v1/probe/edge", s.edgeProbe)
+	mux.HandleFunc("POST /v1/probe/domain", s.domainProbe)
 	mux.HandleFunc("POST /v1/geo/update", s.geoUpdate)
 	mux.HandleFunc("PATCH /v1/clients", s.patchClients)
 	mux.HandleFunc("POST /v1/clients/delta", s.clientDelta)
@@ -2372,4 +2387,55 @@ func (c *Client) GeoUpdate(ctx context.Context) (GeoUpdateResponse, error) {
 // PatchClients updates only the client whitelist on the remote node without restarting services.
 func (c *Client) PatchClients(ctx context.Context, clients []engine.ClientConf) error {
 	return c.do(ctx, "PATCH", "/v1/clients", ClientsPatchRequest{Clients: clients}, nil)
+}
+
+func (s *Server) activeL7(w http.ResponseWriter, r *http.Request) {
+	client := strings.TrimSpace(r.URL.Query().Get("client"))
+	conns := []engine.ActiveL7Conn{}
+	if s.eng != nil {
+		conns = s.eng.ActiveL7Snapshot(client)
+	}
+	writeJSON(w, ActiveL7Response{Connections: conns})
+}
+
+func (s *Server) domainProbe(w http.ResponseWriter, r *http.Request) {
+	var in DomainProbeRequest
+	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 4096)).Decode(&in); err != nil {
+		http.Error(w, "invalid domain probe", http.StatusBadRequest)
+		return
+	}
+	host, ok := probe.Domain(in.Domain)
+	if !ok {
+		http.Error(w, "invalid domain", http.StatusBadRequest)
+		return
+	}
+	if !acquireProbe(w) {
+		return
+	}
+	defer func() { <-probeSlots }()
+	opts := probe.DomainProbeOptions{
+		Timeout: time.Duration(in.TimeoutMS) * time.Millisecond,
+		TCPOnly: in.TCPOnly,
+	}
+	writeJSON(w, probe.ProbeDomain(r.Context(), host, opts))
+}
+
+// ActiveL7 fetches currently open Layer 7 connections from the remote node.
+func (c *Client) ActiveL7(ctx context.Context, clientIP string) ([]engine.ActiveL7Conn, error) {
+	path := "/v1/l7/active"
+	if clientIP = strings.TrimSpace(clientIP); clientIP != "" {
+		q := url.Values{}
+		q.Set("client", clientIP)
+		path += "?" + q.Encode()
+	}
+	var out ActiveL7Response
+	err := c.do(ctx, http.MethodGet, path, nil, &out)
+	return out.Connections, err
+}
+
+// ProbeDomain runs an SSRF-safe domain reachability probe from the remote node.
+func (c *Client) ProbeDomain(ctx context.Context, req DomainProbeRequest) (probe.DomainProbeResult, error) {
+	var out probe.DomainProbeResult
+	err := c.do(ctx, http.MethodPost, "/v1/probe/domain", req, &out)
+	return out, err
 }

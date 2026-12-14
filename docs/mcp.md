@@ -59,6 +59,10 @@ Copy the snippet from **Settings > API > Client config**:
 - `search_conn_logs` — Search L7/L4 connection logs by destination, client IP, or result
 - `check_l4_ports` — Check Layer 4 port collisions before saving
 - `get_settings` — Redacted panel settings
+- `diagnose_client_domains` — Correlate a client's recent DNS queries and L7/L4 connections to diagnose routing misses and download CDNs (available to superadmins and resellers for their own clients)
+- `list_domain_traffic` — Per-domain traffic analytics filtered by time range, node, group, layer, or search query
+- `list_discovered_domains` — List domains discovered by dual-vantage probing filtered by status, review state, source, or search query
+- `probe_domain` — Run a live dual-vantage (Iran vs Foreign) reachability, filtering, and sanction probe for a domain
 
 ### Write Tools (when Read-Only mode is off)
 - `save_group`, `toggle_group`, `delete_group`
@@ -66,6 +70,7 @@ Copy the snippet from **Settings > API > Client config**:
 - `save_node`, `toggle_node`
 - `dns_action` (`start`, `stop`, `restart`, `panel_dns`)
 - `save_dns_settings` (`global_bypass_domains`, `add_bypass_domains`, `remove_bypass_domains`, `upstreams`, `cache`, `ttl`, `auto_learn_ttl_h`, `panel_dns`, `flush_cache`)
+- `review_discovered_domain` (`add_to_group`, `exclude_from_group`, `global_bypass`, `ignore`)
 
 ### Resources
 - `dns-ui://status`, `dns-ui://groups`, `dns-ui://nodes`, `dns-ui://clients`
