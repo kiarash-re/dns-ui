@@ -135,30 +135,32 @@ type snapWebhook struct {
 }
 
 type snapNode struct {
-	ID          int64           `json:"id"`
-	Name        string          `json:"name"`
-	Local       bool            `json:"local"`
-	Enabled     bool            `json:"enabled"`
-	Addr        string          `json:"addr"`
-	Addr6       string          `json:"addr6"`
-	APIPort     int             `json:"api_port"`
-	MgmtAddr    string          `json:"mgmt_addr,omitempty"`
-	MgmtPort    int             `json:"mgmt_port,omitempty"`
-	MgmtMode    string          `json:"mgmt_mode,omitempty"`
-	MgmtXrayTag string          `json:"mgmt_xray_tag,omitempty"`
-	L7          bool            `json:"l7"`
-	L4          bool            `json:"l4"`
-	DNS         bool            `json:"dns"`
-	Xray        bool            `json:"xray"`
-	Drain       bool            `json:"drain"`
-	Pool        json.RawMessage `json:"pool"`
-	CertSerial  string          `json:"cert_serial"`
-	CertExpires *time.Time      `json:"cert_expires,omitempty"`
-	JoinHash    string          `json:"join_hash"`
-	JoinExpires *time.Time      `json:"join_expires,omitempty"`
-	Joined      bool            `json:"joined"`
-	Info        json.RawMessage `json:"info"`
-	Created     time.Time       `json:"created"`
+	PreferredEdgeID int64           `json:"preferred_edge_id,omitempty"`
+	EdgeOverrides   json.RawMessage `json:"edge_overrides,omitempty"`
+	ID              int64           `json:"id"`
+	Name            string          `json:"name"`
+	Local           bool            `json:"local"`
+	Enabled         bool            `json:"enabled"`
+	Addr            string          `json:"addr"`
+	Addr6           string          `json:"addr6"`
+	APIPort         int             `json:"api_port"`
+	MgmtAddr        string          `json:"mgmt_addr,omitempty"`
+	MgmtPort        int             `json:"mgmt_port,omitempty"`
+	MgmtMode        string          `json:"mgmt_mode,omitempty"`
+	MgmtXrayTag     string          `json:"mgmt_xray_tag,omitempty"`
+	L7              bool            `json:"l7"`
+	L4              bool            `json:"l4"`
+	DNS             bool            `json:"dns"`
+	Xray            bool            `json:"xray"`
+	Drain           bool            `json:"drain"`
+	Pool            json.RawMessage `json:"pool"`
+	CertSerial      string          `json:"cert_serial"`
+	CertExpires     *time.Time      `json:"cert_expires,omitempty"`
+	JoinHash        string          `json:"join_hash"`
+	JoinExpires     *time.Time      `json:"join_expires,omitempty"`
+	Joined          bool            `json:"joined"`
+	Info            json.RawMessage `json:"info"`
+	Created         time.Time       `json:"created"`
 }
 
 type snapGroup struct {
@@ -354,17 +356,18 @@ func (p *Panel) exportSnapshot(ctx context.Context) (*backupSnapshot, error) {
 	rows.Close()
 
 	// nodes
-	rows, err = tx.Query(ctx, `SELECT id, name, local, enabled, addr, addr6, api_port, mgmt_addr, mgmt_port, mgmt_mode, mgmt_xray_tag, l7, l4, dns, xray, drain, pool::text, cert_serial, cert_expires, join_hash, join_expires, joined, info::text, created FROM nodes ORDER BY id`)
+	rows, err = tx.Query(ctx, `SELECT id, name, local, enabled, addr, addr6, api_port, mgmt_addr, mgmt_port, mgmt_mode, mgmt_xray_tag, l7, l4, dns, xray, drain, pool::text, cert_serial, cert_expires, join_hash, join_expires, joined, info::text, created, preferred_edge_id, edge_overrides::text FROM nodes ORDER BY id`)
 	if err != nil {
 		return nil, fmt.Errorf("nodes: %w", err)
 	}
 	for rows.Next() {
 		var r snapNode
-		var pool, info string
-		if err := rows.Scan(&r.ID, &r.Name, &r.Local, &r.Enabled, &r.Addr, &r.Addr6, &r.APIPort, &r.MgmtAddr, &r.MgmtPort, &r.MgmtMode, &r.MgmtXrayTag, &r.L7, &r.L4, &r.DNS, &r.Xray, &r.Drain, &pool, &r.CertSerial, &r.CertExpires, &r.JoinHash, &r.JoinExpires, &r.Joined, &info, &r.Created); err != nil {
+		var pool, info, overrides string
+		if err := rows.Scan(&r.ID, &r.Name, &r.Local, &r.Enabled, &r.Addr, &r.Addr6, &r.APIPort, &r.MgmtAddr, &r.MgmtPort, &r.MgmtMode, &r.MgmtXrayTag, &r.L7, &r.L4, &r.DNS, &r.Xray, &r.Drain, &pool, &r.CertSerial, &r.CertExpires, &r.JoinHash, &r.JoinExpires, &r.Joined, &info, &r.Created, &r.PreferredEdgeID, &overrides); err != nil {
 			rows.Close()
 			return nil, err
 		}
+		r.EdgeOverrides = json.RawMessage(overrides)
 		r.Pool = json.RawMessage(pool)
 		r.Info = json.RawMessage(info)
 		snap.Nodes = append(snap.Nodes, r)
@@ -708,8 +711,8 @@ func importSnapshotTx(ctx context.Context, tx pgx.Tx, snap *backupSnapshot) erro
 		if mgmtMode != "xray" {
 			mgmtMode = "direct"
 		}
-		if _, err := tx.Exec(ctx, `INSERT INTO nodes(id, name, local, enabled, addr, addr6, api_port, mgmt_addr, mgmt_port, mgmt_mode, mgmt_xray_tag, l7, l4, dns, xray, drain, pool, cert_serial, cert_expires, join_hash, join_expires, joined, info, created) VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17::jsonb,$18,$19,$20,$21,$22,$23::jsonb,$24)`,
-			r.ID, r.Name, r.Local, r.Enabled, r.Addr, r.Addr6, r.APIPort, r.MgmtAddr, r.MgmtPort, mgmtMode, r.MgmtXrayTag, r.L7, r.L4, r.DNS, r.Xray, r.Drain, jsonOrDefault(r.Pool, "[]"), r.CertSerial, r.CertExpires, r.JoinHash, r.JoinExpires, r.Joined, jsonOrDefault(r.Info, "{}"), r.Created); err != nil {
+		if _, err := tx.Exec(ctx, `INSERT INTO nodes(id, name, local, enabled, addr, addr6, api_port, mgmt_addr, mgmt_port, mgmt_mode, mgmt_xray_tag, l7, l4, dns, xray, drain, pool, cert_serial, cert_expires, join_hash, join_expires, joined, info, created, preferred_edge_id, edge_overrides) VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17::jsonb,$18,$19,$20,$21,$22,$23::jsonb,$24,$25,$26::jsonb)`,
+			r.ID, r.Name, r.Local, r.Enabled, r.Addr, r.Addr6, r.APIPort, r.MgmtAddr, r.MgmtPort, mgmtMode, r.MgmtXrayTag, r.L7, r.L4, r.DNS, r.Xray, r.Drain, jsonOrDefault(r.Pool, "[]"), r.CertSerial, r.CertExpires, r.JoinHash, r.JoinExpires, r.Joined, jsonOrDefault(r.Info, "{}"), r.Created, r.PreferredEdgeID, jsonOrDefault(r.EdgeOverrides, "{}")); err != nil {
 			return fmt.Errorf("nodes %d: %w", r.ID, err)
 		}
 	}

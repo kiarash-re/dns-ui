@@ -28,8 +28,20 @@
 .n-stats small{ display:block; font-size:calc(10.5px*var(--fs)); color:var(--text-3); }
 .n-stats span{ white-space:nowrap; overflow:hidden; text-overflow:ellipsis; display:block; font-family:var(--font-mono); font-size:calc(12.5px*var(--fs)); font-weight:600; margin-top:2px; }
 .n-ver{ display:flex; align-items:center; gap:4px; flex-wrap:wrap; }
-.n-pool{ font-size:calc(12px*var(--fs)); color:var(--text-3); }
+.n-affinity{ display:flex; align-items:center; gap:6px; flex-wrap:wrap; font-size:calc(12px*var(--fs)); color:var(--text-2); }
+.n-affinity .aff-badge{ display:inline-flex; align-items:center; gap:5px; padding:2px 8px; border-radius:999px; font-weight:600; font-size:calc(11.5px*var(--fs)); max-width:100%; }
+.n-affinity .aff-badge.ok{ background:var(--ok-weak); color:var(--ok); }
+.n-affinity .aff-badge.warn{ background:var(--warn-weak); color:var(--warn); }
+.n-affinity .aff-name{ font-family:var(--font-mono); overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
+.n-affinity .aff-ov{ font-size:calc(11px*var(--fs)); color:var(--text-3); }
+.n-pool{ font-size:calc(12px*var(--fs)); color:var(--text-3); display:flex; flex-direction:column; gap:4px; }
 .n-pool span{ font-family:var(--font-mono); color:var(--text-2); }
+.n-pool-head{ display:flex; align-items:center; gap:6px; flex-wrap:wrap; }
+.n-pool-head .badge{ font-family:var(--font-sans); }
+.n-pool-meta{ color:var(--text-2); font-size:calc(11.5px*var(--fs)); }
+.n-pool-ips{ display:flex; align-items:center; gap:5px; flex-wrap:wrap; }
+.n-pool-more{ display:inline-block; padding:0 5px; border-radius:4px; background:var(--surface-2); color:var(--text-2); font-family:var(--font-sans); font-size:calc(11px*var(--fs)); cursor:help; }
+.n-pool-list{ margin:0; padding-inline-start:18px; display:flex; flex-direction:column; gap:3px; }
 .n-sys{ font-family:var(--font-mono); font-size:calc(11.5px*var(--fs)); color:var(--text-3); display:flex; align-items:center; gap:6px; flex-wrap:wrap; }
 .n-sys b{ color:var(--text-2); font-weight:600; }
 .node .spark{ height:28px; }
@@ -152,12 +164,22 @@
         <label class="lay" id="n-dns-row"><input type="checkbox" id="n-dns"><span><b>DNS Server</b><small id="n-dns-hint">Runs an independent DNS server on port 53 (UDP/TCP) synced from this panel. Uncheck all roles on this server for Pure Control Plane mode.</small></span></label>
         <label class="lay" id="n-xray-row"><input type="checkbox" id="n-xray"><span><b>Xray-core</b><small>Runs Xray-core TUN/SOCKS5 on this node so DNS groups targeting it can route through Xray outbounds.</small></span></label>
       </div></div>
+      <div class="frow reveal" id="n-preferred-edge-row" hidden><label for="n-preferred-edge" data-i18n="nodes.preferred_edge">Preferred Edge</label><div>
+        <select class="select" id="n-preferred-edge">
+          <option value="0" data-i18n="nodes.preferred_edge_default">Default (Group routing / Round-Robin)</option>
+        </select>
+        <div class="hint" data-i18n="nodes.preferred_edge_hint">Shelter-style per-DNS-node affinity with centralized sync. Routes DNS answers through this Edge by default and automatically fails over if it becomes unavailable.</div>
+      </div></div>
       <div class="frow reveal" id="n-pool-row"><label data-i18n="nodes.pool_ips">Pool IPs</label><div>
         <div class="info" style="margin-bottom:10px"><svg class="icon icon-16"><use href="#i-layers"></use></svg><div>
-          <ol style="margin:0"><li>Buy extra IPv4 addresses for this server from your hosting provider, or use the main address.</li><li>Tick or list them here.</li><li>The node adds them to its network interface and starts forwarding.</li></ol>
-          Each pool IP serves many clients at once. On the main address, the ports this server uses itself (SSH, 80, 443, DNS and the panel or node port) stay reserved.</div></div>
+          <ul class="n-pool-list">
+            <li data-i18n="nodes.pool_help_primary">Unique-port gaming/control endpoints (e.g. Riot 5223, Supercell 9339, CoD/Xbox 3074) automatically share the primary Edge IP.</li>
+            <li data-i18n="nodes.pool_help_extra">Extra pool IPs are only needed for same-port multi-destination services (e.g. Battle.net EU/US 1119) — a compact /28 (8–14 IPs) is recommended.</li>
+            <li data-i18n="nodes.pool_help_cidr">Enter single IPv4 addresses or compact CIDRs like 203.0.113.16/28 (expanded automatically on save).</li>
+          </ul>
+        </div></div>
         <div id="n-detected"></div>
-        <div class="picker-box" id="poolbox"><span id="n-pool" style="display:contents"></span><input id="n-pool-q" class="mono" placeholder="203.0.113.20, then space" autocomplete="off" spellcheck="false"></div>
+        <div class="picker-box" id="poolbox"><span id="n-pool" style="display:contents"></span><input id="n-pool-q" class="mono" dir="ltr" placeholder="203.0.113.20 or 203.0.113.16/28, then space" data-i18n-placeholder="nodes.pool_input_placeholder" autocomplete="off" spellcheck="false"></div>
       </div></div>
       <div class="frow" id="n-port-row"><label for="n-port" data-i18n="nodes.node_port">Node port</label><div><input class="input mono" id="n-port" value="2097" style="max-width:120px"><div class="hint">The panel reaches the node here (TCP, mTLS). Open it in the node's firewall.</div></div></div>
       <div class="frow" id="n-mgmt-mode-row"><label for="n-mgmt-mode" data-i18n="nodes.mgmt_mode">Management path</label><div>

@@ -21,11 +21,36 @@ interface Live {
   updating?: boolean; update_error?: string; docker?: boolean; sys?: SysStats; xray?: XrayLive;
   geo_version?: string; dns_running?: boolean; dns_total?: number;
 }
+interface NodeEdgeAffinityStatus {
+  preferred_edge_id?: number;
+  preferred_edge_name?: string;
+  preferred_edge_addr?: string;
+  preferred_edge_status?: 'active' | 'disabled' | 'draining' | 'offline' | 'unhealthy' | 'not_found' | 'none' | string;
+  active: boolean;
+  failover_active: boolean;
+  fallback_edge_id?: number;
+  fallback_edge_name?: string;
+  override_count?: number;
+}
+interface NodePoolSummary {
+  total_ips: number;
+  primary_included: boolean;
+  primary_groups: number;
+  extra_ips: number;
+  used_ips: number;
+  free_ips: number;
+  total_groups: number;
+  shared_port_groups: number;
+  recommended_pool_size: string;
+  sizing_hint?: 'direct_only' | 'compact_28' | 'oversized' | string;
+}
 interface Node {
   id: number; name: string; local: boolean; enabled: boolean; drain?: boolean; addr: string; addr6: string; api_port: number;
   mgmt_settings?: { protocol?: string; [key: string]: string | number | undefined };
   mgmt_addr?: string; mgmt_port?: number; mgmt_mode?: string; mgmt_xray_tag?: string;
   l7: boolean; l4: boolean; dns: boolean; xray: boolean; pool: string[];
+  preferred_edge_id?: number; edge_overrides?: Record<string, number>;
+  edge_affinity?: NodeEdgeAffinityStatus; pool_summary?: NodePoolSummary;
   cert_expires: number; join_expires: number; joined: boolean; cc: string; live: Live; traffic_24h: number;
   pool_use: Record<string, { group: string; ports: Port[] }[]>; detected: string[]; install?: string; install_docker?: string;
 }
@@ -142,6 +167,104 @@ start(async () => {
     return parts.join('');
   }
 
+  function edgeStatusLabel(st?: string): string {
+    if (!st || st === 'none') return '';
+    return tr('nodes.edge_status_' + st, st);
+  }
+
+  function edgeAffinityHtml(n: Node): string {
+    if (!n.dns) return '';
+    const aff = n.edge_affinity;
+    if (!aff) return '';
+    const hasPref = !!aff.preferred_edge_id;
+    const ovCount = aff.override_count || 0;
+    if (!hasPref && !ovCount) return '';
+
+    const parts: string[] = [];
+    if (hasPref) {
+      const name = aff.preferred_edge_name || ('#' + aff.preferred_edge_id);
+      const label = tr('nodes.edge_affinity_label', 'Edge');
+      const stText = edgeStatusLabel(aff.preferred_edge_status);
+      if (aff.active) {
+        const tip = aff.preferred_edge_addr
+          ? ' title="' + esc(tr('nodes.edge_affinity_active_tip', 'Preferred Edge affinity active ({addr})', { addr: aff.preferred_edge_addr })) + '"'
+          : '';
+        parts.push('<span class="aff-badge ok"' + tip + '>' + esc(label) + ': <bdi class="aff-name">' + esc(name) + '</bdi></span>');
+      } else if (aff.failover_active) {
+        const fbName = aff.fallback_edge_name || stText || tr('nodes.edge_affinity_default_fallback', 'default routing');
+        const tipFallback = aff.fallback_edge_name || tr('nodes.edge_affinity_default_fallback', 'default routing');
+        const tip = tr('nodes.edge_affinity_failover_tip', 'Preferred Edge {name} is {status}; failing over to {fallback}', {
+          name,
+          status: stText || 'unavailable',
+          fallback: tipFallback,
+        });
+        parts.push(
+          '<span class="aff-badge warn" title="' + esc(tip) + '">'
+          + esc(label) + ': <bdi class="aff-name">' + esc(name) + '</bdi> → '
+          + esc(tr('nodes.edge_affinity_failover', 'Failover'))
+          + ' (<bdi class="aff-name">' + esc(fbName) + '</bdi>)</span>',
+        );
+      } else {
+        const tip = tr('nodes.edge_affinity_unavailable_tip', 'Preferred Edge {name} is {status}', {
+          name,
+          status: stText || 'unavailable',
+        });
+        parts.push(
+          '<span class="aff-badge warn" title="' + esc(tip) + '">'
+          + esc(label) + ': <bdi class="aff-name">' + esc(name) + '</bdi>'
+          + (stText ? ' (' + esc(stText) + ')' : '')
+          + '</span>',
+        );
+      }
+    }
+    if (ovCount > 0) {
+      parts.push('<span class="aff-ov">' + esc(tr('nodes.edge_overrides_count', '+{count} group overrides', { count: ovCount })) + '</span>');
+    }
+    return '<div class="n-affinity">' + parts.join('') + '</div>';
+  }
+
+  function poolHtml(n: Node): string {
+    const l = n.live;
+    const ps = n.pool_summary;
+    const maxShow = 4;
+    let ipsHtml: string;
+    if (!n.pool.length) {
+      ipsHtml = ps?.primary_included
+        ? '<span class="n-pool-meta">' + esc(tr('nodes.pool_primary_only', 'Primary IP only')) + '</span>'
+        : esc(tr('common.none', 'none'));
+    } else if (n.pool.length <= maxShow) {
+      ipsHtml = '<span dir="ltr">' + n.pool.map(esc).join(', ') + '</span>';
+    } else {
+      const more = n.pool.length - maxShow;
+      ipsHtml = '<span dir="ltr">' + n.pool.slice(0, maxShow).map(esc).join(', ') + '</span>'
+        + '<span class="n-pool-more" title="' + esc(n.pool.join(', ')) + '">'
+        + esc(tr('nodes.pool_more', '+{count} more', { count: more })) + '</span>';
+    }
+    const mapsHtml = l.l4_maps
+      ? ' · ' + esc(tr('nodes.pool_l4_maps', '{count} client mappings', { count: l.l4_maps }))
+      : '';
+
+    let head = '';
+    if ((n.l4 || ps) && ps) {
+      let hintBadge = '';
+      if (ps.sizing_hint === 'direct_only') {
+        hintBadge = '<span class="badge" title="' + esc(tr('nodes.pool_hint_direct_tip', 'All current L4 groups use unique ports on the primary Edge IP; no extra pool IPs needed.')) + '">' + esc(tr('nodes.pool_hint_direct', 'Direct')) + '</span>';
+      } else if (ps.sizing_hint === 'compact_28') {
+        hintBadge = '<span class="badge ok" title="' + esc(tr('nodes.pool_hint_compact_28_tip', 'Compact /28 pool sizing ({rec}) for shared-port multi-destination services.', { rec: ps.recommended_pool_size || '/28' })) + '">' + esc(tr('nodes.pool_hint_compact_28', '/28 compact')) + '</span>';
+      } else if (ps.sizing_hint === 'oversized') {
+        hintBadge = '<span class="badge warn" title="' + esc(tr('nodes.pool_hint_oversized_tip', 'Pool has many unused IPs. Recommended compact size: {rec}.', { rec: ps.recommended_pool_size || '/28' })) + '">' + esc(tr('nodes.pool_hint_oversized', 'Oversized')) + '</span>';
+      } else if (ps.sizing_hint) {
+        hintBadge = '<span class="badge">' + esc(ps.sizing_hint) + '</span>';
+      }
+      const metaParts = [esc(tr('nodes.pool_used', '{used} / {total} IPs used', { used: ps.used_ips, total: ps.total_ips }))];
+      if (ps.primary_groups > 0) {
+        metaParts.push(esc(tr('nodes.pool_primary_groups', '{count} primary direct', { count: ps.primary_groups })));
+      }
+      head = '<div class="n-pool-head"><strong>' + esc(tr('nodes.pool_l4_label', 'L4 Pool')) + '</strong><span class="n-pool-meta">' + metaParts.join(' · ') + '</span>' + hintBadge + '</div>';
+    }
+    return '<div class="n-pool">' + head + '<div class="n-pool-ips">' + esc(tr('nodes.pool_ips', 'Pool IPs')) + ': ' + ipsHtml + mapsHtml + '</div></div>';
+  }
+
   function card(n: Node): string {
     const l = n.live;
     const ok = isOnline(n);
@@ -183,6 +306,7 @@ start(async () => {
       + (l.reachable && !l.traffic_eligible && !n.local ? '<span class="badge warn">' + esc(mg('excluded')) + '</span>' : '')
       + (l.docker ? '<span class="tag">Docker</span>' : '')
       + '</div>'
+      + edgeAffinityHtml(n)
       + '<div class="n-stats">'
       + '<div><small>' + esc(tr('nodes.latency', 'Latency')) + '</small><span>' + (n.local ? '0 ms' : ok ? l.latency_ms.toFixed(l.latency_ms < 10 ? 1 : 0) + ' ms' : 'n/a') + '</span></div>'
       + '<div><small>' + esc(tr('nodes.traffic_24h', 'Traffic 24h')) + '</small><span>' + bytes(n.traffic_24h) + '</span></div>'
@@ -191,7 +315,7 @@ start(async () => {
       + '</div>'
       + sysHtml(l.sys)
       + '<svg data-sp="' + n.id + '"></svg>'
-      + '<div class="n-pool">Pool IPs: ' + (n.pool.length ? '<span>' + n.pool.map(esc).join(', ') + '</span>' : 'none') + (l.l4_maps ? ' · ' + l.l4_maps + ' client mappings' : '') + '</div>'
+      + poolHtml(n)
       + '<div class="n-actions">'
       + '<button type="button" class="icon-btn" data-stats="' + n.id + '" data-id="' + n.id + '" aria-label="Stats" title="' + esc(tr('nodes.stats', 'Stats')) + '">' + icon('i-gauge', 'icon-16') + '</button>'
       + (!n.local && n.joined ? '<button type="button" class="icon-btn" data-diag="' + n.id + '" aria-label="' + esc(t('nodes.diag')) + '" title="' + esc(t('nodes.diag')) + '">' + icon('i-activity', 'icon-16') + '</button>' : '')
@@ -351,6 +475,27 @@ start(async () => {
   // ---- editor (#m-node) ----
   let self: Node | null = null, pool: string[] = [], joinDone = false;
   function poolVis() { $('n-pool-row').hidden = !inp('n-l4').checked; }
+  function dnsVis() { $('n-preferred-edge-row').hidden = !inp('n-dns').checked; }
+  function populatePreferredEdge(selectedId: number) {
+    const select = sel('n-preferred-edge');
+    const edges = nodes.filter(x => x.l7 || x.l4);
+    const opts = ['<option value="0">' + esc(tr('nodes.preferred_edge_default', 'Default (Group routing / Round-Robin)')) + '</option>'];
+    let hasSelected = selectedId === 0;
+    for (const edge of edges) {
+      if (edge.id === selectedId) hasSelected = true;
+      let statusNote = '';
+      if (!edge.enabled) statusNote = tr('common.disabled', 'Disabled');
+      else if (edge.drain) statusNote = tr('nodes.filter_drain', 'Draining');
+      else if (!isOnline(edge)) statusNote = tr('common.offline', 'Offline');
+      const label = edge.name + ' (' + edge.addr + ')' + (statusNote ? ' — ' + statusNote : '');
+      opts.push('<option value="' + edge.id + '">' + esc(label) + '</option>');
+    }
+    if (!hasSelected && selectedId > 0) {
+      opts.push('<option value="' + selectedId + '">' + esc(tr('nodes.preferred_edge_not_found', '#{id} (not found)', { id: selectedId })) + '</option>');
+    }
+    select.innerHTML = opts.join('');
+    select.value = String(selectedId || 0);
+  }
   function mgmtVis() {
     const isLocal = !!(self && self.local);
     $('n-advanced').hidden = isLocal;
@@ -373,10 +518,35 @@ start(async () => {
           + '</div>';
       }).join('') + '</div>';
   }
-  function commitPool(txt: string) { txt.split(/[\s,]+/).filter(Boolean).forEach(ip => { if (pool.indexOf(ip) < 0) pool.push(ip); }); drawPool(); }
+  function isValidIPv4(s: string): boolean {
+    const parts = s.split('.');
+    if (parts.length !== 4) return false;
+    return parts.every(p => /^\d{1,3}$/.test(p) && Number(p) >= 0 && Number(p) <= 255);
+  }
+  function isValidPoolEntry(s: string): boolean {
+    const slash = s.indexOf('/');
+    if (slash < 0) return isValidIPv4(s);
+    const ip = s.slice(0, slash);
+    const prefixStr = s.slice(slash + 1);
+    if (!isValidIPv4(ip) || !/^\d{1,2}$/.test(prefixStr)) return false;
+    const prefix = Number(prefixStr);
+    return prefix >= 26 && prefix <= 32;
+  }
+  function commitPool(txt: string): boolean {
+    const tokens = txt.split(/[\s,]+/).filter(Boolean);
+    for (const tok of tokens) {
+      if (!isValidPoolEntry(tok)) {
+        toast(tr('nodes.pool_invalid_entry', 'Invalid IPv4 address or CIDR (/26–/32): {value}', { value: tok }), 'err');
+        return false;
+      }
+    }
+    tokens.forEach(ip => { if (pool.indexOf(ip) < 0) pool.push(ip); });
+    drawPool();
+    return true;
+  }
   inp('n-pool-q').addEventListener('keydown', e => {
     const el = e.target as HTMLInputElement;
-    if (e.key === ' ' || e.key === 'Enter' || e.key === ',') { e.preventDefault(); commitPool(el.value); el.value = ''; }
+    if (e.key === ' ' || e.key === 'Enter' || e.key === ',') { e.preventDefault(); if (commitPool(el.value)) el.value = ''; }
     else if (e.key === 'Backspace' && !el.value) {
       for (let i = pool.length - 1; i >= 0; i--) {
         const ip = pool[i];
@@ -386,7 +556,7 @@ start(async () => {
       }
     }
   });
-  inp('n-pool-q').addEventListener('blur', e => { const el = e.target as HTMLInputElement; if (el.value.trim()) { commitPool(el.value); el.value = ''; } });
+  inp('n-pool-q').addEventListener('blur', e => { const el = e.target as HTMLInputElement; if (el.value.trim() && commitPool(el.value)) { el.value = ''; } });
   $('poolbox').addEventListener('click', e => { if (!(e.target as HTMLElement).closest('button')) inp('n-pool-q').focus(); });
   $('n-detected').addEventListener('change', e => {
     const el = e.target as HTMLInputElement, ip = el.getAttribute('data-pip'); if (!ip) return;
@@ -431,9 +601,11 @@ start(async () => {
     $('n-token').hidden = !(n && !n.local);
     $('n-save').textContent = n ? tr('common.save', 'Save') : 'Save and show install command';
     showCmd('');
-    drawPool(); drawDetected(); poolVis(); mgmtVis();
+    populatePreferredEdge(n?.preferred_edge_id || 0);
+    drawPool(); drawDetected(); poolVis(); dnsVis(); mgmtVis();
   }
   inp('n-l4').addEventListener('change', poolVis);
+  inp('n-dns').addEventListener('change', dnsVis);
   sel('n-mgmt-mode').addEventListener('change', mgmtVis);
   $('n-copy').addEventListener('click', () => {
     copyText($('n-cmd-t').textContent || '').then(() => toast('Install command copied'), () => toast('Select the command and copy it', 'err'));
@@ -444,11 +616,12 @@ start(async () => {
   $('n-save').addEventListener('click', e => {
     if (joinDone) { joinDone = false; closeModals(); return; }
     busy(e.currentTarget as HTMLElement, async () => {
-      const pending = inp('n-pool-q').value.trim(); if (pending) { commitPool(pending); inp('n-pool-q').value = ''; }
+      const pending = inp('n-pool-q').value.trim(); if (pending) { if (!commitPool(pending)) return; inp('n-pool-q').value = ''; }
       const invalid = settings.find(el => !el.validity.valid);
       if (invalid && !self?.local) { advanced.open = true; invalid.reportValidity(); return; }
       const mgmtMode = sel('n-mgmt-mode').value === 'xray' ? 'xray' : 'direct';
       const mgmtPortVal = parseInt(inp('n-mgmt-port').value.trim(), 10);
+      const prefEdgeVal = inp('n-dns').checked ? (parseInt(sel('n-preferred-edge').value, 10) || 0) : 0;
       const body = {
         name: inp('n-name').value,
         addr: inp('n-addr').value,
@@ -459,6 +632,8 @@ start(async () => {
         dns: inp('n-dns').checked,
         xray: inp('n-xray').checked,
         pool,
+        preferred_edge_id: prefEdgeVal,
+        ...(self?.edge_overrides ? { edge_overrides: self.edge_overrides } : {}),
         api_port: +inp('n-port').value || 2097,
         mgmt_addr: inp('n-mgmt-addr').value.trim(),
         mgmt_port: Number.isFinite(mgmtPortVal) && mgmtPortVal > 0 ? mgmtPortVal : 0,

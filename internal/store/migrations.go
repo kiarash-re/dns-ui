@@ -327,6 +327,7 @@ var schemaMigrations = []migration{
 			`INSERT INTO automation_group_generations SELECT id, nextval('automation_group_generation_seq') FROM groups`,
 		},
 	},
+	{version: 13, stmts: []string{`ALTER TABLE nodes ADD COLUMN IF NOT EXISTS preferred_edge_id BIGINT NOT NULL DEFAULT 0`, `ALTER TABLE nodes ADD COLUMN IF NOT EXISTS edge_overrides JSONB NOT NULL DEFAULT '{}'::jsonb`}},
 }
 
 // Non-blocking indexes on standard relational tables (executed outside any transaction).

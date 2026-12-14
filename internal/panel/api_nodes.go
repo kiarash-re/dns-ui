@@ -24,7 +24,108 @@ type poolUse struct {
 	Ports []store.Port `json:"ports"`
 }
 
+type NodeEdgeAffinityStatus struct {
+	PreferredEdgeID     int64  `json:"preferred_edge_id,omitempty"`
+	PreferredEdgeName   string `json:"preferred_edge_name,omitempty"`
+	PreferredEdgeAddr   string `json:"preferred_edge_addr,omitempty"`
+	PreferredEdgeStatus string `json:"preferred_edge_status,omitempty"`
+	Active              bool   `json:"active"`
+	FailoverActive      bool   `json:"failover_active"`
+	FallbackEdgeID      int64  `json:"fallback_edge_id,omitempty"`
+	FallbackEdgeName    string `json:"fallback_edge_name,omitempty"`
+	OverrideCount       int    `json:"override_count,omitempty"`
+}
+type NodePoolSummary struct {
+	TotalIPs            int    `json:"total_ips"`
+	PrimaryIncluded     bool   `json:"primary_included"`
+	PrimaryGroups       int    `json:"primary_groups"`
+	ExtraIPs            int    `json:"extra_ips"`
+	UsedIPs             int    `json:"used_ips"`
+	FreeIPs             int    `json:"free_ips"`
+	TotalGroups         int    `json:"total_groups"`
+	SharedPortGroups    int    `json:"shared_port_groups"`
+	RecommendedPoolSize string `json:"recommended_pool_size"`
+	SizingHint          string `json:"sizing_hint,omitempty"`
+}
+
+func expandPoolInputs(raw []string) ([]string, error) {
+	out := []string{}
+	seen := map[string]bool{}
+	add := func(a netip.Addr) {
+		v := a.String()
+		if !seen[v] {
+			seen[v] = true
+			out = append(out, v)
+		}
+	}
+	for _, input := range raw {
+		v := strings.TrimSpace(input)
+		if a, err := netip.ParseAddr(v); err == nil && a.Is4() {
+			add(a)
+			continue
+		}
+		prefix, err := netip.ParsePrefix(v)
+		if err != nil || !prefix.Addr().Is4() {
+			return nil, fmt.Errorf("%s is not an IPv4 address or CIDR", input)
+		}
+		if prefix.Bits() < 26 {
+			return nil, fmt.Errorf("%s is too large; use a compact /28 (8-14 IPs) pool", input)
+		}
+		prefix = prefix.Masked()
+		for a := prefix.Addr(); prefix.Contains(a); a = a.Next() {
+			next := a.Next()
+			if prefix.Bits() <= 30 && (a == prefix.Addr() || !prefix.Contains(next)) {
+				continue
+			}
+			add(a)
+		}
+	}
+	return out, nil
+}
+
+func (w *webServer) validateNodeAffinity(n *store.Node) error {
+	if n.PreferredEdgeID < 0 {
+		return fmt.Errorf("preferred_edge_id must not be negative")
+	}
+	validateEdge := func(id int64) error {
+		if id == n.ID {
+			if !n.L7 && !n.L4 {
+				return fmt.Errorf("edge %d must be an existing L7 or L4 node", id)
+			}
+			return nil
+		}
+		edge, err := w.p.DB.Node(id)
+		if err != nil || edge == nil || (!edge.L7 && !edge.L4) {
+			return fmt.Errorf("edge %d must be an existing L7 or L4 node", id)
+		}
+		return nil
+	}
+	if n.PreferredEdgeID > 0 {
+		if err := validateEdge(n.PreferredEdgeID); err != nil {
+			return err
+		}
+	}
+	for group, edge := range n.EdgeOverrides {
+		if edge <= 0 {
+			delete(n.EdgeOverrides, group)
+			continue
+		}
+		if group <= 0 {
+			return fmt.Errorf("edge override group ID must be positive")
+		}
+		if _, err := w.p.DB.Group(group); err != nil {
+			return fmt.Errorf("edge override group %d does not exist", group)
+		}
+		if err := validateEdge(edge); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
 type nodeOut struct {
+	EdgeAffinity *NodeEdgeAffinityStatus `json:"edge_affinity,omitempty"`
+	PoolSummary  *NodePoolSummary        `json:"pool_summary,omitempty"`
 	*store.Node
 	CC            string               `json:"cc"`
 	Live          Live                 `json:"live"`
@@ -35,13 +136,169 @@ type nodeOut struct {
 	InstallDocker string               `json:"install_docker,omitempty"` // the same join for a node that runs the Docker image
 }
 
-func (w *webServer) nodeView(n *store.Node, groups []*store.Group, traffic map[int64]int64) nodeOut {
+func (w *webServer) nodeView(n *store.Node, groups []*store.Group, traffic map[int64]int64, allNodes []*store.Node) nodeOut {
 	if n.Local {
 		cp := *n
 		cp.DNS = config.LoadDNS(w.p.DB).PanelDNS
 		n = &cp
 	}
-	o := nodeOut{Node: n, Live: w.p.nodes.live(n), Traffic: traffic[n.ID], PoolUse: map[string][]poolUse{}}
+	o := nodeOut{Node: n, Traffic: traffic[n.ID], PoolUse: map[string][]poolUse{}}
+	if w.p.nodes != nil {
+		o.Live = w.p.nodes.live(n)
+	}
+	if n.DNS || n.HasEdgeAffinity() {
+		a := &NodeEdgeAffinityStatus{PreferredEdgeID: n.PreferredEdgeID, PreferredEdgeStatus: "none", OverrideCount: len(n.EdgeOverrides)}
+		if n.PreferredEdgeID > 0 {
+			a.PreferredEdgeStatus = "not_found"
+			for _, edge := range allNodes {
+				if edge.ID != n.PreferredEdgeID {
+					continue
+				}
+				a.PreferredEdgeName = edge.Name
+				a.PreferredEdgeAddr = edge.Addr
+				switch {
+				case !edge.Enabled:
+					a.PreferredEdgeStatus = "disabled"
+				case edge.Drain:
+					a.PreferredEdgeStatus = "draining"
+				case edge.Local:
+					a.PreferredEdgeStatus = "active"
+					a.Active = true
+				case w.p.nodes == nil:
+					a.PreferredEdgeStatus = "offline"
+				default:
+					live := w.p.nodes.live(edge)
+					if live.TrafficEligible {
+						a.PreferredEdgeStatus = "active"
+						a.Active = true
+					} else if !live.Reachable {
+						a.PreferredEdgeStatus = "offline"
+					} else {
+						a.PreferredEdgeStatus = "unhealthy"
+					}
+				}
+				break
+			}
+			if !a.Active {
+				nodeByID := map[int64]*store.Node{}
+				var allL7 []int64
+				for _, edge := range allNodes {
+					nodeByID[edge.ID] = edge
+					if edge.Enabled && edge.L7 {
+						allL7 = append(allL7, edge.ID)
+					}
+				}
+				monitoring, _ := w.p.monitoring()
+				source := n.ID
+				if n.Local {
+					source = 0
+				}
+				for _, group := range groups {
+					if !group.Enabled || n.PreferredEdgeForGroup(group.ID) != n.PreferredEdgeID {
+						continue
+					}
+					preferredTargeted := group.Layer != "L4" && group.AllNodes
+					if !preferredTargeted {
+						if group.NodeID == n.PreferredEdgeID {
+							preferredTargeted = true
+						} else {
+							for _, id := range group.NodeIDs {
+								if id == n.PreferredEdgeID {
+									preferredTargeted = true
+									break
+								}
+							}
+						}
+					}
+					if !preferredTargeted {
+						continue
+					}
+					ids := eligiblePolicyTargets(group, allL7, nodeByID)
+					if w.p.nodes != nil {
+						ids = w.p.monitorTargets(monitoring, source, group.ID, ids, nodeByID)
+					}
+					for _, id := range ids {
+						edge := nodeByID[id]
+						if id == n.PreferredEdgeID || edge == nil {
+							continue
+						}
+						up := edge.Local && !edge.Drain
+						if w.p.nodes != nil {
+							up = w.p.nodes.isUp(edge)
+						}
+						if up {
+							ip, err := netip.ParseAddr(edge.Addr)
+							if err == nil && ip.Is4() {
+								a.FailoverActive = true
+								a.FallbackEdgeID = edge.ID
+								a.FallbackEdgeName = edge.Name
+								break
+							}
+						}
+					}
+					if a.FailoverActive {
+						break
+					}
+				}
+			}
+		}
+		o.EdgeAffinity = a
+	}
+	if n.L4 || len(n.Pool) > 0 {
+		ips := effectiveL4Pool(n)
+		sum := &NodePoolSummary{TotalIPs: len(ips), RecommendedPoolSize: "/28 (8-14 IPs)"}
+		a, err := netip.ParseAddr(n.Addr)
+		sum.PrimaryIncluded = n.L4 && err == nil && a.Is4()
+		for _, ip := range ips {
+			if ip != n.Addr {
+				sum.ExtraIPs++
+			}
+			used := false
+			for _, g := range groups {
+				if g.Layer == "L4" && g.NodeID == n.ID && g.PoolIP == ip {
+					used = true
+				}
+			}
+			if used {
+				sum.UsedIPs++
+			}
+		}
+		sum.FreeIPs = sum.TotalIPs - sum.UsedIPs
+		for _, g := range groups {
+			if g.Layer != "L4" || g.NodeID != n.ID {
+				continue
+			}
+			sum.TotalGroups++
+			if g.PoolIP == n.Addr {
+				sum.PrimaryGroups++
+			}
+			shared := false
+			for _, other := range groups {
+				if other.ID == g.ID || other.Layer != "L4" || other.NodeID != n.ID {
+					continue
+				}
+				for _, p := range g.Ports {
+					for _, q := range other.Ports {
+						if p.Overlaps(q) {
+							shared = true
+						}
+					}
+				}
+			}
+			if shared {
+				sum.SharedPortGroups++
+			}
+		}
+		switch {
+		case sum.ExtraIPs == 0:
+			sum.SizingHint = "direct_only"
+		case sum.ExtraIPs > 14:
+			sum.SizingHint = "oversized"
+		default:
+			sum.SizingHint = "compact_28"
+		}
+		o.PoolSummary = sum
+	}
 	if a, err := netip.ParseAddr(n.Addr); err == nil {
 		o.CC = w.p.Country(a)
 	}
@@ -84,7 +341,7 @@ func (w *webServer) listNodes(rw http.ResponseWriter, r *http.Request) {
 	tr := w.traffic24h()
 	out := make([]nodeOut, 0, len(nodes))
 	for _, n := range nodes {
-		o := w.nodeView(n, groups, tr)
+		o := w.nodeView(n, groups, tr, nodes)
 		if !n.Joined && !n.Local && n.JoinExpires > time.Now().Unix() {
 			o.Install = "" // shown only right after creating a token
 		}
@@ -129,7 +386,8 @@ func (w *webServer) getNode(rw http.ResponseWriter, r *http.Request) {
 		return
 	}
 	groups, _ := w.p.DB.Groups()
-	writeJSON(rw, w.nodeView(n, groups, w.traffic24h()))
+	nodes, _ := w.p.DB.Nodes()
+	writeJSON(rw, w.nodeView(n, groups, w.traffic24h(), nodes))
 }
 
 func (w *webServer) saveNode(rw http.ResponseWriter, r *http.Request) {
@@ -218,24 +476,25 @@ func (w *webServer) saveNode(rw http.ResponseWriter, r *http.Request) {
 	}
 	// pool IPs: IPv4 only; keep the ones groups use
 	groups, _ := w.p.DB.Groups()
-	var pool []string
+	pool, err := expandPoolInputs(in.Pool)
+	if err != nil {
+		writeErr(rw, 400, err.Error())
+		return
+	}
 	seen := map[string]bool{}
-	for _, s := range in.Pool {
-		a, err := netip.ParseAddr(strings.TrimSpace(s))
-		if err != nil || !a.Is4() {
-			writeErr(rw, 400, s+" is not an IPv4 address")
-			return
-		}
-		if !seen[a.String()] {
-			seen[a.String()] = true
-			pool = append(pool, a.String())
-		}
+	for _, ip := range pool {
+		seen[ip] = true
+	}
+	n.PreferredEdgeID, n.EdgeOverrides = in.PreferredEdgeID, in.EdgeOverrides
+	if err := w.validateNodeAffinity(n); err != nil {
+		writeErr(rw, 400, err.Error())
+		return
 	}
 	if !n.L4 {
 		pool = nil
 	}
 	for _, g := range groups {
-		if g.Layer == "L4" && g.NodeID == n.ID && g.PoolIP != "" && !seen[g.PoolIP] {
+		if g.Layer == "L4" && g.NodeID == n.ID && g.PoolIP != "" && !seen[g.PoolIP] && !(n.L4 && g.PoolIP == n.Addr) {
 			writeErr(rw, 400, g.PoolIP+" is used by "+g.Name+": move or delete that group first")
 			return
 		}
@@ -293,7 +552,8 @@ func (w *webServer) saveNode(rw http.ResponseWriter, r *http.Request) {
 			w.p.xrayGen.Add(1)
 		}
 	}
-	out := w.nodeView(n, groups, w.traffic24h())
+	nodes, _ := w.p.DB.Nodes()
+	out := w.nodeView(n, groups, w.traffic24h(), nodes)
 	if isNew {
 		cmd, dcmd, err := w.joinToken(r, n)
 		if err != nil {

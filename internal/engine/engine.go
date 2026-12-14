@@ -69,15 +69,16 @@ type DNSTarget struct {
 
 // DNSGroup is one active DNS group pushed to a DNS Edge node.
 type DNSGroup struct {
-	ID             int64    `json:"id"`
-	Name           string   `json:"name"`
-	Layer          string   `json:"layer"` // L7 or L4
-	NodeID         int64    `json:"node_id"`
-	NodeIDs        []int64  `json:"node_ids,omitempty"`
-	PoolIP         string   `json:"pool_ip,omitempty"`
-	Domains        []string `json:"domains"`
-	Geosite        []string `json:"geosite"`
-	ExcludeDomains []string `json:"exclude_domains,omitempty"`
+	PreferredNodeID int64    `json:"preferred_node_id,omitempty"`
+	ID              int64    `json:"id"`
+	Name            string   `json:"name"`
+	Layer           string   `json:"layer"` // L7 or L4
+	NodeID          int64    `json:"node_id"`
+	NodeIDs         []int64  `json:"node_ids,omitempty"`
+	PoolIP          string   `json:"pool_ip,omitempty"`
+	Domains         []string `json:"domains"`
+	Geosite         []string `json:"geosite"`
+	ExcludeDomains  []string `json:"exclude_domains,omitempty"`
 }
 
 // DNSConfig is pushed to remote nodes that run as Secondary / Edge DNS servers (port 53).
@@ -154,16 +155,16 @@ type Engine struct {
 	xrayDial      func(ctx context.Context, tag, addr string) (net.Conn, string, error)
 	xrayActiveTag func() string
 
-	applyMu  sync.Mutex // one Apply at a time, so an older config never lands after a newer one
-	cfg      atomic.Pointer[compiled]
-	res      atomic.Pointer[resolver.Resolver]
-	resKey   string
-	l4       *nftL4
-	mu       sync.Mutex
-	l7ln     []net.Listener
-	selfIPs  map[netip.Addr]bool
-	usageMu  sync.Mutex
-	usage    map[string]int64
+	applyMu     sync.Mutex // one Apply at a time, so an older config never lands after a newer one
+	cfg         atomic.Pointer[compiled]
+	res         atomic.Pointer[resolver.Resolver]
+	resKey      string
+	l4          *nftL4
+	mu          sync.Mutex
+	l7ln        []net.Listener
+	selfIPs     map[netip.Addr]bool
+	usageMu     sync.Mutex
+	usage       map[string]int64
 	bucketsMu   sync.Mutex
 	buckets     map[netip.Addr]*bucket // client ip -> stable dynamic limiter
 	activeL7Mu  sync.Mutex

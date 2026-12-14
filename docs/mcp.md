@@ -48,7 +48,7 @@ Copy the snippet from **Settings > API > Client config**:
 - `get_status` — Version, whitelist mode, DNS server state, node health counts
 - `get_node_diagnostics` — Management health and sanitized production traces for one or all remote nodes
 - `run_node_diagnostics` — Run bounded non-destructive tests (`single`, `repeated`, `persistent`, `protocol_compare`, `payload`, `config_dryrun`) against a saved, joined remote node
-- `list_nodes` — Forwarding servers (including local panel), live status, roles (`L7`/`L4`/`DNS`/`Xray`), pool IPs, 24h traffic
+- `list_nodes` — Forwarding servers (including local panel), live status, roles (`L7`/`L4`/`DNS`/`Xray`), per-DNS-node Edge affinity status (`edge_affinity`), L4 pool utilization summary (`pool_summary`), pool IPs, and 24h traffic
 - `list_groups` — DNS groups in priority order with domains, geosite categories, layer, routing targets, and 24h query counts
 - `list_templates` — Reusable commercial plan templates available to the account
 - `search_geosite` — Search `geosite.dat` categories
@@ -68,7 +68,7 @@ Copy the snippet from **Settings > API > Client config**:
 ### Write Tools (when Read-Only mode is off)
 - `save_group`, `toggle_group`, `delete_group`
 - `save_client`, `apply_template`, `delete_client`, `reset_client_usage`
-- `save_node`, `toggle_node`
+- `save_node` (supports `preferred_edge_id`, per-group `edge_overrides`, and compact IPv4 CIDR pool inputs such as `/28`), `toggle_node`
 - `dns_action` (`start`, `stop`, `restart`, `panel_dns`)
 - `save_dns_settings` (`global_bypass_domains`, `add_bypass_domains`, `remove_bypass_domains`, `upstreams`, `cache`, `ttl`, `auto_learn_ttl_h`, `panel_dns`, `flush_cache`)
 - `review_discovered_domain` — Validate, apply, retry or roll back a policy decision (superadmins only).

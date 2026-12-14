@@ -1,6 +1,72 @@
-# Acceptance ledger
+# dns-ui roadmap and acceptance record
 
-## Requirements matrix at fd818e0
+## Current status · 2026-12-14
+
+[Release v1.4.0](https://github.com/kiarash-re/dns-ui/releases/tag/v1.4.0) ([commit 38814e5](https://github.com/kiarash-re/dns-ui/commit/38814e525320e1deaebeada985edea388e0bead3)) is published on `main`, shipping M4–M7 and Public Mode client management (`f7fc294`).
+
+| Milestone | Status | Outcome or next decision |
+| --- | --- | --- |
+| M4 · Diagnostic evidence | Accepted · released in `v1.4.0` | Correlate DNS and connections by scope and time. Report incomplete telemetry explicitly. |
+| M5 · Policy changes | Accepted · released in `v1.4.0` | Preview and audit changes, reconcile failed applications and guard rollback. Migration 10 adds the policy journal. |
+| M6 · Domain investigation | Accepted · released in `v1.4.0` | Share domain detail across five UI entry points, REST and MCP. Migration 11 adds bounded probe history. |
+| M7 · Controlled automation | Passed isolated VM acceptance · released in `v1.4.0` (staged fleet validation pending) | Start with observation and dry runs. Require explicit per-group opt-in before automated changes. |
+| Next #1 · Per-DNS-Node Edge Affinity & L4 sizing | Implemented · pending release | Migration 13 adds per-DNS-node `preferred_edge_id` and per-group `edge_overrides` with centralized sync and automatic failover; L4 auto-allocation packs unique-port services on the primary Edge IP and supports compact `/28` CIDR pools with utilization telemetry. |
+| Next #2 · Analytics & QoE upgrades | Planned | Complete remaining Analytics charts and add Cost/Bypass ROI, service-level view, L7/DNS QoE, abuse detection and period/Telegram reports. |
+| M8 · Performance and maintainability | Planned | Measure representative workloads before choosing indexes or refactoring hot paths. |
+
+See the [architecture decisions](architecture-next.md) and [REST/MCP contracts](mcp.md). The [original L7 proposal](l7-auto-diagnostics-roadmap.md) records the motivating use cases. Two failed TCP probes cannot establish a protocol, and excluding a domain from one group can expose a match in another group.
+
+## Final VM verification
+
+The isolated VM ran Go 1.27.4, PostgreSQL 17.12 and TimescaleDB 2.32.3. Both modes covered the same **305 top-level tests, 527 including subtests**, after the supplemental runs below. Both TimescaleDB cases passed in each main run, including compression, retention and database statistics.
+
+| Go mode | Passed in main run, including subtests | Skipped in main run | Supplemental passes | Failures remaining |
+| --- | ---: | ---: | --- | ---: |
+| Normal | 524 | 3 | Matcher with the Geo version file and two backup permission checks as a non-root user | 0 |
+| Race detector | 525 | 2 | Both backup permission checks as a non-root user | 0 |
+
+- Go module verification, vet, build, npm ci, TypeScript checks, the 11-page web build and all 14 mocked installer cases passed.
+- Playwright 1.56.1 with Chromium exercised login and domain detail from Analytics, DNS Groups, Monitoring, Logs and Discovery. English and Persian checks covered pagination, refresh, scope, focus, internationalized names and empty results.
+- The browser verified that a global bypass required confirmation, then cancelled the preview. Application and rollback were covered by backend tests. Production load and live node rollout remain unmeasured.
+
+## M7 · Controlled automation
+
+See the [M7 operator guide](m7-controlled-automation.md) for mode limits, recovery and verification status. M4 and M5 satisfy the entry criteria. The new recommendation workflow must coexist with existing monitoring and subscription settings.
+
+1. **Observe and explain.** Default to observation only. Record independent observations, confidence, scope, timestamps and the proposed effective route. A dry run must leave policy revisions and runtime routing unchanged.
+2. **Control approval.** Configure evidence thresholds, manual approval, cooldowns and change limits per group. Suppress conflicting recommendations. Missing logs, stale or unreachable nodes and inconclusive probes alone must never trigger changes. Wildcards and global changes always require manual approval.
+3. **Apply and recover.** Use the M5 service for preview, revision checks, audit, reconciliation and rollback. Persist ownership and expiry for temporary exclusions. Preserve intervening operator edits. Provide Telegram notifications and an emergency disable switch.
+
+**Acceptance** requires tests for duplicate observations, oscillation, rate limits, conflicting edits, approval, emergency disable, notification failure, partial application, restart recovery, expiry and justified automatic rollback.
+
+## Next priorities after v1.4.0
+
+### 1. Per-DNS-Node Edge Affinity & L4 sizing (Priority #1)
+
+1. **Per-DNS-Node Edge preference (`Preferred Edge / Edge Mapping`).** Allow each DNS node to specify a preferred Edge (for example `DNS-1 -> gcore-tr-01`, `DNS-2 -> netcup-de`, `DNS-3 -> Edge 3`) so users can switch locations/Edges immediately by changing DNS IP when an ISP path degrades or an Edge IP faces challenges.
+2. **Centralized sync and automatic failover.** Keep all DNS groups, rules, Global CDN Bypass, DoH/DoT and L4 policies synchronized from one Panel (avoiding config drift), and fall back automatically to the next healthy Edge if a DNS node's preferred Edge goes down or is flagged.
+3. **Realistic L4 IP sizing.** Scope Smart DNS L4 to domain-addressed login, chat and lobby endpoints (e.g. Battle.net `1119`, Riot Chat `5223`, CoD/Xbox `3074`, Supercell `9339`, EA Blaze), not raw-IP UDP match servers. Unique-port services share the primary Edge IP; only same-port multi-destination endpoints require extra pool IPs, so **8–14 IPs (`/28`)** cover practical Smart DNS needs without a `/24`.
+
+### 2. Analytics & QoE upgrades
+
+1. **Remaining core charts.** Outbound traffic time-series by tag (`Top 8 + Other`), `Top 8 + Other` domains, `Top 10` clients by both GB and DNS query count, historical client status trends, page-wide server filter with `NodeStatsModal` drill-down, Jalali/Gregorian date picker, hardware totals (CPU cores, RAM/disk capacity), per-node upload/download split, and Cache / Protocol / Layer breakdown pies.
+2. **Cost & Bypass ROI.** Separate expensive Iran/tunnel (`1x`) traffic from direct foreign Edge (`0x`) traffic, quantify bandwidth saved by Global CDN Bypass, and surface high-traffic non-bypassed domains with one-click bypass.
+3. **Service-level view & QoE.** Aggregate traffic and errors by service/group alongside raw domains, track L7 failure rates (reset/timeout/TLS fail) per Edge and service, and expose DNS latency (`p50/p95/p99`) and `SERVFAIL` rate per DNS node.
+4. **Abuse detection & reporting.** Flag excessive IP-hopping (account sharing) and sudden query/traffic spikes; add period-over-period deltas on KPI cards, CSV export, and optional daily/weekly Telegram summary digests.
+
+## M8 · Performance and maintainability
+
+1. Recheck unresolved P0/P1 and P2 items against current code. Prioritize oversized panel modules and shared services where measurements or repeated logic justify extraction.
+2. Compare scoped monitoring queries on the same fixtures with equivalent results. Capture query plans, execution times and write cost before adding indexes. The original domain-only query loses scope and cannot serve as a correctness baseline.
+3. Measure sustained memory use, cache eviction, worker limits, cancellation and job isolation. Exercise slow and offline nodes during synchronization.
+
+**Acceptance** requires reproducible before/after measurements, unchanged diagnostic attribution, bounded resource use under load, and passing migration, backup, restore and race tests.
+
+## Historical baseline and milestone reviews
+
+The following matrix describes the starting point at `fd818e0`. The VM results above supersede the local coverage gaps recorded below.
+
+### Requirements matrix at fd818e0
 
 | Area | Implemented and verified locally | Incomplete | Missing | Architectural debt | Regression risk |
 | --- | --- | --- | --- | --- | --- |
@@ -10,7 +76,7 @@
 | M7 | Manual reviews | No safe automated policy loop | Owned expiry and recovery | Depends on M4 and M5 | Oscillation and unintended expansion |
 | M8 | P0/P1 package regression suites | Timescale coverage unavailable locally | Measured workload comparisons | Large panel modules and background contention | Retention, migration and backup regressions |
 
-## Gates in dependency order
+### Gates in dependency order
 
 1. M4 requires scoped successful address evidence, active/closed/failed/no observation/incomplete/inconclusive distinctions, offline and stale tests, ignore and exclusion suppression, bounded cancellable probes and conservative challenge handling.
 2. M5 requires concurrent and duplicate requests, stale revision, matcher fallthrough, wildcard/global confirmation, atomic L4 move, failed rebuild retry, per-node partial status, actor history, restore and rollback tests.
@@ -18,9 +84,9 @@
 4. M7 requires accepted M4 and M5. Test observation defaults, dry run, independent evidence, per-group approval, rate limits, cooldown, conflicting edits, restart, expiry, emergency disable, notification and rollback. Global and wildcard changes stay manual.
 5. M8 requires measured before/after comparisons, query plans before indexes, cancellation and bounded concurrency tests, backup and migration checks. Production infrastructure is outside scope.
 
-Run independent Neon verification after integration and Astra review before acceptance. A passing suite does not cover skipped tests.
+Record independent verification and architecture review before accepting each milestone. Report skipped tests separately.
 
-## Baseline verification
+### Baseline verification
 
 On 2026-12-14 the baseline passed Go test and race runs (JSON output, 18 packages with tests), vet, build, npm ci, TypeScript check, web build (11 pages) and 14 mocked installer cases. PostgreSQL 16.16 ran on a private Unix socket with per-test schemas. TestTimescaleHypertablesCompressionAndRetention and TestDBStats/timescaledb skipped because TimescaleDB was unavailable. No production validation was attempted.
 
@@ -37,17 +103,15 @@ M4 passed full Go test/race (`go vet ./...`, `go test -count=1 -race ./...` acro
 - Bounded probe cache + bounded cancellable async prober keep monitoring responsive; reseller boundaries and MCP read-only mode enforced.
 - Deferred to M8: functional/partial index benchmarking for `monitorL7EvidenceSQL` (~38.9 ms median on 100k synthetic DNS rows).
 
-Proceeding to M5 (Policy Change and Reconciliation).
-
 ## M5 integration
 
 Migration 10 adds the policy journal and its domain history index. Review, preview, retry and rollback use one panel service across REST and MCP. The browser requests inverse previews and blocks ineffective moves. Legacy analytics bypass requires confirm_global. Existing exact review requests can still omit mode and revision. The legacy SQLite importer clears obsolete policy history transactionally when replacing data. Restore accepts staged pre-migration snapshots.
 
-Focused PostgreSQL race tests passed for concurrent edits, idempotency, fallback, stale and shadowed moves, failed rebuild and retry, live acknowledgements, explicit scope, actor checks, REST/MCP parity, analytics and restore. The earlier full race run skipped two TimescaleDB cases. Browser interaction and contention under production load are unverified.
+Focused PostgreSQL race tests passed for concurrent edits, idempotency, fallback, stale and shadowed moves, failed rebuild and retry, live acknowledgements, explicit scope, actor checks, REST/MCP parity, analytics and restore. The earlier full race run skipped two TimescaleDB cases. Browser checks followed on the VM. Production contention remains unmeasured.
 
 ## M5 acceptance, 2026-12-14
 
-Independent Terra High review passed after the reconciliation fix. Writes still compare the entire policy revision. A separate reconciliation snapshot preserves retry when a dismissal on another domain arrives before or during rebuild. A newer decision on the original domain invalidates the old retry. Focused race tests covered both interleavings, legacy writers, replay identity, backups, pre-migration restore, transport parity and the analytics confirmation requirement. Interactive browser behavior remains unverified.
+Independent Terra High review passed after the reconciliation fix. Writes still compare the entire policy revision. A separate reconciliation snapshot preserves retry when a dismissal on another domain arrives before or during rebuild. A newer decision on the original domain invalidates the old retry. Focused race tests covered both interleavings, legacy writers, replay identity, backups, pre-migration restore, transport parity and the analytics confirmation requirement.
 
 ## M6 integration
 
@@ -57,7 +121,7 @@ The investigation dialog shares one read-only contract with REST and MCP. Histor
 
 Independent Terra High frontend and backend rechecks passed. The unfiltered view retains unattributed active and completed L7 observations even alongside a known group for the same client and node. Selecting a group excludes unattributed rows while retaining uncertainty. The shared M4 classifier preserves its previous defaults. Timeline and aggregate tests cover scope, time overlap, the retention warning and successful DNS response code zero.
 
-Against isolated PostgreSQL, the final normal and race runs each passed 304 top-level Go tests. Two TimescaleDB cases skipped because the extension was unavailable. Go vet, Go build, npm ci, TypeScript checks, the 11-page web build and 14 mocked installer cases passed. Interactive browser testing and production-load measurements remain outstanding. M7 and M8 were outside this delivery.
+Against isolated PostgreSQL, the final normal and race runs each passed 304 top-level Go tests. Two TimescaleDB cases skipped because the extension was unavailable. Go vet, Go build, npm ci, TypeScript checks, the 11-page web build and 14 mocked installer cases passed. The subsequent VM run covered TimescaleDB and browser interactions. Production-load measurement is planned for M8.
 
 ## M7 isolated acceptance, 2026-12-14
 

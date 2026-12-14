@@ -183,8 +183,12 @@ func (p *Panel) rebuildWithReport() (PolicyReconcileReport, error) {
 	}
 	nodeByID := map[int64]*store.Node{}
 	var allL7 []int64
+	var localNode *store.Node
 	for _, n := range s.nodes {
 		nodeByID[n.ID] = n
+		if n.Local {
+			localNode = n
+		}
 		if !n.Enabled {
 			continue
 		}
@@ -210,7 +214,7 @@ func (p *Panel) rebuildWithReport() (PolicyReconcileReport, error) {
 		}
 		groupTargets[g.ID] = targetIDs
 		targetIDs = p.monitorTargets(monitoring, 0, g.ID, targetIDs, nodeByID)
-		r := &dnssrv.GroupRule{ID: g.ID, Name: g.Name, Layer: logs.L7, NodeID: targetIDs[0], NodeIDs: targetIDs}
+		r := &dnssrv.GroupRule{ID: g.ID, Name: g.Name, Layer: logs.L7, NodeID: targetIDs[0], NodeIDs: targetIDs, PreferredNodeID: resolvePreferredEdge(localNode, g.ID, targetIDs, nodeByID)}
 		if g.Layer == "L4" {
 			r.Layer = logs.L4
 			r.Pool, _ = netip.ParseAddr(g.PoolIP)
@@ -321,10 +325,14 @@ func (p *Panel) rebuildWithReport() (PolicyReconcileReport, error) {
 			cfg.Trusted = trusted
 			if n.Enabled && n.DNS {
 				nodeDNS := *edgeDNS
-				if monitoring.Enabled {
+				if monitoring.Enabled || n.HasEdgeAffinity() {
 					nodeDNS.Groups = append([]engine.DNSGroup(nil), edgeDNS.Groups...)
 					for i, group := range nodeDNS.Groups {
-						ids := p.monitorTargets(monitoring, n.ID, group.ID, group.NodeIDs, nodeByID)
+						ids := group.NodeIDs
+						if monitoring.Enabled {
+							ids = p.monitorTargets(monitoring, n.ID, group.ID, ids, nodeByID)
+						}
+						nodeDNS.Groups[i].PreferredNodeID = resolvePreferredEdge(n, group.ID, ids, nodeByID)
 						nodeDNS.Groups[i].NodeIDs = ids
 						nodeDNS.Groups[i].NodeID = ids[0]
 					}
@@ -541,4 +549,20 @@ func (p *Panel) buildClientConfs(clients []*store.Client) []engine.ClientConf {
 		})
 	}
 	return ccs
+}
+
+func resolvePreferredEdge(dnsNode *store.Node, groupID int64, targetIDs []int64, nodeByID map[int64]*store.Node) int64 {
+	if dnsNode == nil {
+		return 0
+	}
+	pref := dnsNode.PreferredEdgeForGroup(groupID)
+	if pref <= 0 {
+		return 0
+	}
+	for _, id := range targetIDs {
+		if id == pref && nodeByID[id] != nil && nodeByID[id].Enabled {
+			return id
+		}
+	}
+	return 0
 }

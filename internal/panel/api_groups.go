@@ -4,6 +4,7 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"net/netip"
 	"sort"
 	"strings"
 	"time"
@@ -54,6 +55,7 @@ type Clash struct {
 
 // PoolState is one pool IP of the target with what would collide on it.
 type PoolState struct {
+	Primary bool    `json:"primary,omitempty"`
 	IP      string  `json:"ip"`
 	Groups  int     `json:"groups"`
 	Clashes []Clash `json:"clashes"`
@@ -106,6 +108,24 @@ func (p *Panel) reserved(n *store.Node) []store.Port {
 
 func portValid(p store.Port) bool {
 	return (p.Proto == "tcp" || p.Proto == "udp" || p.Proto == "both") && p.From >= 1 && p.From <= 65535 && (p.To == 0 || (p.To >= p.From && p.To <= 65535))
+}
+
+func effectiveL4Pool(n *store.Node) []string {
+	var out []string
+	seen := map[string]bool{}
+	add := func(s string) {
+		if a, err := netip.ParseAddr(s); err == nil && a.Is4() && !seen[a.String()] {
+			seen[a.String()] = true
+			out = append(out, a.String())
+		}
+	}
+	if n.L4 {
+		add(n.Addr)
+	}
+	for _, ip := range n.Pool {
+		add(ip)
+	}
+	return out
 }
 
 // check runs the Layer 4 collision check for g (g.ID is excluded from the others).
@@ -172,8 +192,8 @@ func (p *Panel) check(g *store.Group) (*GroupCheck, error) {
 	}
 	free := func(n *store.Node) []PoolState {
 		var fs []PoolState
-		for _, ip := range n.Pool {
-			fs = append(fs, PoolState{IP: ip, Groups: used(n, ip), Clashes: clashesOn(n, ip)})
+		for _, ip := range effectiveL4Pool(n) {
+			fs = append(fs, PoolState{IP: ip, Primary: ip == n.Addr, Groups: used(n, ip), Clashes: clashesOn(n, ip)})
 		}
 		return fs
 	}
@@ -205,7 +225,7 @@ func (p *Panel) check(g *store.Group) (*GroupCheck, error) {
 		out.Error = target.Name + " does not forward Layer 4."
 		return out, nil
 	}
-	if len(target.Pool) == 0 {
+	if len(out.Pools) == 0 {
 		out.Error = target.Name + " has no pool IPs. Add one on the Nodes page."
 		return out, nil
 	}
@@ -236,6 +256,12 @@ func (p *Panel) check(g *store.Group) (*GroupCheck, error) {
 	}
 	sort.SliceStable(cands, func(i, j int) bool { return cands[i].Groups < cands[j].Groups })
 	out.Pool = cands[0].IP
+	for _, c := range cands {
+		if c.Primary {
+			out.Pool = c.IP
+			break
+		}
+	}
 	if g.ID != 0 {
 		if cur, err := p.DB.Group(g.ID); err == nil && cur.NodeID == g.NodeID {
 			for _, c := range cands {

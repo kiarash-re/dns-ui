@@ -1343,7 +1343,7 @@ func (s *Server) applyDNS(cfg engine.Config) error {
 	}
 	var mg []match.Group
 	for _, g := range dc.Groups {
-		r := &dnssrv.GroupRule{ID: g.ID, Name: g.Name, Layer: logs.L7, NodeID: g.NodeID, NodeIDs: g.NodeIDs}
+		r := &dnssrv.GroupRule{ID: g.ID, Name: g.Name, Layer: logs.L7, NodeID: g.NodeID, NodeIDs: g.NodeIDs, PreferredNodeID: g.PreferredNodeID}
 		if g.Layer == "L4" {
 			r.Layer = logs.L4
 			r.Pool, _ = netip.ParseAddr(g.PoolIP)

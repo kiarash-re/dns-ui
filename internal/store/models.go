@@ -100,31 +100,41 @@ type NodeInfo struct {
 
 // Node is a forwarding server. The panel server itself is the node with Local=true.
 type Node struct {
-	ID           int64            `json:"id"`
-	Name         string           `json:"name"`
-	Local        bool             `json:"local"`
-	Enabled      bool             `json:"enabled"`
-	Addr         string           `json:"addr"`
-	Addr6        string           `json:"addr6"`
-	APIPort      int              `json:"api_port"`
-	MgmtSettings NodeMgmtSettings `json:"mgmt_settings,omitempty"`
-	MgmtAddr     string           `json:"mgmt_addr,omitempty"`
-	MgmtPort     int              `json:"mgmt_port,omitempty"`
-	MgmtMode     string           `json:"mgmt_mode,omitempty"` // "direct" (default) or "xray"
-	MgmtXrayTag  string           `json:"mgmt_xray_tag,omitempty"`
-	L7           bool             `json:"l7"`
-	L4           bool             `json:"l4"`
-	DNS          bool             `json:"dns"`
-	Xray         bool             `json:"xray"`
-	Drain        bool             `json:"drain"`
-	Pool         []string         `json:"pool"`
-	CertSerial   string           `json:"-"`
-	CertExpires  int64            `json:"cert_expires"`
-	JoinHash     string           `json:"-"`
-	JoinExpires  int64            `json:"join_expires"`
-	Joined       bool             `json:"joined"`
-	Info         NodeInfo         `json:"info"`
-	Created      int64            `json:"created"`
+	PreferredEdgeID int64            `json:"preferred_edge_id,omitempty"`
+	EdgeOverrides   map[int64]int64  `json:"edge_overrides,omitempty"`
+	ID              int64            `json:"id"`
+	Name            string           `json:"name"`
+	Local           bool             `json:"local"`
+	Enabled         bool             `json:"enabled"`
+	Addr            string           `json:"addr"`
+	Addr6           string           `json:"addr6"`
+	APIPort         int              `json:"api_port"`
+	MgmtSettings    NodeMgmtSettings `json:"mgmt_settings,omitempty"`
+	MgmtAddr        string           `json:"mgmt_addr,omitempty"`
+	MgmtPort        int              `json:"mgmt_port,omitempty"`
+	MgmtMode        string           `json:"mgmt_mode,omitempty"` // "direct" (default) or "xray"
+	MgmtXrayTag     string           `json:"mgmt_xray_tag,omitempty"`
+	L7              bool             `json:"l7"`
+	L4              bool             `json:"l4"`
+	DNS             bool             `json:"dns"`
+	Xray            bool             `json:"xray"`
+	Drain           bool             `json:"drain"`
+	Pool            []string         `json:"pool"`
+	CertSerial      string           `json:"-"`
+	CertExpires     int64            `json:"cert_expires"`
+	JoinHash        string           `json:"-"`
+	JoinExpires     int64            `json:"join_expires"`
+	Joined          bool             `json:"joined"`
+	Info            NodeInfo         `json:"info"`
+	Created         int64            `json:"created"`
+}
+
+func (n *Node) HasEdgeAffinity() bool { return n.PreferredEdgeID > 0 || len(n.EdgeOverrides) > 0 }
+func (n *Node) PreferredEdgeForGroup(groupID int64) int64 {
+	if id := n.EdgeOverrides[groupID]; id > 0 {
+		return id
+	}
+	return n.PreferredEdgeID
 }
 
 // EffectiveMgmtAddr returns the management address used for mTLS (falling back to Addr).
@@ -234,18 +244,18 @@ func nonNilStrings(s []string) []string {
 
 // ---- nodes ----
 
-const nodeCols = `id,name,local,enabled,addr,addr6,api_port,mgmt_addr,mgmt_port,mgmt_mode,mgmt_xray_tag,l7,l4,dns,xray,drain,pool,cert_serial,cert_expires,join_hash,join_expires,joined,info,created,mgmt_settings`
+const nodeCols = `id,name,local,enabled,addr,addr6,api_port,mgmt_addr,mgmt_port,mgmt_mode,mgmt_xray_tag,l7,l4,dns,xray,drain,pool,cert_serial,cert_expires,join_hash,join_expires,joined,info,created,mgmt_settings,preferred_edge_id,edge_overrides`
 
 func scanNode(sc interface{ Scan(...any) error }) (*Node, error) {
 	var n Node
-	var pool, info []byte
+	var pool, info, overrides []byte
 	var certExp, joinExp *time.Time
 	var created time.Time
 	if err := sc.Scan(
 		&n.ID, &n.Name, &n.Local, &n.Enabled, &n.Addr, &n.Addr6, &n.APIPort,
 		&n.MgmtAddr, &n.MgmtPort, &n.MgmtMode, &n.MgmtXrayTag,
 		&n.L7, &n.L4, &n.DNS, &n.Xray, &n.Drain,
-		&pool, &n.CertSerial, &certExp, &n.JoinHash, &joinExp, &n.Joined, &info, &created, &n.MgmtSettings,
+		&pool, &n.CertSerial, &certExp, &n.JoinHash, &joinExp, &n.Joined, &info, &created, &n.MgmtSettings, &n.PreferredEdgeID, &overrides,
 	); err != nil {
 		return nil, err
 	}
@@ -257,6 +267,7 @@ func scanNode(sc interface{ Scan(...any) error }) (*Node, error) {
 	n.Created = created.Unix()
 	unmarshalJSON(pool, &n.Pool)
 	unmarshalJSON(info, &n.Info)
+	unmarshalJSON(overrides, &n.EdgeOverrides)
 	if n.Pool == nil {
 		n.Pool = []string{}
 	}
@@ -312,6 +323,15 @@ func (d *DB) SaveNode(n *Node) error {
 	if n.Pool == nil {
 		n.Pool = []string{}
 	}
+	for groupID, edgeID := range n.EdgeOverrides {
+		if groupID <= 0 || edgeID <= 0 {
+			delete(n.EdgeOverrides, groupID)
+		}
+	}
+	overrides := n.EdgeOverrides
+	if overrides == nil {
+		overrides = map[int64]int64{}
+	}
 	n.MgmtMode = n.EffectiveMgmtMode()
 	ctx, cancel := d.queryCtx()
 	defer cancel()
@@ -320,27 +340,27 @@ func (d *DB) SaveNode(n *Node) error {
 		n.Created = now()
 		err := d.Pool.QueryRow(ctx, `INSERT INTO nodes(
 			name,local,enabled,addr,addr6,api_port,mgmt_addr,mgmt_port,mgmt_mode,mgmt_xray_tag,l7,l4,dns,xray,drain,
-			pool,cert_serial,cert_expires,join_hash,join_expires,joined,info,created,mgmt_settings
-		) VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16::jsonb,$17,$18,$19,$20,$21,$22::jsonb,$23,$24::jsonb)
+			pool,cert_serial,cert_expires,join_hash,join_expires,joined,info,created,mgmt_settings,preferred_edge_id,edge_overrides
+		) VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16::jsonb,$17,$18,$19,$20,$21,$22::jsonb,$23,$24::jsonb,$25,$26::jsonb)
 		RETURNING id`,
 			n.Name, n.Local, n.Enabled, n.Addr, n.Addr6, n.APIPort,
 			n.MgmtAddr, n.MgmtPort, n.MgmtMode, n.MgmtXrayTag,
 			n.L7, n.L4, n.DNS, n.Xray, n.Drain,
 			marshalJSON(n.Pool), n.CertSerial, unixToNullTime(n.CertExpires),
-			n.JoinHash, unixToNullTime(n.JoinExpires), n.Joined, marshalJSON(n.Info), unixToTime(n.Created), marshalJSON(n.MgmtSettings),
+			n.JoinHash, unixToNullTime(n.JoinExpires), n.Joined, marshalJSON(n.Info), unixToTime(n.Created), marshalJSON(n.MgmtSettings), n.PreferredEdgeID, marshalJSON(overrides),
 		).Scan(&n.ID)
 		return uniq(err, "a node with this name exists")
 	}
 
 	_, err := d.Pool.Exec(ctx, `UPDATE nodes SET
 		name=$1,enabled=$2,addr=$3,addr6=$4,api_port=$5,mgmt_addr=$6,mgmt_port=$7,mgmt_mode=$8,mgmt_xray_tag=$9,l7=$10,l4=$11,dns=$12,xray=$13,drain=$14,
-		pool=$15::jsonb,join_hash=$16,join_expires=$17,joined=$18,info=$19::jsonb,mgmt_settings=$21::jsonb
+		pool=$15::jsonb,join_hash=$16,join_expires=$17,joined=$18,info=$19::jsonb,mgmt_settings=$21::jsonb,preferred_edge_id=$22,edge_overrides=$23::jsonb
 		WHERE id=$20`,
 		n.Name, n.Enabled, n.Addr, n.Addr6, n.APIPort,
 		n.MgmtAddr, n.MgmtPort, n.MgmtMode, n.MgmtXrayTag,
 		n.L7, n.L4, n.DNS, n.Xray, n.Drain,
 		marshalJSON(n.Pool), n.JoinHash, unixToNullTime(n.JoinExpires),
-		n.Joined, marshalJSON(n.Info), n.ID, marshalJSON(n.MgmtSettings),
+		n.Joined, marshalJSON(n.Info), n.ID, marshalJSON(n.MgmtSettings), n.PreferredEdgeID, marshalJSON(overrides),
 	)
 	return uniq(err, "a node with this name exists")
 }
@@ -382,8 +402,18 @@ func (d *DB) DeleteNode(id int64) error {
 	ctx, cancel := d.queryCtx()
 	defer cancel()
 
-	_, err = d.Pool.Exec(ctx, `DELETE FROM nodes WHERE id = $1 AND local = FALSE`, id)
-	return err
+	return pgx.BeginFunc(ctx, d.Pool, func(tx pgx.Tx) error {
+		var deleted int64
+		err := tx.QueryRow(ctx, `DELETE FROM nodes WHERE id = $1 AND local = FALSE RETURNING id`, id).Scan(&deleted)
+		if errors.Is(err, pgx.ErrNoRows) {
+			return nil
+		}
+		if err != nil {
+			return err
+		}
+		_, err = tx.Exec(ctx, `UPDATE nodes SET preferred_edge_id = CASE WHEN preferred_edge_id = $1 THEN 0 ELSE preferred_edge_id END, edge_overrides = COALESCE((SELECT jsonb_object_agg(key,value) FROM jsonb_each(edge_overrides) WHERE value <> to_jsonb($1::bigint)), '{}'::jsonb) WHERE preferred_edge_id = $1 OR EXISTS (SELECT 1 FROM jsonb_each(edge_overrides) WHERE value = to_jsonb($1::bigint))`, id)
+		return err
+	})
 }
 
 // ---- groups ----

@@ -23,13 +23,14 @@ type Target struct {
 
 // GroupRule is a compiled DNS group.
 type GroupRule struct {
-	ID      int64
-	Name    string
-	Layer   int // logs.L7 or logs.L4
-	NodeID  int64
-	NodeIDs []int64
-	Pool    netip.Addr
-	rr      atomic.Uint64
+	PreferredNodeID int64
+	ID              int64
+	Name            string
+	Layer           int // logs.L7 or logs.L4
+	NodeID          int64
+	NodeIDs         []int64
+	Pool            netip.Addr
+	rr              atomic.Uint64
 }
 
 // PickTarget chooses a target node for this group using Round-Robin across healthy targets.
@@ -41,6 +42,20 @@ func (g *GroupRule) PickTarget(targets map[int64]*Target) *Target {
 // PickTargetFor chooses a target node for this group, preferring healthy targets that have an
 // address matching qtype (Addr4 for TypeA, Addr6 for TypeAAAA).
 func (g *GroupRule) PickTargetFor(targets map[int64]*Target, qtype uint16) *Target {
+	if g.PreferredNodeID > 0 {
+		member := len(g.NodeIDs) == 0 && g.NodeID == g.PreferredNodeID
+		for _, id := range g.NodeIDs {
+			if id == g.PreferredNodeID {
+				member = true
+				break
+			}
+		}
+		if t := targets[g.PreferredNodeID]; member && t != nil && t.Up {
+			if (qtype != dns.TypeA && qtype != dns.TypeAAAA) || t.Addr4.IsValid() {
+				return t
+			}
+		}
+	}
 	ids := g.NodeIDs
 	if len(ids) == 0 {
 		if g.NodeID > 0 {

@@ -1061,33 +1061,37 @@ func (w *webServer) registerMCPTools(s *mcp.Server, admin *store.Admin) {
 		Name: "save_node", Description: "Create a new remote node (id=0) or update an existing node (id>0), including L7, L4, DNS, Xray roles and pool IPs.",
 		ReadOnly: false, Annotations: wr,
 		InputSchema: schema(map[string]any{
-			"id":       map[string]any{"type": "integer", "description": "0 to create a new remote node, or existing node ID to update"},
-			"name":     map[string]any{"type": "string", "description": "Node display name (required when creating)"},
-			"addr":     map[string]any{"type": "string", "description": "Public IPv4 address (required when creating; ignored on local node)"},
-			"addr6":    map[string]any{"type": "string", "description": "Optional public IPv6 address"},
-			"api_port": map[string]any{"type": "integer", "description": "Node API port (default 2097)"},
-			"l7":       map[string]any{"type": "boolean", "description": "Enable Layer 7 (HTTP/HTTPS SNI) forwarding role"},
-			"l4":       map[string]any{"type": "boolean", "description": "Enable Layer 4 (TCP/UDP port) forwarding role"},
-			"dns":      map[string]any{"type": "boolean", "description": "Enable remote DNS server role (remote nodes only)"},
-			"xray":     map[string]any{"type": "boolean", "description": "Enable Xray outbound/tunnel role"},
-			"drain":    map[string]any{"type": "boolean", "description": "Drain mode: stop sending new DNS answers to this node"},
-			"enabled":  map[string]any{"type": "boolean", "description": "Enable or disable the node"},
-			"pool":     map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "description": "IPv4 pool addresses for L4 forwarding"},
+			"preferred_edge_id": map[string]any{"type": "integer"},
+			"edge_overrides":    map[string]any{"type": "object", "additionalProperties": map[string]any{"type": "integer"}},
+			"id":                map[string]any{"type": "integer", "description": "0 to create a new remote node, or existing node ID to update"},
+			"name":              map[string]any{"type": "string", "description": "Node display name (required when creating)"},
+			"addr":              map[string]any{"type": "string", "description": "Public IPv4 address (required when creating; ignored on local node)"},
+			"addr6":             map[string]any{"type": "string", "description": "Optional public IPv6 address"},
+			"api_port":          map[string]any{"type": "integer", "description": "Node API port (default 2097)"},
+			"l7":                map[string]any{"type": "boolean", "description": "Enable Layer 7 (HTTP/HTTPS SNI) forwarding role"},
+			"l4":                map[string]any{"type": "boolean", "description": "Enable Layer 4 (TCP/UDP port) forwarding role"},
+			"dns":               map[string]any{"type": "boolean", "description": "Enable remote DNS server role (remote nodes only)"},
+			"xray":              map[string]any{"type": "boolean", "description": "Enable Xray outbound/tunnel role"},
+			"drain":             map[string]any{"type": "boolean", "description": "Drain mode: stop sending new DNS answers to this node"},
+			"enabled":           map[string]any{"type": "boolean", "description": "Enable or disable the node"},
+			"pool":              map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "description": "IPv4 pool addresses for L4 forwarding"},
 		}),
 		Handler: func(ctx context.Context, raw json.RawMessage) (any, error) {
 			var in struct {
-				ID      int64     `json:"id"`
-				Name    *string   `json:"name"`
-				Addr    *string   `json:"addr"`
-				Addr6   *string   `json:"addr6"`
-				APIPort *int      `json:"api_port"`
-				L7      *bool     `json:"l7"`
-				L4      *bool     `json:"l4"`
-				DNS     *bool     `json:"dns"`
-				Xray    *bool     `json:"xray"`
-				Drain   *bool     `json:"drain"`
-				Enabled *bool     `json:"enabled"`
-				Pool    *[]string `json:"pool"`
+				PreferredEdgeID *int64           `json:"preferred_edge_id"`
+				EdgeOverrides   *map[int64]int64 `json:"edge_overrides"`
+				ID              int64            `json:"id"`
+				Name            *string          `json:"name"`
+				Addr            *string          `json:"addr"`
+				Addr6           *string          `json:"addr6"`
+				APIPort         *int             `json:"api_port"`
+				L7              *bool            `json:"l7"`
+				L4              *bool            `json:"l4"`
+				DNS             *bool            `json:"dns"`
+				Xray            *bool            `json:"xray"`
+				Drain           *bool            `json:"drain"`
+				Enabled         *bool            `json:"enabled"`
+				Pool            *[]string        `json:"pool"`
 			}
 			if err := json.Unmarshal(raw, &in); err != nil {
 				return nil, err
@@ -1176,27 +1180,39 @@ func (w *webServer) registerMCPTools(s *mcp.Server, admin *store.Admin) {
 			if !n.Local && !n.L7 && !n.L4 && !n.DNS && !n.Xray {
 				return nil, errors.New("choose at least one role: l7, l4, dns, or xray")
 			}
+			if in.PreferredEdgeID != nil {
+				n.PreferredEdgeID = *in.PreferredEdgeID
+			}
+			if in.EdgeOverrides != nil {
+				n.EdgeOverrides = *in.EdgeOverrides
+			}
+			if err := w.validateNodeAffinity(n); err != nil {
+				return nil, err
+			}
 			if in.Pool != nil {
-				var pool []string
-				seen := map[string]bool{}
-				for _, s := range *in.Pool {
-					a, err := netip.ParseAddr(strings.TrimSpace(s))
-					if err != nil || !a.Is4() {
-						return nil, fmt.Errorf("%s is not a valid IPv4 address", s)
-					}
-					if !seen[a.String()] {
-						seen[a.String()] = true
-						pool = append(pool, a.String())
-					}
-				}
-				if pool == nil {
-					pool = []string{}
+				pool, err := expandPoolInputs(*in.Pool)
+				if err != nil {
+					return nil, err
 				}
 				n.Pool = pool
 			}
 			if !n.L4 {
 				n.Pool = []string{}
 			}
+			groups, err := w.p.DB.Groups()
+			if err != nil {
+				return nil, err
+			}
+			seen := map[string]bool{}
+			for _, ip := range n.Pool {
+				seen[ip] = true
+			}
+			for _, g := range groups {
+				if g.Layer == "L4" && g.NodeID == n.ID && g.PoolIP != "" && !seen[g.PoolIP] && !(n.L4 && g.PoolIP == n.Addr) {
+					return nil, fmt.Errorf("%s is used by %s: move or delete that group first", g.PoolIP, g.Name)
+				}
+			}
+
 			if err := w.p.DB.SaveNode(n); err != nil {
 				return nil, err
 			}
@@ -1589,11 +1605,7 @@ func (w *webServer) mcpNodes() ([]nodeOut, error) {
 	tr := w.traffic24h()
 	out := make([]nodeOut, 0, len(ns))
 	for _, n := range ns {
-		if w.p.nodes == nil {
-			out = append(out, nodeOut{Node: n, PoolUse: map[string][]poolUse{}, Detected: []string{}})
-			continue
-		}
-		out = append(out, w.nodeView(n, gs, tr))
+		out = append(out, w.nodeView(n, gs, tr, ns))
 	}
 	return out, nil
 }
