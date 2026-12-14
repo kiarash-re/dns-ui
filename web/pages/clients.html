@@ -14,9 +14,7 @@
 .use .meter{ height:5px; margin-top:5px; }
 .use span{ font-family:var(--font-mono); font-size:calc(12px*var(--fs)); }
 .off td{ opacity:.5; } .off td:first-child{ opacity:1; }
-.gate{ max-width:440px; margin:60px auto; text-align:center; display:flex; flex-direction:column; align-items:center; gap:10px; color:var(--text-2); font-size:calc(13px*var(--fs)); }
-.gate .icon{ width:32px; height:32px; color:var(--text-3); }
-.gate b{ color:var(--text); font-size:calc(15px*var(--fs)); }
+.public-banner{ margin-bottom:12px; align-items:center; flex-wrap:wrap; }
 .two-in{ display:grid; grid-template-columns:1fr 1fr; gap:8px; }
 .client-filters,.client-pager,.bulk-bar{ display:flex; flex-wrap:wrap; align-items:center; gap:8px; }
 .client-filters{ margin-block:0 12px; }
@@ -35,8 +33,15 @@
   <div class="main">
     <header data-topbar></header>
     <main class="content">
-      <div id="on">
-        <div class="head">
+      <div class="callout public-banner" id="public-banner" hidden>
+        <svg class="icon icon-16"><use href="#i-globe"></use></svg>
+        <div style="flex:1;min-width:200px">
+          <b data-i18n="clients.public_title">Public mode is on</b> —
+          <span data-i18n="clients.public_desc">Anyone can use the resolver. You can still manage clients here; per-client access and limits apply in whitelist mode.</span>
+        </div>
+        <button class="btn" id="public-switch" type="button" data-mode-toggle data-i18n="clients.switch_whitelist">Switch to whitelist mode</button>
+      </div>
+      <div class="head">
           <h1 data-i18n="clients.title">Clients</h1>
           <div class="btn-row">
             <label class="search"><svg class="icon icon-16"><use href="#i-search"></use></svg><input id="q" placeholder="Search name or IP" data-i18n-placeholder="clients.search_placeholder" aria-label="Search clients"></label>
@@ -88,17 +93,10 @@
           <button type="button" class="btn" data-bulk="setgroups" data-i18n="clients.bulk_groups">Set groups</button>
           <button type="button" class="btn" data-bulk="applytemplate" data-i18n="clients.bulk_template">Apply template</button>
           <button type="button" class="btn btn--danger" data-bulk="delete" data-i18n="clients.bulk_delete">Delete</button>
-          <span style="flex:1"></span>
-          <button type="button" class="btn btn--ghost" id="bulk-clear" data-i18n="clients.bulk_clear">Clear</button>
-        </div>
+        <span style="flex:1"></span>
+        <button type="button" class="btn btn--ghost" id="bulk-clear" data-i18n="clients.bulk_clear">Clear</button>
       </div>
-      <div class="gate" id="gate" hidden>
-        <svg class="icon"><use href="#i-shield"></use></svg>
-        <b data-i18n="clients.public_title">Public mode is on</b>
-        <span data-i18n="clients.public_desc">Anyone can use the resolver, so clients do not apply. In whitelist mode only your clients can, each with its own limits.</span>
-        <button class="btn btn--primary" type="button" data-mode-toggle data-i18n="clients.switch_whitelist">Switch to whitelist mode</button>
-      </div>
-          </main>
+    </main>
   </div>
 </div>
 

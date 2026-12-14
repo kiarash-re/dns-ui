@@ -157,13 +157,11 @@ export function renderRail() {
   const el = document.querySelector<HTMLElement>('[data-rail]');
   if (!el) return;
   const active = el.getAttribute('data-rail');
-  const wl = status ? status.whitelist : true;
   let h = '<div class="brand"><svg class="logo" viewBox="0 0 48 48" aria-hidden="true"><use href="#logo"></use></svg><span>DNS-UI</span></div><nav class="rail-nav" aria-label="Primary">';
   const superAdmin = isSuperadmin();
   for (const n of NAV) {
     if (!superAdmin && (n[0] === 'analytics' || n[0] === 'dns' || n[0] === 'nodes' || n[0] === 'xray' || n[0] === 'logs')) continue;
-    const off = n[0] === 'clients' && !wl;
-    h += '<a href="' + n[3] + '" class="rail-item' + (off ? ' is-off' : '') + (n[0] === active ? ' is-active" aria-current="page' : '') + '"' + (off ? ' title="' + esc(t('nav.clients_off')) + '"' : '') + '>' + icon(n[2], 'icon-20') + '<span>' + esc(t('nav.' + n[0])) + '</span></a>';
+    h += '<a href="' + n[3] + '" class="rail-item' + (n[0] === active ? ' is-active" aria-current="page' : '') + '">' + icon(n[2], 'icon-20') + '<span>' + esc(t('nav.' + n[0])) + '</span></a>';
   }
   h += '</nav><div class="rail-spacer"></div>'
     + '<button type="button" class="rail-theme" data-theme-toggle aria-label="' + esc(t('nav.theme_aria')) + '"><span class="tsw"><i>' + icon('i-sun', 'icon-14 i-sun') + icon('i-moon', 'icon-14 i-moon') + '</i></span><span>' + esc(t('nav.theme')) + '</span></button>'

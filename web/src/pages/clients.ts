@@ -20,7 +20,9 @@ interface Client {
 interface ClientPage { items: Client[]; total: number }
 
 start(async st => {
-  if (st && !st.whitelist) { $('on').hidden = true; $('gate').hidden = false; return; }
+  const publicMode = !!st && !st.whitelist;
+  $('public-banner').hidden = !publicMode;
+  $('public-switch').hidden = !isSuperadmin();
   let groups: Group[] = [], clients: Client[] = [], templates: Template[] = [];
   const selected = new Set<number>();
   const limit = 50;

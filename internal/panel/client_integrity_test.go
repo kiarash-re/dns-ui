@@ -503,3 +503,75 @@ func TestPortalHTTPStaleCacheStaticConflictAndConcurrentRace(t *testing.T) {
 		t.Fatalf("expected exactly 1 final owner of 203.0.113.220, got %d (restCode=%d portalCodes=%v)", ipOwners, restCode, portalCodes)
 	}
 }
+
+func TestClientManagementInPublicMode(t *testing.T) {
+	w, apiMux, superTok, g1 := setupIntegrityPanel(t)
+	gen := config.LoadGeneral(w.p.DB)
+	gen.Whitelist = false
+	if err := w.p.DB.PutJSON(config.KeyGeneral, gen); err != nil {
+		t.Fatal(err)
+	}
+
+	// Create a client while whitelist is false (Public Mode).
+	rec := doAPI(t, apiMux, http.MethodPost, "/api/v1/clients", superTok, map[string]any{
+		"name": "public-mode-client", "ips": []string{"203.0.113.55"},
+		"all_groups": false, "groups": []int64{g1.ID}, "limit_gb": 25,
+	})
+	if rec.Code != http.StatusOK {
+		t.Fatalf("create client in public mode: %d %s", rec.Code, rec.Body)
+	}
+	var created struct {
+		ID   int64  `json:"id"`
+		Name string `json:"name"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &created); err != nil {
+		t.Fatal(err)
+	}
+	idStr := strconv.FormatInt(created.ID, 10)
+
+	// List clients.
+	rec = doAPI(t, apiMux, http.MethodGet, "/api/v1/clients?page=1&limit=50", superTok, nil)
+	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), "public-mode-client") {
+		t.Fatalf("list clients in public mode: %d %s", rec.Code, rec.Body)
+	}
+
+	// Update client.
+	rec = doAPI(t, apiMux, http.MethodPut, "/api/v1/clients/"+idStr, superTok, map[string]any{
+		"name": "public-mode-client-edited", "ips": []string{"203.0.113.56"},
+		"all_groups": true, "groups": []int64{}, "limit_gb": 50,
+	})
+	if rec.Code != http.StatusOK {
+		t.Fatalf("update client in public mode: %d %s", rec.Code, rec.Body)
+	}
+
+	// Toggle client.
+	rec = doAPI(t, apiMux, http.MethodPatch, "/api/v1/clients/"+idStr, superTok, map[string]any{"enabled": false})
+	if rec.Code != http.StatusOK {
+		t.Fatalf("toggle client in public mode: %d %s", rec.Code, rec.Body)
+	}
+
+	// Reset usage.
+	rec = doAPI(t, apiMux, http.MethodPost, "/api/v1/clients/"+idStr+"/reset", superTok, nil)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("reset client usage in public mode: %d %s", rec.Code, rec.Body)
+	}
+
+	// Bulk enable.
+	rec = doAPI(t, apiMux, http.MethodPost, "/api/v1/clients/bulk", superTok, map[string]any{
+		"ids": []int64{created.ID}, "action": "enable",
+	})
+	if rec.Code != http.StatusOK {
+		t.Fatalf("bulk enable in public mode: %d %s", rec.Code, rec.Body)
+	}
+
+	// Delete client.
+	rec = doAPI(t, apiMux, http.MethodDelete, "/api/v1/clients/"+idStr, superTok, nil)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("delete client in public mode: %d %s", rec.Code, rec.Body)
+	}
+
+	// Verify Public Mode remained unchanged.
+	if after := config.LoadGeneral(w.p.DB); after.Whitelist {
+		t.Fatalf("expected whitelist to remain false in public mode, got true")
+	}
+}
