@@ -282,7 +282,10 @@ func (w *webServer) analytics(rw http.ResponseWriter, r *http.Request) {
 
 func (w *webServer) analyticsBypass(rw http.ResponseWriter, r *http.Request) {
 	var req struct {
-		Domain string `json:"domain"`
+		Domain           string `json:"domain"`
+		ConfirmGlobal    bool   `json:"confirm_global"`
+		ExpectedRevision string `json:"expected_revision"`
+		OperationID      string `json:"operation_id"`
 	}
 	if err := readJSON(r, &req); err != nil {
 		writeErr(rw, http.StatusBadRequest, err.Error())
@@ -301,16 +304,10 @@ func (w *webServer) analyticsBypass(rw http.ResponseWriter, r *http.Request) {
 		writeErr(rw, http.StatusBadRequest, why)
 		return
 	}
-	changed, err := w.p.DB.AppendDomainBypass(r.Context(), config.KeyDNS, name)
-	if err != nil {
-		writeErr(rw, http.StatusInternalServerError, "could not save the domain bypass")
-		return
-	}
-	if changed {
-		w.p.Rebuild()
-		w.audit(r, "change", "Analytics domain bypass added", name, "saved")
-	}
-	writeJSON(rw, map[string]any{"ok": true, "domain": name, "changed": changed})
+	w.respondPolicyReview(rw, r, DiscoveryReviewRequest{
+		Domain: name, Action: "global_bypass", ConfirmGlobal: req.ConfirmGlobal,
+		ExpectedRevision: req.ExpectedRevision, OperationID: req.OperationID,
+	})
 }
 
 type analyticsDomainTrafficItem struct {

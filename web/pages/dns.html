@@ -60,7 +60,7 @@
 .disc-pager{ display:flex; flex-wrap:wrap; gap:10px; align-items:center; justify-content:space-between; padding:10px 14px; border-top:1px solid var(--border); font-size:calc(12.5px*var(--fs)); color:var(--text-2); }
 .pill--filtered{ background:var(--error-weak); color:var(--error); }
 .pill--sanctioned{ background:var(--warn-weak); color:var(--warn); }
-.pill--non_http{ background:var(--info-weak); color:var(--info); }
+.pill--non_http{ background:var(--off-weak); color:var(--text-2); }
 .pill--open{ background:var(--ok-weak); color:var(--ok, #16a34a); }
 .pill--inconclusive{ background:var(--off-weak); color:var(--text-3); }
 @media (max-width:760px){
@@ -205,7 +205,7 @@
               <option value="">All statuses</option>
               <option value="filtered">Filtered</option>
               <option value="sanctioned">Sanctioned</option>
-              <option value="non_http">Non-HTTP</option>
+              <option value="non_http">Uncertain (legacy non-HTTP)</option>
               <option value="open">Open</option>
               <option value="inconclusive">Inconclusive</option>
             </select>
@@ -255,10 +255,10 @@
         <div class="picker-box"><span id="f-geo" style="display:contents"></span><input id="f-geo-q" placeholder="Search geosite.dat" autocomplete="off" spellcheck="false"></div>
         <div class="picker-list" id="f-geo-list" hidden></div>
       </div></div>
-      <div class="frow"><label for="f-excl-q" data-i18n="dns.exclude_domains">Exclude / Bypass Download CDNs</label><div>
+      <div class="frow"><label for="f-excl-q" data-i18n="dns.exclude_domains">Exclude domains from this group</label><div>
         <div class="picker-box" id="exclbox"><span id="f-excl" style="display:contents"></span><input id="f-excl-q" placeholder="*.steamcontent.com, *.dl.playstation.net ..." autocomplete="off" spellcheck="false"></div>
         <div class="cdn-presets" id="f-excl-presets"></div>
-        <div class="hint" data-i18n="dns.exclude_hint">These domains ALWAYS resolve DIRECT (bypassing this group), with higher priority than geosite: categories and wildcard rules. Ideal for heavy game download CDNs.</div>
+        <div class="hint" data-i18n="dns.exclude_hint">Excluded domains skip this group. A lower-priority group may still match. Use Global Bypass in Settings to skip all groups.</div>
       </div></div>
       <div class="frow"><label class="mid">Layer</label><div>
         <div class="radios" id="f-layer"><button type="button" data-v="L7">Layer 7</button><button type="button" data-v="L4">Layer 4</button></div>

@@ -106,6 +106,7 @@ type Logs struct {
 	droppedQueue   atomic.Int64
 	droppedWrite   atomic.Int64
 	lastCommitUnix atomic.Int64
+	lastDropUnix   atomic.Int64
 	lastErrLog     atomic.Int64
 	batchSize      int
 	flushInterval  time.Duration
@@ -121,6 +122,7 @@ type LogStats struct {
 	QueueLen       int
 	QueueCap       int
 	LastCommitUnix int64
+	LastDropUnix   int64
 }
 
 // RingSlice is the result of a cursor-based live ring read.
@@ -216,6 +218,7 @@ func (l *Logs) send(v any) {
 	select {
 	case l.in <- v:
 	default:
+		l.lastDropUnix.Store(time.Now().Unix())
 		l.droppedQueue.Add(1)
 	}
 }
@@ -573,6 +576,7 @@ func (l *Logs) write(ctx context.Context, batch []any) error {
 		})
 	})
 	if err != nil {
+		l.lastDropUnix.Store(time.Now().Unix())
 		l.droppedWrite.Add(int64(len(batch)))
 		l.logWriteErr(err, len(batch))
 		return err
@@ -655,6 +659,7 @@ func (l *Logs) Stats() LogStats {
 		QueueLen:       len(l.in),
 		QueueCap:       cap(l.in),
 		LastCommitUnix: l.lastCommitUnix.Load(),
+		LastDropUnix:   l.lastDropUnix.Load(),
 	}
 }
 

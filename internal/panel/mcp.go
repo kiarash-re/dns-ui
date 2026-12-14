@@ -455,6 +455,28 @@ func (w *webServer) registerMCPTools(s *mcp.Server, admin *store.Admin) {
 	})
 
 	regSuper(mcp.Tool{
+		Name: "list_monitor_evidence", Description: "Read the last scoped L7 monitoring sample, including coverage and freshness. No live probes.",
+		ReadOnly: true, Annotations: ro, InputSchema: schema(map[string]any{}),
+		Handler: func(ctx context.Context, _ json.RawMessage) (any, error) { return w.p.MonitorReport(ctx) },
+	})
+
+	regSuper(mcp.Tool{
+		Name: "get_domain_detail", Description: "Read exact-domain observations over seven days and current routing; never starts probes.", ReadOnly: true, Annotations: ro,
+		InputSchema: schema(map[string]any{
+			"domain": map[string]any{"type": "string"}, "kind": map[string]any{"type": "string", "enum": []string{"", "all", "dns", "connection", "probe", "decision"}},
+			"group_id": map[string]any{"type": "integer", "minimum": 0}, "node_id": map[string]any{"type": "integer", "minimum": 0},
+			"limit": map[string]any{"type": "integer", "minimum": 0, "maximum": 100}, "offset": map[string]any{"type": "integer", "minimum": 0},
+		}, "domain"),
+		Handler: func(ctx context.Context, raw json.RawMessage) (any, error) {
+			var q DomainDetailQuery
+			if err := json.Unmarshal(raw, &q); err != nil {
+				return nil, err
+			}
+			return w.p.DomainDetail(ctx, q)
+		},
+	})
+
+	regSuper(mcp.Tool{
 		Name:        "list_domain_traffic",
 		Description: "List per-domain traffic analytics (bytes, connections, group, Xray usage, bypass and probe status) filtered by time range, node, group, layer, or search query.",
 		ReadOnly:    true, Annotations: ro,
@@ -577,8 +599,14 @@ func (w *webServer) registerMCPTools(s *mcp.Server, admin *store.Admin) {
 
 	regSuper(mcp.Tool{
 		Name:        "probe_domain",
-		Description: "Run a live dual-vantage (Iran vs Foreign) DNS/TCP/TLS/HTTP probe for a domain and classify whether it is open, filtered, sanctioned, non_http, or inconclusive.",
-		ReadOnly:    true, Annotations: ro,
+		Description: "Run a live dual-vantage (Iran vs Foreign) DNS/TCP/TLS/HTTP probe for a domain and report reachability, confidence and coverage. Persisting results requires write access.",
+		ReadOnly:    true, Annotations: wr,
+		Writes: func(raw json.RawMessage) bool {
+			var in struct {
+				Save bool `json:"save"`
+			}
+			return json.Unmarshal(raw, &in) == nil && in.Save
+		},
 		InputSchema: schema(map[string]any{
 			"domain": map[string]any{"type": "string", "description": "Domain name to probe"},
 			"save":   map[string]any{"type": "boolean", "description": "Optionally save the probe result to domain_probes"},
@@ -1390,28 +1418,48 @@ func (w *webServer) registerMCPTools(s *mcp.Server, admin *store.Admin) {
 		},
 	})
 
-	regSuper(mcp.Tool{
-		Name:        "review_discovered_domain",
-		Description: "Apply an explicit review action to a discovered domain: add_to_group, exclude_from_group, global_bypass, or ignore. Rebuilds routing when changed and records an audit entry.",
-		ReadOnly:    false, Annotations: wr,
-		InputSchema: schema(map[string]any{
-			"domain":   map[string]any{"type": "string", "description": "Discovered domain name"},
-			"action":   map[string]any{"type": "string", "enum": []string{"add_to_group", "exclude_from_group", "global_bypass", "ignore"}, "description": "Review action to apply"},
-			"group_id": map[string]any{"type": "integer", "description": "Target DNS group ID (required for add_to_group and exclude_from_group)"},
-			"pattern":  map[string]any{"type": "string", "description": "Optional domain rule pattern (defaults to domain)"},
-		}, "domain", "action"),
-		Handler: func(ctx context.Context, raw json.RawMessage) (any, error) {
-			var req DiscoveryReviewRequest
-			if err := json.Unmarshal(raw, &req); err != nil {
-				return nil, err
-			}
-			actor := "mcp"
-			if admin != nil && admin.Username != "" {
-				actor = admin.Username
-			}
-			return w.p.ReviewDiscoveredDomain(ctx, actor, req)
-		},
-	})
+	for _, preview := range []bool{true, false} {
+		props := map[string]any{
+			"domain":          map[string]any{"type": "string", "description": "Required with action for a new decision"},
+			"action":          map[string]any{"type": "string", "enum": []string{"add_to_group", "exclude_from_group", "move_to_l4", "global_bypass", "ignore", "restore"}},
+			"group_id":        map[string]any{"type": "integer", "description": "Group to add to, exclude from, or move from"},
+			"target_group_id": map[string]any{"type": "integer", "description": "Destination L4 group for move_to_l4"},
+			"pattern":         map[string]any{"type": "string", "description": "Defaults to the exact domain"},
+			"rollback_of":     map[string]any{"type": "string", "description": "Original operation ID for rollback or its preview"},
+		}
+		tool := mcp.Tool{
+			Name:        "preview_domain_policy",
+			Description: "Preview a domain and action or supply rollback_of to preview a reversal. Returns effective routes, scope, confirmation requirements and revision without applying changes.",
+			ReadOnly:    true, Annotations: ro,
+			Handler: func(ctx context.Context, raw json.RawMessage) (any, error) {
+				var req DiscoveryReviewRequest
+				if err := json.Unmarshal(raw, &req); err != nil {
+					return nil, err
+				}
+				if preview {
+					// The schema is descriptive. Never trust a caller-supplied mode here.
+					req.Mode = "preview"
+				}
+				actor := "mcp"
+				if admin != nil && admin.Username != "" {
+					actor = admin.Username
+				}
+				return w.p.ReviewDiscoveredDomain(ctx, actor, req)
+			},
+		}
+		if !preview {
+			tool.Name = "review_discovered_domain"
+			tool.Description = "Review domain and action (default apply), retry by operation_id, or reverse rollback_of. Inspect persisted, applied, partial and nodes before reporting success."
+			tool.ReadOnly, tool.Annotations = false, wr
+			props["mode"] = map[string]any{"type": "string", "enum": []string{"preview", "validate", "apply", "retry", "rollback"}, "default": "apply"}
+			props["operation_id"] = map[string]any{"type": "string", "description": "Unique ID per decision. Reuse it for duplicate submission or retry"}
+			props["expected_revision"] = map[string]any{"type": "string", "description": "Revision from preview for guarded apply or rollback"}
+			props["confirm_global"] = map[string]any{"type": "boolean", "description": "Set only after explicit approval of global scope"}
+			props["confirm_wildcard"] = map[string]any{"type": "boolean", "description": "Set only after explicit approval of expanded scope"}
+		}
+		tool.InputSchema = schema(props)
+		regSuper(tool)
+	}
 }
 
 func (w *webServer) registerMCPResources(s *mcp.Server, admin *store.Admin) {

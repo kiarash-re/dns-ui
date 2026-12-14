@@ -243,6 +243,16 @@ func ImportSQLiteTx(ctx context.Context, sqlitePath string, tx pgx.Tx, opts Opti
 			return nil, errors.New("migrate: replacement has no administrators")
 		}
 		tables := append(importTables(opts.IncludeLogs), "templates", "webhooks")
+		// A staged restore may run before the newest migrations.
+		for _, name := range []string{"domain_probes", "policy_reviews", "domain_probe_history"} {
+			var present bool
+			if err := tx.QueryRow(ctx, "SELECT to_regclass($1) IS NOT NULL", name).Scan(&present); err != nil {
+				return nil, err
+			}
+			if present {
+				tables = append(tables, name)
+			}
+		}
 		if opts.IncludeLogs {
 			tables = append(tables, "roll_outbound_traffic", "roll_domain_traffic", "node_sys_stats")
 		}

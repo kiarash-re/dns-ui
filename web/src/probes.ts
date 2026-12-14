@@ -1,3 +1,4 @@
+import { domainDetailButton } from './domain-detail';
 import { $, busy, esc, fail, get, post, put, toast } from './common';
 import { getLang, t } from './i18n';
 
@@ -43,7 +44,7 @@ export function mountProbes(reloadGroups: () => Promise<void>): void {
   }
   function showDomains(key: string, domains: string[]): string {
     return domains.length ? '<details open><summary>' + esc(t('probes.' + key, { n: domains.length })) +
-      '</summary><div class="mono" dir="ltr">' + domains.map(esc).join('<br>') + '</div></details>' : '';
+      '</summary><div class="mono" dir="ltr">' + domains.map(domain => domainDetailButton(domain)).join('<br>') + '</div></details>' : '';
   }
   function updatePreviewButton() {
     const savedURL = data.settings.groups.find(g => g.group_id === groupID())?.subscription;
@@ -87,7 +88,7 @@ export function mountProbes(reloadGroups: () => Promise<void>): void {
   }
   function showResults() {
     list('suggestions').innerHTML = data.suggestions.map((row, i) =>
-      '<li><b class="mono">' + esc(row.domain) + '</b><span>' + esc(groupName(row.group_id)) + '</span><small>' +
+      '<li><b class="mono">' + domainDetailButton(row.domain, row.group_id) + '</b><span>' + esc(groupName(row.group_id)) + '</span><small>' +
       esc(t('probes.observed', { n: row.clients, hits: row.hits })) + '</small>' +
       '<button class="btn" data-probe-action="add" data-probe-index="' + i + '">' + esc(t('probes.add')) + '</button>' +
       '<button class="btn" data-probe-action="dismiss" data-probe-index="' + i + '">' + esc(t('probes.dismiss')) + '</button></li>'

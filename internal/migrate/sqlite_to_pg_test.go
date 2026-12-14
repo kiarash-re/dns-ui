@@ -530,6 +530,20 @@ func TestImportSQLiteIntoPG_InterruptedBeforeCommitAndRetry(t *testing.T) {
 		t.Fatal(err)
 	}
 
+	if _, err := dst.Pool.Exec(ctx, `INSERT INTO domain_probes(domain) VALUES ('old.example');
+INSERT INTO policy_reviews(id,domain,action,fingerprint,before_revision) VALUES ('old','old.example','ignore','x','y');
+INSERT INTO domain_probe_history(domain,checked_at,status,ir_result,foreign_result) VALUES ('old.example',now(),'open','{}','{}')`); err != nil {
+		t.Fatal(err)
+	}
+	checkHistory := func(want int) {
+		t.Helper()
+		for _, table := range []string{"domain_probes", "policy_reviews", "domain_probe_history"} {
+			var n int
+			if err := dst.Pool.QueryRow(ctx, "SELECT COUNT(*) FROM "+table).Scan(&n); err != nil || n != want {
+				t.Fatalf("%s count=%d want=%d err=%v", table, n, want, err)
+			}
+		}
+	}
 	// Start import in a transaction and abort (rollback) before commit.
 	tx, err := dst.Pool.Begin(ctx)
 	if err != nil {
@@ -543,6 +557,7 @@ func TestImportSQLiteIntoPG_InterruptedBeforeCommitAndRetry(t *testing.T) {
 		t.Fatalf("rollback: %v", err)
 	}
 
+	checkHistory(1)
 	// Live DB must still contain only the pre-existing admin.
 	a, err := dst.FirstAdmin()
 	if err != nil || a.Username != "before" || dst.AdminCount() != 1 {
@@ -554,6 +569,7 @@ func TestImportSQLiteIntoPG_InterruptedBeforeCommitAndRetry(t *testing.T) {
 	if err != nil {
 		t.Fatalf("retry import failed: %v", err)
 	}
+	checkHistory(0)
 	for _, tc := range rep.Tables {
 		want := expected[tc.Table]
 		if tc.Source != want || tc.Dest != want || tc.Inserted != want {

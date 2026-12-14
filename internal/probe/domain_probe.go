@@ -41,6 +41,10 @@ var challengeBodyHints = []string{
 	"attention required",
 	"checking your browser",
 	"/cdn-cgi/challenge-platform/",
+	"cf-turnstile",
+	"verify you are human",
+	"enable javascript and cookies to continue",
+	"ddos-guard",
 }
 
 // DomainProbeResult captures DNS, TCP, TLS, and HTTP reachability diagnostics for a single domain.
@@ -83,10 +87,9 @@ type domainProbeDeps struct {
 }
 
 func defaultDomainProbeDeps() domainProbeDeps {
-	dialer := &net.Dialer{}
 	return domainProbeDeps{
 		resolve: net.DefaultResolver.LookupNetIP,
-		dial:    dialer.DialContext,
+		dial:    PublicDialContext(false),
 		tlsConfig: func(host string) *tls.Config {
 			return &tls.Config{
 				ServerName: host,
@@ -123,9 +126,9 @@ func ProbeDomain(ctx context.Context, rawDomain string, opts DomainProbeOptions)
 	return probeDomainWithDeps(ctx, rawDomain, opts, defaultDomainProbeDeps())
 }
 
-func probeDomainWithDeps(ctx context.Context, rawDomain string, opts DomainProbeOptions, deps domainProbeDeps) DomainProbeResult {
+func probeDomainWithDeps(ctx context.Context, rawDomain string, opts DomainProbeOptions, deps domainProbeDeps) (res DomainProbeResult) {
 	start := time.Now()
-	res := DomainProbeResult{
+	res = DomainProbeResult{
 		Domain:   strings.TrimSpace(rawDomain),
 		ProbedAt: start.UnixMilli(),
 	}
@@ -140,14 +143,30 @@ func probeDomainWithDeps(ctx context.Context, rawDomain string, opts DomainProbe
 	}
 	res.Domain = host
 
+	parentCtx := ctx
+	if err := parentCtx.Err(); err != nil {
+		res.Err = err.Error()
+		return res
+	}
+	if deps.resolve == nil {
+		deps.resolve = net.DefaultResolver.LookupNetIP
+	}
+	if deps.dial == nil {
+		deps.dial = PublicDialContext(false)
+	}
+
 	timeout := normalizeDomainProbeTimeout(opts.Timeout)
-	ctx, cancel := context.WithTimeout(ctx, timeout)
+	ctx, cancel := context.WithTimeout(parentCtx, timeout)
 	defer cancel()
 
 	ips, err := deps.resolve(ctx, "ip", host+".")
 	if err != nil {
 		res.DNSErr = err.Error()
 		res.Err = res.DNSErr
+		return res
+	}
+	if err := parentCtx.Err(); err != nil {
+		res.Err = err.Error()
 		return res
 	}
 	if len(ips) == 0 {
@@ -233,13 +252,21 @@ func probeDomainWithDeps(ctx context.Context, rawDomain string, opts DomainProbe
 	res.TCP443OK = conn443 != nil
 	res.TCP80OK = conn80 != nil
 
+	if err := parentCtx.Err(); err != nil {
+		res.Err = err.Error()
+		return res
+	}
+
 	if opts.TCPOnly {
 		return res
 	}
 
 	var tlsConn *tls.Conn
 	if res.TCP443OK {
-		tlsCfg := deps.tlsConfig(host)
+		var tlsCfg *tls.Config
+		if deps.tlsConfig != nil {
+			tlsCfg = deps.tlsConfig(host)
+		}
 		if tlsCfg == nil {
 			tlsCfg = &tls.Config{ServerName: host, MinVersion: tls.VersionTLS12}
 		} else {
@@ -257,12 +284,20 @@ func probeDomainWithDeps(ctx context.Context, rawDomain string, opts DomainProbe
 		candidate := tls.Client(conn443, tlsCfg)
 		if err := candidate.HandshakeContext(ctx); err != nil {
 			res.TLSErr = err.Error()
+			if perr := parentCtx.Err(); perr != nil {
+				res.Err = perr.Error()
+			}
 			_ = candidate.Close()
 			conn443 = nil
 		} else {
 			res.TLSOK = true
 			tlsConn = candidate
 		}
+	}
+
+	if err := parentCtx.Err(); err != nil {
+		res.Err = err.Error()
+		return res
 	}
 
 	var reqURL string
@@ -321,23 +356,36 @@ func probeDomainWithDeps(ctx context.Context, rawDomain string, opts DomainProbe
 	defer resp.Body.Close()
 
 	res.HTTPStatus = resp.StatusCode
-	bodyBytes, _ := io.ReadAll(io.LimitReader(resp.Body, 16<<10))
+	bodyBytes, readErr := io.ReadAll(io.LimitReader(resp.Body, 16<<10))
+	if readErr != nil {
+		res.Err = readErr.Error()
+		return res
+	}
 	classifyDomainHTTP(&res, resp, string(bodyBytes))
 	return res
+}
+
+func isHTTPChallenge(resp *http.Response, lowerBody string) bool {
+	if strings.EqualFold(resp.Header.Get("Cf-Mitigated"), "challenge") {
+		return true
+	}
+	if wafAction := strings.ToLower(strings.TrimSpace(resp.Header.Get("X-Amzn-Waf-Action"))); wafAction == "challenge" || wafAction == "captcha" {
+		return true
+	}
+	for _, hint := range challengeBodyHints {
+		if strings.Contains(lowerBody, hint) {
+			return true
+		}
+	}
+	return false
 }
 
 func classifyDomainHTTP(res *DomainProbeResult, resp *http.Response, rawBody string) {
 	body := strings.ToLower(rawBody)
 
-	if strings.EqualFold(resp.Header.Get("Cf-Mitigated"), "challenge") {
+	if isHTTPChallenge(resp, body) {
 		res.Challenge = true
-	} else {
-		for _, hint := range challengeBodyHints {
-			if strings.Contains(body, hint) {
-				res.Challenge = true
-				break
-			}
-		}
+		return
 	}
 
 	for _, hint := range strongGeoBlockHints {
@@ -350,18 +398,7 @@ func classifyDomainHTTP(res *DomainProbeResult, resp *http.Response, rawBody str
 
 	if resp.StatusCode == http.StatusUnavailableForLegalReasons {
 		res.GeoBlocked = true
-		if strings.Contains(body, "access denied") {
-			res.GeoHint = "access denied"
-		} else {
-			res.GeoHint = "http 451"
-		}
+		res.GeoHint = "http 451"
 		return
-	}
-
-	if (resp.StatusCode == http.StatusForbidden || resp.StatusCode == http.StatusNotAcceptable) && !res.Challenge {
-		if strings.Contains(body, "access denied") {
-			res.GeoBlocked = true
-			res.GeoHint = "access denied"
-		}
 	}
 }

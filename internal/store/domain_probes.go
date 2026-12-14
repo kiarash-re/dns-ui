@@ -38,11 +38,12 @@ type DomainProbeFilter struct {
 }
 
 type DiscoveryCandidate struct {
-	Domain   string `json:"domain"`
-	Hits24h  int64  `json:"hits_24h"`
-	Bytes24h int64  `json:"bytes_24h"`
-	Source   string `json:"source"`
-	GroupID  int64  `json:"group_id,omitempty"`
+	Domain   string  `json:"domain"`
+	Hits24h  int64   `json:"hits_24h"`
+	Bytes24h int64   `json:"bytes_24h"`
+	Source   string  `json:"source"`
+	GroupID  int64   `json:"group_id,omitempty"`
+	GroupIDs []int64 `json:"-"` // all contributing groups, for scoped exclusions
 }
 
 func normalizeProbeDomain(domain string) string {
@@ -115,12 +116,25 @@ func scanDomainProbe(scanner interface{ Scan(dest ...any) error }) (DomainProbe,
 	return p, nil
 }
 
-// UpsertDomainProbe inserts or updates a domain probe result, preserving state='ignored'
-// unless explicitly overridden.
-func (d *DB) UpsertDomainProbe(ctx context.Context, p DomainProbe) error {
+type normalizedDomainProbe struct {
+	domain        string
+	rootDomain    string
+	status        string
+	irJSON        string
+	foreignJSON   string
+	hits24h       int64
+	bytes24h      int64
+	source        string
+	checkedAt     time.Time
+	nextCheckAt   time.Time
+	insertState   string
+	explicitState string
+}
+
+func normalizeUpsertDomainProbe(p DomainProbe) (normalizedDomainProbe, error) {
 	domain := normalizeProbeDomain(p.Domain)
 	if domain == "" {
-		return fmt.Errorf("domain is required")
+		return normalizedDomainProbe{}, fmt.Errorf("domain is required")
 	}
 	rootDomain := normalizeProbeDomain(p.RootDomain)
 	status := strings.TrimSpace(p.Status)
@@ -133,7 +147,7 @@ func (d *DB) UpsertDomainProbe(ctx context.Context, p DomainProbe) error {
 	}
 	explicitState := strings.TrimSpace(p.State)
 	if explicitState != "" && !validDomainProbeState(explicitState) {
-		return fmt.Errorf("invalid domain probe state %q", explicitState)
+		return normalizedDomainProbe{}, fmt.Errorf("invalid domain probe state %q", explicitState)
 	}
 	insertState := explicitState
 	if insertState == "" {
@@ -152,8 +166,50 @@ func (d *DB) UpsertDomainProbe(ctx context.Context, p DomainProbe) error {
 		nextCheckAt = time.UnixMilli(p.NextCheckAt).UTC()
 	}
 
-	return d.WithWritePermit(ctx, func(ctx context.Context) error {
-		_, err := d.Pool.Exec(ctx, `INSERT INTO domain_probes (
+	return normalizedDomainProbe{
+		domain:        domain,
+		rootDomain:    rootDomain,
+		status:        status,
+		irJSON:        string(irJSON),
+		foreignJSON:   string(foreignJSON),
+		hits24h:       p.Hits24h,
+		bytes24h:      p.Bytes24h,
+		source:        source,
+		checkedAt:     checkedAt,
+		nextCheckAt:   nextCheckAt,
+		insertState:   insertState,
+		explicitState: explicitState,
+	}, nil
+}
+
+// UpsertDomainProbe inserts or updates a domain probe result, preserving state='ignored'
+// unless explicitly overridden.
+func (d *DB) UpsertDomainProbe(ctx context.Context, p DomainProbe) error {
+	_, err := d.upsertDomainProbe(ctx, p, false)
+	return err
+}
+
+// UpsertDomainProbeIfNotIgnored atomically inserts or updates a domain probe result only when
+// the existing row is not in state='ignored'. It returns true when the row was written and
+// false when persistence was skipped to avoid undoing or overwriting an ignored domain.
+func (d *DB) UpsertDomainProbeIfNotIgnored(ctx context.Context, p DomainProbe) (bool, error) {
+	return d.upsertDomainProbe(ctx, p, true)
+}
+
+func (d *DB) upsertDomainProbe(ctx context.Context, p DomainProbe, skipIgnored bool) (bool, error) {
+	np, err := normalizeUpsertDomainProbe(p)
+	if err != nil {
+		return false, err
+	}
+
+	var persisted bool
+	err = d.WithWritePermit(ctx, func(ctx context.Context) error {
+		tx, err := d.Pool.Begin(ctx)
+		if err != nil {
+			return err
+		}
+		defer tx.Rollback(ctx)
+		tag, execErr := tx.Exec(ctx, `INSERT INTO domain_probes (
 				domain, root_domain, status, ir_result, foreign_result,
 				hits_24h, bytes_24h, source, checked_at, next_check_at, state
 			) VALUES (
@@ -174,9 +230,51 @@ func (d *DB) UpsertDomainProbe(ctx context.Context, p DomainProbe) error {
 					WHEN domain_probes.state = 'ignored' AND $12 IN ('', 'pending') THEN 'ignored'
 					WHEN $12 = '' THEN domain_probes.state
 					ELSE $12
-				END`,
-			domain, rootDomain, status, string(irJSON), string(foreignJSON),
-			p.Hits24h, p.Bytes24h, source, checkedAt, nextCheckAt, insertState, explicitState,
+				END
+			WHERE NOT $13::boolean OR domain_probes.state <> 'ignored'`,
+			np.domain, np.rootDomain, np.status, np.irJSON, np.foreignJSON,
+			np.hits24h, np.bytes24h, np.source, np.checkedAt, np.nextCheckAt, np.insertState, np.explicitState, skipIgnored,
+		)
+		if execErr != nil {
+			return execErr
+		}
+		persisted = tag.RowsAffected() > 0
+		if persisted {
+			// Only probe upserts represent measurements. Ignore/state and policy writes do not.
+			if _, err := tx.Exec(ctx, `INSERT INTO domain_probe_history(domain, checked_at, status, ir_result, foreign_result)
+				VALUES ($1,$2,$3,$4::jsonb,$5::jsonb)`, np.domain, np.checkedAt, np.status, np.irJSON, np.foreignJSON); err != nil {
+				return err
+			}
+			if _, err := tx.Exec(ctx, `DELETE FROM domain_probe_history WHERE domain=$1 AND id IN
+				(SELECT id FROM domain_probe_history WHERE domain=$1 ORDER BY checked_at DESC, id DESC OFFSET 100)`, np.domain); err != nil {
+				return err
+			}
+		}
+		return tx.Commit(ctx)
+	})
+	return persisted, err
+}
+
+// IgnoreDomainProbe atomically marks domain as ignored without clobbering existing probe
+// observations if a record already exists (or is inserted concurrently).
+func (d *DB) IgnoreDomainProbe(ctx context.Context, domain, rootDomain string) error {
+	norm := normalizeProbeDomain(domain)
+	if norm == "" {
+		return fmt.Errorf("domain is required")
+	}
+	rootNorm := normalizeProbeDomain(rootDomain)
+	now := time.Now().UTC()
+	return d.WithWritePermit(ctx, func(ctx context.Context) error {
+		_, err := d.Pool.Exec(ctx, `INSERT INTO domain_probes (
+				domain, root_domain, status, ir_result, foreign_result,
+				hits_24h, bytes_24h, source, checked_at, next_check_at, state
+			) VALUES (
+				$1, $2, 'inconclusive', '{}'::jsonb, '{}'::jsonb,
+				0, 0, 'manual', $3, $3, 'ignored'
+			)
+			ON CONFLICT (domain) DO UPDATE SET
+				state = 'ignored'`,
+			norm, rootNorm, now,
 		)
 		return err
 	})
@@ -335,6 +433,19 @@ func (d *DB) SetDomainProbeState(ctx context.Context, domain, state string) erro
 	})
 }
 
+// UsableDNSAnswerSQL is shared by client diagnostics, monitoring and discovery.
+// PostgreSQL 16+ validates inet input before the guarded cast. Reject prefixes,
+// unspecified addresses, mismatched families and empty/error-only replies.
+const UsableDNSAnswerSQL = `(rcode = 0 AND qtype IN (1, 28) AND answer <> ''
+    AND position('/' IN answer) = 0
+    AND CASE WHEN pg_input_is_valid(trim(answer), 'inet') THEN
+        CASE qtype
+            WHEN 1 THEN family(trim(answer)::inet) = 4 AND trim(answer)::inet <> '0.0.0.0'::inet
+            WHEN 28 THEN family(trim(answer)::inet) = 6 AND trim(answer)::inet <> '::'::inet
+            ELSE false
+        END
+    ELSE false END)`
+
 // ListDiscoveryCandidates returns up to limit deduplicated candidate domains from the last 24h
 // combining direct DNS hits, L7-resolved domains with zero connections, and high-volume traffic
 // domains, excluding domains already ignored or not yet due for re-check.
@@ -349,87 +460,58 @@ func (d *DB) ListDiscoveryCandidates(ctx context.Context, minHits int, limit int
 		limit = 500
 	}
 
-	const query = `WITH recent_conns AS (
-			SELECT DISTINCT LOWER(RTRIM(TRIM(dest), '.')) AS domain
-			FROM conn_logs
-			WHERE ts >= NOW() - INTERVAL '24 hours'
-			  AND dest <> ''
-		),
-		direct_dns AS (
-			SELECT
-				LOWER(RTRIM(TRIM(domain), '.')) AS domain,
-				COUNT(*)::bigint AS hits_24h,
-				0::bigint AS bytes_24h,
-				'direct_dns'::text AS source,
-				0::bigint AS group_id,
-				3 AS priority
+	// Establish a negative observation per route and client before aggregating
+	// domains. A close after the first DNS answer counts even for streams that
+	// began before the window. A probe is shared, a connection is not.
+	const query = `WITH dns_scopes AS (
+			SELECT lower(rtrim(trim(domain), '.')) AS domain, client, group_id, node_id, layer,
+			       min(ts) AS first_dns, count(*) AS hits
 			FROM dns_logs
-			WHERE ts >= NOW() - INTERVAL '24 hours'
-			  AND layer = 0
-			  AND rcode = 0
-			  AND domain <> ''
-			GROUP BY 1
-			HAVING COUNT(*) >= $1
+			WHERE ts BETWEEN now() - interval '24 hours' AND now()
+			  AND layer IN (0, 1) AND domain <> '' AND client <> ''
+			  AND ` + UsableDNSAnswerSQL + `
+			GROUP BY 1, client, group_id, node_id, layer
+			HAVING count(*) >= CASE WHEN layer = 1 THEN 2 ELSE $1::int END
 		),
-		l7_no_conn AS (
-			SELECT
-				LOWER(RTRIM(TRIM(dl.domain), '.')) AS domain,
-				COUNT(*)::bigint AS hits_24h,
-				0::bigint AS bytes_24h,
-				'l7_no_conn'::text AS source,
-				COALESCE(MAX(dl.group_id), 0)::bigint AS group_id,
-				1 AS priority
-			FROM dns_logs dl
-			WHERE dl.ts >= NOW() - INTERVAL '24 hours'
-			  AND dl.layer = 1
-			  AND dl.rcode = 0
-			  AND dl.domain <> ''
+		candidates AS (
+			SELECT d.domain, d.group_id, d.hits, 0::bigint AS bytes,
+			       CASE WHEN d.layer = 1 THEN 1 ELSE 3 END AS priority
+			FROM dns_scopes d
+			WHERE d.layer = 0 OR (d.group_id > 0 AND d.node_id > 0
+			  AND d.first_dns <= now() - interval '15 seconds'
 			  AND NOT EXISTS (
-				  SELECT 1 FROM recent_conns rc
-				  WHERE rc.domain = LOWER(RTRIM(TRIM(dl.domain), '.'))
-			  )
-			GROUP BY 1
-			HAVING COUNT(*) >= 2
-		),
-		analytics_high AS (
-			SELECT
-				LOWER(RTRIM(TRIM(dest), '.')) AS domain,
-				0::bigint AS hits_24h,
-				SUM(GREATEST(up, 0) + GREATEST(down, 0))::bigint AS bytes_24h,
-				'analytics'::text AS source,
-				COALESCE(MAX(group_id), 0)::bigint AS group_id,
-				2 AS priority
+				SELECT 1 FROM conn_logs c
+				WHERE c.layer = d.layer AND c.client = d.client
+				  AND c.group_id = d.group_id AND c.node_id = d.node_id
+				  AND lower(rtrim(trim(c.dest), '.')) = d.domain
+				  AND c.ts <= now() AND coalesce(c.end_ts, c.ts) >= d.first_dns
+				  AND coalesce(c.end_ts, c.ts) >= now() - interval '24 hours'
+			  ))
+			UNION ALL
+			SELECT lower(rtrim(trim(dest), '.')), group_id, 0::bigint,
+			       sum(greatest(up, 0) + greatest(down, 0))::bigint, 2
 			FROM roll_domain_traffic
-			WHERE bucket >= NOW() - INTERVAL '24 hours'
-			  AND dest <> ''
-			GROUP BY 1
-			HAVING SUM(GREATEST(up, 0) + GREATEST(down, 0)) >= $2
-		),
-		combined AS (
-			SELECT * FROM l7_no_conn
-			UNION ALL
-			SELECT * FROM analytics_high
-			UNION ALL
-			SELECT * FROM direct_dns
+			WHERE bucket BETWEEN now() - interval '24 hours' AND now() AND dest <> ''
+			GROUP BY 1, group_id
 		),
 		dedup AS (
-			SELECT
-				domain,
-				MAX(hits_24h)::bigint AS hits_24h,
-				MAX(bytes_24h)::bigint AS bytes_24h,
-				(ARRAY_AGG(source ORDER BY priority ASC))[1] AS source,
-				COALESCE(MAX(group_id), 0)::bigint AS group_id,
-				MIN(priority) AS priority
-			FROM combined
+			SELECT domain, sum(hits)::bigint AS hits_24h, sum(bytes)::bigint AS bytes_24h,
+			       array_agg(DISTINCT group_id ORDER BY group_id) AS group_ids,
+			       CASE WHEN min(priority) = 1 THEN 1
+			            WHEN sum(bytes) >= $2::bigint THEN 2 ELSE 3 END AS priority
+			FROM candidates
 			WHERE domain <> ''
 			GROUP BY domain
+			HAVING sum(hits) > 0 OR sum(bytes) >= $2::bigint
 		)
-		SELECT c.domain, c.hits_24h, c.bytes_24h, c.source, c.group_id
+		SELECT c.domain, c.hits_24h, c.bytes_24h,
+		       CASE c.priority WHEN 1 THEN 'l7_no_conn' WHEN 2 THEN 'analytics' ELSE 'direct_dns' END,
+		       c.group_ids
 		FROM dedup c
 		LEFT JOIN domain_probes dp ON dp.domain = c.domain
 		WHERE dp.domain IS NULL
-		   OR (dp.state <> 'ignored' AND dp.next_check_at <= NOW())
-		ORDER BY c.priority ASC, c.bytes_24h DESC, c.hits_24h DESC, c.domain ASC
+		   OR (dp.state <> 'ignored' AND dp.next_check_at <= now())
+		ORDER BY c.priority, c.bytes_24h DESC, c.hits_24h DESC, c.domain
 		LIMIT $3`
 
 	rows, err := d.Pool.Query(ctx, query, minHits, discoveryAnalyticsMinBytes, limit)
@@ -441,8 +523,11 @@ func (d *DB) ListDiscoveryCandidates(ctx context.Context, minHits int, limit int
 	out := make([]DiscoveryCandidate, 0)
 	for rows.Next() {
 		var c DiscoveryCandidate
-		if err := rows.Scan(&c.Domain, &c.Hits24h, &c.Bytes24h, &c.Source, &c.GroupID); err != nil {
+		if err := rows.Scan(&c.Domain, &c.Hits24h, &c.Bytes24h, &c.Source, &c.GroupIDs); err != nil {
 			return nil, err
+		}
+		if len(c.GroupIDs) == 1 {
+			c.GroupID = c.GroupIDs[0]
 		}
 		out = append(out, c)
 	}

@@ -72,18 +72,23 @@ type monitorCycleCoverage struct {
 }
 
 type monitorState struct {
-	ops         sync.Mutex // serializes operator edits and subscription commits
-	mu          sync.RWMutex
-	revision    int64
-	services    map[monitorKeyPair]monitorResult
-	paths       map[monitorKeyPair]monitorResult
-	coverage    monitorCycleCoverage
-	historyTTL  time.Duration
-	suggestions []monitorSuggestion
-	alerts      map[string]time.Time
-	alertBudget time.Time
-	alertCount  int
-	fetching    atomic.Int64
+	ops              sync.Mutex // serializes operator edits and subscription commits
+	mu               sync.RWMutex
+	revision         int64
+	services         map[monitorKeyPair]monitorResult
+	paths            map[monitorKeyPair]monitorResult
+	coverage         monitorCycleCoverage
+	historyTTL       time.Duration
+	suggestions      []monitorSuggestion
+	evidenceFindings []MonitorEvidenceFinding
+	evidenceCoverage ReportCoverage
+	evidenceAt       time.Time
+	probeCache       *boundedProbeCache
+	blackholeProber  *boundedAsyncProber
+	alerts           map[string]time.Time
+	alertBudget      time.Time
+	alertCount       int
+	fetching         atomic.Int64
 }
 
 func defaultMonitoring() monitorSettings {
@@ -104,9 +109,12 @@ func (p *Panel) runMonitoring(ctx context.Context) {
 	defer ticker.Stop()
 	var checked, analyzed, subscriptions time.Time
 	var revision int64
-	var subscriptionsRunning atomic.Bool
-	var subscriptionsWG sync.WaitGroup
-	defer subscriptionsWG.Wait()
+	var probesRunning, analysisRunning, subscriptionsRunning atomic.Bool
+	var wg sync.WaitGroup
+	defer func() {
+		wg.Wait()
+		p.stopMonitorProber()
+	}()
 	for {
 		select {
 		case <-ticker.C:
@@ -115,20 +123,32 @@ func (p *Panel) runMonitoring(ctx context.Context) {
 				continue
 			}
 			if revision != s.Revision {
+				// Analysis can finish before the first service probe on startup.
+				p.monitor.mu.Lock()
+				if p.monitor.revision == 0 && p.monitor.services == nil {
+					p.monitor.revision = s.Revision
+				}
+				p.monitor.mu.Unlock()
 				revision = s.Revision
 				checked, analyzed, subscriptions = time.Time{}, time.Time{}, time.Time{}
 			}
-			if time.Since(checked) >= s.interval() {
+			if time.Since(checked) >= s.interval() && probesRunning.CompareAndSwap(false, true) {
 				checked = time.Now()
-				p.runProbeCycle(ctx, s)
+				wg.Go(func() {
+					defer probesRunning.Store(false)
+					p.runProbeCycle(ctx, s)
+				})
 			}
-			if time.Since(analyzed) >= s.interval() {
+			if time.Since(analyzed) >= s.interval() && analysisRunning.CompareAndSwap(false, true) {
 				analyzed = time.Now()
-				p.analyzeMonitoring(ctx, s)
+				wg.Go(func() {
+					defer analysisRunning.Store(false)
+					p.analyzeMonitoring(ctx, s)
+				})
 			}
 			if time.Since(subscriptions) >= time.Hour && subscriptionsRunning.CompareAndSwap(false, true) {
 				subscriptions = time.Now()
-				subscriptionsWG.Go(func() {
+				wg.Go(func() {
 					defer subscriptionsRunning.Store(false)
 					p.updateSubscriptions(ctx, s)
 				})
@@ -511,6 +531,15 @@ func monitorNodeName(nodes map[int64]*store.Node, id int64) string {
 	return fmt.Sprintf("node %d", id)
 }
 
+// serviceConfirmedBanned excludes WAF/bot challenges conservatively because
+// challenges cannot establish geography or persistent node-level bans.
+func serviceConfirmedBanned(s *probe.ServiceResult) bool {
+	if s == nil {
+		return false
+	}
+	return s.Status == probe.Forbidden || s.Status == probe.Blocked
+}
+
 func (p *Panel) applyProbeResults(ctx context.Context, s monitorSettings, jobs []monitorJob, results []monitorResult, coverage monitorCycleCoverage, retentionTTL time.Duration, now time.Time, nodes map[int64]*store.Node, groups []*store.Group) {
 	p.monitor.ops.Lock()
 	defer p.monitor.ops.Unlock()
@@ -554,7 +583,7 @@ func (p *Panel) applyProbeResults(ctx context.Context, s monitorSettings, jobs [
 			if r.Status == probe.Healthy {
 				r.failures, r.Excluded = 0, false
 			}
-			if r.Service != nil && r.Service.Banned() {
+			if serviceConfirmedBanned(r.Service) {
 				r.Excluded = true
 			}
 			if r.Path != nil && r.Status == "degraded" {
@@ -563,7 +592,7 @@ func (p *Panel) applyProbeResults(ctx context.Context, s monitorSettings, jobs [
 			}
 		}
 		r.Stale = false
-		if r.Service != nil && r.Service.Banned() {
+		if serviceConfirmedBanned(r.Service) {
 			key := fmt.Sprintf("service/%d/%d", r.GroupID, r.Target)
 			notifications[key] = fmt.Sprintf("HTTPS probe %s (%d) for %s on %s", r.Status, r.Service.Code, groupNames[r.GroupID], monitorNodeName(nodes, r.Target))
 		}

@@ -62,7 +62,9 @@ type Tool struct {
 	InputSchema map[string]any  `json:"inputSchema"`
 	Annotations ToolAnnotations `json:"annotations"`
 	ReadOnly    bool            `json:"-"`
-	Handler     ToolHandler     `json:"-"`
+	// Writes identifies mutating variants of a tool that also permits reads.
+	Writes  func(json.RawMessage) bool `json:"-"`
+	Handler ToolHandler                `json:"-"`
 }
 
 // ResourceHandler returns the JSON or text payload for a resource URI.
@@ -253,7 +255,8 @@ func (s *Server) callTool(ctx context.Context, id, params json.RawMessage, readO
 	if !ok {
 		return errResp(id, CodeInvalidParams, "unknown tool: "+in.Name)
 	}
-	if readOnly && !tool.ReadOnly {
+	callReadOnly := tool.ReadOnly && (tool.Writes == nil || !tool.Writes(in.Arguments))
+	if readOnly && !callReadOnly {
 		return errResp(id, CodeForbidden, "MCP server is in read-only mode; write tool "+in.Name+" is disabled")
 	}
 	if len(in.Arguments) == 0 {
@@ -268,7 +271,7 @@ func (s *Server) callTool(ctx context.Context, id, params json.RawMessage, readO
 
 	res, err := tool.Handler(ctx, in.Arguments)
 	if s.audit != nil {
-		s.audit(tool.Name, tool.ReadOnly, err)
+		s.audit(tool.Name, callReadOnly, err)
 	}
 	if err != nil {
 		return okResp(id, map[string]any{

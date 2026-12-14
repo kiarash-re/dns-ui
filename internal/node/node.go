@@ -178,11 +178,6 @@ type MapRequest struct {
 	Name   string `json:"name"`
 }
 
-// ActiveL7Response lists currently open Layer 7 connections on a node.
-type ActiveL7Response struct {
-	Connections []engine.ActiveL7Conn `json:"connections"`
-}
-
 // DomainProbeRequest asks a node to run an SSRF-safe domain reachability probe.
 type DomainProbeRequest struct {
 	Domain    string `json:"domain"`
@@ -319,6 +314,7 @@ type Server struct {
 	applyDNSFn    func(engine.Config) error
 	applyDeltaFn  func(engine.ClientDelta) (engine.Config, error)
 	saveConfigFn  func(engine.Config) error
+	now           func() time.Time
 
 	sys sysSampler
 }
@@ -2136,6 +2132,7 @@ type Client struct {
 	tr       *http.Transport
 	serial   atomic.Pointer[string] // serial of the node certificate in the last handshake
 	peerGzip atomic.Bool            // set once the node advertises gzip support
+	now      func() time.Time       // optional clock override for deterministic tests
 }
 
 // NewClient prepares an mTLS client for a node. accept says whether a certificate serial is
@@ -2389,15 +2386,6 @@ func (c *Client) PatchClients(ctx context.Context, clients []engine.ClientConf) 
 	return c.do(ctx, "PATCH", "/v1/clients", ClientsPatchRequest{Clients: clients}, nil)
 }
 
-func (s *Server) activeL7(w http.ResponseWriter, r *http.Request) {
-	client := strings.TrimSpace(r.URL.Query().Get("client"))
-	conns := []engine.ActiveL7Conn{}
-	if s.eng != nil {
-		conns = s.eng.ActiveL7Snapshot(client)
-	}
-	writeJSON(w, ActiveL7Response{Connections: conns})
-}
-
 func (s *Server) domainProbe(w http.ResponseWriter, r *http.Request) {
 	var in DomainProbeRequest
 	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 4096)).Decode(&in); err != nil {
@@ -2418,19 +2406,6 @@ func (s *Server) domainProbe(w http.ResponseWriter, r *http.Request) {
 		TCPOnly: in.TCPOnly,
 	}
 	writeJSON(w, probe.ProbeDomain(r.Context(), host, opts))
-}
-
-// ActiveL7 fetches currently open Layer 7 connections from the remote node.
-func (c *Client) ActiveL7(ctx context.Context, clientIP string) ([]engine.ActiveL7Conn, error) {
-	path := "/v1/l7/active"
-	if clientIP = strings.TrimSpace(clientIP); clientIP != "" {
-		q := url.Values{}
-		q.Set("client", clientIP)
-		path += "?" + q.Encode()
-	}
-	var out ActiveL7Response
-	err := c.do(ctx, http.MethodGet, path, nil, &out)
-	return out.Connections, err
 }
 
 // ProbeDomain runs an SSRF-safe domain reachability probe from the remote node.

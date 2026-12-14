@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"net/netip"
 	"os"
+	"strconv"
 	"strings"
 	"time"
 
@@ -62,42 +63,112 @@ func clientBlocked(c *store.Client) bool {
 	return false
 }
 
+// eligiblePolicyTargets is shared by the runtime and policy previews. Health
+// influences target selection after matching, not group membership.
+func eligiblePolicyTargets(g *store.Group, allL7 []int64, nodeByID map[int64]*store.Node) []int64 {
+	if !g.Enabled {
+		return nil
+	}
+	rawIDs := g.TargetNodeIDs(allL7)
+	var targetIDs []int64
+	for _, id := range rawIDs {
+		n := nodeByID[id]
+		if n == nil || !n.Enabled {
+			continue
+		}
+		if g.Layer == "L4" {
+			if !n.L4 {
+				continue
+			}
+			if ip, err := netip.ParseAddr(g.PoolIP); err != nil || !ip.IsValid() {
+				continue
+			}
+		} else {
+			if !n.L7 {
+				continue
+			}
+		}
+		targetIDs = append(targetIDs, id)
+	}
+	return targetIDs
+}
+
+// PolicyNodeStatus reports honest per-node reconciliation status for a policy rebuild.
+type PolicyNodeStatus struct {
+	NodeID           int64  `json:"node_id"`
+	Name             string `json:"name"`
+	Status           string `json:"status"` // applied | queued | offline | failed
+	RequestedVersion string `json:"requested_version,omitempty"`
+	AppliedVersion   string `json:"applied_version,omitempty"`
+	Error            string `json:"error,omitempty"`
+}
+
+// PolicyReconcileReport summarizes local and remote reconciliation after a policy rebuild.
+type PolicyReconcileReport struct {
+	RequestedVersion string
+	Applied          bool
+	Partial          bool
+	Error            string
+	LocalError       error
+	Nodes            []PolicyNodeStatus
+}
+
 // Rebuild reads the database and pushes the result to the DNS server, the local engine and
 // every node. It is called after every change.
 func (p *Panel) Rebuild() {
-	if err := p.rebuild(); err != nil {
+	if err := p.rebuild(); err != nil && p.Log != nil {
 		p.Log.Error("rebuild failed", "err", err)
 	}
 }
 
 func (p *Panel) rebuild() error {
-	if p.DNS == nil || p.Engine == nil || p.nodes == nil || p.Geo == nil || p.usage == nil {
+	if p.rebuildFn == nil && (p.DNS == nil || p.Engine == nil || p.nodes == nil || p.Geo == nil || p.usage == nil) {
 		return nil
+	}
+	report, err := p.rebuildWithReport()
+	if err != nil {
+		return err
+	}
+	return report.LocalError
+}
+
+func (p *Panel) rebuildWithReport() (PolicyReconcileReport, error) {
+	if p.rebuildFn != nil {
+		return p.rebuildFn()
+	}
+	if p.DB == nil {
+		return PolicyReconcileReport{}, fmt.Errorf("panel database unavailable")
 	}
 	p.buildMu.Lock()
 	defer p.buildMu.Unlock()
 	s, err := p.snapshot()
 	if err != nil {
-		return err
+		return PolicyReconcileReport{Error: err.Error()}, err
 	}
-	throttle, err := p.usage.compute(s)
-	if err != nil {
-		return err
-	}
-	dnsKey := fmt.Sprintf("%t|%s", s.dns.Cache, strings.Join(s.dns.Upstreams, ","))
-	if dnsKey != p.lastDNSKey {
-		cache := 0
-		if s.dns.Cache {
-			cache = 50000
-		}
-		r, err := resolver.New(s.dns.Upstreams, cache)
+	var throttle []engine.Throttle
+	if p.usage != nil {
+		throttle, err = p.usage.compute(s)
 		if err != nil {
-			return fmt.Errorf("bad upstream: %w", err)
+			return PolicyReconcileReport{Error: err.Error()}, err
 		}
-		p.DNS.SetResolver(r)
-		p.lastDNSKey = dnsKey
+	}
+	if p.DNS != nil {
+		dnsKey := fmt.Sprintf("%t|%s", s.dns.Cache, strings.Join(s.dns.Upstreams, ","))
+		if dnsKey != p.lastDNSKey {
+			cache := 0
+			if s.dns.Cache {
+				cache = 50000
+			}
+			r, err := resolver.New(s.dns.Upstreams, cache)
+			if err != nil {
+				return PolicyReconcileReport{Error: fmt.Sprintf("bad upstream: %v", err)}, fmt.Errorf("bad upstream: %w", err)
+			}
+			p.DNS.SetResolver(r)
+			p.lastDNSKey = dnsKey
+		}
 	}
 	ver := time.Now().UnixNano()
+	verStr := strconv.FormatInt(ver, 10)
 	p.cfgVer.Store(ver)
 
 	// DNS policy
@@ -107,7 +178,9 @@ func (p *Panel) rebuild() error {
 	if s.dns.TTL > 0 {
 		pol.TTL = uint32(s.dns.TTL)
 	}
-	p.DNS.SetLearnTTL(time.Duration(s.dns.AutoLearnTTLH) * time.Hour)
+	if p.DNS != nil {
+		p.DNS.SetLearnTTL(time.Duration(s.dns.AutoLearnTTLH) * time.Hour)
+	}
 	nodeByID := map[int64]*store.Node{}
 	var allL7 []int64
 	for _, n := range s.nodes {
@@ -118,7 +191,11 @@ func (p *Panel) rebuild() error {
 		if n.L7 {
 			allL7 = append(allL7, n.ID)
 		}
-		t := &dnssrv.Target{NodeID: n.ID, Name: n.Name, Up: p.nodes.isUp(n)}
+		up := n.Local && !n.Drain
+		if p.nodes != nil {
+			up = p.nodes.isUp(n)
+		}
+		t := &dnssrv.Target{NodeID: n.ID, Name: n.Name, Up: up}
 		t.Addr4, _ = netip.ParseAddr(n.Addr)
 		t.Addr6, _ = netip.ParseAddr(n.Addr6)
 		pol.Targets[n.ID] = t
@@ -127,30 +204,7 @@ func (p *Panel) rebuild() error {
 	groupTargets := map[int64][]int64{}
 	var mg []match.Group
 	for _, g := range s.groups {
-		if !g.Enabled {
-			continue
-		}
-		rawIDs := g.TargetNodeIDs(allL7)
-		var targetIDs []int64
-		for _, id := range rawIDs {
-			n := nodeByID[id]
-			if n == nil || !n.Enabled {
-				continue
-			}
-			if g.Layer == "L4" {
-				if !n.L4 {
-					continue
-				}
-				if ip, err := netip.ParseAddr(g.PoolIP); err != nil || !ip.IsValid() {
-					continue
-				}
-			} else {
-				if !n.L7 {
-					continue
-				}
-			}
-			targetIDs = append(targetIDs, id)
-		}
+		targetIDs := eligiblePolicyTargets(g, allL7, nodeByID)
 		if len(targetIDs) == 0 {
 			continue
 		}
@@ -164,8 +218,8 @@ func (p *Panel) rebuild() error {
 		pol.Groups[g.ID] = r
 		mg = append(mg, match.Group{ID: g.ID, Domains: g.Domains, ExcludeDomains: g.ExcludeDomains, Geosite: g.Geosite})
 	}
-	pol.Matcher = match.BuildWithGlobalBypass(mg, s.dns.GlobalBypassDomains, p.Geo.Get().Site)
-	if len(pol.Matcher.Missing) > 0 {
+	pol.Matcher = match.BuildWithGlobalBypass(mg, s.dns.GlobalBypassDomains, p.geoSite())
+	if len(pol.Matcher.Missing) > 0 && p.Log != nil {
 		p.Log.Warn("geosite categories not found", "comp", "dns", "names", pol.Matcher.Missing)
 	}
 	for _, c := range s.clients {
@@ -174,8 +228,12 @@ func (p *Panel) rebuild() error {
 	}
 	p.clientIPIdx.ReplaceAll(s.clients)
 	ccs := p.buildClientConfs(s.clients)
-	p.DNS.SetPolicy(pol)
-	p.Log.Info("rules loaded", "comp", "dns", "groups", len(pol.Groups), "rules", pol.Matcher.Rules)
+	if p.DNS != nil {
+		p.DNS.SetPolicy(pol)
+		if p.Log != nil {
+			p.Log.Info("rules loaded", "comp", "dns", "groups", len(pol.Groups), "rules", pol.Matcher.Rules)
+		}
+	}
 
 	// engine configs, one per node
 
@@ -195,7 +253,11 @@ func (p *Panel) rebuild() error {
 		if !n.Enabled {
 			continue
 		}
-		dnsTargets = append(dnsTargets, engine.DNSTarget{NodeID: n.ID, Name: n.Name, Addr4: n.Addr, Addr6: n.Addr6, Up: p.nodes.isUp(n)})
+		up := n.Local && !n.Drain
+		if p.nodes != nil {
+			up = p.nodes.isUp(n)
+		}
+		dnsTargets = append(dnsTargets, engine.DNSTarget{NodeID: n.ID, Name: n.Name, Addr4: n.Addr, Addr6: n.Addr6, Up: up})
 	}
 	var dnsGroups []engine.DNSGroup
 	for _, g := range s.groups {
@@ -237,10 +299,22 @@ func (p *Panel) rebuild() error {
 			xrayVer = v
 		}
 	}
+	var geoVer string
+	if p.Geo != nil {
+		if f := p.Geo.Get(); f != nil {
+			geoVer = f.Version
+		}
+	}
+
+	var (
+		localErr    error
+		nodeReports []PolicyNodeStatus
+		remoteNodes []*store.Node
+	)
 	for _, n := range s.nodes {
 		cfg := engine.Config{Version: ver, NodeID: n.ID, L7: n.Enabled && n.L7, L4: n.Enabled && n.L4, Pool: n.Pool,
 			GlobalBypassDomains: s.dns.GlobalBypassDomains,
-			Whitelist:           s.gen.Whitelist, Clients: ccs, Throttle: throttle, Upstreams: s.dns.Upstreams, Geo: p.Geo.Get().Version,
+			Whitelist:           s.gen.Whitelist, Clients: ccs, Throttle: throttle, Upstreams: s.dns.Upstreams, Geo: geoVer,
 			XrayEnabled: n.Enabled && n.Xray && xcfg.Enabled, XrayKillSwitch: xcfg.KillSwitch, XrayTUN: xcfg.TUNName}
 		if !n.Local {
 			cfg.ProbePeers = p.monitorPeers(monitoring, n.ID, nodeByID)
@@ -287,21 +361,149 @@ func (p *Panel) rebuild() error {
 				} else if xcfg.Enabled && !p.Xray.Status().Running {
 					xcfgCopy := xcfg
 					go func() {
-						if err := p.Xray.Apply(xcfgCopy); err != nil {
+						if err := p.Xray.Apply(xcfgCopy); err != nil && p.Log != nil {
 							p.Log.Warn("local xray start", "comp", "xray", "err", err)
 						}
 					}()
 				}
 			}
-			if err := p.Engine.Apply(cfg); err != nil {
-				p.Log.Error("local engine", "comp", "engine", "err", err)
+			if p.Engine != nil {
+				if err := p.Engine.Apply(cfg); err != nil {
+					localErr = fmt.Errorf("local engine: %w", err)
+					if p.Log != nil {
+						p.Log.Error("local engine", "comp", "engine", "err", err)
+					}
+					if n.Enabled {
+						// Engine.Apply publishes the attempted configuration before
+						// listener setup completes. A failed version is unconfirmed.
+						nodeReports = append(nodeReports, PolicyNodeStatus{
+							NodeID:           n.ID,
+							Name:             n.Name,
+							Status:           "failed",
+							RequestedVersion: verStr,
+							Error:            "local engine apply failed",
+						})
+					}
+				} else if n.Enabled {
+					appliedVer := verStr
+					if cur := p.Engine.Config(); cur.Version > 0 {
+						appliedVer = strconv.FormatInt(cur.Version, 10)
+					}
+					nodeReports = append(nodeReports, PolicyNodeStatus{
+						NodeID:           n.ID,
+						Name:             n.Name,
+						Status:           "applied",
+						RequestedVersion: verStr,
+						AppliedVersion:   appliedVer,
+					})
+				}
+			} else if n.Enabled {
+				localErr = fmt.Errorf("local engine unavailable")
+				nodeReports = append(nodeReports, PolicyNodeStatus{
+					NodeID: n.ID, Name: n.Name, Status: "failed", RequestedVersion: verStr, Error: localErr.Error(),
+				})
 			}
 			continue
 		}
-		p.nodes.setConfig(n, cfg)
+		if p.nodes != nil {
+			p.nodes.setConfig(n, cfg)
+		}
+		if n.Enabled {
+			remoteNodes = append(remoteNodes, n)
+		}
 	}
-	p.nodes.sync(s.nodes)
-	return nil
+	if p.nodes != nil && p.CA != nil {
+		p.nodes.sync(s.nodes)
+	}
+
+	for _, n := range remoteNodes {
+		nodeReports = append(nodeReports, p.remoteNodeReconcileStatus(n, ver, verStr))
+	}
+
+	return summarizeReconcileReport(verStr, localErr, nodeReports), nil
+}
+
+func (p *Panel) remoteNodeReconcileStatus(n *store.Node, ver int64, verStr string) PolicyNodeStatus {
+	st := PolicyNodeStatus{
+		NodeID:           n.ID,
+		Name:             n.Name,
+		RequestedVersion: verStr,
+	}
+	if !n.Joined {
+		st.Status = "offline"
+		st.Error = "node not joined"
+		return st
+	}
+	if p.nodes == nil {
+		st.Status = "offline"
+		st.Error = "node manager unavailable"
+		return st
+	}
+	live := p.nodes.live(n)
+	if live.AppliedConfig != nil && live.AppliedConfig.Version > 0 {
+		st.AppliedVersion = strconv.FormatInt(live.AppliedConfig.Version, 10)
+	}
+	switch {
+	case live.Status == "down" || !live.Reachable || !live.AuthOK || !live.APIResponsive:
+		st.Status = "offline"
+		st.Error = "node offline or unavailable"
+	case live.SyncError != "" || live.HealthState == "config_error" || live.HealthState == "online_sync_failed" || live.ConfigDegraded:
+		st.Status = "failed"
+		st.Error = "node config sync failed"
+	case live.Synced && live.AppliedConfig != nil && live.AppliedConfig.Version == ver:
+		st.Status = "applied"
+	default:
+		// Online node whose live AppliedConfig version has not yet confirmed ver.
+		st.Status = "queued"
+	}
+	return st
+}
+
+func summarizeReconcileReport(verStr string, localErr error, nodes []PolicyNodeStatus) PolicyReconcileReport {
+	report := PolicyReconcileReport{
+		RequestedVersion: verStr,
+		LocalError:       localErr,
+		Nodes:            nodes,
+	}
+	if len(nodes) == 0 {
+		if localErr != nil {
+			report.Error = localErr.Error()
+			return report
+		}
+		report.Applied = true
+		return report
+	}
+	var appliedCount, queuedCount int
+	var errs []string
+	for _, n := range nodes {
+		switch n.Status {
+		case "applied":
+			appliedCount++
+		case "queued":
+			queuedCount++
+			errs = append(errs, fmt.Sprintf("node %s: config queued (not yet applied)", n.Name))
+		case "offline":
+			msg := n.Error
+			if msg == "" {
+				msg = "offline"
+			}
+			errs = append(errs, fmt.Sprintf("node %s: %s", n.Name, msg))
+		case "failed":
+			msg := n.Error
+			if msg == "" {
+				msg = "apply failed"
+			}
+			errs = append(errs, fmt.Sprintf("node %s: %s", n.Name, msg))
+		}
+	}
+	report.Applied = appliedCount == len(nodes) && localErr == nil
+	report.Partial = !report.Applied && (appliedCount > 0 || queuedCount > 0)
+	if len(errs) > 0 {
+		report.Error = strings.Join(errs, "; ")
+	} else if localErr != nil {
+		report.Error = localErr.Error()
+	}
+	return report
 }
 
 // buildClientConfs builds engine.ClientConf slices merging static client IPs with auto-learned IPs.

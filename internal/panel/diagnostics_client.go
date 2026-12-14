@@ -1,7 +1,6 @@
 package panel
 
 import (
-	"cmp"
 	"context"
 	"errors"
 	"fmt"
@@ -9,7 +8,6 @@ import (
 	"net/netip"
 	"slices"
 	"strings"
-	"sync"
 	"time"
 
 	"github.com/Sir-MmD/dns-ui/internal/store"
@@ -17,27 +15,33 @@ import (
 
 var errClientForbidden = errors.New("forbidden: client is not owned by this admin")
 
-// ClientDomainDiagnostic describes the DNS-to-connection correlation for one domain
-// queried by a client within a diagnostic window.
+// ClientDomainDiagnostic describes the scoped DNS-to-connection correlation for one
+// (client, domain, group, node, layer) observation within a diagnostic window.
 type ClientDomainDiagnostic struct {
-	Domain        string `json:"domain"`
-	FoldedPattern string `json:"folded_pattern,omitempty"`
-	Category      string `json:"category"` // l7_ok | l7_active | l7_no_conn | l4 | direct | incomplete_data
-	GroupID       int64  `json:"group_id,omitempty"`
-	GroupName     string `json:"group_name,omitempty"`
-	NodeID        int64  `json:"node_id,omitempty"`
-	NodeName      string `json:"node_name,omitempty"`
-	DNSQueries    int64  `json:"dns_queries"`
-	LastDNSTS     int64  `json:"last_dns_ts"`
-	L7Conns       int64  `json:"l7_conns"`
-	L7Failed      int64  `json:"l7_failed"`
-	L7ActiveConns int    `json:"l7_active_conns"`
-	L4Conns       int64  `json:"l4_conns"`
-	BytesUp       int64  `json:"bytes_up"`
-	BytesDown     int64  `json:"bytes_down"`
-	CDNSuspect    bool   `json:"cdn_suspect,omitempty"`
-	ProbeStatus   string `json:"probe_status,omitempty"`
-	Note          string `json:"note,omitempty"`
+	Domain         string                 `json:"domain"`
+	Layer          string                 `json:"layer,omitempty"`
+	Scope          EvidenceKey            `json:"scope"`
+	FoldedPattern  string                 `json:"folded_pattern,omitempty"`
+	Category       string                 `json:"category"` // l7_ok | l7_active | l7_failed | l7_no_conn | l4 | direct | incomplete_data | inconclusive
+	GroupID        int64                  `json:"group_id,omitempty"`
+	GroupName      string                 `json:"group_name,omitempty"`
+	NodeID         int64                  `json:"node_id,omitempty"`
+	NodeName       string                 `json:"node_name,omitempty"`
+	DNSQueries     int64                  `json:"dns_queries"`
+	LastDNSTS      int64                  `json:"last_dns_ts"`
+	L7Conns        int64                  `json:"l7_conns"`
+	L7Failed       int64                  `json:"l7_failed"`
+	L7ActiveConns  int                    `json:"l7_active_conns"`
+	L4Conns        int64                  `json:"l4_conns"`
+	BytesUp        int64                  `json:"bytes_up"`
+	BytesDown      int64                  `json:"bytes_down"`
+	CDNSuspect     bool                   `json:"cdn_suspect"`
+	ProbeStatus    string                 `json:"probe_status,omitempty"`
+	Confidence     string                 `json:"confidence"`
+	Coverage       EvidenceCoverage       `json:"coverage"`
+	Timestamps     EvidenceTimestamps     `json:"timestamps"`
+	Recommendation EvidenceRecommendation `json:"recommendation"`
+	Note           string                 `json:"note,omitempty"`
 }
 
 // ClientDiagnosticsSummary aggregates counts per diagnostic category.
@@ -45,46 +49,30 @@ type ClientDiagnosticsSummary struct {
 	Total          int `json:"total"`
 	L7OK           int `json:"l7_ok"`
 	L7Active       int `json:"l7_active"`
+	L7Failed       int `json:"l7_failed"`
 	L7NoConn       int `json:"l7_no_conn"`
 	L4             int `json:"l4"`
 	Direct         int `json:"direct"`
 	IncompleteData int `json:"incomplete_data"`
+	Inconclusive   int `json:"inconclusive"`
 }
 
-// ClientDiagnosticsReport is the output of the 60-Second Client Troubleshooter.
+// ClientDiagnosticsReport is the observation-only output of the Client Troubleshooter.
 type ClientDiagnosticsReport struct {
 	Client          string                   `json:"client"`
 	ClientName      string                   `json:"client_name,omitempty"`
 	WindowMinutes   int                      `json:"window_minutes"`
 	Since           int64                    `json:"since"`
 	CheckedAt       int64                    `json:"checked_at"`
+	ObservationOnly bool                     `json:"observation_only"`
 	IncompleteNodes []string                 `json:"incomplete_nodes,omitempty"`
+	Coverage        ReportCoverage           `json:"coverage"`
 	Summary         ClientDiagnosticsSummary `json:"summary"`
 	Domains         []ClientDomainDiagnostic `json:"domains"`
 }
 
-type clientDNSRow struct {
-	Domain    string
-	Layer     int
-	GroupID   int64
-	NodeID    int64
-	Queries   int64
-	LastDNSTS int64
-}
-
-type clientConnRow struct {
-	Dest     string
-	Layer    int
-	NodeID   int64
-	L7Conns  int64
-	L7Failed int64
-	L4Conns  int64
-	Up       int64
-	Down     int64
-}
-
 func normalizeDiagDomain(raw string) string {
-	return strings.TrimRight(strings.ToLower(strings.TrimSpace(raw)), ".")
+	return normalizeEvidenceDomain(raw)
 }
 
 func clientMatchesAddr(c *store.Client, addr netip.Addr) bool {
@@ -125,104 +113,63 @@ func nodeDisplayName(n *store.Node) string {
 	return fmt.Sprintf("node-%d", n.ID)
 }
 
-// collectActiveL7 gathers active Layer 7 connections from the local engine and
-// all enabled remote L7 nodes. It returns active connection counts per normalized
-// domain and a map of node_id -> node_name for remote L7 nodes that failed.
-func (p *Panel) collectActiveL7(ctx context.Context, nodes []*store.Node, clientIP string) (map[string]int, map[int64]string) {
-	active := make(map[string]int)
-	failed := make(map[int64]string)
+// One statement keeps DNS and closed events on the same MVCC snapshot.
+// Ignore events that ended before the first answer for that scope. Retain
+// connection-only scopes for cached DNS and very long-lived transfers.
+const clientDiagnosticSQL = `WITH dns AS (
+SELECT LOWER(RTRIM(TRIM(domain), '.')) AS domain,
+       layer,
+       group_id,
+       node_id,
+       COUNT(*) AS queries,
+       MIN(ts) AS first_ts,
+       MAX(ts) AS last_ts
+FROM dns_logs
+WHERE client = $1
+  AND ts >= $2
+  AND ts <= $3
+  AND domain <> ''
+  AND ` + usableDNSAnswerSQL + `
+GROUP BY LOWER(RTRIM(TRIM(domain), '.')), layer, group_id, node_id
+), events AS (
+    SELECT LOWER(RTRIM(TRIM(dest), '.')) AS domain, layer, group_id, node_id,
+           ts, COALESCE(end_ts, ts) AS finished, result, up, down
+    FROM conn_logs
+    WHERE client = $1 AND ts <= $3 AND COALESCE(end_ts, ts) >= $2 AND dest <> ''
+), conns AS (
+    SELECT domain, layer, group_id, node_id,
+           COUNT(*) FILTER (WHERE layer = 1 AND result = 'closed' AND (up > 0 OR down > 0)) AS l7_conns,
+           COUNT(*) FILTER (WHERE layer = 1 AND result NOT IN ('failed', 'refused')
+               AND NOT (result = 'closed' AND (up > 0 OR down > 0))) AS l7_unknown,
+           COUNT(*) FILTER (WHERE layer = 1 AND result IN ('failed', 'refused')) AS l7_failed,
+           COUNT(*) FILTER (WHERE layer = 2) AS l4_conns,
+           SUM(GREATEST(up, 0)) AS bytes_up, SUM(GREATEST(down, 0)) AS bytes_down,
+           MIN(ts) AS first_conn_ts, MAX(finished) AS last_conn_ts
+    FROM events LEFT JOIN dns USING(domain, layer, group_id, node_id)
+    WHERE first_ts IS NULL OR finished >= first_ts
+    GROUP BY domain, layer, group_id, node_id
+)
+SELECT domain, layer, group_id, node_id, COALESCE(queries, 0), first_ts, last_ts,
+       COALESCE(l7_conns, 0), COALESCE(l7_unknown, 0), COALESCE(l7_failed, 0),
+       COALESCE(l4_conns, 0), COALESCE(bytes_up, 0), COALESCE(bytes_down, 0),
+       first_conn_ts, last_conn_ts
+FROM dns FULL JOIN conns USING(domain, layer, group_id, node_id)`
 
-	if p.Engine != nil {
-		for _, c := range p.Engine.ActiveL7Snapshot(clientIP) {
-			dom := normalizeDiagDomain(c.Host)
-			if dom == "" {
-				continue
-			}
-			cnt := c.Count
-			if cnt <= 0 {
-				cnt = 1
-			}
-			active[dom] += cnt
-		}
-	}
-
-	var remoteL7 []*store.Node
-	for _, n := range nodes {
-		if n == nil || n.Local || !n.Enabled || !n.L7 {
-			continue
-		}
-		remoteL7 = append(remoteL7, n)
-	}
-	if len(remoteL7) == 0 {
-		return active, failed
-	}
-
-	var mu sync.Mutex
-	var wg sync.WaitGroup
-	for _, n := range remoteL7 {
-		n := n
-		if p.nodes == nil {
-			mu.Lock()
-			failed[n.ID] = nodeDisplayName(n)
-			mu.Unlock()
-			continue
-		}
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
-			cl, err := p.nodes.clientFor(n.ID)
-			if err != nil {
-				mu.Lock()
-				failed[n.ID] = nodeDisplayName(n)
-				mu.Unlock()
-				return
-			}
-			nctx, cancel := context.WithTimeout(ctx, 3*time.Second)
-			defer cancel()
-			conns, err := cl.ActiveL7(nctx, clientIP)
-			mu.Lock()
-			defer mu.Unlock()
-			if err != nil {
-				failed[n.ID] = nodeDisplayName(n)
-				return
-			}
-			for _, c := range conns {
-				dom := normalizeDiagDomain(c.Host)
-				if dom == "" {
-					continue
-				}
-				cnt := c.Count
-				if cnt <= 0 {
-					cnt = 1
-				}
-				active[dom] += cnt
-			}
-		}()
-	}
-	wg.Wait()
-	return active, failed
+// DiagnoseClientDomains correlates a client's recent usable DNS answers with closed and live
+// L7/L4 connections in an observation-only report. It never triggers live network probes.
+func (p *Panel) DiagnoseClientDomains(ctx context.Context, admin *store.Admin, clientIP string, windowMinutes int, sinceMS int64) (ClientDiagnosticsReport, error) {
+	return p.diagnoseClientDomainsAt(ctx, admin, clientIP, windowMinutes, sinceMS, time.Now().UTC(), activeL7FanoutOptions{})
 }
 
-const clientDiagDNSSQL = `
-SELECT LOWER(domain), layer, group_id, node_id, COUNT(*), MAX(ts)
-FROM dns_logs
-WHERE client = $1 AND ts >= $2 AND domain <> ''
-GROUP BY LOWER(domain), layer, group_id, node_id`
-
-const clientDiagConnSQL = `
-SELECT LOWER(dest), layer, node_id,
-       COUNT(*) FILTER (WHERE layer = 1 AND result NOT IN ('failed', 'refused')) AS l7_conns,
-       COUNT(*) FILTER (WHERE layer = 1 AND result IN ('failed', 'refused')) AS l7_failed,
-       COUNT(*) FILTER (WHERE layer = 2) AS l4_conns,
-       COALESCE(SUM(up), 0) AS bytes_up,
-       COALESCE(SUM(down), 0) AS bytes_down
-FROM conn_logs
-WHERE client = $1 AND COALESCE(end_ts, ts) >= $2 AND dest <> ''
-GROUP BY LOWER(dest), layer, node_id`
-
-// DiagnoseClientDomains correlates a client's recent DNS queries with closed and active
-// L7/L4 connections to diagnose routing issues in under a minute.
-func (p *Panel) DiagnoseClientDomains(ctx context.Context, admin *store.Admin, clientIP string, windowMinutes int, sinceMS int64) (ClientDiagnosticsReport, error) {
+func (p *Panel) diagnoseClientDomainsAt(
+	ctx context.Context,
+	admin *store.Admin,
+	clientIP string,
+	windowMinutes int,
+	sinceMS int64,
+	now time.Time,
+	fanoutOpts activeL7FanoutOptions,
+) (ClientDiagnosticsReport, error) {
 	addr, err := netip.ParseAddr(strings.TrimSpace(clientIP))
 	if err != nil {
 		return ClientDiagnosticsReport{}, fmt.Errorf("invalid client IP: %q", clientIP)
@@ -267,7 +214,7 @@ func (p *Panel) DiagnoseClientDomains(ctx context.Context, admin *store.Admin, c
 	if windowMinutes > 120 {
 		windowMinutes = 120
 	}
-	now := time.Now().UTC()
+	now = now.UTC()
 	since := now.Add(-time.Duration(windowMinutes) * time.Minute)
 	if sinceMS > 0 {
 		since = time.UnixMilli(sinceMS).UTC()
@@ -281,304 +228,173 @@ func (p *Panel) DiagnoseClientDomains(ctx context.Context, admin *store.Admin, c
 		windowMinutes = max(1, min(120, int(math.Ceil(now.Sub(since).Minutes()))))
 	}
 
-	// Query dns_logs.
-	dnsRows, err := p.queryClientDNSRows(ctx, ipStr, since)
+	dnsRows, connRows, err := p.queryClientEvidence(ctx, ipStr, since, now)
 	if err != nil {
-		return ClientDiagnosticsReport{}, fmt.Errorf("query dns logs: %w", err)
+		return ClientDiagnosticsReport{}, fmt.Errorf("query client evidence: %w", err)
 	}
 
-	// Query conn_logs.
-	connRows, err := p.queryClientConnRows(ctx, ipStr, since)
+	nodes, err := p.DB.Nodes()
 	if err != nil {
-		return ClientDiagnosticsReport{}, fmt.Errorf("query conn logs: %w", err)
+		return ClientDiagnosticsReport{}, fmt.Errorf("load diagnostic nodes: %w", err)
 	}
-
-	nodes, _ := p.DB.Nodes()
-	groups, _ := p.DB.Groups()
-	nodeNames := make(map[int64]string, len(nodes))
-	for _, n := range nodes {
-		nodeNames[n.ID] = nodeDisplayName(n)
+	groups, err := p.DB.Groups()
+	if err != nil {
+		return ClientDiagnosticsReport{}, fmt.Errorf("load diagnostic groups: %w", err)
 	}
 	groupNames := make(map[int64]string, len(groups))
 	for _, g := range groups {
 		groupNames[g.ID] = g.Name
 	}
 
-	// Collect active L7 connections from local engine and enabled remote L7 nodes.
-	activeL7, failedNodes := p.collectActiveL7(ctx, nodes, ipStr)
-
-	// Best-effort probe status lookup for all queried domains.
-	domainSet := make(map[string]struct{}, len(dnsRows))
-	domainList := make([]string, 0, len(dnsRows))
-	for _, r := range dnsRows {
-		d := normalizeDiagDomain(r.Domain)
-		if d == "" {
-			continue
+	// Prioritize observed scopes before applying the active-snapshot fanout cap.
+	priorityNodes := make(map[int64]bool)
+	domainSet := make(map[string]bool)
+	observe := func(key EvidenceKey) {
+		if key.NodeID > 0 {
+			priorityNodes[key.NodeID] = true
 		}
-		if _, ok := domainSet[d]; !ok {
-			domainSet[d] = struct{}{}
-			domainList = append(domainList, d)
+		if key.Domain != "" {
+			domainSet[key.Domain] = true
 		}
 	}
-	probeStatus := make(map[string]string)
-	if len(domainList) > 0 {
-		if probes, err := p.DB.GetDomainProbesMap(ctx, domainList); err == nil {
-			for k, v := range probes {
-				if v.Status != "" {
-					probeStatus[normalizeDiagDomain(k)] = v.Status
-				}
+	for _, r := range dnsRows {
+		observe(r.Key)
+	}
+	for _, r := range connRows {
+		observe(r.Key)
+	}
+	if fanoutOpts.PriorityNodes == nil {
+		fanoutOpts.PriorityNodes = priorityNodes
+	}
+	activeL7 := p.collectScopedActiveL7(ctx, nodes, ipStr, fanoutOpts)
+	logCov := p.collectLogCoverage(now)
+	nodeMeta := p.collectNodeEvidenceMeta(nodes, now)
+	for key := range activeL7.ByKey {
+		observe(key)
+	}
+
+	// Load observations only. Client diagnostics cannot initiate probes.
+	probes := make(map[string]ProbeEvidence)
+	if len(domainSet) > 0 {
+		domains := make([]string, 0, len(domainSet))
+		for domain := range domainSet {
+			domains = append(domains, domain)
+		}
+		if cached, err := p.DB.GetDomainProbesMap(ctx, domains); err == nil {
+			for _, v := range cached {
+				pe := probeEvidenceFromStore(v, now, defaultProbeFreshTTL)
+				probes[pe.Domain] = pe
 			}
 		}
 	}
 
-	domains, summary, incompleteNodes := classifyClientDiagnostics(
-		dnsRows, connRows, activeL7, failedNodes, nodeNames, groupNames, probeStatus,
-	)
+	classified, summary, reportCov, incompleteNodes := classifyScopedEvidence(scopedEvidenceInput{
+		Now:                   now,
+		WindowStart:           since,
+		SettlingGrace:         defaultEvidenceSettlingGrace,
+		IncludeConnOnlyScopes: true,
+		DNSRows:               dnsRows,
+		ConnRows:              connRows,
+		ActiveL7:              activeL7,
+		LogCoverage:           logCov,
+		NodeMeta:              nodeMeta,
+		GroupNames:            groupNames,
+		Probes:                probes,
+	})
 
+	// Owned-client access does not grant access to fleet health, management
+	// paths, unrelated node names or global log writer statistics.
+	if admin != nil && !isSuperadmin(admin) {
+		reportCov = clientOnlyCoverage(classified, reportCov.LogIngestion.State)
+	}
 	return ClientDiagnosticsReport{
 		Client:          ipStr,
 		ClientName:      clientName,
 		WindowMinutes:   windowMinutes,
 		Since:           since.UnixMilli(),
 		CheckedAt:       now.UnixMilli(),
+		ObservationOnly: true,
 		IncompleteNodes: incompleteNodes,
+		Coverage:        reportCov,
 		Summary:         summary,
-		Domains:         domains,
+		Domains:         toClientDomainDiagnostics(classified),
 	}, nil
 }
 
-func (p *Panel) queryClientDNSRows(ctx context.Context, clientIP string, since time.Time) ([]clientDNSRow, error) {
-	rows, err := p.DB.Pool.Query(ctx, clientDiagDNSSQL, clientIP, since)
+func clientOnlyCoverage(items []ClassifiedEvidence, logState string) ReportCoverage {
+	cov := ReportCoverage{Complete: logState == "complete", LogIngestion: LogCoverageStatus{State: logState}}
+	for _, item := range items {
+		for _, gap := range item.Coverage.Gaps {
+			cov.Gaps = appendUniqueString(cov.Gaps, gap)
+		}
+	}
+	cov.Complete = cov.Complete && len(cov.Gaps) == 0
+	slices.Sort(cov.Gaps)
+	return cov
+}
+
+func toClientDomainDiagnostics(items []ClassifiedEvidence) []ClientDomainDiagnostic {
+	out := make([]ClientDomainDiagnostic, 0, len(items))
+	for _, it := range items {
+		out = append(out, ClientDomainDiagnostic{
+			Domain:         it.Key.Domain,
+			Layer:          it.LayerName,
+			Scope:          it.Key,
+			FoldedPattern:  it.FoldedPattern,
+			Category:       it.Category,
+			GroupID:        it.Key.GroupID,
+			GroupName:      it.GroupName,
+			NodeID:         it.Key.NodeID,
+			NodeName:       it.NodeName,
+			DNSQueries:     it.DNSQueries,
+			LastDNSTS:      it.Timestamps.LastDNSTS,
+			L7Conns:        it.L7Conns,
+			L7Failed:       it.L7Failed,
+			L7ActiveConns:  it.L7ActiveConns,
+			L4Conns:        it.L4Conns,
+			BytesUp:        it.BytesUp,
+			BytesDown:      it.BytesDown,
+			CDNSuspect:     it.CDNSuspect,
+			ProbeStatus:    it.ProbeStatus,
+			Confidence:     it.Confidence,
+			Coverage:       it.Coverage,
+			Timestamps:     it.Timestamps,
+			Recommendation: it.Recommendation,
+			Note:           it.Note,
+		})
+	}
+	return out
+}
+
+func (p *Panel) queryClientEvidence(ctx context.Context, clientIP string, since, until time.Time) ([]scopedDNSRow, []scopedConnRow, error) {
+	rows, err := p.DB.Pool.Query(ctx, clientDiagnosticSQL, clientIP, since, until)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	defer rows.Close()
 
-	var out []clientDNSRow
+	var dns []scopedDNSRow
+	var conns []scopedConnRow
 	for rows.Next() {
-		var r clientDNSRow
-		var lastTS time.Time
-		if err := rows.Scan(&r.Domain, &r.Layer, &r.GroupID, &r.NodeID, &r.Queries, &lastTS); err != nil {
-			return nil, err
+		key := EvidenceKey{Client: clientIP}
+		var d scopedDNSRow
+		var c scopedConnRow
+		var firstDNS, lastDNS, firstConn, lastConn *time.Time
+		if err := rows.Scan(&key.Domain, &key.Layer, &key.GroupID, &key.NodeID,
+			&d.Queries, &firstDNS, &lastDNS, &c.L7Conns, &c.L7Unknown, &c.L7Failed,
+			&c.L4Conns, &c.BytesUp, &c.BytesDown, &firstConn, &lastConn); err != nil {
+			return nil, nil, err
 		}
-		r.LastDNSTS = lastTS.UnixMilli()
-		out = append(out, r)
-	}
-	return out, rows.Err()
-}
-
-func (p *Panel) queryClientConnRows(ctx context.Context, clientIP string, since time.Time) ([]clientConnRow, error) {
-	rows, err := p.DB.Pool.Query(ctx, clientDiagConnSQL, clientIP, since)
-	if err != nil {
-		return nil, err
-	}
-	defer rows.Close()
-
-	var out []clientConnRow
-	for rows.Next() {
-		var r clientConnRow
-		if err := rows.Scan(&r.Dest, &r.Layer, &r.NodeID, &r.L7Conns, &r.L7Failed, &r.L4Conns, &r.Up, &r.Down); err != nil {
-			return nil, err
+		if firstDNS != nil && lastDNS != nil {
+			d.Key, d.Clients = key, 1
+			d.FirstDNSTS, d.LastDNSTS = firstDNS.UnixMilli(), lastDNS.UnixMilli()
+			dns = append(dns, d)
 		}
-		out = append(out, r)
-	}
-	return out, rows.Err()
-}
-
-func diagCategoryPriority(cat string) int {
-	switch cat {
-	case "l7_no_conn":
-		return 0
-	case "incomplete_data":
-		return 1
-	case "l7_active":
-		return 2
-	case "l7_ok":
-		return 3
-	case "l4":
-		return 4
-	case "direct":
-		return 5
-	default:
-		return 6
-	}
-}
-
-func dnsLayerPriority(layer int) int {
-	switch layer {
-	case 1: // L7
-		return 2
-	case 2: // L4
-		return 1
-	default: // Direct
-		return 0
-	}
-}
-
-// classifyClientDiagnostics merges DNS, closed-connection, and live L7 connection data
-// into sorted per-domain diagnostics, summary counts, and affected incomplete nodes.
-func classifyClientDiagnostics(
-	dnsRows []clientDNSRow,
-	connRows []clientConnRow,
-	activeL7 map[string]int,
-	failedNodes map[int64]string,
-	nodeNames map[int64]string,
-	groupNames map[int64]string,
-	probeStatus map[string]string,
-) ([]ClientDomainDiagnostic, ClientDiagnosticsSummary, []string) {
-	type domainAgg struct {
-		diag         ClientDomainDiagnostic
-		layer        int
-		layerPrio    int
-		layerLastTS  int64
-		l7NodeIDs    map[int64]struct{}
-	}
-
-	byDomain := make(map[string]*domainAgg, len(dnsRows))
-	for _, r := range dnsRows {
-		dom := normalizeDiagDomain(r.Domain)
-		if dom == "" {
-			continue
-		}
-		agg, ok := byDomain[dom]
-		if !ok {
-			agg = &domainAgg{
-				diag: ClientDomainDiagnostic{
-					Domain: dom,
-				},
-				layer:       r.Layer,
-				layerPrio:   dnsLayerPriority(r.Layer),
-				layerLastTS: r.LastDNSTS,
-			}
-			agg.diag.GroupID = r.GroupID
-			agg.diag.NodeID = r.NodeID
-			byDomain[dom] = agg
-		}
-		agg.diag.DNSQueries += r.Queries
-		if r.LastDNSTS > agg.diag.LastDNSTS {
-			agg.diag.LastDNSTS = r.LastDNSTS
-		}
-		prio := dnsLayerPriority(r.Layer)
-		if prio > agg.layerPrio || (prio == agg.layerPrio && r.LastDNSTS >= agg.layerLastTS) {
-			agg.layer = r.Layer
-			agg.layerPrio = prio
-			agg.layerLastTS = r.LastDNSTS
-			agg.diag.GroupID = r.GroupID
-			agg.diag.NodeID = r.NodeID
-		}
-		if r.Layer == 1 && r.NodeID > 0 {
-			if agg.l7NodeIDs == nil {
-				agg.l7NodeIDs = make(map[int64]struct{})
-			}
-			agg.l7NodeIDs[r.NodeID] = struct{}{}
+		if firstConn != nil && lastConn != nil {
+			c.Key = key
+			c.FirstConnTS, c.LastConnTS = firstConn.UnixMilli(), lastConn.UnixMilli()
+			conns = append(conns, c)
 		}
 	}
-
-	// Merge closed connection stats by normalized destination domain.
-	for _, c := range connRows {
-		dom := normalizeDiagDomain(c.Dest)
-		if dom == "" {
-			continue
-		}
-		agg, ok := byDomain[dom]
-		if !ok {
-			continue
-		}
-		agg.diag.L7Conns += c.L7Conns
-		agg.diag.L7Failed += c.L7Failed
-		agg.diag.L4Conns += c.L4Conns
-		agg.diag.BytesUp += c.Up
-		agg.diag.BytesDown += c.Down
-	}
-
-	incompleteNodeSet := make(map[string]struct{})
-	out := make([]ClientDomainDiagnostic, 0, len(byDomain))
-	var summary ClientDiagnosticsSummary
-
-	for dom, agg := range byDomain {
-		d := agg.diag
-		if d.GroupID > 0 {
-			d.GroupName = groupNames[d.GroupID]
-		}
-		if d.NodeID > 0 {
-			d.NodeName = nodeNames[d.NodeID]
-		}
-		d.L7ActiveConns = activeL7[dom]
-
-		// Determine if any L7 node serving this domain failed active-L7 collection.
-		var failedNodeName string
-		if agg.layer == 1 {
-			for nid := range agg.l7NodeIDs {
-				if name, failed := failedNodes[nid]; failed {
-					incompleteNodeSet[name] = struct{}{}
-					if failedNodeName == "" {
-						failedNodeName = name
-					}
-				}
-			}
-		}
-
-		switch agg.layer {
-		case 2:
-			d.Category = "l4"
-			summary.L4++
-		case 1:
-			switch {
-			case d.L7ActiveConns > 0:
-				d.Category = "l7_active"
-				d.Note = fmt.Sprintf("%d active L7 connection(s) open", d.L7ActiveConns)
-				summary.L7Active++
-			case d.L7Conns > 0:
-				d.Category = "l7_ok"
-				summary.L7OK++
-			case failedNodeName != "":
-				d.Category = "incomplete_data"
-				d.Note = fmt.Sprintf("edge node %s unreachable for live L7 connection check", failedNodeName)
-				summary.IncompleteData++
-			default:
-				d.Category = "l7_no_conn"
-				d.FoldedPattern = FoldWildcardDomain(dom)
-				if d.L7Failed > 0 {
-					d.Note = fmt.Sprintf("%d failed/refused L7 connection(s)", d.L7Failed)
-				} else {
-					d.Note = "DNS resolved to L7 but no L7 connection seen; may use non-HTTP/HTTPS port or UDP"
-				}
-				summary.L7NoConn++
-			}
-		default:
-			d.Category = "direct"
-			summary.Direct++
-		}
-
-		if st := probeStatus[dom]; st != "" {
-			d.ProbeStatus = st
-		}
-		if suspect, _ := ClassifyDownloadCDN(dom, d.BytesUp, d.BytesDown, d.L7Conns+d.L4Conns); suspect {
-			d.CDNSuspect = true
-		}
-
-		summary.Total++
-		out = append(out, d)
-	}
-
-	slices.SortFunc(out, func(a, b ClientDomainDiagnostic) int {
-		if c := cmp.Compare(diagCategoryPriority(a.Category), diagCategoryPriority(b.Category)); c != 0 {
-			return c
-		}
-		if c := cmp.Compare(b.DNSQueries, a.DNSQueries); c != 0 {
-			return c
-		}
-		return cmp.Compare(a.Domain, b.Domain)
-	})
-
-	var incompleteNodes []string
-	if len(incompleteNodeSet) > 0 {
-		incompleteNodes = make([]string, 0, len(incompleteNodeSet))
-		for name := range incompleteNodeSet {
-			incompleteNodes = append(incompleteNodes, name)
-		}
-		slices.Sort(incompleteNodes)
-	}
-
-	return out, summary, incompleteNodes
+	return dns, conns, rows.Err()
 }

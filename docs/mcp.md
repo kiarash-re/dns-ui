@@ -62,7 +62,8 @@ Copy the snippet from **Settings > API > Client config**:
 - `diagnose_client_domains` — Correlate a client's recent DNS queries and L7/L4 connections to diagnose routing misses and download CDNs (available to superadmins and resellers for their own clients)
 - `list_domain_traffic` — Per-domain traffic analytics filtered by time range, node, group, layer, or search query
 - `list_discovered_domains` — List domains discovered by dual-vantage probing filtered by status, review state, source, or search query
-- `probe_domain` — Run a live dual-vantage (Iran vs Foreign) reachability, filtering, and sanction probe for a domain
+- `probe_domain` — Compare reachability from Iran and abroad. Saving a result with `save: true` requires write access.
+- `preview_domain_policy` — Preview a proposed decision or rollback without changing policy (superadmins only).
 
 ### Write Tools (when Read-Only mode is off)
 - `save_group`, `toggle_group`, `delete_group`
@@ -70,7 +71,25 @@ Copy the snippet from **Settings > API > Client config**:
 - `save_node`, `toggle_node`
 - `dns_action` (`start`, `stop`, `restart`, `panel_dns`)
 - `save_dns_settings` (`global_bypass_domains`, `add_bypass_domains`, `remove_bypass_domains`, `upstreams`, `cache`, `ttl`, `auto_learn_ttl_h`, `panel_dns`, `flush_cache`)
-- `review_discovered_domain` (`add_to_group`, `exclude_from_group`, `global_bypass`, `ignore`)
+- `review_discovered_domain` — Validate, apply, retry or roll back a policy decision (superadmins only).
+
+### Reviewing a domain
+
+Both MCP tools share the service used by `POST /api/v1/discovery/review`. For a read-only preview, call `preview_domain_policy` with arguments like these.
+
+```json
+{"domain":"api.example.com","action":"exclude_from_group","group_id":3}
+```
+
+REST callers include `"mode":"preview"`. The MCP preview tool always forces this mode. Check `before`, `after`, their matching rules, `scope`, `warnings` and `rollback_hint`. An exclusion may route through another group.
+
+- `add_to_group` and `exclude_from_group` take `group_id`. For `move_to_l4`, supply the source in `group_id` and an existing destination in `target_group_id`.
+- `global_bypass` affects all groups. The optional `pattern` defaults to the exact domain. Obtain separate operator approval for each requested confirmation before setting `confirm_global` or `confirm_wildcard`.
+- `ignore` dismisses a finding and `restore` returns it to pending review.
+
+To apply, send the same arguments to `review_discovered_domain` with a fresh `operation_id` and the preview's `revision` as `expected_revision`. The default mode is `apply`. Use `validate` to check the proposal without committing. Reuse the same ID only for the same decision and actor. A revision conflict (HTTP 409 in REST) calls for a new preview.
+
+Check `persisted`, `applied`, `partial`, `nodes` and `reconcile_error` even on HTTP 200 or MCP success. For a persisted change that failed to apply, send `mode` set to `retry` and the original `operation_id`. To reverse a change, preview with `rollback_of` set to the original ID, then submit `mode` set to `rollback` with that reference, a fresh operation ID, the new preview revision and any required confirmations.
 
 ### Resources
 - `dns-ui://status`, `dns-ui://groups`, `dns-ui://nodes`, `dns-ui://clients`
@@ -79,3 +98,7 @@ Copy the snippet from **Settings > API > Client config**:
 - `discover-game-domains` — Analyze a client's recent DNS logs to separate sanctioned auth/matchmaking domains from heavy download CDNs
 - `diagnose-domain` — Trace why a domain is or is not matching a DNS group
 - `audit-health` — Produce a concise server, node, and certificate health report
+
+### `get_domain_detail`
+
+Superadmin-only, read-only exact-hostname detail. Arguments are `domain` (required), `kind` (`all`, `dns`, `connection`, `probe`, or `decision`), optional nonnegative `group_id` and `node_id`, and timeline `limit` (default 25, maximum 100) and `offset`. An empty kind also selects all events. The seven-day timeline is paginated. Kind filters only the timeline. Each domain retains up to 100 saved probe observations. A partial warning appears when the window reaches this limit, even on later pages. Traffic and scoped diagnostics cover the same historical window, while the effective route is current. Global probe and decision events are excluded when a scope filter is set. `partial`, `stale`, and `warnings` identify incomplete or unavailable evidence. This tool never starts a probe.

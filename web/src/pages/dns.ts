@@ -1,5 +1,7 @@
+import { domainDetailButton, probeLabel } from '../domain-detail';
 import { $, busy, bytes, closeModals, confirmBox, del, esc, fail, flag, fmt, get, icon, openModal, patch, post, put, short, start, toast } from '../common';
 import { t } from '../i18n';
+import { PolicyReviewResponse, runPolicyReviewFlow } from '../policy-review';
 import { renderPresetGroups, togglePresetDomains } from '../presets';
 import { mountProbes } from '../probes';
 
@@ -111,12 +113,12 @@ start(async () => {
     return h;
   }
   function chipsHtml(g: Group): string {
-    const all = g.geosite.map(x => '<span class="dtag sm geo">geosite:' + esc(x) + '</span>').concat(g.domains.map(d => '<span class="dtag sm ' + kind(d) + '">' + esc(d) + '</span>'));
+    const all = g.geosite.map(x => '<span class="dtag sm geo">geosite:' + esc(x) + '</span>').concat(g.domains.map(d => '<span class="dtag sm ' + kind(d) + '">' + domainDetailButton(d, g.id) + '</span>'));
     const ex = g.exclude_domains || [];
-    const bypassBadge = ex.length > 0
-      ? '<span class="dtag sm bypass" title="Direct bypass: ' + esc(ex.join(', ')) + '">' + ex.length + ' ' + esc(tr('dns.bypass_tag', 'bypass')) + '</span>'
+    const excludeBadge = ex.length > 0
+      ? '<span class="dtag sm bypass" title="' + esc(t('dns.exclude_hint')) + ' ' + esc(ex.join(', ')) + '">' + ex.length + ' ' + esc(tr('dns.exclude_tag', 'excluded')) + '</span>'
       : '';
-    return '<div class="chips">' + all.slice(0, 4).join('') + (all.length > 4 ? '<span class="more">+' + (all.length - 4) + '</span>' : '') + bypassBadge + '</div>';
+    return '<div class="chips">' + all.slice(0, 4).join('') + (all.length > 4 ? '<span class="more">+' + (all.length - 4) + '</span>' : '') + excludeBadge + '</div>';
   }
   function draw() {
     const q = $<HTMLInputElement>('q').value.trim().toLowerCase();
@@ -193,16 +195,13 @@ start(async () => {
     const thirdLine = httpParts.length ? esc(httpParts.join(' · ')) : (p.err ? '<span class="disc-err">' + esc(p.err.slice(0, 48)) + '</span>' : '');
     return '<div class="disc-vantage"><b>' + esc(title) + '</b><div>' + ipLine + '</div><div>' + tlsLine + '</div>' + (thirdLine ? '<div>' + thirdLine + '</div>' : '') + '</div>';
   }
+  const discStatusLabel = (status?: string) => probeLabel(status) || probeLabel('inconclusive');
   function discStatusBadge(status: string): string {
     const k = (status || '').toLowerCase();
-    const labels: Record<string, string> = {
-      filtered: 'Filtered',
-      sanctioned: 'Sanctioned',
-      non_http: 'Non-HTTP',
-      open: 'Open',
-      inconclusive: 'Inconclusive',
-    };
-    return '<span class="pill pill--' + esc(k || 'inconclusive') + '">' + esc(labels[k] || status || 'Inconclusive') + '</span>';
+    const title = k === 'non_http'
+      ? ' title="Historical non-HTTP probe result — failed 80/443 probes are uncertain and do not identify protocol"'
+      : '';
+    return '<span class="pill pill--' + (['filtered', 'sanctioned', 'non_http', 'open'].includes(k) ? k : 'inconclusive') + '"' + title + '>' + esc(discStatusLabel(status)) + '</span>';
   }
   function discSourceBadge(source?: string): string {
     const k = (source || '').toLowerCase();
@@ -244,14 +243,17 @@ start(async () => {
   }
   function drawDiscovery() {
     const tbody = $('disc-rows');
+    const hasL4 = groups.some(g => g.layer === 'L4');
     if (!discItems.length) {
       tbody.innerHTML = '<tr><td colspan="6" class="empty">No discovered domains match these filters. Click <b>Run Discovery Now</b> or enter a domain to probe.</td></tr>';
     } else {
       tbody.innerHTML = discItems.map(item => {
         const hitsText = fmt(item.hits_24h || 0) + ' hits' + (item.bytes_24h && item.bytes_24h > 0 ? '<div class="disc-sub">' + bytes(item.bytes_24h) + '</div>' : '');
         const stateTag = item.state && item.state !== 'pending' ? ' <span class="dtag sm">' + esc(item.state) + '</span>' : '';
+        const isIgnored = (item.state || '').toLowerCase() === 'ignored';
+        const showMoveL4 = hasL4 && (item.source || '').toLowerCase() === 'l7_no_conn';
         return '<tr>'
-          + '<td class="mono wrap"><b>' + esc(item.domain) + '</b>' + stateTag
+          + '<td class="mono wrap"><b>' + domainDetailButton(item.domain) + '</b>' + stateTag
           + (item.root_domain && item.root_domain !== item.domain ? '<div class="disc-sub">root: ' + esc(item.root_domain) + '</div>' : '')
           + '</td>'
           + '<td>' + discStatusBadge(item.status) + '</td>'
@@ -260,8 +262,11 @@ start(async () => {
           + '<td><div class="disc-cmp">' + renderVantage('Iran', item.ir_result) + renderVantage('Foreign', item.foreign_result) + '</div></td>'
           + '<td><div class="disc-acts">'
           + '<button type="button" class="btn btn--primary" data-disc-add="' + esc(item.domain) + '" data-disc-root="' + esc(item.root_domain || item.domain) + '">Add to Group</button>'
+          + (showMoveL4 ? '<button type="button" class="btn" data-disc-l4="' + esc(item.domain) + '">' + esc(t('policy.btn_move_l4')) + '</button>' : '')
           + '<button type="button" class="btn" data-disc-bypass="' + esc(item.domain) + '">Bypass</button>'
-          + '<button type="button" class="btn" data-disc-ignore="' + esc(item.domain) + '">Ignore</button>'
+          + (isIgnored
+            ? '<button type="button" class="btn" data-disc-restore="' + esc(item.domain) + '">' + esc(t('policy.btn_restore')) + '</button>'
+            : '<button type="button" class="btn" data-disc-ignore="' + esc(item.domain) + '">' + esc(t('policy.btn_ignore')) + '</button>')
           + '<button type="button" class="btn" data-disc-recheck="' + esc(item.domain) + '">Re-check</button>'
           + '</div></td>'
           + '</tr>';
@@ -329,7 +334,7 @@ start(async () => {
     if (!domain) { fail('Enter a domain to probe'); return; }
     await busy(btn, async () => {
       const r = await post<{ domain: string; status: string; reason?: string }>('discovery/probe', { domain, save: true });
-      toast(r.domain + ': ' + r.status + (r.reason ? ' — ' + r.reason : ''));
+      toast(r.domain + ': ' + discStatusLabel(r.status) + (r.reason ? ' — ' + r.reason : ''));
       $<HTMLInputElement>('disc-probe-domain').value = '';
       await loadDiscovery(true);
     }).catch(fail);
@@ -354,11 +359,32 @@ start(async () => {
     toast('Discovery settings saved');
   }).catch(fail));
 
+  let discModalAction: 'add_to_group' | 'move_to_l4' = 'add_to_group';
+
+  async function runMoveToL4(domain: string, target_group_id: number, pattern: string): Promise<PolicyReviewResponse | null> {
+    const probePreview = await post<PolicyReviewResponse>('discovery/review', {
+      domain,
+      action: 'add_to_group',
+      group_id: target_group_id,
+      pattern,
+      mode: 'preview',
+    });
+    const srcGroupId = probePreview.before?.group_id || 0;
+    if (srcGroupId > 0 && srcGroupId !== target_group_id) {
+      return runPolicyReviewFlow({ domain, action: 'move_to_l4', group_id: srcGroupId, target_group_id, pattern });
+    }
+    fail(t('policy.no_move_source'));
+    return null;
+  }
+
   $('disc-rows').addEventListener('click', async e => {
     const el = e.target as HTMLElement;
     const addBtn = el.closest<HTMLElement>('[data-disc-add]');
     if (addBtn) {
       const domain = addBtn.getAttribute('data-disc-add')!;
+      discModalAction = 'add_to_group';
+      $('da-title').textContent = 'Add Domain to Group';
+      $('da-confirm').textContent = 'Add to Group';
       $<HTMLInputElement>('da-domain').value = domain;
       $<HTMLInputElement>('da-pattern').value = domain;
       const gsel = $<HTMLSelectElement>('da-group');
@@ -368,13 +394,34 @@ start(async () => {
       openModal('m-disc-add');
       return;
     }
+    const l4Btn = el.closest<HTMLElement>('[data-disc-l4]');
+    if (l4Btn) {
+      const domain = l4Btn.getAttribute('data-disc-l4')!;
+      const l4Groups = groups.filter(g => g.layer === 'L4');
+      if (!l4Groups.length) return;
+      if (l4Groups.length === 1) {
+        await busy(l4Btn, async () => {
+          const res = await runMoveToL4(domain, l4Groups[0].id, domain);
+          if (res) await Promise.all([load(), loadDiscovery(false)]);
+        }).catch(fail);
+        return;
+      }
+      discModalAction = 'move_to_l4';
+      $('da-title').textContent = t('policy.action_move_to_l4');
+      $('da-confirm').textContent = t('policy.btn_move_l4');
+      $<HTMLInputElement>('da-domain').value = domain;
+      $<HTMLInputElement>('da-pattern').value = domain;
+      const gsel = $<HTMLSelectElement>('da-group');
+      gsel.innerHTML = l4Groups.map(g => '<option value="' + g.id + '">' + esc(g.name) + ' (' + esc(g.layer) + ')</option>').join('');
+      openModal('m-disc-add');
+      return;
+    }
     const bypBtn = el.closest<HTMLElement>('[data-disc-bypass]');
     if (bypBtn) {
       const domain = bypBtn.getAttribute('data-disc-bypass')!;
       await busy(bypBtn, async () => {
-        await post('discovery/review', { domain, action: 'global_bypass' });
-        toast(domain + ' added to global bypass');
-        await loadDiscovery(false);
+        const res = await runPolicyReviewFlow({ domain, pattern: domain, action: 'global_bypass' });
+        if (res) await loadDiscovery(false);
       }).catch(fail);
       return;
     }
@@ -382,9 +429,17 @@ start(async () => {
     if (ignBtn) {
       const domain = ignBtn.getAttribute('data-disc-ignore')!;
       await busy(ignBtn, async () => {
-        await post('discovery/review', { domain, action: 'ignore' });
-        toast(domain + ' ignored');
-        await loadDiscovery(false);
+        const res = await runPolicyReviewFlow({ domain, action: 'ignore' });
+        if (res) await loadDiscovery(false);
+      }).catch(fail);
+      return;
+    }
+    const rstBtn = el.closest<HTMLElement>('[data-disc-restore]');
+    if (rstBtn) {
+      const domain = rstBtn.getAttribute('data-disc-restore')!;
+      await busy(rstBtn, async () => {
+        const res = await runPolicyReviewFlow({ domain, action: 'restore' });
+        if (res) await loadDiscovery(false);
       }).catch(fail);
       return;
     }
@@ -393,7 +448,7 @@ start(async () => {
       const domain = recBtn.getAttribute('data-disc-recheck')!;
       await busy(recBtn, async () => {
         const r = await post<{ domain: string; status: string; reason?: string }>('discovery/probe', { domain, save: true });
-        toast(r.domain + ': ' + r.status + (r.reason ? ' — ' + r.reason : ''));
+        toast(r.domain + ': ' + discStatusLabel(r.status) + (r.reason ? ' — ' + r.reason : ''));
         await loadDiscovery(false);
       }).catch(fail);
     }
@@ -403,10 +458,14 @@ start(async () => {
     const pattern = $<HTMLInputElement>('da-pattern').value.trim() || domain;
     const group_id = +$<HTMLSelectElement>('da-group').value;
     if (!group_id) { fail('Select a DNS group first'); return; }
-    await post('discovery/review', { domain, action: 'add_to_group', group_id, pattern });
-    closeModals();
-    toast('Added ' + pattern + ' to group');
-    await Promise.all([load(), loadDiscovery(false)]);
+    const addModal = $('m-disc-add');
+    addModal.hidden = true;
+    addModal.classList.remove('closing');
+    document.body.style.overflow = '';
+    const res = discModalAction === 'move_to_l4'
+      ? await runMoveToL4(domain, group_id, pattern)
+      : await runPolicyReviewFlow({ domain, action: 'add_to_group', group_id, pattern });
+    if (res) await Promise.all([load(), loadDiscovery(false)]);
   }).catch(fail));
 
   if (location.hash === '#discovery') showDnsTab('discovery');

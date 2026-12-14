@@ -42,25 +42,27 @@ func BackupName(encrypted bool) string {
 // ---- v2 PostgreSQL snapshot schema ----
 
 type backupSnapshot struct {
-	Version      int               `json:"version"`
-	CreatedAt    time.Time         `json:"created_at"`
-	Settings     []snapSetting     `json:"settings"`
-	Admins       []snapAdmin       `json:"admins"`
-	Sessions     []snapSession     `json:"sessions"`
-	APITokens    []snapAPIToken    `json:"api_tokens"`
-	Nodes        []snapNode        `json:"nodes"`
-	Groups       []snapGroup       `json:"groups"`
-	Templates    []snapTemplate    `json:"templates,omitempty"`
-	Clients      []snapClient      `json:"clients"`
-	Webhooks     []snapWebhook     `json:"webhooks,omitempty"`
-	PublicUsage  []snapPublicUsage `json:"public_usage"`
-	Audit        []snapAudit       `json:"audit"`
-	RollDNS      []snapRollDNS     `json:"roll_dns"`
-	RollTraffic  []snapRollTraffic `json:"roll_traffic"`
-	RollOutbound json.RawMessage   `json:"roll_outbound_traffic,omitempty"`
-	RollDomain   json.RawMessage   `json:"roll_domain_traffic,omitempty"`
-	NodeSystems  json.RawMessage   `json:"node_sys_stats,omitempty"`
-	DomainProbes json.RawMessage   `json:"domain_probes,omitempty"`
+	Version       int               `json:"version"`
+	CreatedAt     time.Time         `json:"created_at"`
+	Settings      []snapSetting     `json:"settings"`
+	Admins        []snapAdmin       `json:"admins"`
+	Sessions      []snapSession     `json:"sessions"`
+	APITokens     []snapAPIToken    `json:"api_tokens"`
+	Nodes         []snapNode        `json:"nodes"`
+	Groups        []snapGroup       `json:"groups"`
+	Templates     []snapTemplate    `json:"templates,omitempty"`
+	Clients       []snapClient      `json:"clients"`
+	Webhooks      []snapWebhook     `json:"webhooks,omitempty"`
+	PublicUsage   []snapPublicUsage `json:"public_usage"`
+	Audit         []snapAudit       `json:"audit"`
+	RollDNS       []snapRollDNS     `json:"roll_dns"`
+	RollTraffic   []snapRollTraffic `json:"roll_traffic"`
+	RollOutbound  json.RawMessage   `json:"roll_outbound_traffic,omitempty"`
+	RollDomain    json.RawMessage   `json:"roll_domain_traffic,omitempty"`
+	NodeSystems   json.RawMessage   `json:"node_sys_stats,omitempty"`
+	DomainProbes  json.RawMessage   `json:"domain_probes,omitempty"`
+	PolicyReviews json.RawMessage   `json:"policy_reviews,omitempty"`
+	ProbeHistory  json.RawMessage   `json:"domain_probe_history,omitempty"`
 }
 
 type snapSetting struct {
@@ -544,6 +546,12 @@ func (p *Panel) exportSnapshot(ctx context.Context) (*backupSnapshot, error) {
 			return nil, fmt.Errorf("%s: %w", table.name, err)
 		}
 	}
+	if err := tx.QueryRow(ctx, `SELECT COALESCE(jsonb_agg(t ORDER BY t.seq), '[]'::jsonb) FROM policy_reviews t`).Scan(&snap.PolicyReviews); err != nil {
+		return nil, fmt.Errorf("policy_reviews: %w", err)
+	}
+	if err := tx.QueryRow(ctx, `SELECT COALESCE(jsonb_agg(t ORDER BY t.id), '[]'::jsonb) FROM domain_probe_history t`).Scan(&snap.ProbeHistory); err != nil {
+		return nil, fmt.Errorf("domain_probe_history: %w", err)
+	}
 	return snap, nil
 }
 
@@ -562,6 +570,23 @@ func (snap *backupSnapshot) analyticsTables() []struct {
 	}
 }
 
+func (p *Panel) invalidateLiveNodeCache() {
+	if p == nil || p.nodes == nil {
+		return
+	}
+	p.nodes.mu.Lock()
+	for id, r := range p.nodes.remote {
+		r.mu.Lock()
+		if r.client != nil {
+			r.client.Close()
+			r.client = nil
+		}
+		r.mu.Unlock()
+		delete(p.nodes.remote, id)
+	}
+	p.nodes.mu.Unlock()
+}
+
 func (p *Panel) importSnapshot(ctx context.Context, snap *backupSnapshot) error {
 	tx, err := p.DB.Pool.BeginTx(ctx, pgx.TxOptions{})
 	if err != nil {
@@ -571,11 +596,42 @@ func (p *Panel) importSnapshot(ctx context.Context, snap *backupSnapshot) error 
 	if err := importSnapshotTx(ctx, tx, snap); err != nil {
 		return err
 	}
-	return tx.Commit(ctx)
+	if err := tx.Commit(ctx); err != nil {
+		return err
+	}
+	p.invalidateLiveNodeCache()
+	return nil
 }
 
 func importSnapshotTx(ctx context.Context, tx pgx.Tx, snap *backupSnapshot) error {
-	if _, err := tx.Exec(ctx, `TRUNCATE settings, admins, sessions, api_tokens, nodes, groups, templates, webhooks, clients, public_usage, audit, roll_dns, roll_traffic, roll_outbound_traffic, roll_domain_traffic, node_sys_stats, domain_probes RESTART IDENTITY CASCADE`); err != nil {
+	// A snapshot staged by v9 can be activated before startup runs migration 10.
+	// Never silently discard a newer snapshot's journal on an older destination.
+	var hasReviews bool
+	if err := tx.QueryRow(ctx, `SELECT to_regclass('policy_reviews') IS NOT NULL`).Scan(&hasReviews); err != nil {
+		return fmt.Errorf("check policy review schema: %w", err)
+	}
+	reviews := bytes.TrimSpace(snap.PolicyReviews)
+	restoreReviews := len(reviews) > 0 && !bytes.Equal(reviews, []byte("null")) && !bytes.Equal(reviews, []byte("[]"))
+	if restoreReviews && !hasReviews {
+		return errors.New("restoring policy history requires migration 10")
+	}
+	var hasHistory bool
+	if err := tx.QueryRow(ctx, `SELECT to_regclass('domain_probe_history') IS NOT NULL`).Scan(&hasHistory); err != nil {
+		return err
+	}
+	history := bytes.TrimSpace(snap.ProbeHistory)
+	restoreHistory := len(history) > 0 && !bytes.Equal(history, []byte("null")) && !bytes.Equal(history, []byte("[]"))
+	if restoreHistory && !hasHistory {
+		return errors.New("restoring probe history requires migration 11")
+	}
+	tables := `TRUNCATE settings, admins, sessions, api_tokens, nodes, groups, templates, webhooks, clients, public_usage, audit, roll_dns, roll_traffic, roll_outbound_traffic, roll_domain_traffic, node_sys_stats, domain_probes`
+	if hasHistory {
+		tables += ", domain_probe_history"
+	}
+	if hasReviews {
+		tables += ", policy_reviews"
+	}
+	if _, err := tx.Exec(ctx, tables+" RESTART IDENTITY CASCADE"); err != nil {
 		return fmt.Errorf("truncate: %w", err)
 	}
 
@@ -702,11 +758,39 @@ func importSnapshotTx(ctx context.Context, tx pgx.Tx, snap *backupSnapshot) erro
 			return fmt.Errorf("%s: %w", table.name, err)
 		}
 	}
+	if restoreHistory {
+		if _, err := tx.Exec(ctx, `INSERT INTO domain_probe_history SELECT * FROM jsonb_populate_recordset(NULL::domain_probe_history, $1::jsonb)`, string(history)); err != nil {
+			return fmt.Errorf("domain_probe_history: %w", err)
+		}
+	}
+	if hasHistory {
+		if _, err := tx.Exec(ctx, `SELECT setval(pg_get_serial_sequence('domain_probe_history','id'), COALESCE((SELECT MAX(id) FROM domain_probe_history),1), EXISTS(SELECT 1 FROM domain_probe_history))`); err != nil {
+			return err
+		}
+	}
+	if restoreReviews {
+		if _, err := tx.Exec(ctx, `INSERT INTO policy_reviews OVERRIDING SYSTEM VALUE SELECT * FROM jsonb_populate_recordset(NULL::policy_reviews, $1::jsonb)`, string(reviews)); err != nil {
+			return fmt.Errorf("policy_reviews: %w", err)
+		}
+		// The journal retains the reviewed scope and routes, but an acknowledgement
+		// from the source runtime cannot establish application on this destination.
+		if _, err := tx.Exec(ctx, `UPDATE policy_reviews
+			SET result = (result - 'nodes') || '{"ok":false,"applied":false,"partial":true,"reconcile_error":"runtime status unknown after restore"}'::jsonb
+			WHERE jsonb_typeof(result) = 'object' AND
+				(after_patch ? 'groups' OR after_patch ? 'bypass' OR result ? 'nodes')`); err != nil {
+			return fmt.Errorf("reset policy review runtime status: %w", err)
+		}
+	}
 
 	for _, tbl := range []string{"admins", "api_tokens", "nodes", "groups", "templates", "webhooks", "clients", "audit"} {
 		q := fmt.Sprintf(`SELECT setval(pg_get_serial_sequence('%s', 'id'), COALESCE((SELECT MAX(id) FROM %s), 1), (SELECT COUNT(*) > 0 FROM %s))`, tbl, tbl, tbl)
 		if _, err := tx.Exec(ctx, q); err != nil {
 			return fmt.Errorf("reset sequence %s: %w", tbl, err)
+		}
+	}
+	if hasReviews {
+		if _, err := tx.Exec(ctx, `SELECT setval(pg_get_serial_sequence('policy_reviews', 'seq'), COALESCE((SELECT MAX(seq) FROM policy_reviews), 1), (SELECT COUNT(*) > 0 FROM policy_reviews))`); err != nil {
+			return fmt.Errorf("reset sequence policy_reviews: %w", err)
 		}
 	}
 
@@ -904,7 +988,10 @@ func (p *Panel) Restore(r io.Reader, password string) error {
 	if err := p.stageRestore(tmp, files); err != nil {
 		return err
 	}
-	p.Log.Info("backup staged for restore on restart", "comp", "panel")
+	p.invalidateLiveNodeCache()
+	if p.Log != nil {
+		p.Log.Info("backup staged for restore on restart", "comp", "panel")
+	}
 	p.requestRestart()
 	return nil
 }

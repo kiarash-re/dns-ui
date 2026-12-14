@@ -1,6 +1,8 @@
-import { $, busy, bytes, confirmBox, esc, fail, fmt, get, post, start, toast } from '../common';
+import { domainDetailButton, probeLabel } from '../domain-detail';
+import { $, busy, bytes, esc, fail, fmt, get, post, start, toast } from '../common';
 import { AnalyticsChart, ChartSeries, chartColors } from '../analytics-chart';
 import { getLang, t } from '../i18n';
+import { runPolicyReviewFlow } from '../policy-review';
 
 interface Node { id: number; name: string; local?: boolean }
 interface Volume { up: number; down: number; total: number }
@@ -180,15 +182,18 @@ start(() => {
   const probeBadge = (status?: string): string => {
     const s = (status || '').toLowerCase();
     if (!s) return '';
-    const map: Record<string, [string, string]> = {
-      open: ['Open', 'dom-b--open'],
-      sanctioned: ['Sanctioned', 'dom-b--sanctioned'],
-      filtered: ['Filtered', 'dom-b--filtered'],
-      non_http: ['Non-HTTP', 'dom-b--non_http'],
-      inconclusive: ['Inconclusive', 'dom-b--inconclusive'],
+    const clsMap: Record<string, string> = {
+      open: 'dom-b--open',
+      sanctioned: 'dom-b--sanctioned',
+      filtered: 'dom-b--filtered',
+      non_http: 'dom-b--inconclusive',
+      inconclusive: 'dom-b--inconclusive',
     };
-    const [label, cls] = map[s] || [status!, 'dom-b--inconclusive'];
-    return `<span class="dom-b ${cls}">${esc(label)}</span>`;
+    const cls = clsMap[s] || 'dom-b--inconclusive';
+    const title = s === 'non_http'
+      ? ' title="Historical non-HTTP probe result — failed 80/443 probes are uncertain and do not identify protocol"'
+      : '';
+    return `<span class="dom-b ${cls}"${title}>${esc(probeLabel(status))}</span>`;
   };
   function drawGroupFilterOptions() {
     const sel = select('dom-group');
@@ -235,7 +240,7 @@ start(() => {
             + `</div>`
           : '—';
         return `<tr class="${highBwOpen ? 'dom-open-hi' : ''}">`
-          + `<td class="mono" dir="ltr"><span>${esc(dest)}</span>${badges}${openHint}</td>`
+          + `<td class="mono" dir="ltr">${domainDetailButton(dest, row.group_id, row.node_id)}${badges}${openHint}</td>`
           + `<td>${esc(groupName(row.group_id, row.group_name))}</td>`
           + `<td><div>${esc(row.node_name || nodeName(row.node_id))}</div><div>${routeBadge}</div></td>`
           + `<td class="mono money"><bdi>${esc(bytes(row.down))}</bdi></td>`
@@ -477,17 +482,16 @@ start(() => {
     const target = event.target as HTMLElement;
     const recheckBtn = target.closest<HTMLButtonElement>('[data-recheck]');
     if (recheckBtn) {
-      const idx = +(recheckBtn.dataset.recheck || -1);
       const domain = recheckBtn.dataset.domain;
       if (!domain) return;
       await busy(recheckBtn, async () => {
         const res = await post<{ classification?: string; probe_status?: string; status?: string }>('discovery/probe', { domain, save: true });
         const st = res.classification || res.probe_status || res.status || '';
-        if (idx >= 0 && domRows[idx]) {
-          domRows[idx].probe_status = st || domRows[idx].probe_status;
+        if (st && domRows.some(row => domName(row) === domain)) {
+          for (const row of domRows) if (domName(row) === domain) row.probe_status = st;
           drawDomainsTable();
         }
-        toast(domain + (st ? ': ' + st : ' probed'));
+        toast(domain + (st ? ': ' + probeLabel(st) : ' probed'));
       }).catch(fail);
       return;
     }
@@ -496,31 +500,24 @@ start(() => {
       const domain = excludeBtn.dataset.exclude;
       const group_id = +(excludeBtn.dataset.gid || 0);
       if (!domain || !group_id) return;
-      if (!await confirmBox('Exclude ' + domain + '?', 'Add ' + domain + ' to the exclusion list of ' + groupName(group_id) + ' so it resolves DIRECT.', 'Exclude', false)) return;
       await busy(excludeBtn, async () => {
-        await post('discovery/review', { action: 'exclude_from_group', group_id, domain });
-        toast('Excluded ' + domain + ' from ' + groupName(group_id));
-        await loadDomains(false);
+        const res = await runPolicyReviewFlow({ action: 'exclude_from_group', group_id, domain, pattern: domain });
+        if (res) await loadDomains(false);
       }).catch(fail);
       return;
     }
     const button = target.closest<HTMLButtonElement>('[data-bypass]');
     const domain = button?.dataset.bypass;
     if (!button || !domain || button.disabled) return;
-    if (!await confirmBox(t('analytics.bypass_confirm', { domain }), L('bypass_desc'), L('bypass'), false)) return;
-    button.disabled = true;
-    try {
-      await post('discovery/review', { action: 'global_bypass', domain });
-      toast(L('bypass_done'));
-      await loadDomains(false);
-    } catch (error) {
-      button.disabled = false;
-      fail(error);
-    }
+    await busy(button, async () => {
+      const res = await runPolicyReviewFlow({ action: 'global_bypass', domain, pattern: domain });
+      if (res) await loadDomains(false);
+    }).catch(fail);
   });
   window.addEventListener('dns-ui:lang', () => {
     configureDateInputs();
     drawNodeOptions();
+    drawDomainsTable();
     draw();
   });
   new MutationObserver(draw).observe(document.documentElement, { attributes: true, attributeFilter: ['data-theme', 'style'] });

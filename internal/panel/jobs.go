@@ -132,7 +132,18 @@ func (p *Panel) xraySubJob(ctx context.Context) {
 	}
 }
 
+// A failed sweep should neither look successful nor be retried on every
+// scheduler tick. Manual requests bypass this in-memory reservation.
+func (rt *discoveryRuntime) reserveScheduledAttempt(now time.Time) bool {
+	next := rt.nextScheduledAttempt.Load()
+	return !rt.running.Load() && next <= now.Unix() &&
+		rt.nextScheduledAttempt.CompareAndSwap(next, now.Add(5*time.Minute).Unix())
+}
+
 func (p *Panel) discoveryJob(ctx context.Context) {
+	if ctx.Err() != nil {
+		return
+	}
 	s := p.loadDiscoverySettings()
 	if !s.Enabled || s.IntervalHours <= 0 {
 		return
@@ -140,8 +151,9 @@ func (p *Panel) discoveryJob(ctx context.Context) {
 	if s.LastRun > 0 && time.Since(time.Unix(s.LastRun, 0)) < time.Duration(s.IntervalHours)*time.Hour {
 		return
 	}
-	s.LastRun = time.Now().Unix()
-	_ = p.DB.PutJSON(discoverySettingsKey, s)
+	if !discoveryStateFor(p).reserveScheduledAttempt(time.Now()) {
+		return
+	}
 	go func() {
 		if _, _, err := p.RunDiscoverySweep(ctx, false); err != nil {
 			p.Log.Warn("scheduled domain discovery failed", "comp", "discovery", "err", err)

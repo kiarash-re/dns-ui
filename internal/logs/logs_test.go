@@ -430,6 +430,9 @@ func TestDBOutageNonBlocking(t *testing.T) {
 		t.Fatal("Run did not exit after cancel during DB outage")
 	}
 
+	if l.Stats().LastDropUnix == 0 {
+		t.Fatal("missing last drop timestamp during outage")
+	}
 	if l.Dropped() <= 0 {
 		t.Fatalf("Dropped() = %d, want > 0 during DB outage", l.Dropped())
 	}
@@ -899,6 +902,9 @@ func TestLogStatsDropCausesAndQueueDepth(t *testing.T) {
 	st := l.Stats()
 	if st.QueueCap != 2 || st.QueueLen != 2 {
 		t.Fatalf("queue cap/len = %d/%d, want 2/2", st.QueueCap, st.QueueLen)
+	}
+	if st.LastDropUnix == 0 {
+		t.Fatal("missing last drop timestamp on queue overflow")
 	}
 	if st.DroppedQueue != 3 || st.DroppedWrite != 0 || st.Dropped != 3 {
 		t.Fatalf("drop stats = %+v, want queue=3 write=0 total=3", st)

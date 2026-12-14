@@ -1,5 +1,8 @@
+import { domainDetailButton } from '../domain-detail';
 import { $, busy, bytes, clock, country, dateTime, downloadPost, esc, fail, fmt, get, icon, pager, post, short, start, toast, download } from '../common';
 import { filters, Cond } from '../filters';
+import { t } from '../i18n';
+import { runPolicyReviewFlow } from '../policy-review';
 
 interface Q { id: number; ts: number; client: string; cc: string; name: string; type_name: string; group_id: number; node_id: number; layer_name: string; rcode_name: string; cache: boolean; answer: string; ms: number; proto: string }
 interface C { id: number; ts: number; end: number; layer: number; client: string; cc: string; dest: string; port: number; proto: string; node_id: number; group_id: number; pool: string; up: number; down: number; result: string }
@@ -23,6 +26,10 @@ interface DiagDomain {
   cdn_suspect?: boolean;
   probe_status?: string;
   note?: string;
+  confidence?: string;
+  recommendation?: string | { action: string; reason?: string };
+  coverage?: { gaps?: string[] };
+  last_dns_ts?: number;
 }
 interface DiagResponse {
   client?: string;
@@ -49,7 +56,13 @@ interface DiagProbeResponse {
 const RANGES: [string, number][] = [['Live', 0], ['Last 15 min', 15 * 60e3], ['Last 1 h', 3600e3], ['Last 24 h', 86400e3], ['Last 7 days', 7 * 86400e3], ['Last 30 days', 30 * 86400e3], ['Everything kept', -1]];
 
 start(async () => {
-  const [groups, nodes] = await Promise.all([get<{ id: number; name: string }[]>('groups'), get<{ id: number; name: string; local: boolean }[]>('nodes')]);
+  const [groups, nodes] = await Promise.all([get<{ id: number; name: string; layer?: string }[]>('groups'), get<{ id: number; name: string; local: boolean }[]>('nodes')]);
+  const l4Groups = () => groups.filter(x => (x.layer || '').toUpperCase() === 'L4');
+  const isL7Group = (id?: number) => {
+    if (!id) return false;
+    const g = groups.find(x => x.id === id);
+    return !!g && (g.layer || '').toUpperCase() === 'L7';
+  };
   const gName = (id: number | string) => { const g = groups.find(x => x.id === +id); return g ? g.name : (+id ? '#' + id : 'none'); };
   const nName = (id: number | string) => { const n = nodes.find(x => x.id === +id); return n ? (n.local ? 'panel' : n.name) : (+id ? '#' + id : 'none'); };
   const up = (s: string) => s.toUpperCase();
@@ -144,7 +157,7 @@ start(async () => {
     return '<div class="log-row"><span class="t" title="' + dateTime(q.ts) + '">' + clock(q.ts) + '</span>'
       + '<span><span class="fv" data-f="cc" data-v="' + esc(q.cc) + '">' + country(q.cc) + '</span></span>'
       + '<span><span class="fv" data-f="client" data-v="' + esc(q.client) + '">' + esc(q.client) + '</span></span>'
-      + '<span class="q"><span class="fv" data-f="qname" data-v="' + esc(q.name) + '">' + esc(q.name) + '</span>' + (q.type_name !== 'A' ? ' <span class="dim">' + esc(q.type_name) + '</span>' : '') + '</span>'
+      + '<span class="q"><span class="fv" data-f="qname" data-v="' + esc(q.name) + '">' + esc(q.name) + '</span>' + ' ' + domainDetailButton(q.name, q.group_id, q.node_id) + (q.type_name !== 'A' ? ' <span class="dim">' + esc(q.type_name) + '</span>' : '') + '</span>'
       + '<span class="svc">' + (q.group_id ? '<span class="fv" data-f="group" data-v="' + q.group_id + '">' + esc(gName(q.group_id)) + '</span>' : '') + '</span>'
       + '<span class="ans ' + cls + '">' + ans + '</span><span class="t' + (q.ms > 100 ? ' slow' : '') + '">' + q.ms + '</span></div>';
   }
@@ -186,7 +199,7 @@ start(async () => {
       + '<td><span class="tag ' + (l === 'L7' ? 'tag--l7' : 'tag--l4') + ' fv" data-f="layer" data-v="' + l + '">' + l + '</span></td>'
       + '<td><span class="fv" data-f="cc" data-v="' + esc(c.cc) + '">' + country(c.cc) + '</span></td>'
       + '<td class="m"><span class="fv" data-f="client" data-v="' + esc(c.client) + '">' + esc(c.client) + '</span></td>'
-      + '<td class="m"><span class="fv" data-f="dest" data-v="' + esc(c.dest) + '">' + esc(c.dest) + '</span> <span class="dim">' + esc(String(c.proto).toUpperCase()) + ' ' + esc(String(c.port)) + '</span></td>'
+      + '<td class="m"><span class="fv" data-f="dest" data-v="' + esc(c.dest) + '">' + esc(c.dest) + '</span> ' + domainDetailButton(c.dest, c.group_id, c.node_id) + ' <span class="dim">' + esc(String(c.proto).toUpperCase()) + ' ' + esc(String(c.port)) + '</span></td>'
       + '<td class="m dim"><span class="fv" data-f="node" data-v="' + c.node_id + '">' + esc(nName(c.node_id)) + '</span>' + (c.pool ? ' · ' + esc(c.pool) : '') + '</td>'
       + '<td class="m r">' + (c.result === 'refused' ? '0 s' : Math.floor(dur / 60) + 'm ' + (dur % 60) + 's') + '</td>'
       + '<td class="m r">' + bytes(c.up) + ' / ' + bytes(c.down) + '</td>'
@@ -221,25 +234,45 @@ start(async () => {
   const DIAG_STATUSES: [string, string, string][] = [
     ['l7_ok', 'L7 OK', 'pill--l7ok'],
     ['l7_active', 'L7 Active', 'pill--l7act'],
+    ['l7_failed', 'L7 Failed', 'pill--error'],
     ['l7_no_conn', 'L7 No-Conn', 'pill--l7no'],
     ['l4', 'L4', 'pill--l4'],
     ['direct', 'DIRECT', 'pill--direct'],
     ['incomplete_data', 'Incomplete', 'pill--inc'],
+    ['inconclusive', 'Inconclusive', 'pill--off'],
   ];
   let diagRows: DiagDomain[] = [];
+  let diagGeneration = 0;
+  let diagPending = false;
   let diagFilter = '';
-  let diagProbes: Record<string, string> = {};
+  const diagProbes = new Map<string, string>();
   let diagRunning = false;
   let diagRemaining = 0;
   let diagTickTimer = 0;
   let diagPollTimer = 0;
   let diagSeq = 0;
 
-  const diagCat = (r: DiagDomain) => (r.category || r.status || '').toLowerCase();
+  const diagCat = (r: DiagDomain) => {
+    const key = (r.category || r.status || '').toLowerCase();
+    return DIAG_STATUSES.some(([id]) => id === key) ? key : 'inconclusive';
+  };
+  const recommendationText = (r: DiagDomain) => typeof r.recommendation === 'string'
+    ? r.recommendation.trim() : r.recommendation?.reason || '';
   function diagStatusMeta(st: string): [string, string] {
     const k = (st || '').toLowerCase();
     const hit = DIAG_STATUSES.find(x => x[0] === k);
     return hit ? [hit[1], hit[2]] : [st || 'Unknown', 'pill--off'];
+  }
+  function diagProbeStatusLabel(st?: string): string {
+    const k = (st || '').toLowerCase();
+    const labels: Record<string, string> = {
+      open: 'Open',
+      filtered: 'Filtered',
+      sanctioned: 'Sanctioned',
+      non_http: 'Uncertain (legacy non-HTTP)',
+      inconclusive: 'Inconclusive',
+    };
+    return labels[k] || st || '';
   }
   function formatDiagProbe(r: DiagProbeResponse): string {
     const parts: string[] = [];
@@ -252,23 +285,18 @@ start(async () => {
     if (r.err) parts.push(r.err);
     return parts.join(' · ');
   }
-  function renderDiagSummary(summary?: Record<string, number>) {
+  function renderDiagSummary() {
     const counts: Record<string, number> = {};
     for (const r of diagRows) {
       const k = diagCat(r);
-      counts[k] = (counts[k] || 0) + 1;
-    }
-    if (summary) {
-      for (const [k, v] of Object.entries(summary)) {
-        if (typeof v === 'number') counts[k.toLowerCase()] = v;
-      }
+      if (k) counts[k] = (counts[k] || 0) + 1;
     }
     const total = diagRows.length;
     $('n-diag').textContent = total ? short(total) : '';
     const pills = [['', 'All', ''] as [string, string, string]].concat(DIAG_STATUSES);
     $('diag-summary').innerHTML = pills.map(([key, label]) => {
       const n = key ? (counts[key] || 0) : total;
-      return '<button type="button" class="chip-f' + (diagFilter === key ? ' on' : '') + '" data-diag-f="' + key + '">' + esc(label) + ' <b>' + fmt(n) + '</b></button>';
+      return '<button type="button" class="chip-f' + (diagFilter === key ? ' on' : '') + '" data-diag-f="' + esc(key) + '">' + esc(label) + ' <b>' + fmt(n) + '</b></button>';
     }).join('');
   }
   function renderDiagTable() {
@@ -285,23 +313,41 @@ start(async () => {
       const queries = r.dns_queries ?? 0;
       const closed = (r.l7_conns ?? 0) + (r.l4_conns ?? 0);
       const active = r.l7_active_conns ?? 0;
-      const connText = active > 0 ? fmt(closed) + ' (+' + fmt(active) + ' active)' : fmt(closed);
+      const failed = r.l7_failed ?? 0;
+      const connParts: string[] = [];
+      if (active > 0) connParts.push('+' + fmt(active) + ' active');
+      if (failed > 0) connParts.push(fmt(failed) + ' failed');
+      const connText = connParts.length ? fmt(closed) + ' (' + connParts.join(', ') + ')' : fmt(closed);
       const traffic = (r.bytes_up || 0) + (r.bytes_down || 0);
-      const probeHtml = diagProbes[r.domain] ? '<div class="diag-probe">' + esc(diagProbes[r.domain]) + '</div>' : '';
-      const pattern = r.folded_pattern || r.domain;
+      const note = typeof r.note === 'string' ? r.note.trim() : '';
+      const confidence = typeof r.confidence === 'string' ? r.confidence.trim() : '';
+      const recommendation = recommendationText(r);
+      const gaps = r.coverage?.gaps?.join(', ');
+      const probeStatus = typeof r.probe_status === 'string' ? r.probe_status.trim() : '';
+      const probeText = diagProbes.get(r.domain);
+      const probeHtml = probeText ? '<div class="diag-probe">' + esc(probeText) + '</div>' : '';
       let actHtml = '<button type="button" class="btn" data-diag-probe="' + esc(r.domain) + '">Probe 443/80</button>';
       if (st === 'l7_no_conn' && r.group_id) {
-        actHtml += '<button type="button" class="btn" data-diag-exclude="' + idx + '" data-dom="' + esc(r.domain) + '" data-pat="' + esc(pattern) + '" data-gid="' + r.group_id + '" title="Exclude ' + esc(pattern) + ' from ' + esc(grp) + '">Exclude from Group</button>';
+        actHtml += '<button type="button" class="btn" data-diag-exclude="' + idx + '" data-dom="' + esc(r.domain) + '" data-gid="' + r.group_id + '" title="Exclude exact domain ' + esc(r.domain) + ' from ' + esc(grp) + ' (other matching groups may still apply)">Exclude from Group</button>';
+      }
+      if (r.group_id && (isL7Group(r.group_id) || st.startsWith('l7_')) && l4Groups().length > 0) {
+        actHtml += '<button type="button" class="btn" data-diag-l4="' + idx + '" data-dom="' + esc(r.domain) + '" data-gid="' + r.group_id + '">' + esc(t('policy.btn_move_l4')) + '</button>';
       }
       if (st === 'direct') {
-        actHtml += '<button type="button" class="btn btn--primary" data-diag-add="' + idx + '" data-dom="' + esc(r.domain) + '" data-pat="' + esc(pattern) + '">Add to Group</button>';
+        actHtml += '<button type="button" class="btn btn--primary" data-diag-add="' + idx + '" data-dom="' + esc(r.domain) + '" title="Add exact domain ' + esc(r.domain) + ' to selected group">Add to Group</button>';
       }
       return '<tr>'
-        + '<td class="m wrap"><b>' + esc(r.domain) + '</b>'
-        + (r.folded_pattern && r.folded_pattern !== r.domain ? '<div class="diag-sub">pattern: ' + esc(r.folded_pattern) + '</div>' : '')
-        + (r.note ? '<div class="diag-sub">' + esc(r.note) + '</div>' : '')
+        + '<td class="m wrap"><b>' + domainDetailButton(r.domain, r.group_id, r.node_id) + '</b>'
+        + (r.folded_pattern && r.folded_pattern !== r.domain ? '<div class="diag-sub">suggested pattern: ' + esc(r.folded_pattern) + '</div>' : '')
+        + (probeStatus ? '<div class="diag-sub">probe: ' + esc(diagProbeStatusLabel(probeStatus)) + '</div>' : '')
+        + (note ? '<div class="diag-sub">' + esc(note) + '</div>' : '')
+        + (gaps ? '<div class="diag-sub">Coverage gaps: ' + esc(gaps) + '</div>' : '')
+        + (r.last_dns_ts ? '<div class="diag-sub">Last DNS: ' + esc(new Date(r.last_dns_ts).toLocaleString()) + '</div>' : '')
+        + (recommendation && recommendation !== note ? '<div class="diag-sub">recommendation: ' + esc(recommendation) + '</div>' : '')
         + probeHtml + '</td>'
-        + '<td><span class="pill ' + stCls + '">' + esc(stLabel) + '</span></td>'
+        + '<td class="wrap"><span class="pill ' + stCls + '">' + esc(stLabel) + '</span>'
+        + (confidence ? '<div class="diag-sub">confidence: ' + esc(confidence) + '</div>' : '')
+        + '</td>'
         + '<td>' + esc(grp) + '</td>'
         + '<td class="m dim">' + esc(nd) + '</td>'
         + '<td class="m r">' + fmt(queries) + '</td>'
@@ -323,7 +369,19 @@ start(async () => {
     btn.classList.add('btn--primary');
     btn.innerHTML = icon('i-activity', 'icon-14') + '<span>Start 60s Capture</span>';
   }
+  function resetDiag() {
+    ++diagSeq;
+    ++diagGeneration;
+    diagPending = false;
+    diagProbes.clear();
+    diagRows = [];
+    diagFilter = '';
+    $('diag-warn').hidden = true;
+    renderDiagSummary();
+    renderDiagTable();
+  }
   async function fetchDiag(silent = false) {
+    diagPending = true;
     const client = $<HTMLInputElement>('diag-client').value.trim();
     const rawWin = $<HTMLSelectElement>('diag-since').value || '10m';
     const minutes = String(parseInt(rawWin, 10) || 10);
@@ -335,6 +393,7 @@ start(async () => {
       if (my !== diagSeq) return;
       if (!client && res.client) $<HTMLInputElement>('diag-client').value = res.client;
       diagRows = res.domains || [];
+
       const inc = res.incomplete_nodes || [];
       if (inc.length) {
         $('diag-warn-text').innerHTML = '<b>Incomplete diagnostics:</b> Could not reach edge node(s): <span class="mono">' + esc(inc.join(', ')) + '</span>. Active connection counts may be partial.';
@@ -342,14 +401,20 @@ start(async () => {
       } else {
         $('diag-warn').hidden = true;
       }
-      renderDiagSummary(res.summary);
+      renderDiagSummary();
       renderDiagTable();
     } catch (e) {
+      if (my !== diagSeq) return;
+      $('diag-warn-text').textContent = 'Refresh failed. Results may be stale.';
+      $('diag-warn').hidden = false;
       if (!silent) fail(e);
+    } finally {
+      if (my === diagSeq) diagPending = false;
     }
   }
   function startDiagCapture() {
     stopDiagCapture();
+    resetDiag();
     diagRunning = true;
     diagRemaining = 60;
     $('diag-sec').textContent = '60s';
@@ -369,12 +434,12 @@ start(async () => {
       $('diag-sec').textContent = diagRemaining + 's';
     }, 1000);
     diagPollTimer = window.setInterval(() => {
-      if (diagRunning && !document.hidden) void fetchDiag(true);
+      if (diagRunning && !diagPending && !document.hidden) void fetchDiag(true);
     }, 3000);
   }
   loaders.diag = () => {
     const grpSel = $<HTMLSelectElement>('diag-target-group');
-    grpSel.innerHTML = '<option value="">Target group…</option>' + groups.map(g => '<option value="' + g.id + '">' + esc(g.name) + '</option>').join('');
+    grpSel.innerHTML = '<option value="">Target group…</option>' + groups.map(g => '<option value="' + g.id + '">' + esc(g.name) + (g.layer ? ' (' + esc(g.layer) + ')' : '') + '</option>').join('');
     if (groups.length === 1) grpSel.value = String(groups[0].id);
 
     // Populate known clients dropdown & datalist (best-effort)
@@ -389,14 +454,20 @@ start(async () => {
       pick.innerHTML = '<option value="">Pick client…</option>' + ips.map(x => '<option value="' + esc(x.ip) + '">' + esc(x.label) + '</option>').join('');
     }).catch(() => { /* optional */ });
 
+    $('diag-client').addEventListener('input', resetDiag);
     $<HTMLSelectElement>('diag-client-pick').addEventListener('change', e => {
       const v = (e.target as HTMLSelectElement).value;
-      if (v) $<HTMLInputElement>('diag-client').value = v;
+      if (v) {
+        resetDiag();
+        $<HTMLInputElement>('diag-client').value = v;
+        void fetchDiag();
+      }
     });
     $('diag-autofill').addEventListener('click', async e => {
       await busy(e.currentTarget as HTMLElement, async () => {
         const recent = dns.rows();
         if (recent.length && recent[0].client) {
+          resetDiag();
           $<HTMLInputElement>('diag-client').value = recent[0].client;
           toast('Filled recent DNS client IP: ' + recent[0].client);
           return;
@@ -405,6 +476,7 @@ start(async () => {
           const r = await get<{ rows?: { ip?: string }[] }>('logs/audit?kind=login&limit=1');
           const ip = r.rows && r.rows[0] && r.rows[0].ip;
           if (ip) {
+            resetDiag();
             $<HTMLInputElement>('diag-client').value = ip;
             toast('Filled admin IP: ' + ip);
             return;
@@ -419,7 +491,8 @@ start(async () => {
     });
     $('diag-refresh').addEventListener('click', e => busy(e.currentTarget as HTMLElement, () => fetchDiag(false)));
     $('diag-since').addEventListener('change', () => {
-      if ($<HTMLInputElement>('diag-client').value.trim()) void fetchDiag(false);
+      resetDiag();
+      void fetchDiag(false);
     });
     $('diag-client').addEventListener('keydown', e => {
       if (e.key === 'Enter') { e.preventDefault(); void fetchDiag(false); }
@@ -432,33 +505,51 @@ start(async () => {
       renderDiagTable();
     });
     $('diag-rows').addEventListener('click', async e => {
-      const t = e.target as HTMLElement;
-      const pb = t.closest<HTMLElement>('[data-diag-probe]');
+      const target = e.target as HTMLElement;
+      const pb = target.closest<HTMLElement>('[data-diag-probe]');
       if (pb) {
         const domain = pb.getAttribute('data-diag-probe')!;
+        const generation = diagGeneration;
         await busy(pb, async () => {
           const r = await post<DiagProbeResponse>('diagnostics/probe', { domain, tcp_only: true });
-          diagProbes[domain] = formatDiagProbe(r);
+          if (generation !== diagGeneration) return;
+          diagProbes.set(domain, formatDiagProbe(r));
           renderDiagTable();
         }).catch(fail);
         return;
       }
-      const ex = t.closest<HTMLElement>('[data-diag-exclude]');
+      const ex = target.closest<HTMLElement>('[data-diag-exclude]');
       if (ex) {
         const domain = ex.getAttribute('data-dom')!;
-        const pattern = ex.getAttribute('data-pat') || domain;
         const group_id = +ex.getAttribute('data-gid')!;
         await busy(ex, async () => {
-          await post('discovery/review', { action: 'exclude_from_group', group_id, domain, pattern });
-          toast('Excluded ' + pattern + ' from ' + gName(group_id));
-          await fetchDiag(true);
+          const res = await runPolicyReviewFlow({ action: 'exclude_from_group', group_id, domain, pattern: domain });
+          if (res) await fetchDiag(true);
         }).catch(fail);
         return;
       }
-      const ad = t.closest<HTMLElement>('[data-diag-add]');
+      const l4 = target.closest<HTMLElement>('[data-diag-l4]');
+      if (l4) {
+        const domain = l4.getAttribute('data-dom')!;
+        const group_id = +l4.getAttribute('data-gid')!;
+        const availableL4 = l4Groups();
+        const pickedId = +$<HTMLSelectElement>('diag-target-group').value;
+        const pickedIsL4 = availableL4.some(g => g.id === pickedId);
+        const target_group_id = pickedIsL4 ? pickedId : (availableL4.length === 1 ? availableL4[0].id : 0);
+        if (!target_group_id) {
+          $<HTMLSelectElement>('diag-target-group').focus();
+          fail(t('policy.select_l4_group'));
+          return;
+        }
+        await busy(l4, async () => {
+          const res = await runPolicyReviewFlow({ action: 'move_to_l4', group_id, target_group_id, domain, pattern: domain });
+          if (res) await fetchDiag(true);
+        }).catch(fail);
+        return;
+      }
+      const ad = target.closest<HTMLElement>('[data-diag-add]');
       if (ad) {
         const domain = ad.getAttribute('data-dom')!;
-        const pattern = ad.getAttribute('data-pat') || domain;
         const gid = +$<HTMLSelectElement>('diag-target-group').value;
         if (!gid) {
           $<HTMLSelectElement>('diag-target-group').focus();
@@ -466,9 +557,8 @@ start(async () => {
           return;
         }
         await busy(ad, async () => {
-          await post('discovery/review', { action: 'add_to_group', group_id: gid, domain, pattern });
-          toast('Added ' + pattern + ' to ' + gName(gid));
-          await fetchDiag(true);
+          const res = await runPolicyReviewFlow({ action: 'add_to_group', group_id: gid, domain, pattern: domain });
+          if (res) await fetchDiag(true);
         }).catch(fail);
       }
     });
@@ -555,9 +645,9 @@ start(async () => {
       } else if (tab === 'diag') {
         const stamp = new Date().toISOString().slice(0, 16).replace(/[-:T]/g, '');
         if (format === 'csv') {
-          const cols = ['domain', 'folded_pattern', 'category', 'group_id', 'node_id', 'dns_queries', 'l7_conns', 'l7_active_conns', 'l4_conns', 'bytes_up', 'bytes_down'];
-          const q = (v: unknown) => { const s = v == null ? '' : String(v); return /[",\n]/.test(s) ? '"' + s.replace(/"/g, '""') + '"' : s; };
-          download('dns-ui-diag-' + stamp + '.csv', cols.join(',') + '\n' + diagRows.map(rw => cols.map(c => q((rw as any)[c])).join(',')).join('\n') + '\n', 'text/csv');
+          const cols: (keyof DiagDomain)[] = ['domain', 'folded_pattern', 'category', 'confidence', 'recommendation', 'note', 'group_id', 'node_id', 'dns_queries', 'l7_conns', 'l7_failed', 'l7_active_conns', 'l4_conns', 'bytes_up', 'bytes_down'];
+          const q = (v: unknown) => { const s = v == null ? '' : String(v); return /[",\r\n]/.test(s) ? '"' + s.replace(/"/g, '""') + '"' : s; };
+          download('dns-ui-diag-' + stamp + '.csv', cols.join(',') + '\n' + diagRows.map(rw => cols.map(c => q(c === 'category' ? diagCat(rw) : c === 'recommendation' ? recommendationText(rw) : rw[c])).join(',')).join('\n') + '\n', 'text/csv');
         } else {
           download('dns-ui-diag-' + stamp + '.json', JSON.stringify(diagRows, null, 2), 'application/json');
         }

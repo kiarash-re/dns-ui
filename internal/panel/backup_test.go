@@ -21,6 +21,7 @@ import (
 	"time"
 
 	"github.com/Sir-MmD/dns-ui/internal/config"
+	"github.com/Sir-MmD/dns-ui/internal/node"
 	"github.com/Sir-MmD/dns-ui/internal/pki"
 	"github.com/Sir-MmD/dns-ui/internal/store"
 	"github.com/klauspost/compress/zstd"
@@ -621,4 +622,191 @@ func TestRestoreInterruptedBeforeAndAfterDBCommit(t *testing.T) {
 			t.Fatalf("expected destination generation changed error, got %v", err)
 		}
 	})
+}
+
+func TestBackupRestorePolicyReviewsAndLiveCacheInvalidation(t *testing.T) {
+	ctx := context.Background()
+	src := seedBackupPanel(t)
+	groups, err := src.DB.Groups()
+	if err != nil || len(groups) == 0 {
+		t.Fatalf("Groups: %v", err)
+	}
+
+	// Commit a policy review on src so policy_reviews has data to roundtrip.
+	res, err := src.ReviewDiscoveredDomain(ctx, "operator", DiscoveryReviewRequest{
+		Domain:      "backup-review.example.org",
+		Action:      "add_to_group",
+		GroupID:     groups[0].ID,
+		OperationID: "op-backup-1",
+	})
+	if err != nil || !res.Persisted {
+		t.Fatalf("ReviewDiscoveredDomain: %+v err=%v", res, err)
+	}
+
+	if err := src.DB.SetReviewResult(ctx, res.OperationID, json.RawMessage(`{"ok":true,"persisted":true,"applied":true,"scope":"exact","nodes":[{"node_id":1,"status":"applied"}]}`)); err != nil {
+		t.Fatal(err)
+	}
+
+	var backupBuf bytes.Buffer
+	if err := src.WriteBackup(&backupBuf, ""); err != nil {
+		t.Fatalf("WriteBackup: %v", err)
+	}
+
+	// 1. Roundtrip restore preserves policy_reviews AND resets policy_reviews.seq sequence.
+	dst, _ := openTestPanel(t)
+	if err := dst.Restore(bytes.NewReader(backupBuf.Bytes()), ""); err != nil {
+		t.Fatalf("Restore: %v", err)
+	}
+	if err := ApplyStagedRestore(dst.Dir); err != nil {
+		t.Fatalf("ApplyStagedRestore: %v", err)
+	}
+
+	restoredOp, err := dst.DB.ReviewOperation(ctx, "op-backup-1")
+	if err != nil {
+		t.Fatalf("ReviewOperation after restore: %v", err)
+	}
+	if restoredOp.Domain != "backup-review.example.org" || restoredOp.Actor != "operator" {
+		t.Fatalf("unexpected restored ReviewOperation: %+v", restoredOp)
+	}
+
+	var restoredResult DiscoveryReviewResult
+	if err := json.Unmarshal(restoredOp.Result, &restoredResult); err != nil {
+		t.Fatal(err)
+	}
+	if restoredResult.OK || restoredResult.Applied || !restoredResult.Partial || len(restoredResult.Nodes) != 0 ||
+		!restoredResult.Persisted || restoredResult.Scope != "exact" || restoredResult.ReconcileError == "" {
+		t.Fatalf("restore failed to invalidate source runtime status: %+v", restoredResult)
+	}
+
+	// Verify seq identity sequence was reset cleanly by committing a new review after restore.
+	res2, err := dst.ReviewDiscoveredDomain(ctx, "operator", DiscoveryReviewRequest{
+		Domain:      "post-restore.example.org",
+		Action:      "add_to_group",
+		GroupID:     groups[0].ID,
+		OperationID: "op-backup-2",
+	})
+	if err != nil || !res2.Persisted {
+		t.Fatalf("post-restore ReviewDiscoveredDomain (seq reset check): %+v err=%v", res2, err)
+	}
+	hist, err := dst.ListPolicyReviews(ctx, "", 10, 0)
+	if err != nil || len(hist) != 2 {
+		t.Fatalf("expected 2 policy_reviews after post-restore commit, got %d err=%v", len(hist), err)
+	}
+
+	// 2. Legacy backup without policy_reviews field clears pre-existing policy_reviews cleanly
+	// and invalidates cached live node status.
+	snap, err := src.exportSnapshot(ctx)
+	if err != nil {
+		t.Fatalf("exportSnapshot: %v", err)
+	}
+	snap.PolicyReviews = nil // simulate legacy backup JSON without policy_reviews
+
+	dst.nodes = newNodeManager(dst)
+	remote := &store.Node{ID: 99, Name: "Stale Remote", Enabled: true, Joined: true, Addr: "198.51.100.99"}
+	rn := newRemoteNode(remote.ID)
+	rn.seenOnce = true
+	rn.reachable = true
+	rn.apiResponsive = true
+	rn.authOK = true
+	rn.lastSeen = time.Now()
+	rn.hello = node.Hello{
+		ConfigStatus: &node.ConfigStatus{
+			Applied: node.ConfigRevision{Version: 999999999},
+		},
+	}
+	dst.nodes.mu.Lock()
+	dst.nodes.remote[remote.ID] = rn
+	dst.nodes.mu.Unlock()
+
+	if liveBefore := dst.nodes.live(remote); liveBefore.AppliedConfig == nil || liveBefore.AppliedConfig.Version != 999999999 {
+		t.Fatalf("expected stale cached AppliedConfig before restore, got %+v", liveBefore.AppliedConfig)
+	}
+
+	if err := dst.importSnapshot(ctx, snap); err != nil {
+		t.Fatalf("importSnapshot(legacy): %v", err)
+	}
+
+	// Legacy restore must have truncated policy_reviews.
+	legacyHist, err := dst.ListPolicyReviews(ctx, "", 10, 0)
+	if err != nil || len(legacyHist) != 0 {
+		t.Fatalf("expected 0 policy_reviews after legacy restore, got %d err=%v", len(legacyHist), err)
+	}
+
+	// Live node cache must be invalidated so stale pre-restore AppliedConfig is gone.
+	if liveAfter := dst.nodes.live(remote); liveAfter.AppliedConfig != nil {
+		t.Fatalf("expected cached live AppliedConfig to be invalidated after restore, got %+v", liveAfter.AppliedConfig)
+	}
+}
+
+func TestRestoreBeforePolicyReviewMigration(t *testing.T) {
+	ctx := context.Background()
+	p := seedBackupPanel(t)
+	snap, err := p.exportSnapshot(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	snap.PolicyReviews = nil
+	tx, err := p.DB.Pool.Begin(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer tx.Rollback(context.Background())
+	// Simulate the last schema without the review journal at startup.
+	if _, err := tx.Exec(ctx, `ALTER TABLE policy_reviews RENAME TO hidden_policy_reviews`); err != nil {
+		t.Fatal(err)
+	}
+	if err := importSnapshotTx(ctx, tx, snap); err != nil {
+		t.Fatal(err)
+	}
+	snap.PolicyReviews = json.RawMessage(`[{"id":"new-review"}]`)
+	if err := importSnapshotTx(ctx, tx, snap); err == nil || !strings.Contains(err.Error(), "migration 10") {
+		t.Fatalf("new journal must not be dropped on a legacy schema: %v", err)
+	}
+}
+
+func TestBackupProbeHistoryAndLegacyRestore(t *testing.T) {
+	ctx := context.Background()
+	src := seedBackupPanel(t)
+	now := time.Now().UTC()
+	if err := src.DB.UpsertDomainProbe(ctx, store.DomainProbe{Domain: "history.example", Status: "open", CheckedAt: now.UnixMilli()}); err != nil {
+		t.Fatal(err)
+	}
+	snap, err := src.exportSnapshot(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	dst, _ := openTestPanel(t)
+	if err := dst.importSnapshot(ctx, snap); err != nil {
+		t.Fatal(err)
+	}
+	events, _, err := dst.DB.DomainEvents(ctx, "history.example", "probe", 0, 0, now.Add(-time.Hour), now.Add(time.Hour), 25, 0)
+	if err != nil || len(events) != 1 {
+		t.Fatalf("history roundtrip %+v %v", events, err)
+	}
+	if err := dst.DB.UpsertDomainProbe(ctx, store.DomainProbe{Domain: "history.example", Status: "filtered"}); err != nil {
+		t.Fatal(err)
+	}
+	snap.ProbeHistory = nil
+	if err := dst.importSnapshot(ctx, snap); err != nil {
+		t.Fatal(err)
+	}
+	events, _, err = dst.DB.DomainEvents(ctx, "history.example", "probe", 0, 0, now.Add(-time.Hour), now.Add(time.Hour), 25, 0)
+	if err != nil || len(events) != 0 {
+		t.Fatalf("legacy restore fabricated or retained history %+v %v", events, err)
+	}
+	tx, err := dst.DB.Pool.Begin(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer tx.Rollback(ctx)
+	if _, err = tx.Exec(ctx, `ALTER TABLE domain_probe_history RENAME TO hidden_probe_history`); err != nil {
+		t.Fatal(err)
+	}
+	if err = importSnapshotTx(ctx, tx, snap); err != nil {
+		t.Fatalf("legacy schema restore: %v", err)
+	}
+	snap.ProbeHistory = json.RawMessage(`[{"id":1}]`)
+	if err = importSnapshotTx(ctx, tx, snap); err == nil || !strings.Contains(err.Error(), "migration 11") {
+		t.Fatalf("expected migration error: %v", err)
+	}
 }

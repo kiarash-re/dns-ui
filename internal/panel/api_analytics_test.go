@@ -107,6 +107,11 @@ func TestAnalyticsReportsAndBypass(t *testing.T) {
 			if len(filtered.Domains) != 0 || len(filtered.Cost) != 1 || filtered.Cost[0].Label != "Foreign Direct" {
 				t.Fatalf("node filter returned %+v", filtered)
 			}
+			unconfirmed := httptest.NewRecorder()
+			w.analyticsBypass(unconfirmed, httptest.NewRequest(http.MethodPost, "/api/v1/analytics/bypass", strings.NewReader(`{"domain":"cdn.example.org"}`)))
+			if unconfirmed.Code != http.StatusBadRequest || !strings.Contains(unconfirmed.Body.String(), "confirm_global") {
+				t.Fatalf("unconfirmed global bypass: %d %s", unconfirmed.Code, unconfirmed.Body)
+			}
 			for _, test := range []struct {
 				domain  string
 				status  int
@@ -116,7 +121,7 @@ func TestAnalyticsReportsAndBypass(t *testing.T) {
 				{"CDN.Example.ORG.", http.StatusOK, true}, {"cdn.example.org", http.StatusOK, false},
 			} {
 				rec := httptest.NewRecorder()
-				w.analyticsBypass(rec, httptest.NewRequest(http.MethodPost, "/api/v1/analytics/bypass", strings.NewReader(fmt.Sprintf(`{"domain":%q}`, test.domain))))
+				w.analyticsBypass(rec, httptest.NewRequest(http.MethodPost, "/api/v1/analytics/bypass", strings.NewReader(fmt.Sprintf(`{"domain":%q,"confirm_global":true}`, test.domain))))
 				if rec.Code != test.status || (test.status == http.StatusOK && !strings.Contains(rec.Body.String(), fmt.Sprintf(`"changed":%t`, test.changed))) {
 					t.Fatalf("Bypass %q HTTP %d: %s", test.domain, rec.Code, rec.Body.String())
 				}

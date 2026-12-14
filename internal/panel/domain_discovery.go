@@ -6,7 +6,6 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
-	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -91,52 +90,160 @@ func (p *Panel) loadDiscoverySettings() DiscoverySettings {
 	return s.normalized()
 }
 
+// DualVantageCoverage describes observation completeness and vantage geography for a live dual-vantage probe.
+type DualVantageCoverage struct {
+	IRCountry        string `json:"ir_country,omitempty"`
+	ForeignCountry   string `json:"foreign_country,omitempty"`
+	IRObserved       bool   `json:"ir_observed"`
+	ForeignObserved  bool   `json:"foreign_observed"`
+	IRCompleted      bool   `json:"ir_completed"`
+	ForeignCompleted bool   `json:"foreign_completed"`
+	GeographyClear   bool   `json:"geography_clear"`
+	Cancelled        bool   `json:"cancelled,omitempty"`
+	Partial          bool   `json:"partial"`
+}
+
 // DualVantageProbeResult captures the parallel Iran vs Foreign probe outcomes and classification.
 type DualVantageProbeResult struct {
-	Domain        string                  `json:"domain"`
-	RootDomain    string                  `json:"root_domain"`
-	Status        string                  `json:"status"` // open | filtered | sanctioned | non_http | inconclusive
-	Reason        string                  `json:"reason"`
-	IRNodeID      int64                   `json:"ir_node_id,omitempty"`
-	IRNodeName    string                  `json:"ir_node_name,omitempty"`
-	ForeignNodeID int64                   `json:"foreign_node_id,omitempty"`
-	ForeignName   string                  `json:"foreign_node_name,omitempty"`
-	IRResult      probe.DomainProbeResult `json:"ir_result"`
-	ForeignResult probe.DomainProbeResult `json:"foreign_result"`
-	CheckedAt     int64                   `json:"checked_at"`
+	Domain         string                  `json:"domain"`
+	RootDomain     string                  `json:"root_domain"`
+	Status         string                  `json:"status"` // open | filtered | sanctioned | non_http | inconclusive
+	Reason         string                  `json:"reason"`
+	Confidence     string                  `json:"confidence"` // high | medium | low
+	Coverage       DualVantageCoverage     `json:"coverage"`
+	Recommendation string                  `json:"recommendation"`
+	IRNodeID       int64                   `json:"ir_node_id,omitempty"`
+	IRNodeName     string                  `json:"ir_node_name,omitempty"`
+	ForeignNodeID  int64                   `json:"foreign_node_id,omitempty"`
+	ForeignName    string                  `json:"foreign_node_name,omitempty"`
+	IRResult       probe.DomainProbeResult `json:"ir_result"`
+	ForeignResult  probe.DomainProbeResult `json:"foreign_result"`
+	CheckedAt      int64                   `json:"checked_at"`
 }
 
-// DiscoveryReviewRequest is the input for approving, bypassing, or ignoring a discovered domain.
+// DiscoveryReviewRequest is the input for previewing, validating, applying, retrying, or rolling back a policy review action.
 type DiscoveryReviewRequest struct {
-	Domain  string `json:"domain"`
-	Action  string `json:"action"`   // add_to_group | exclude_from_group | global_bypass | ignore
-	GroupID int64  `json:"group_id"` // required for add_to_group and exclude_from_group
-	Pattern string `json:"pattern"`  // optional; defaults to domain
+	Domain           string `json:"domain"`
+	Action           string `json:"action"` // add_to_group | exclude_from_group | move_to_l4 | global_bypass | ignore | restore
+	GroupID          int64  `json:"group_id"`
+	Pattern          string `json:"pattern"`
+	TargetGroupID    int64  `json:"target_group_id,omitempty"`
+	Mode             string `json:"mode,omitempty"` // preview | validate | apply (default) | retry | rollback
+	OperationID      string `json:"operation_id,omitempty"`
+	ExpectedRevision string `json:"expected_revision,omitempty"`
+	RollbackOf       string `json:"rollback_of,omitempty"`
+	ConfirmGlobal    bool   `json:"confirm_global,omitempty"`
+	ConfirmWildcard  bool   `json:"confirm_wildcard,omitempty"`
 }
 
-// DiscoveryReviewResponse summarizes an applied discovery review action.
-type DiscoveryReviewResponse struct {
-	OK           bool   `json:"ok"`
-	Domain       string `json:"domain"`
-	Pattern      string `json:"pattern,omitempty"`
-	Action       string `json:"action"`
-	GroupID      int64  `json:"group_id,omitempty"`
-	GroupName    string `json:"group_name,omitempty"`
-	State        string `json:"state"`
-	Changed      bool   `json:"changed"`
-	RollbackHint string `json:"rollback_hint,omitempty"`
+// DiscoveryReviewResult summarizes a previewed, validated, applied, retried, or rolled-back policy review action.
+type DiscoveryReviewResult struct {
+	OK                      bool               `json:"ok"`
+	Domain                  string             `json:"domain"`
+	Action                  string             `json:"action"`
+	Pattern                 string             `json:"pattern,omitempty"`
+	GroupID                 int64              `json:"group_id,omitempty"`
+	GroupName               string             `json:"group_name,omitempty"`
+	TargetGroupID           int64              `json:"target_group_id,omitempty"`
+	TargetGroupName         string             `json:"target_group_name,omitempty"`
+	Mode                    string             `json:"mode"`
+	Revision                string             `json:"revision"`
+	OperationID             string             `json:"operation_id,omitempty"`
+	Scope                   string             `json:"scope"`
+	Before                  EffectiveRoute     `json:"before"`
+	After                   EffectiveRoute     `json:"after"`
+	RollbackHint            string             `json:"rollback_hint,omitempty"`
+	Warnings                []string           `json:"warnings,omitempty"`
+	RequiresConfirmGlobal   bool               `json:"requires_confirm_global,omitempty"`
+	RequiresConfirmWildcard bool               `json:"requires_confirm_wildcard,omitempty"`
+	Persisted               bool               `json:"persisted"`
+	Applied                 bool               `json:"applied"`
+	Partial                 bool               `json:"partial"`
+	ReconcileError          string             `json:"reconcile_error,omitempty"`
+	Nodes                   []PolicyNodeStatus `json:"nodes,omitempty"`
+	State                   string             `json:"state,omitempty"`
+	Changed                 bool               `json:"changed"`
+}
+
+// DiscoveryReviewResponse is kept as an alias for backward source compatibility.
+type DiscoveryReviewResponse = DiscoveryReviewResult
+
+func hasProbeObservation(r probe.DomainProbeResult) bool {
+	return len(r.DNSIPs) > 0 ||
+		r.DNSPoisoned ||
+		r.TCP443OK ||
+		r.TCP80OK ||
+		r.TLSOK ||
+		strings.TrimSpace(r.TLSErr) != "" ||
+		r.HTTPStatus > 0 ||
+		r.GeoBlocked ||
+		r.Challenge
+}
+
+func isCancelledErrText(s string) bool {
+	low := strings.ToLower(strings.TrimSpace(s))
+	return strings.Contains(low, "context canceled") ||
+		strings.Contains(low, "operation was canceled") || strings.Contains(low, "context deadline exceeded")
+}
+
+func isCancelledProbe(r probe.DomainProbeResult) bool {
+	return isCancelledErrText(r.Err) || isCancelledErrText(r.DNSErr) || isCancelledErrText(r.TLSErr)
+}
+
+func hasClearGeoBlock(r probe.DomainProbeResult) bool {
+	if r.Challenge {
+		return false
+	}
+	if r.HTTPStatus == http.StatusUnavailableForLegalReasons {
+		return true
+	}
+	if !r.GeoBlocked {
+		return false
+	}
+	if strings.EqualFold(strings.TrimSpace(r.GeoHint), "access denied") {
+		return false
+	}
+	return true
 }
 
 // ClassifyDualVantage compares Iran and Foreign probe results to classify domain reachability.
 func ClassifyDualVantage(ir, foreign probe.DomainProbeResult) (status, reason string) {
-	if !ir.TCP443OK && !ir.TCP80OK && !foreign.TCP443OK && !foreign.TCP80OK &&
-		!ir.DNSPoisoned && ir.DNSErr == "" && foreign.DNSErr == "" {
-		return "non_http", "Neither TCP 443 nor 80 accepts connections from Iran or Foreign"
+	if isCancelledProbe(ir) || isCancelledProbe(foreign) {
+		return "inconclusive", "Probe was cancelled before completing dual-vantage observations"
 	}
 
-	foreignOK := foreign.TLSOK || (foreign.HTTPStatus >= 200 && foreign.HTTPStatus < 400) || foreign.HTTPStatus == 404
+	if strings.TrimSpace(ir.Err) != "" || strings.TrimSpace(ir.DNSErr) != "" {
+		return "inconclusive", "Iran vantage probe did not complete cleanly"
+	}
+	if strings.TrimSpace(foreign.Err) != "" || strings.TrimSpace(foreign.DNSErr) != "" {
+		return "inconclusive", "Foreign vantage probe did not complete cleanly"
+	}
 
-	if foreignOK && (ir.DNSPoisoned || (!ir.TCP443OK && !ir.TCP80OK) || (!ir.TLSOK && foreign.TLSOK)) {
+	irObserved := hasProbeObservation(ir)
+	foreignObserved := hasProbeObservation(foreign)
+	if !irObserved && !foreignObserved {
+		return "inconclusive", "Missing probe observations from both Iran and Foreign vantages"
+	}
+	if !irObserved {
+		return "inconclusive", "Missing probe observation from Iran vantage"
+	}
+	if !foreignObserved {
+		return "inconclusive", "Missing probe observation from Foreign vantage"
+	}
+
+	if ir.Challenge || foreign.Challenge {
+		return "inconclusive", "Bot/WAF challenge detected on one or both vantages"
+	}
+
+	if !ir.TCP443OK && !ir.TCP80OK && !foreign.TCP443OK && !foreign.TCP80OK && !ir.DNSPoisoned {
+		return "inconclusive", "Neither TCP 443 nor 80 connected from Iran or Foreign; failed TCP alone cannot identify protocol or reachability"
+	}
+
+	foreignHTTPGood := foreign.HTTPStatus >= 200 && foreign.HTTPStatus < 400
+	foreignReachable := !foreign.DNSPoisoned && (foreign.TLSOK || foreignHTTPGood || foreign.HTTPStatus == 404)
+	foreignHealthyHTTP := !foreign.DNSPoisoned && !foreign.GeoBlocked && !hasClearGeoBlock(foreign) && foreignHTTPGood
+
+	if foreignReachable && (ir.DNSPoisoned || (!ir.TCP443OK && !ir.TCP80OK) || (ir.TCP443OK && !ir.TLSOK && strings.TrimSpace(ir.TLSErr) != "" && foreign.TLSOK)) {
 		switch {
 		case ir.DNSPoisoned:
 			return "filtered", "Iran DNS returned poisoned sinkhole IP while Foreign is reachable"
@@ -147,38 +254,105 @@ func ClassifyDualVantage(ir, foreign probe.DomainProbeResult) (status, reason st
 		}
 	}
 
-	if foreignOK && ir.TLSOK && (ir.GeoBlocked ||
-		(!ir.Challenge && (ir.HTTPStatus == 403 || ir.HTTPStatus == 451 || ir.HTTPStatus == 406) &&
-			foreign.HTTPStatus >= 200 && foreign.HTTPStatus < 400 && !foreign.GeoBlocked)) {
-		if ir.GeoBlocked {
-			if ir.GeoHint != "" {
-				return "sanctioned", fmt.Sprintf("Iran received geo-block response (%s) while Foreign is reachable", ir.GeoHint)
-			}
-			return "sanctioned", "Iran received geo-block response while Foreign is reachable"
+	if foreignHealthyHTTP && ir.TLSOK && hasClearGeoBlock(ir) {
+		if ir.GeoBlocked && strings.TrimSpace(ir.GeoHint) != "" {
+			return "sanctioned", fmt.Sprintf("Iran received geo-block response (%s) while Foreign returned HTTP %d", ir.GeoHint, foreign.HTTPStatus)
 		}
-		return "sanctioned", fmt.Sprintf("Iran returned HTTP %d while Foreign returned HTTP %d", ir.HTTPStatus, foreign.HTTPStatus)
+		if ir.HTTPStatus == http.StatusUnavailableForLegalReasons {
+			return "sanctioned", fmt.Sprintf("Iran returned HTTP 451 while Foreign returned HTTP %d", foreign.HTTPStatus)
+		}
+		return "sanctioned", "Iran received geo-block response while Foreign is reachable"
 	}
 
-	if ir.Challenge || foreign.Challenge {
-		return "inconclusive", "Bot/WAF challenge detected on one or both vantages"
+	if foreignHealthyHTTP && ir.TLSOK && (ir.HTTPStatus == http.StatusForbidden || ir.HTTPStatus == http.StatusNotAcceptable) {
+		return "inconclusive", fmt.Sprintf("Iran returned HTTP %d without clear geo-block evidence while Foreign returned HTTP %d", ir.HTTPStatus, foreign.HTTPStatus)
 	}
 
 	if ir.HTTPStatus > 0 && ir.HTTPStatus == foreign.HTTPStatus &&
-		(ir.HTTPStatus == 401 || ir.HTTPStatus == 403 || ir.HTTPStatus == 404) {
+		(ir.HTTPStatus == 401 || ir.HTTPStatus == 403 || ir.HTTPStatus == 404 || ir.HTTPStatus == 451) {
 		return "inconclusive", fmt.Sprintf("Both Iran and Foreign returned HTTP %d", ir.HTTPStatus)
 	}
 
 	if ir.TLSOK && foreign.TLSOK &&
 		ir.HTTPStatus >= 200 && ir.HTTPStatus < 400 &&
 		foreign.HTTPStatus >= 200 && foreign.HTTPStatus < 400 &&
-		!ir.GeoBlocked {
+		!ir.GeoBlocked && !foreign.GeoBlocked &&
+		!hasClearGeoBlock(ir) && !hasClearGeoBlock(foreign) {
 		return "open", "Reachable from both Iran and Foreign"
 	}
 
-	if foreign.DNSErr != "" || !foreignOK {
-		return "inconclusive", "Foreign vantage could not reach the domain"
+	if !foreignReachable {
+		return "inconclusive", "Foreign vantage could not confirm reachability"
 	}
 	return "inconclusive", "Insufficient signal to classify"
+}
+
+func orUnknownCountry(cc string) string {
+	if cc == "" {
+		return "unknown"
+	}
+	return cc
+}
+
+func unclearVantageGeographyReason(irNode, foreignNode *store.Node, irCC, foreignCC string) string {
+	if irNode != nil && foreignNode != nil && irNode.ID == foreignNode.ID {
+		return "Iran and Foreign vantages resolved to the same node; dual-vantage geography is unclear"
+	}
+	if irCC != "IR" && (foreignCC == "" || foreignCC == "IR") {
+		return fmt.Sprintf("Vantage geography is unclear (IR vantage country=%s, Foreign vantage country=%s)", orUnknownCountry(irCC), orUnknownCountry(foreignCC))
+	}
+	if irCC != "IR" {
+		return fmt.Sprintf("Iran vantage node country is %s instead of IR; geography is unclear", orUnknownCountry(irCC))
+	}
+	return fmt.Sprintf("Foreign vantage node country is %s; non-IR geography is unclear", orUnknownCountry(foreignCC))
+}
+
+func dualVantageConfidence(status string, ir, foreign probe.DomainProbeResult, cov DualVantageCoverage) string {
+	if status == "inconclusive" || cov.Partial || !cov.GeographyClear || cov.Cancelled {
+		return "low"
+	}
+	switch status {
+	case "open":
+		return "high"
+	case "filtered":
+		foreignHTTPGood := foreign.HTTPStatus >= 200 && foreign.HTTPStatus < 400
+		if ir.DNSPoisoned && foreignHTTPGood {
+			return "high"
+		}
+		if ir.TCP443OK && !ir.TLSOK && strings.TrimSpace(ir.TLSErr) != "" && foreign.TLSOK && foreignHTTPGood {
+			return "high"
+		}
+		return "medium"
+	case "sanctioned":
+		if (ir.GeoBlocked && strings.TrimSpace(ir.GeoHint) != "") || ir.HTTPStatus == http.StatusUnavailableForLegalReasons {
+			return "high"
+		}
+		return "medium"
+	default:
+		return "low"
+	}
+}
+
+func dualVantageRecommendation(status string, ir, foreign probe.DomainProbeResult, cov DualVantageCoverage) string {
+	switch status {
+	case "filtered":
+		return "Review routing this exact domain through a proxy group; verify client impact and do not broaden to a wildcard automatically."
+	case "sanctioned":
+		return "Review routing this exact domain through a non-sanctioned foreign node after confirming region restriction affects clients."
+	case "open":
+		return "No routing change recommended; domain is reachable from both Iran and Foreign vantages."
+	default:
+		if cov.Cancelled || !cov.IRCompleted || !cov.ForeignCompleted {
+			return "No routing change recommended; probe observations are incomplete or cancelled—retry when both vantages respond."
+		}
+		if !cov.GeographyClear {
+			return "No routing change recommended; verify Iran and Foreign vantage node geography before re-probing."
+		}
+		if ir.Challenge || foreign.Challenge {
+			return "No routing change recommended; bot/WAF challenge prevents reliable classification—re-check manually."
+		}
+		return "No routing change recommended; evidence is inconclusive—review DNS and connection logs before changing routing."
+	}
 }
 
 var discoverySkipSuffixes = []string{
@@ -302,8 +476,10 @@ func (l *discoveryRateLimiter) allow(maxPerHour int) bool {
 }
 
 type discoveryRuntime struct {
-	limiter *discoveryRateLimiter
-	running atomic.Bool
+	limiter              *discoveryRateLimiter
+	running              atomic.Bool
+	nextScheduledAttempt atomic.Int64 // unix seconds, in-process backoff independent of LastRun
+	probeFn              func(ctx context.Context, n *store.Node, domain string) (probe.DomainProbeResult, error)
 }
 
 var discoveryStates sync.Map // *Panel -> *discoveryRuntime
@@ -342,7 +518,7 @@ func (p *Panel) selectVantageNodes(s DiscoverySettings) (irNode, foreignNode *st
 	var localNode *store.Node
 	for _, n := range nodes {
 		byID[n.ID] = n
-		if n.Local {
+		if n.Local && n.Enabled {
 			localNode = n
 		}
 	}
@@ -382,7 +558,8 @@ func (p *Panel) selectVantageNodes(s DiscoverySettings) (irNode, foreignNode *st
 		return nil, nil, errors.New("no Iran or local node available for dual-vantage probe")
 	}
 
-	// Select Foreign node: configured ForeignNodeID -> online non-IR node.
+	// Select Foreign node: configured ForeignNodeID -> online non-IR node with known country
+	// -> fallback non-IR node with known country -> unknown-country non-IR node.
 	if s.ForeignNodeID > 0 {
 		if n := byID[s.ForeignNodeID]; n != nil && n.Enabled && (n.Local || n.Joined) {
 			foreignNode = n
@@ -390,7 +567,11 @@ func (p *Panel) selectVantageNodes(s DiscoverySettings) (irNode, foreignNode *st
 			return nil, nil, fmt.Errorf("configured Foreign vantage node %d is unavailable", s.ForeignNodeID)
 		}
 	} else {
-		var fallbackForeign *store.Node
+		var (
+			fallbackKnown   *store.Node
+			onlineUnknown   *store.Node
+			fallbackUnknown *store.Node
+		)
 		for _, n := range nodes {
 			if !n.Enabled || n.ID == irNode.ID {
 				continue
@@ -398,19 +579,36 @@ func (p *Panel) selectVantageNodes(s DiscoverySettings) (irNode, foreignNode *st
 			if !n.Local && !n.Joined {
 				continue
 			}
-			if strings.EqualFold(p.monitorCountry(n), "IR") {
+			cc := strings.TrimSpace(p.monitorCountry(n))
+			if strings.EqualFold(cc, "IR") {
+				continue
+			}
+			if cc != "" {
+				if p.isNodeOnline(n) {
+					foreignNode = n
+					break
+				}
+				if fallbackKnown == nil {
+					fallbackKnown = n
+				}
 				continue
 			}
 			if p.isNodeOnline(n) {
-				foreignNode = n
-				break
-			}
-			if fallbackForeign == nil {
-				fallbackForeign = n
+				if onlineUnknown == nil {
+					onlineUnknown = n
+				}
+			} else if fallbackUnknown == nil {
+				fallbackUnknown = n
 			}
 		}
 		if foreignNode == nil {
-			foreignNode = fallbackForeign
+			foreignNode = fallbackKnown
+		}
+		if foreignNode == nil {
+			foreignNode = onlineUnknown
+		}
+		if foreignNode == nil {
+			foreignNode = fallbackUnknown
 		}
 	}
 	if foreignNode == nil {
@@ -421,6 +619,9 @@ func (p *Panel) selectVantageNodes(s DiscoverySettings) (irNode, foreignNode *st
 }
 
 func (p *Panel) probeFromNode(ctx context.Context, n *store.Node, domain string) (probe.DomainProbeResult, error) {
+	if rt := discoveryStateFor(p); rt.probeFn != nil {
+		return rt.probeFn(ctx, n, domain)
+	}
 	if n == nil {
 		return probe.DomainProbeResult{Domain: domain, Err: "node is nil"}, errors.New("node is nil")
 	}
@@ -448,18 +649,24 @@ func (p *Panel) probeFromNode(ctx context.Context, n *store.Node, domain string)
 // ProbeDomainDualVantage probes rawDomain in parallel from an Iran vantage and a Foreign vantage,
 // classifies the result, and optionally saves it into domain_probes.
 func (p *Panel) ProbeDomainDualVantage(ctx context.Context, rawDomain string, save bool) (DualVantageProbeResult, error) {
-	return p.probeDomainDualVantageWithMeta(ctx, rawDomain, save, 0, 0, "manual")
+	res, _, err := p.probeDomainDualVantageWithMetaTracked(ctx, rawDomain, save, 0, 0, "manual")
+	return res, err
 }
 
 func (p *Panel) probeDomainDualVantageWithMeta(ctx context.Context, rawDomain string, save bool, hits24h, bytes24h int64, source string) (DualVantageProbeResult, error) {
+	res, _, err := p.probeDomainDualVantageWithMetaTracked(ctx, rawDomain, save, hits24h, bytes24h, source)
+	return res, err
+}
+
+func (p *Panel) probeDomainDualVantageWithMetaTracked(ctx context.Context, rawDomain string, save bool, hits24h, bytes24h int64, source string) (DualVantageProbeResult, bool, error) {
 	host, ok := probe.Domain(rawDomain)
 	if !ok {
-		return DualVantageProbeResult{}, errors.New("invalid domain name")
+		return DualVantageProbeResult{}, false, errors.New("invalid domain name")
 	}
 	s := p.loadDiscoverySettings()
 	irNode, foreignNode, err := p.selectVantageNodes(s)
 	if err != nil {
-		return DualVantageProbeResult{}, err
+		return DualVantageProbeResult{}, false, err
 	}
 
 	probeCtx, cancel := context.WithTimeout(ctx, discoveryProbeTimeout)
@@ -488,28 +695,76 @@ func (p *Panel) probeDomainDualVantageWithMeta(ctx context.Context, rawDomain st
 		foreignRes.Err = foreignErr.Error()
 	}
 
-	status, reason := ClassifyDualVantage(irRes, foreignRes)
+	irCC := strings.ToUpper(strings.TrimSpace(p.monitorCountry(irNode)))
+	foreignCC := strings.ToUpper(strings.TrimSpace(p.monitorCountry(foreignNode)))
 	now := time.Now().UTC()
+	observed := func(r probe.DomainProbeResult) bool {
+		age := now.Sub(time.UnixMilli(r.ProbedAt))
+		return strings.EqualFold(strings.TrimSuffix(r.Domain, "."), host) &&
+			age >= -node.ActiveL7MaxFutureSkew && age <= node.ActiveL7MaxAge && hasProbeObservation(r)
+	}
+	irObserved := observed(irRes)
+	foreignObserved := observed(foreignRes)
+	irCompleted := irObserved && strings.TrimSpace(irRes.Err) == "" && strings.TrimSpace(irRes.DNSErr) == "" && !isCancelledProbe(irRes)
+	foreignCompleted := foreignObserved && strings.TrimSpace(foreignRes.Err) == "" && strings.TrimSpace(foreignRes.DNSErr) == "" && !isCancelledProbe(foreignRes)
+	geographyClear := irNode.ID != foreignNode.ID && irCC == "IR" && foreignCC != "" && foreignCC != "IR"
+	cancelled := probeCtx.Err() != nil || isCancelledProbe(irRes) || isCancelledProbe(foreignRes)
+
+	coverage := DualVantageCoverage{
+		IRCountry:        irCC,
+		ForeignCountry:   foreignCC,
+		IRObserved:       irObserved,
+		ForeignObserved:  foreignObserved,
+		IRCompleted:      irCompleted,
+		ForeignCompleted: foreignCompleted,
+		GeographyClear:   geographyClear,
+		Cancelled:        cancelled,
+		Partial:          !irCompleted || !foreignCompleted || !geographyClear || cancelled,
+	}
+
+	status, reason := ClassifyDualVantage(irRes, foreignRes)
+	if cancelled || !irCompleted || !foreignCompleted {
+		status, reason = "inconclusive", "Missing, stale or incomplete probe observation"
+	} else if !geographyClear {
+		status = "inconclusive"
+		reason = unclearVantageGeographyReason(irNode, foreignNode, irCC, foreignCC)
+	}
+	confidence := dualVantageConfidence(status, irRes, foreignRes, coverage)
+	recommendation := dualVantageRecommendation(status, irRes, foreignRes, coverage)
+
 	out := DualVantageProbeResult{
-		Domain:        host,
-		RootDomain:    discoveryRootDomain(host),
-		Status:        status,
-		Reason:        reason,
-		IRNodeID:      irNode.ID,
-		IRNodeName:    irNode.Name,
-		ForeignNodeID: foreignNode.ID,
-		ForeignName:   foreignNode.Name,
-		IRResult:      irRes,
-		ForeignResult: foreignRes,
-		CheckedAt:     now.UnixMilli(),
+		Domain:         host,
+		RootDomain:     discoveryRootDomain(host),
+		Status:         status,
+		Reason:         reason,
+		Confidence:     confidence,
+		Coverage:       coverage,
+		Recommendation: recommendation,
+		IRNodeID:       irNode.ID,
+		IRNodeName:     irNode.Name,
+		ForeignNodeID:  foreignNode.ID,
+		ForeignName:    foreignNode.Name,
+		IRResult:       irRes,
+		ForeignResult:  foreignRes,
+		CheckedAt:      now.UnixMilli(),
 	}
 
 	if save && p.DB != nil {
+		if err := ctx.Err(); err != nil {
+			return out, false, err
+		}
 		nextCheck := now.Add(24 * time.Hour)
 		if status == "open" {
 			nextCheck = now.Add(7 * 24 * time.Hour)
 		}
-		if existing, err := p.DB.GetDomainProbe(ctx, host); err == nil && existing != nil {
+		existing, err := p.DB.GetDomainProbe(ctx, host)
+		if err != nil {
+			return out, false, fmt.Errorf("read domain probe: %w", err)
+		}
+		if existing != nil {
+			if existing.State == "ignored" {
+				return out, false, nil
+			}
 			if hits24h == 0 && existing.Hits24h > 0 {
 				hits24h = existing.Hits24h
 			}
@@ -522,7 +777,7 @@ func (p *Panel) probeDomainDualVantageWithMeta(ctx context.Context, rawDomain st
 		}
 		irJSON, _ := json.Marshal(irRes)
 		foreignJSON, _ := json.Marshal(foreignRes)
-		if err := p.DB.UpsertDomainProbe(ctx, store.DomainProbe{
+		persisted, err := p.DB.UpsertDomainProbeIfNotIgnored(ctx, store.DomainProbe{
 			Domain:        host,
 			RootDomain:    out.RootDomain,
 			Status:        status,
@@ -533,12 +788,14 @@ func (p *Panel) probeDomainDualVantageWithMeta(ctx context.Context, rawDomain st
 			Source:        source,
 			CheckedAt:     now.UnixMilli(),
 			NextCheckAt:   nextCheck.UnixMilli(),
-		}); err != nil {
-			return out, fmt.Errorf("save domain probe: %w", err)
+		})
+		if err != nil {
+			return out, false, fmt.Errorf("save domain probe: %w", err)
 		}
+		return out, persisted, nil
 	}
 
-	return out, nil
+	return out, false, nil
 }
 
 type discoveryFlaggedItem struct {
@@ -550,6 +807,9 @@ type discoveryFlaggedItem struct {
 // RunDiscoverySweep probes recent unrouted candidate domains using bounded concurrency and
 // an hourly sliding-window rate limit. It never modifies DNS groups automatically.
 func (p *Panel) RunDiscoverySweep(ctx context.Context, manual bool) (int, int, error) {
+	if err := ctx.Err(); err != nil {
+		return 0, 0, err
+	}
 	rt := discoveryStateFor(p)
 	if !rt.running.CompareAndSwap(false, true) {
 		if manual {
@@ -559,7 +819,15 @@ func (p *Panel) RunDiscoverySweep(ctx context.Context, manual bool) (int, int, e
 	}
 	defer rt.running.Store(false)
 
-	s := p.loadDiscoverySettings()
+	s := defaultDiscoverySettings()
+	revision, err := p.DB.GetVersionedJSON(discoverySettingsKey, &s)
+	if err != nil {
+		return 0, 0, fmt.Errorf("read discovery settings: %w", err)
+	}
+	s = s.normalized()
+	if !manual && (!s.Enabled || time.Since(time.Unix(s.LastRun, 0)) < time.Duration(s.IntervalHours)*time.Hour) {
+		return 0, 0, nil
+	}
 	budget := rt.limiter.remaining(s.MaxPerHour)
 	if budget <= 0 {
 		return 0, 0, nil
@@ -576,21 +844,36 @@ func (p *Panel) RunDiscoverySweep(ctx context.Context, manual bool) (int, int, e
 		return 0, 0, fmt.Errorf("list discovery candidates: %w", err)
 	}
 
-	dnsCfg := config.LoadDNS(p.DB)
-	var bypassMatcher *match.Matcher
-	if len(dnsCfg.GlobalBypassDomains) > 0 {
-		bypassMatcher = match.Build([]match.Group{{ID: 1, Domains: dnsCfg.GlobalBypassDomains}}, nil)
+	dnsCfg, err := config.ReadDNS(p.DB)
+	if err != nil {
+		return 0, 0, fmt.Errorf("read global bypass: %w", err)
 	}
-
+	groups, err := p.DB.Groups()
+	if err != nil {
+		return 0, 0, fmt.Errorf("read group exclusions: %w", err)
+	}
+	site := p.geoSite()
+	bypass := match.Build([]match.Group{{ID: 1, Domains: dnsCfg.GlobalBypassDomains}}, site)
+	exclusions := make(map[int64]*match.Matcher)
+	for _, g := range groups {
+		if g.Enabled {
+			exclusions[g.ID] = match.Build([]match.Group{{ID: 1, Domains: g.ExcludeDomains}}, site)
+		}
+	}
 	filtered := make([]store.DiscoveryCandidate, 0, len(candidates))
 	for _, c := range candidates {
-		if ShouldSkipDiscoveryDomain(c.Domain, nil) {
+		if ShouldSkipDiscoveryDomain(c.Domain, nil) || bypass.Match(c.Domain) != 0 {
 			continue
 		}
-		if bypassMatcher != nil && bypassMatcher.Match(c.Domain) != 0 {
-			continue
+		// A group exclusion only suppresses its own scope. Probe the domain once
+		// if an independent direct or enabled, non-excluded scope remains.
+		for _, id := range c.GroupIDs {
+			ex, enabled := exclusions[id]
+			if id == 0 || (enabled && ex.Match(c.Domain) == 0) {
+				filtered = append(filtered, c)
+				break
+			}
 		}
-		filtered = append(filtered, c)
 	}
 
 	concurrency := max(1, min(discoveryMaxConcurrencyCap, s.Concurrency))
@@ -601,12 +884,24 @@ func (p *Panel) RunDiscoverySweep(ctx context.Context, manual bool) (int, int, e
 		mu           sync.Mutex
 		probed       int
 		flaggedItems []discoveryFlaggedItem
+		sweepErr     error
+		probeErr     error
 	)
 
 loop:
 	for _, cand := range filtered {
 		if ctx.Err() != nil {
 			break
+		}
+		host, ok := probe.Domain(cand.Domain)
+		if !ok {
+			continue
+		}
+		if existing, err := p.DB.GetDomainProbe(ctx, host); err != nil {
+			sweepErr = fmt.Errorf("read discovery candidate: %w", err)
+			break
+		} else if existing != nil && existing.State == "ignored" {
+			continue
 		}
 		if !rt.limiter.allow(s.MaxPerHour) {
 			break
@@ -622,16 +917,24 @@ loop:
 			defer wg.Done()
 			defer func() { <-sem }()
 
-			res, err := p.probeDomainDualVantageWithMeta(ctx, c.Domain, true, c.Hits24h, c.Bytes24h, c.Source)
+			res, persisted, err := p.probeDomainDualVantageWithMetaTracked(ctx, c.Domain, true, c.Hits24h, c.Bytes24h, c.Source)
 			if err != nil {
+				mu.Lock()
+				if probeErr == nil {
+					probeErr = fmt.Errorf("probe %s: %w", c.Domain, err)
+				}
+				mu.Unlock()
 				if p.Log != nil {
 					p.Log.Warn("discovery probe failed", "comp", "discovery", "domain", c.Domain, "err", err)
 				}
 				return
 			}
+			if !persisted {
+				return
+			}
 			mu.Lock()
 			probed++
-			if res.Status == "filtered" || res.Status == "sanctioned" || res.Status == "non_http" {
+			if res.Status == "filtered" || res.Status == "sanctioned" {
 				flaggedItems = append(flaggedItems, discoveryFlaggedItem{
 					Domain: res.Domain,
 					Status: res.Status,
@@ -643,8 +946,17 @@ loop:
 	}
 	wg.Wait()
 
+	if err := ctx.Err(); err != nil {
+		return probed, len(flaggedItems), err
+	}
+	if sweepErr != nil || probeErr != nil {
+		return probed, len(flaggedItems), errors.Join(sweepErr, probeErr)
+	}
 	s.LastRun = time.Now().Unix()
-	_ = p.DB.PutJSON(discoverySettingsKey, s)
+	// Do not restore settings that an operator changed during a slow sweep.
+	if _, err := p.DB.PutVersionedJSON(discoverySettingsKey, s, revision); err != nil {
+		return probed, len(flaggedItems), fmt.Errorf("record discovery sweep: %w", err)
+	}
 
 	if s.NotifyTelegram && len(flaggedItems) > 0 {
 		p.notifyDiscoveryTelegram(flaggedItems)
@@ -687,138 +999,10 @@ func containsRuleFold(rules []string, target string) bool {
 	return false
 }
 
-// ReviewDiscoveredDomain applies an explicit operator decision to a discovered domain,
-// updates routing/state, rebuilds policy when routing changed, and records an audit entry.
-func (p *Panel) ReviewDiscoveredDomain(ctx context.Context, actor string, req DiscoveryReviewRequest) (DiscoveryReviewResponse, error) {
-	domain, ok := probe.Domain(req.Domain)
-	if !ok {
-		return DiscoveryReviewResponse{}, errors.New("invalid domain")
-	}
-	if actor == "" {
-		actor = "admin"
-	}
-	action := strings.ToLower(strings.TrimSpace(req.Action))
-	pattern := strings.TrimSpace(req.Pattern)
-	if pattern == "" {
-		pattern = domain
-	}
-
-	resp := DiscoveryReviewResponse{
-		OK:     true,
-		Domain: domain,
-		Action: action,
-	}
-
-	switch action {
-	case "add_to_group", "exclude_from_group":
-		if req.GroupID <= 0 {
-			return DiscoveryReviewResponse{}, errors.New("group_id is required")
-		}
-		if valid, why := match.Valid(pattern); !valid {
-			return DiscoveryReviewResponse{}, fmt.Errorf("invalid pattern: %s", why)
-		}
-		g, err := p.DB.Group(req.GroupID)
-		if err != nil {
-			return DiscoveryReviewResponse{}, fmt.Errorf("DNS group %d not found", req.GroupID)
-		}
-		resp.Pattern = pattern
-		resp.GroupID = g.ID
-		resp.GroupName = g.Name
-		resp.State = "approved"
-
-		var changed bool
-		if action == "add_to_group" {
-			if !containsRuleFold(g.Domains, pattern) {
-				g.Domains = append(slices.Clone(g.Domains), pattern)
-				changed = true
-			}
-			resp.RollbackHint = fmt.Sprintf("remove %q from group %d (%s) domains", pattern, g.ID, g.Name)
-		} else {
-			if !containsRuleFold(g.ExcludeDomains, pattern) {
-				g.ExcludeDomains = append(slices.Clone(g.ExcludeDomains), pattern)
-				changed = true
-			}
-			resp.RollbackHint = fmt.Sprintf("remove %q from group %d (%s) exclude_domains", pattern, g.ID, g.Name)
-		}
-		if changed {
-			if err := p.DB.SaveGroup(g); err != nil {
-				return DiscoveryReviewResponse{}, fmt.Errorf("save group: %w", err)
-			}
-			if err := p.rebuild(); err != nil {
-				return DiscoveryReviewResponse{}, fmt.Errorf("rebuild policy: %w", err)
-			}
-		}
-		resp.Changed = changed
-		if err := p.DB.SetDomainProbeState(ctx, domain, "approved"); err != nil && !errors.Is(err, store.ErrNotFound) {
-			return DiscoveryReviewResponse{}, fmt.Errorf("update probe state: %w", err)
-		}
-		p.DB.Audit(store.AuditEntry{
-			Kind:    "change",
-			Event:   "Discovery review: " + action,
-			Details: fmt.Sprintf("actor=%s domain=%s pattern=%s scope=group:%d(%s) changed=%v rollback=%s", actor, domain, pattern, g.ID, g.Name, changed, resp.RollbackHint),
-			Result:  "ok",
-		})
-		return resp, nil
-
-	case "global_bypass":
-		if valid, why := match.Valid(pattern); !valid {
-			return DiscoveryReviewResponse{}, fmt.Errorf("invalid pattern: %s", why)
-		}
-		changed, err := p.DB.AppendDomainBypass(ctx, config.KeyDNS, pattern)
-		if err != nil {
-			return DiscoveryReviewResponse{}, fmt.Errorf("save global bypass: %w", err)
-		}
-		if changed {
-			if err := p.rebuild(); err != nil {
-				return DiscoveryReviewResponse{}, fmt.Errorf("rebuild policy: %w", err)
-			}
-		}
-		resp.Pattern = pattern
-		resp.State = "approved"
-		resp.Changed = changed
-		resp.RollbackHint = fmt.Sprintf("remove %q from global_bypass_domains", pattern)
-		if err := p.DB.SetDomainProbeState(ctx, domain, "approved"); err != nil && !errors.Is(err, store.ErrNotFound) {
-			return DiscoveryReviewResponse{}, fmt.Errorf("update probe state: %w", err)
-		}
-		p.DB.Audit(store.AuditEntry{
-			Kind:    "change",
-			Event:   "Discovery review: global_bypass",
-			Details: fmt.Sprintf("actor=%s domain=%s pattern=%s scope=global_bypass changed=%v rollback=%s", actor, domain, pattern, changed, resp.RollbackHint),
-			Result:  "ok",
-		})
-		return resp, nil
-
-	case "ignore":
-		err := p.DB.SetDomainProbeState(ctx, domain, "ignored")
-		if errors.Is(err, store.ErrNotFound) {
-			now := time.Now().UTC().UnixMilli()
-			err = p.DB.UpsertDomainProbe(ctx, store.DomainProbe{
-				Domain:      domain,
-				RootDomain:  discoveryRootDomain(domain),
-				Status:      "inconclusive",
-				Source:      "manual",
-				CheckedAt:   now,
-				NextCheckAt: now,
-				State:       "ignored",
-			})
-		}
-		if err != nil {
-			return DiscoveryReviewResponse{}, fmt.Errorf("ignore domain: %w", err)
-		}
-		resp.State = "ignored"
-		resp.Changed = true
-		resp.RollbackHint = fmt.Sprintf("set domain_probes state for %q back to pending", domain)
-		p.DB.Audit(store.AuditEntry{
-			Kind:    "change",
-			Event:   "Discovery review: ignore",
-			Details: fmt.Sprintf("actor=%s domain=%s scope=discovery rollback=%s", actor, domain, resp.RollbackHint),
-			Result:  "ok",
-		})
-		return resp, nil
-
-	default:
-		return DiscoveryReviewResponse{}, errors.New("action must be add_to_group, exclude_from_group, global_bypass, or ignore")
-	}
+// ReviewDiscoveredDomain previews, validates, applies, retries, or rolls back an explicit
+// operator policy review decision for a discovered domain.
+func (p *Panel) ReviewDiscoveredDomain(ctx context.Context, actor string, req DiscoveryReviewRequest) (DiscoveryReviewResult, error) {
+	return p.reviewDiscoveredDomain(ctx, actor, req)
 }
 
 // ---- HTTP handlers ----
@@ -897,13 +1081,24 @@ func (w *webServer) discoveryReview(rw http.ResponseWriter, r *http.Request) {
 		writeErr(rw, http.StatusBadRequest, err.Error())
 		return
 	}
+	w.respondPolicyReview(rw, r, req)
+}
+
+func (w *webServer) respondPolicyReview(rw http.ResponseWriter, r *http.Request, req DiscoveryReviewRequest) {
 	actor := "admin"
 	if a := reqAdmin(r); a != nil && a.Username != "" {
 		actor = a.Username
 	}
 	res, err := w.p.ReviewDiscoveredDomain(r.Context(), actor, req)
 	if err != nil {
-		writeErr(rw, http.StatusBadRequest, err.Error())
+		switch {
+		case errors.Is(err, store.ErrSettingConflict):
+			writeErr(rw, http.StatusConflict, err.Error())
+		case errors.Is(err, store.ErrNotFound):
+			writeErr(rw, http.StatusNotFound, err.Error())
+		default:
+			writeErr(rw, http.StatusBadRequest, err.Error())
+		}
 		return
 	}
 	writeJSON(rw, res)

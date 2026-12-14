@@ -135,16 +135,6 @@ func (d *DB) AddNodeSystemSamples(ctx context.Context, samples []NodeSystemSampl
 	})
 }
 
-// AppendDomainBypass updates only the bypass list and deduplicates concurrent insertions.
-func (d *DB) AppendDomainBypass(ctx context.Context, key, domain string) (bool, error) {
-	tag, err := d.Pool.Exec(ctx, `INSERT INTO settings (key,value)
-		VALUES ($1,jsonb_build_object('global_bypass_domains',jsonb_build_array($2::text)))
-		ON CONFLICT (key) DO UPDATE SET value=jsonb_set(settings.value,'{global_bypass_domains}',
-			COALESCE(NULLIF(settings.value->'global_bypass_domains','null'::jsonb),'[]'::jsonb) || to_jsonb($2::text))
-		WHERE NOT COALESCE(settings.value->'global_bypass_domains','[]'::jsonb) ? $2::text`, key, domain)
-	return tag.RowsAffected() != 0, err
-}
-
 func analyticsBucket(column string, period time.Duration) string {
 	switch period {
 	case time.Hour:
@@ -391,6 +381,7 @@ type DomainTrafficFilter struct {
 	GroupID  int64
 	Layer    string // "", "l7", "l4", "xray", "direct"
 	Search   string
+	Exact    string
 	Limit    int // default 50, max 500
 	Offset   int
 }
@@ -499,6 +490,11 @@ func (d *DB) DomainTraffic(ctx context.Context, f DomainTrafficFilter) (DomainTr
 		aggConds = append(aggConds, "group_id = "+groupPH)
 		connConds = append(connConds, "group_id = "+groupPH)
 	}
+	if s := normalizeProbeDomain(f.Exact); s != "" {
+		ph := bind(s)
+		aggConds = append(aggConds, "lower(rtrim(trim(dest), '.')) = "+ph)
+		connConds = append(connConds, "lower(rtrim(trim(dest), '.')) = "+ph)
+	}
 	if s := strings.TrimSpace(f.Search); s != "" {
 		searchPH := bind("%" + escapeLikePattern(s) + "%")
 		aggConds = append(aggConds, fmt.Sprintf(`dest ILIKE %s ESCAPE '\'`, searchPH))
@@ -524,7 +520,7 @@ func (d *DB) DomainTraffic(ctx context.Context, f DomainTrafficFilter) (DomainTr
 	cte := `WITH raw_domain AS (` + domainSrc + `),
 		agg AS (
 			SELECT
-				dest,
+				lower(rtrim(trim(dest), '.')) AS dest,
 				node_id,
 				group_id,
 				via_xray,
@@ -537,7 +533,7 @@ func (d *DB) DomainTraffic(ctx context.Context, f DomainTrafficFilter) (DomainTr
 		),
 		conn_stats AS (
 			SELECT
-				dest,
+				lower(rtrim(trim(dest), '.')) AS dest,
 				node_id,
 				group_id,
 				via_xray,

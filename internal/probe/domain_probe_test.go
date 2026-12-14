@@ -283,6 +283,32 @@ func TestProbeDomainHTTPSResponses(t *testing.T) {
 			body:          "<title>Just a moment...</title>",
 			wantChallenge: true,
 		},
+		{
+			name:          "generic_403_access_denied_not_geoblocked",
+			status:        http.StatusForbidden,
+			body:          "<h1>Access Denied</h1><p>You don't have permission to access this resource.</p>",
+			wantChallenge: false,
+		},
+		{
+			name:          "aws_waf_challenge_header",
+			status:        http.StatusAccepted,
+			headers:       map[string]string{"X-Amzn-Waf-Action": "challenge"},
+			body:          "<html><body>Checking request</body></html>",
+			wantChallenge: true,
+		},
+		{
+			name:          "challenge_overrides_geo_text",
+			status:        http.StatusForbidden,
+			headers:       map[string]string{"Cf-Mitigated": "challenge"},
+			body:          "Just a moment... not available in your country",
+			wantChallenge: true,
+		},
+		{
+			name:          "turnstile_verify_human_challenge",
+			status:        http.StatusForbidden,
+			body:          "<div class='cf-turnstile'>Verify you are human</div>",
+			wantChallenge: true,
+		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -342,5 +368,72 @@ func TestProbeDomainHTTPSResponses(t *testing.T) {
 				t.Fatalf("unexpected domain %q", res.Domain)
 			}
 		})
+	}
+}
+
+func TestProbeDomainContextCancellation(t *testing.T) {
+	t.Run("cancelled_before_probe", func(t *testing.T) {
+		var resolveCalled, dialCalled atomic.Bool
+		deps := domainProbeDeps{
+			resolve: func(_ context.Context, _, _ string) ([]netip.Addr, error) {
+				resolveCalled.Store(true)
+				return []netip.Addr{netip.MustParseAddr("1.1.1.1")}, nil
+			},
+			dial: func(_ context.Context, _, _ string) (net.Conn, error) {
+				dialCalled.Store(true)
+				return nil, errors.New("should not dial")
+			},
+		}
+		ctx, cancel := context.WithCancel(context.Background())
+		cancel()
+
+		res := probeDomainWithDeps(ctx, "example.com", DomainProbeOptions{}, deps)
+		if !strings.Contains(res.Err, context.Canceled.Error()) {
+			t.Fatalf("expected context canceled error, got %+v", res)
+		}
+		if resolveCalled.Load() || dialCalled.Load() {
+			t.Fatal("resolver/dialer should not be invoked when context is already cancelled")
+		}
+	})
+
+	t.Run("cancelled_during_tcp_dial", func(t *testing.T) {
+		ctx, cancel := context.WithCancel(context.Background())
+		deps := domainProbeDeps{
+			resolve: func(_ context.Context, _, _ string) ([]netip.Addr, error) {
+				return []netip.Addr{netip.MustParseAddr("1.1.1.1")}, nil
+			},
+			dial: func(dctx context.Context, _, _ string) (net.Conn, error) {
+				cancel()
+				<-dctx.Done()
+				return nil, dctx.Err()
+			},
+		}
+
+		res := probeDomainWithDeps(ctx, "example.com", DomainProbeOptions{Timeout: 2 * time.Second}, deps)
+		if !strings.Contains(res.Err, context.Canceled.Error()) {
+			t.Fatalf("expected context canceled error on interrupted TCP dial, got %+v", res)
+		}
+		if res.TCP443OK || res.TCP80OK {
+			t.Fatalf("expected no TCP success on cancelled dial, got %+v", res)
+		}
+	})
+}
+
+func TestDefaultDomainProbeDialerRejectsNonPublicIPs(t *testing.T) {
+	deps := defaultDomainProbeDeps()
+	for _, addr := range []string{
+		"127.0.0.1:443",
+		"10.0.0.1:443",
+		"192.168.1.1:80",
+		"169.254.169.254:80",
+		"[::1]:443",
+	} {
+		conn, err := deps.dial(context.Background(), "tcp", addr)
+		if conn != nil {
+			conn.Close()
+		}
+		if err == nil || !strings.Contains(err.Error(), "non-public") {
+			t.Fatalf("default dialer(%s) = (%v, %v), want non-public error", addr, conn, err)
+		}
 	}
 }

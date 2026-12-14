@@ -133,15 +133,16 @@ func TestMonitorDriftCDNAndSubscriptionDatabase(t *testing.T) {
 		t.Fatal(err)
 	}
 	_, err = p.DB.Pool.Exec(ctx, `
-        INSERT INTO dns_logs(id, ts, domain, client, qtype, group_id, layer)
+        INSERT INTO dns_logs(id, ts, domain, client, qtype, group_id, layer, answer)
         SELECT i*10+row,
             $1::timestamptz - interval '2 minutes' + i * interval '10 seconds' + delay * interval '1 second',
             domain, format('client-%s', i % 3), 1,
             CASE WHEN delay=0 THEN $2::bigint ELSE 0 END,
-            CASE WHEN delay=0 THEN 1 ELSE 0 END
+            CASE WHEN delay=0 THEN 1 ELSE 0 END,
+            CASE WHEN row=7 THEN '' ELSE '192.0.2.1' END
         FROM generate_series(1,6) i, (VALUES
             (1,0,'service.example'),(2,2,'related.example'),(3,3,'download.example'),
-            (4,4,'excluded.example'),(5,1,'too-soon.example'),(6,6,'too-late.example')
+            (4,4,'excluded.example'),(5,1,'too-soon.example'),(6,6,'too-late.example'),(7,3,'no-answer.example')
         ) AS events(row,delay,domain)`, now, g.ID)
 	if err != nil {
 		t.Fatal(err)

@@ -262,18 +262,26 @@ func TestListDiscoveryCandidates(t *testing.T) {
 	// - direct-fresh.example: 8 hits -> excluded (next_check_at > NOW())
 	// - direct-due.example: 7 hits -> included (state='pending', next_check_at <= NOW())
 	var id int64 = 1
-	insertDNS := func(ts time.Time, domain string, layer int, groupID int64, count int) {
+	insertDNSFull := func(ts time.Time, domain string, qtype int, layer int, rcode int, groupID int64, answer string, count int) {
 		t.Helper()
 		for i := 0; i < count; i++ {
 			id++
 			if _, err := db.Pool.Exec(ctx,
-				`INSERT INTO dns_logs (id, ts, client, domain, qtype, group_id, node_id, layer, rcode)
-				 VALUES ($1, $2, '192.0.2.10', $3, 1, $4, 1, $5, 0)`,
-				id, ts, domain, groupID, layer,
+				`INSERT INTO dns_logs (id, ts, client, domain, qtype, group_id, node_id, layer, rcode, answer)
+				 VALUES ($1, $2, '192.0.2.10', $3, $4, $5, 1, $6, $7, $8)`,
+				id, ts, domain, qtype, groupID, layer, rcode, answer,
 			); err != nil {
 				t.Fatalf("insert dns_logs %s: %v", domain, err)
 			}
 		}
+	}
+	insertDNS := func(ts time.Time, domain string, layer int, groupID int64, count int) {
+		t.Helper()
+		ans := "93.184.216.34"
+		if layer == 1 {
+			ans = "203.0.113.10"
+		}
+		insertDNSFull(ts, domain, 1, layer, 0, groupID, ans, count)
 	}
 
 	insertDNS(now.Add(-1*time.Hour), "Direct-Hot.Example.", 0, 0, 6)
@@ -283,11 +291,30 @@ func TestListDiscoveryCandidates(t *testing.T) {
 	insertDNS(now.Add(-1*time.Hour), "direct-due.example", 0, 0, 7)
 	insertDNS(now.Add(-30*time.Hour), "direct-old.example", 0, 0, 20)
 
-	// Seed l7_no_conn (layer=1, rcode=0, >=2 hits, 0 conn_logs):
-	// - l7-dead.example: 3 hits, 0 conns -> included with highest priority
-	// - l7-alive.example: 4 hits, 1 conn -> excluded
+	// Usable IPv6 and Iran-poisoned direct DNS answers should be included.
+	insertDNSFull(now.Add(-1*time.Hour), "direct-ipv6.example", 28, 0, 0, 0, "2606:4700:4700::1111", 5)
+	insertDNSFull(now.Add(-1*time.Hour), "direct-poisoned.example", 1, 0, 0, 0, "10.10.34.35", 5)
+
+	// Non-usable DNS rows must be excluded from discovery candidates:
+	// empty NODATA, non-address qtypes (HTTPS/SVCB/TXT/SRV), CNAME-only, error text, unspecified IP, non-zero rcode.
+	insertDNSFull(now.Add(-1*time.Hour), "direct-nodata.example", 1, 0, 0, 0, "", 10)
+	insertDNSFull(now.Add(-1*time.Hour), "direct-cname-only.example", 1, 0, 0, 0, "target.cdn.example", 10)
+	insertDNSFull(now.Add(-1*time.Hour), "direct-err-text.example", 1, 0, 0, 0, "upstream failed", 10)
+	insertDNSFull(now.Add(-1*time.Hour), "direct-zero-ip.example", 1, 0, 0, 0, "0.0.0.0", 10)
+	insertDNSFull(now.Add(-1*time.Hour), "direct-zero-ipv6.example", 28, 0, 0, 0, "::", 10)
+	insertDNSFull(now.Add(-1*time.Hour), "direct-txt.example", 16, 0, 0, 0, "93.184.216.34", 10)
+	insertDNSFull(now.Add(-1*time.Hour), "direct-https.example", 65, 0, 0, 0, "", 10)
+	insertDNSFull(now.Add(-1*time.Hour), "direct-nxdomain.example", 1, 0, 3, 0, "93.184.216.34", 10)
+
+	// Seed l7_no_conn (layer=1, rcode=0, usable address answer, >=2 hits, 0 conn_logs):
+	// - l7-dead.example: 3 usable A hits, 0 conns -> included with highest priority
+	// - l7-alive.example: 4 usable A hits, 1 conn -> excluded
+	// - l7-aaaa-empty.example: 6 empty AAAA NOERROR hits -> excluded (no usable address)
+	// - l7-https-empty.example: 6 empty HTTPS NOERROR hits -> excluded (non-address qtype)
 	insertDNS(now.Add(-2*time.Hour), "l7-dead.example", 1, 42, 3)
 	insertDNS(now.Add(-2*time.Hour), "l7-alive.example", 1, 42, 4)
+	insertDNSFull(now.Add(-2*time.Hour), "l7-aaaa-empty.example", 28, 1, 0, 42, "", 6)
+	insertDNSFull(now.Add(-2*time.Hour), "l7-https-empty.example", 65, 1, 0, 42, "", 6)
 
 	if _, err := db.Pool.Exec(ctx,
 		`INSERT INTO conn_logs (id, ts, end_ts, layer, client, dest, node_id, group_id, up, down, result)
@@ -333,7 +360,16 @@ func TestListDiscoveryCandidates(t *testing.T) {
 	// 2. big-stream.example (source=analytics, bytes=60MiB, hits=9, group_id=7)
 	// 3. direct-due.example (source=direct_dns, hits=7)
 	// 4. direct-hot.example (source=direct_dns, hits=6)
-	wantDomains := []string{"l7-dead.example", "big-stream.example", "direct-due.example", "direct-hot.example"}
+	// 5. direct-ipv6.example (source=direct_dns, hits=5)
+	// 6. direct-poisoned.example (source=direct_dns, hits=5)
+	wantDomains := []string{
+		"l7-dead.example",
+		"big-stream.example",
+		"direct-due.example",
+		"direct-hot.example",
+		"direct-ipv6.example",
+		"direct-poisoned.example",
+	}
 	if len(cands) != len(wantDomains) {
 		t.Fatalf("got %d candidates (%+v), want %d (%v)", len(cands), cands, len(wantDomains), wantDomains)
 	}
@@ -348,8 +384,8 @@ func TestListDiscoveryCandidates(t *testing.T) {
 	if cands[1].Source != "analytics" || cands[1].Bytes24h != 60*1024*1024 || cands[1].Hits24h != 9 {
 		t.Fatalf("unexpected analytics candidate: %+v", cands[1])
 	}
-	if cands[2].Source != "direct_dns" || cands[3].Source != "direct_dns" {
-		t.Fatalf("unexpected direct_dns candidates: %+v %+v", cands[2], cands[3])
+	if cands[2].Source != "direct_dns" || cands[3].Source != "direct_dns" || cands[4].Source != "direct_dns" || cands[5].Source != "direct_dns" {
+		t.Fatalf("unexpected direct_dns candidates: %+v", cands[2:])
 	}
 
 	// Respect limit.
@@ -359,6 +395,84 @@ func TestListDiscoveryCandidates(t *testing.T) {
 	}
 	if len(limited) != 2 || limited[0].Domain != "l7-dead.example" || limited[1].Domain != "big-stream.example" {
 		t.Fatalf("unexpected limited candidates: %+v", limited)
+	}
+}
+
+func TestUpsertDomainProbeIfNotIgnoredAndIgnoreAtomicity(t *testing.T) {
+	db := OpenTestDB(t)
+	ctx := context.Background()
+	now := time.Now().UTC().Truncate(time.Millisecond)
+
+	// 1. Insert new probe succeeds and persists.
+	persisted, err := db.UpsertDomainProbeIfNotIgnored(ctx, DomainProbe{
+		Domain:      "race.example.com",
+		RootDomain:  "example.com",
+		Status:      "filtered",
+		IRResult:    json.RawMessage(`{"dns_poisoned":true}`),
+		Hits24h:     12,
+		Source:      "direct_dns",
+		CheckedAt:   now.UnixMilli(),
+		NextCheckAt: now.Add(time.Hour).UnixMilli(),
+	})
+	if err != nil || !persisted {
+		t.Fatalf("initial UpsertDomainProbeIfNotIgnored = (%v, %v), want (true, nil)", persisted, err)
+	}
+
+	// 2. IgnoreDomainProbe marks existing row ignored while preserving prior probe facts.
+	if err := db.IgnoreDomainProbe(ctx, "race.example.com", "example.com"); err != nil {
+		t.Fatalf("IgnoreDomainProbe existing: %v", err)
+	}
+	got, err := db.GetDomainProbe(ctx, "race.example.com")
+	if err != nil || got == nil {
+		t.Fatalf("GetDomainProbe after ignore: (%+v, %v)", got, err)
+	}
+	if got.State != "ignored" || got.Status != "filtered" || got.Hits24h != 12 {
+		t.Fatalf("IgnoreDomainProbe should preserve existing facts while setting ignored: %+v", got)
+	}
+
+	// 3. Subsequent probe persistence must NOT undo ignored state or overwrite fields.
+	persisted, err = db.UpsertDomainProbeIfNotIgnored(ctx, DomainProbe{
+		Domain:      "race.example.com",
+		RootDomain:  "example.com",
+		Status:      "open",
+		Hits24h:     999,
+		Source:      "manual",
+		CheckedAt:   now.Add(time.Minute).UnixMilli(),
+		NextCheckAt: now.Add(24 * time.Hour).UnixMilli(),
+	})
+	if err != nil {
+		t.Fatalf("UpsertDomainProbeIfNotIgnored on ignored: %v", err)
+	}
+	if persisted {
+		t.Fatalf("expected persisted=false for ignored domain")
+	}
+	got, err = db.GetDomainProbe(ctx, "race.example.com")
+	if err != nil || got == nil {
+		t.Fatalf("GetDomainProbe after skipped upsert: (%+v, %v)", got, err)
+	}
+	if got.State != "ignored" || got.Status != "filtered" || got.Hits24h != 12 {
+		t.Fatalf("ignored row was modified by probe persistence: %+v", got)
+	}
+
+	// 4. IgnoreDomainProbe on a brand-new domain inserts ignored, and subsequent probe upsert cannot undo it.
+	if err := db.IgnoreDomainProbe(ctx, "brandnew-ignored.example.com", "example.com"); err != nil {
+		t.Fatalf("IgnoreDomainProbe brand new: %v", err)
+	}
+	persisted, err = db.UpsertDomainProbeIfNotIgnored(ctx, DomainProbe{
+		Domain:      "brandnew-ignored.example.com",
+		RootDomain:  "example.com",
+		Status:      "sanctioned",
+		Hits24h:     50,
+		Source:      "direct_dns",
+		CheckedAt:   now.UnixMilli(),
+		NextCheckAt: now.Add(time.Hour).UnixMilli(),
+	})
+	if err != nil || persisted {
+		t.Fatalf("UpsertDomainProbeIfNotIgnored on brand-new ignored = (%v, %v), want (false, nil)", persisted, err)
+	}
+	got, _ = db.GetDomainProbe(ctx, "brandnew-ignored.example.com")
+	if got == nil || got.State != "ignored" || got.Status != "inconclusive" {
+		t.Fatalf("brand-new ignored row was modified: %+v", got)
 	}
 }
 
@@ -535,5 +649,84 @@ func TestDomainTrafficAnalytics(t *testing.T) {
 	}
 	if pDirect.Total != 2 {
 		t.Fatalf("unexpected layer=direct total=%d, want 2", pDirect.Total)
+	}
+}
+
+func TestDiscoveryScopeAndOverlap(t *testing.T) {
+	db := OpenTestDB(t)
+	ctx := t.Context()
+	// Each scope gets two settled answers. The split rows below contribute just
+	// one answer per scope and must never reach the two-answer threshold.
+	_, err := db.Pool.Exec(ctx, `
+		INSERT INTO dns_logs (id, ts, client, domain, qtype, group_id, node_id, layer, answer)
+		SELECT row_number() OVER (), now() - interval '2 hours', '192.0.2.1', domain, 1, gid, 3, 1, '198.51.100.4'
+		FROM (VALUES ('other-client.example', 10), ('other-group.example', 10),
+			('other-node.example', 10), ('other-layer.example', 10), ('before.example', 10),
+			('long.example', 10), ('shared.example', 10), ('shared.example', 20),
+			('ambiguous.example', 10), ('ambiguous.example', 20)) scopes(domain, gid)
+		CROSS JOIN generate_series(1,2) n;
+		INSERT INTO dns_logs(id, ts, client, domain, qtype, group_id, node_id, layer, answer)
+		SELECT 100 + n, now() - interval '1 hour', '192.0.2.' || n, 'split.example', 1, 10, 3, 1, '198.51.100.4'
+		FROM generate_series(1,5) n;
+		INSERT INTO conn_logs(id, ts, end_ts, layer, client, dest, node_id, group_id, result)
+		SELECT row_number() OVER (), now() - interval '48 hours', now() - age, layer, client, dest, nid, gid, 'closed'
+		FROM (VALUES
+			('192.0.2.2', 'other-client.example', 10, 3, 1, interval '1 hour'),
+			('192.0.2.1', 'other-group.example', 20, 3, 1, interval '1 hour'),
+			('192.0.2.1', 'other-node.example', 10, 4, 1, interval '1 hour'),
+			('192.0.2.1', 'other-layer.example', 10, 3, 2, interval '1 hour'),
+			('192.0.2.1', 'before.example', 10, 3, 1, interval '3 hours'),
+			('192.0.2.1', 'LONG.Example.', 10, 3, 1, interval '1 hour'),
+			('192.0.2.1', 'shared.example', 20, 3, 1, interval '1 hour')
+		) conns(client, dest, gid, nid, layer, age);
+		INSERT INTO roll_domain_traffic(bucket, node_id, group_id, dest, via_xray, up, down, conns)
+		SELECT now() - interval '1 hour', 3, gid, 'multi-cdn.example', false, 0, 32000000, 1
+		FROM (VALUES (10), (20)) groups(gid)`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	got, err := db.ListDiscoveryCandidates(ctx, 5, 30)
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := map[string]int64{
+		"other-client.example": 10, "other-group.example": 10, "other-node.example": 10,
+		"other-layer.example": 10, "before.example": 10, "shared.example": 10,
+		"ambiguous.example": 0, "multi-cdn.example": 0,
+	}
+	for _, c := range got {
+		gid, ok := want[c.Domain]
+		if !ok || c.GroupID != gid {
+			t.Fatalf("unexpected, duplicated or misattributed candidate %+v", c)
+		}
+		if gid == 0 && (len(c.GroupIDs) != 2 || c.GroupIDs[0] != 10 || c.GroupIDs[1] != 20) {
+			t.Errorf("ambiguous attribution lost contributing groups: %+v", c)
+		}
+		delete(want, c.Domain)
+	}
+	if len(want) != 0 {
+		t.Errorf("missing scoped candidates %v", want)
+	}
+}
+
+func TestDiscoveryUsableAddressFamilies(t *testing.T) {
+	db := OpenTestDB(t)
+	for _, tc := range []struct {
+		answer string
+		qtype  int
+		want   bool
+	}{
+		{"192.0.2.1", 1, true}, {"192.0.2.1", 28, false}, {"2001:db8::1", 28, true},
+		{"2001:db8::1", 1, false}, {"0:0::0", 28, false}, {":::", 28, false}, {"1::2::3", 28, false},
+		{"192.0.2.1/24", 1, false}, {"2001::/32", 28, false}, {"0.0.0.0", 1, false},
+		{"mapping failed", 1, false}, {"192.0.2.1", 65, false},
+	} {
+		var got bool
+		if err := db.Pool.QueryRow(t.Context(), "SELECT "+UsableDNSAnswerSQL+" FROM (SELECT $1::text AS answer, $2::int AS qtype, 0 AS rcode) d", tc.answer, tc.qtype).Scan(&got); err != nil {
+			t.Fatal(err)
+		}
+		if got != tc.want {
+			t.Errorf("answer=%q qtype=%d usable=%v, want %v", tc.answer, tc.qtype, got, tc.want)
+		}
 	}
 }

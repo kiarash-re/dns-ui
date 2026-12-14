@@ -30,6 +30,15 @@ type monitorGroupOption struct {
 	DefaultURL string `json:"default_url,omitempty"`
 }
 
+func (w *webServer) monitorReport(rw http.ResponseWriter, r *http.Request) {
+	report, err := w.p.MonitorReport(r.Context())
+	if err != nil {
+		writeErr(rw, http.StatusInternalServerError, "could not load monitoring evidence")
+		return
+	}
+	writeJSON(rw, report)
+}
+
 func (w *webServer) probesGet(rw http.ResponseWriter, _ *http.Request) {
 	p := w.p
 	s, err := p.monitoring()
@@ -195,6 +204,9 @@ func (w *webServer) probesPut(rw http.ResponseWriter, r *http.Request) {
 	p.monitor.services = make(map[monitorKeyPair]monitorResult)
 	p.monitor.paths = make(map[monitorKeyPair]monitorResult)
 	p.monitor.suggestions = nil
+	p.monitor.evidenceFindings = nil
+	p.monitor.evidenceCoverage = ReportCoverage{}
+	p.monitor.evidenceAt = time.Time{}
 	p.monitor.mu.Unlock()
 	p.Rebuild()
 	w.audit(r, "change", "DNS monitoring settings changed", fmt.Sprintf("Monitoring enabled: %t", s.Enabled), "ok")

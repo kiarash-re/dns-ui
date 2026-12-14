@@ -503,3 +503,19 @@ func TestNormalizeBypassDomains(t *testing.T) {
 		t.Fatal("expected error for invalid regexp rule")
 	}
 }
+
+func TestMCPProbeSaveRequiresWriteAccess(t *testing.T) {
+	w, tok := newMCPTestWeb(t)
+	cfg := config.LoadAPI(w.p.DB)
+	cfg.Enabled, cfg.MCPEnabled, cfg.MCPReadOnly = true, true, true
+	if err := w.p.DB.PutJSON(config.KeyAPI, cfg); err != nil {
+		t.Fatal(err)
+	}
+	h := w.api()
+	for _, save := range []bool{false, true} {
+		txt, bad, rpc := mcpCallTool(t, h, tok, "probe_domain", map[string]any{"domain": "invalid name", "save": save})
+		if !bad || (save && !strings.Contains(rpc, "read-only")) || (!save && (rpc != "" || !strings.Contains(txt, "invalid domain"))) {
+			t.Fatalf("save=%v, bad=%v rpc=%q text=%q", save, bad, rpc, txt)
+		}
+	}
+}

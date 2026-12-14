@@ -4,11 +4,9 @@ import (
 	"context"
 	"fmt"
 	"strings"
-	"sync"
 	"time"
 
 	"github.com/Sir-MmD/dns-ui/internal/config"
-	"github.com/Sir-MmD/dns-ui/internal/match"
 	"github.com/Sir-MmD/dns-ui/internal/probe"
 	"github.com/Sir-MmD/dns-ui/internal/store"
 )
@@ -26,7 +24,7 @@ const driftSQL = `
 WITH recent_direct AS MATERIALIZED (
     SELECT ts, client, domain FROM dns_logs
     WHERE ts >= $1::timestamptz - INTERVAL '30 minutes' AND ts < $1::timestamptz - INTERVAL '5 seconds'
-      AND layer = 0 AND rcode = 0 AND client <> '' AND domain <> ''
+      AND layer = 0 AND ` + usableDNSAnswerSQL + ` AND client <> '' AND domain <> ''
     ORDER BY ts DESC LIMIT 20000
 )
 SELECT previous.group_id, d.domain, count(DISTINCT d.client), count(*)
@@ -34,7 +32,7 @@ FROM recent_direct d
 JOIN LATERAL (
     SELECT p.group_id FROM dns_logs p
     WHERE p.client = d.client AND p.ts >= d.ts - INTERVAL '5 seconds' AND p.ts <= d.ts - INTERVAL '2 seconds'
-      AND p.layer IN (1, 2) AND p.rcode = 0 AND p.group_id > 0
+      AND p.layer IN (1, 2) AND ` + usableDNSAnswerSQL + ` AND p.group_id > 0
     ORDER BY p.ts DESC LIMIT 1
 ) previous ON true
 GROUP BY previous.group_id, d.domain
@@ -56,6 +54,9 @@ func (p *Panel) drift(ctx context.Context, now time.Time, groups []*store.Group)
 		byID[g.ID] = g
 	}
 	out := []monitorSuggestion{}
+	var candidates []monitorSuggestion
+	domainList := make([]string, 0)
+	seenDomains := make(map[string]struct{})
 	for rows.Next() {
 		var s monitorSuggestion
 		if err := rows.Scan(&s.GroupID, &s.Domain, &s.Clients, &s.Hits); err != nil {
@@ -67,9 +68,41 @@ func (p *Panel) drift(ctx context.Context, now time.Time, groups []*store.Group)
 			continue
 		}
 		s.Domain = name
+		candidates = append(candidates, s)
+		if _, dup := seenDomains[name]; !dup {
+			seenDomains[name] = struct{}{}
+			domainList = append(domainList, name)
+		}
+		if folded := FoldWildcardDomain(name); folded != "" {
+			if _, dup := seenDomains[folded]; !dup {
+				seenDomains[folded] = struct{}{}
+				domainList = append(domainList, folded)
+			}
+		}
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	probes, err := p.DB.GetDomainProbesMap(ctx, domainList)
+	if err != nil {
+		return nil, err
+	}
+	ignored := make(map[string]bool)
+	for domain, pr := range probes {
+		if pr.State == "ignored" {
+			ignored[domain] = true
+		}
+	}
+	for _, s := range candidates {
+		if ignored[s.Domain] {
+			continue
+		}
+		if folded := FoldWildcardDomain(s.Domain); folded != "" && ignored[folded] {
+			continue
+		}
 		out = append(out, s)
 	}
-	return out, rows.Err()
+	return out, nil
 }
 
 const cdnLeakSQL = `
@@ -219,20 +252,38 @@ func (p *Panel) analyzeMonitoring(ctx context.Context, s monitorSettings) {
 			return err
 		},
 		func(c context.Context) error {
-			findings, err := p.l7Blackholes(c, now, groups)
+			findings, cov, err := p.evaluateMonitorL7Evidence(c, now, groups, monitorEvidenceOptions{
+				AllowBackgroundProbe: true,
+			})
+			if err != nil {
+				return err
+			}
+			p.monitor.mu.Lock()
+			if s.Revision != p.monitor.revision || c.Err() != nil {
+				p.monitor.mu.Unlock()
+				return c.Err()
+			}
+			p.monitor.evidenceFindings = findings
+			p.monitor.evidenceCoverage = cov
+			p.monitor.evidenceAt = now
+			p.monitor.mu.Unlock()
 			seen := make(map[string]bool, len(findings))
 			for _, f := range findings {
-				key := f.FoldedPattern
-				if key == "" {
-					key = f.Domain
-				}
-				if seen[key] {
+				if f.Category != DiagCatL7NoConn || !f.TCPUnreachable {
 					continue
 				}
-				seen[key] = true
-				p.monitorAlert(ctx, "l7-blackhole/"+key, fmt.Sprintf("Possible L7 blackhole: %s (%d DNS queries, 0 L7 connections, ports 80/443 unreachable; consider excluding or routing via L4)", key, f.Queries))
+				dedupKey := fmt.Sprintf("%d/%d/%s", f.GroupID, f.NodeID, f.Domain)
+				if seen[dedupKey] {
+					continue
+				}
+				seen[dedupKey] = true
+				groupLabel := f.GroupName
+				if groupLabel == "" {
+					groupLabel = fmt.Sprintf("group %d", f.GroupID)
+				}
+				p.monitorAlert(ctx, "l7-blackhole/"+dedupKey, fmt.Sprintf("No L7 connection observed in %s on node %d for %s (%d usable DNS answers from one client). TCP probes to 80 and 443 failed. Protocol remains unknown.", groupLabel, f.NodeID, f.Domain, f.Queries))
 			}
-			return err
+			return nil
 		},
 	}
 	for _, check := range checks {
@@ -414,197 +465,4 @@ func ClassifyDownloadCDN(domain string, up, down, conns int64) (bool, []string) 
 		}
 	}
 	return len(reasons) > 0, reasons
-}
-
-type l7BlackholeFinding struct {
-	Domain        string
-	FoldedPattern string
-	GroupID       int64
-	Queries       int64
-	Clients       int64
-}
-
-type blackholeProbeCacheEntry struct {
-	checkedAt time.Time
-	result    probe.DomainProbeResult
-}
-
-var (
-	blackholeProbeCacheMu sync.Mutex
-	blackholeProbeCache   = map[string]blackholeProbeCacheEntry{}
-)
-
-const blackholeProbeCacheTTL = 6 * time.Hour
-
-func getCachedBlackholeProbe(domain string, now time.Time) (probe.DomainProbeResult, bool) {
-	blackholeProbeCacheMu.Lock()
-	defer blackholeProbeCacheMu.Unlock()
-	e, ok := blackholeProbeCache[domain]
-	if !ok || now.Sub(e.checkedAt) >= blackholeProbeCacheTTL {
-		return probe.DomainProbeResult{}, false
-	}
-	return e.result, true
-}
-
-func setCachedBlackholeProbe(domain string, now time.Time, res probe.DomainProbeResult) {
-	blackholeProbeCacheMu.Lock()
-	defer blackholeProbeCacheMu.Unlock()
-	if len(blackholeProbeCache) > 2000 {
-		for k, v := range blackholeProbeCache {
-			if now.Sub(v.checkedAt) >= blackholeProbeCacheTTL {
-				delete(blackholeProbeCache, k)
-			}
-		}
-	}
-	blackholeProbeCache[domain] = blackholeProbeCacheEntry{checkedAt: now, result: res}
-}
-
-const l7BlackholeSQL = `
-WITH l7_dns AS (
-    SELECT LOWER(domain) AS domain,
-           MAX(group_id) AS group_id,
-           COUNT(*) AS queries,
-           COUNT(DISTINCT client) AS clients
-    FROM dns_logs
-    WHERE ts >= $1::timestamptz - INTERVAL '60 minutes' AND ts <= $1::timestamptz
-      AND layer = 1 AND rcode = 0 AND domain <> ''
-    GROUP BY LOWER(domain)
-    HAVING COUNT(*) >= 2
-    ORDER BY COUNT(*) DESC
-    LIMIT 60
-),
-recent_conn AS (
-    SELECT DISTINCT LOWER(dest) AS dest
-    FROM conn_logs
-    WHERE ts >= $1::timestamptz - INTERVAL '65 minutes'
-      AND COALESCE(end_ts, ts) >= $1::timestamptz - INTERVAL '60 minutes'
-      AND dest <> ''
-)
-SELECT d.domain, d.group_id, d.queries, d.clients
-FROM l7_dns d
-LEFT JOIN recent_conn c ON c.dest = d.domain
-WHERE c.dest IS NULL
-ORDER BY d.queries DESC
-LIMIT 20`
-
-func (p *Panel) l7Blackholes(ctx context.Context, now time.Time, groups []*store.Group) ([]l7BlackholeFinding, error) {
-	rows, err := p.DB.Pool.Query(ctx, l7BlackholeSQL, now)
-	if err != nil {
-		return nil, err
-	}
-	defer rows.Close()
-
-	type candidate struct {
-		domain  string
-		groupID int64
-		queries int64
-		clients int64
-	}
-	var candidates []candidate
-	for rows.Next() {
-		var c candidate
-		if err := rows.Scan(&c.domain, &c.groupID, &c.queries, &c.clients); err != nil {
-			return nil, err
-		}
-		name := strings.TrimRight(strings.ToLower(strings.TrimSpace(c.domain)), ".")
-		if name == "" {
-			continue
-		}
-		c.domain = name
-		candidates = append(candidates, c)
-	}
-	if err := rows.Err(); err != nil {
-		return nil, err
-	}
-	if len(candidates) == 0 {
-		return nil, nil
-	}
-
-	// Exclude already-bypassed domains.
-	var bypass *match.Matcher
-	if cfg := config.LoadDNS(p.DB); len(cfg.GlobalBypassDomains) > 0 {
-		bypass = match.Build([]match.Group{{ID: 1, Domains: cfg.GlobalBypassDomains}}, p.geoSite())
-	}
-
-	// Exclude domains with currently active L7 connections on local or remote L7 nodes.
-	nodes, _ := p.DB.Nodes()
-	activeByDomain, _ := p.collectActiveL7(ctx, nodes, "")
-
-	var filtered []candidate
-	for _, c := range candidates {
-		if bypass != nil && bypass.Match(c.domain) != 0 {
-			continue
-		}
-		if activeByDomain[c.domain] > 0 {
-			continue
-		}
-		filtered = append(filtered, c)
-	}
-	if len(filtered) == 0 {
-		return nil, nil
-	}
-
-	// Bounded concurrent TCP-only probing with 6h in-memory cache.
-	results := make([]probe.DomainProbeResult, len(filtered))
-	probed := make([]bool, len(filtered))
-	var uncached []int
-	for i, c := range filtered {
-		if cached, ok := getCachedBlackholeProbe(c.domain, now); ok {
-			results[i] = cached
-			probed[i] = true
-		} else if len(uncached) < 8 {
-			uncached = append(uncached, i)
-		}
-	}
-
-	if len(uncached) > 0 {
-		sem := make(chan struct{}, 4)
-		var wg sync.WaitGroup
-		for _, idx := range uncached {
-			idx := idx
-			dom := filtered[idx].domain
-			wg.Add(1)
-			go func() {
-				defer wg.Done()
-				select {
-				case sem <- struct{}{}:
-					defer func() { <-sem }()
-				case <-ctx.Done():
-					return
-				}
-				pctx, cancel := context.WithTimeout(ctx, 3*time.Second)
-				defer cancel()
-				res := probe.ProbeDomain(pctx, dom, probe.DomainProbeOptions{
-					Timeout: 3 * time.Second,
-					TCPOnly: true,
-				})
-				setCachedBlackholeProbe(dom, now, res)
-				results[idx] = res
-				probed[idx] = true
-			}()
-		}
-		wg.Wait()
-	}
-
-	var findings []l7BlackholeFinding
-	for i, c := range filtered {
-		if !probed[i] {
-			continue
-		}
-		res := results[i]
-		if !res.TCP443OK && !res.TCP80OK && !res.DNSPoisoned && res.DNSErr == "" {
-			pattern := FoldWildcardDomain(c.domain)
-			if pattern == "" {
-				pattern = c.domain
-			}
-			findings = append(findings, l7BlackholeFinding{
-				Domain:        c.domain,
-				FoldedPattern: pattern,
-				GroupID:       c.groupID,
-				Queries:       c.queries,
-				Clients:       c.clients,
-			})
-		}
-	}
-	return findings, nil
 }

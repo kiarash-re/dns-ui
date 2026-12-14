@@ -4,7 +4,9 @@ import (
 	"net/netip"
 	"slices"
 	"testing"
+	"time"
 
+	"github.com/Sir-MmD/dns-ui/internal/logs"
 	"github.com/Sir-MmD/dns-ui/internal/store"
 )
 
@@ -122,57 +124,81 @@ func TestClassifyDownloadCDN(t *testing.T) {
 
 func TestClassifyClientDiagnostics(t *testing.T) {
 	const MiB = 1024 * 1024
+	now := time.Date(2026, 12, 14, 12, 0, 0, 0, time.UTC)
+	settledTS := now.Add(-2 * time.Minute).UnixMilli()
+	recentTS := now.Add(-3 * time.Second).UnixMilli()
+	clientIP := "198.51.100.10"
 
-	dnsRows := []clientDNSRow{
+	dnsRows := []scopedDNSRow{
 		// l7_ok: closed L7 conns with bytes
-		{Domain: "api.example.com", Layer: 1, GroupID: 1, NodeID: 1, Queries: 5, LastDNSTS: 1000},
+		{Key: EvidenceKey{Client: clientIP, Domain: "api.example.com", Layer: logs.L7, GroupID: 1, NodeID: 1}, Queries: 5, FirstDNSTS: settledTS, LastDNSTS: settledTS},
 		// l7_active: long-lived open L7 connection (0 closed conns, 2 active)
-		{Domain: "ws.chat.example.com", Layer: 1, GroupID: 1, NodeID: 1, Queries: 3, LastDNSTS: 1100},
+		{Key: EvidenceKey{Client: clientIP, Domain: "ws.chat.example.com", Layer: logs.L7, GroupID: 1, NodeID: 1}, Queries: 3, FirstDNSTS: settledTS, LastDNSTS: settledTS},
+		// l7_failed: failed/refused L7 connection observed
+		{Key: EvidenceKey{Client: clientIP, Domain: "broken.example.com", Layer: logs.L7, GroupID: 1, NodeID: 1}, Queries: 3, FirstDNSTS: settledTS, LastDNSTS: settledTS},
 		// l7_no_conn: rotating EA Blaze subdomain with 0 closed and 0 active on healthy node
-		{Domain: "ext-3-40-128-89.blaze.ea.com", Layer: 1, GroupID: 2, NodeID: 1, Queries: 4, LastDNSTS: 1200},
+		{Key: EvidenceKey{Client: clientIP, Domain: "ext-3-40-128-89.blaze.ea.com", Layer: logs.L7, GroupID: 2, NodeID: 1}, Queries: 4, FirstDNSTS: settledTS, LastDNSTS: settledTS},
 		// incomplete_data: 0 closed and 0 active on offline remote L7 node 2
-		{Domain: "auth.game.example.com", Layer: 1, GroupID: 2, NodeID: 2, Queries: 6, LastDNSTS: 1300},
+		{Key: EvidenceKey{Client: clientIP, Domain: "auth.game.example.com", Layer: logs.L7, GroupID: 2, NodeID: 2}, Queries: 6, FirstDNSTS: settledTS, LastDNSTS: settledTS},
+		// inconclusive: DNS just occurred 3 seconds ago (within settling lag)
+		{Key: EvidenceKey{Client: clientIP, Domain: "fresh.example.com", Layer: logs.L7, GroupID: 1, NodeID: 1}, Queries: 2, FirstDNSTS: recentTS, LastDNSTS: recentTS},
 		// l4: resolved to L4
-		{Domain: "matchmaking.game.example.com", Layer: 2, GroupID: 3, NodeID: 1, Queries: 2, LastDNSTS: 1400},
+		{Key: EvidenceKey{Client: clientIP, Domain: "matchmaking.game.example.com", Layer: logs.L4, GroupID: 3, NodeID: 1}, Queries: 2, FirstDNSTS: settledTS, LastDNSTS: settledTS},
 		// direct: layer 0
-		{Domain: "direct.example.ir", Layer: 0, GroupID: 0, NodeID: 0, Queries: 10, LastDNSTS: 1500},
+		{Key: EvidenceKey{Client: clientIP, Domain: "direct.example.ir", Layer: logs.Direct, GroupID: 0, NodeID: 0}, Queries: 10, FirstDNSTS: settledTS, LastDNSTS: settledTS},
 	}
 
-	connRows := []clientConnRow{
-		{Dest: "api.example.com", Layer: 1, NodeID: 1, L7Conns: 4, Up: 100 * 1024, Down: 60 * MiB},
-		{Dest: "matchmaking.game.example.com", Layer: 2, NodeID: 1, L4Conns: 2, Up: 5000, Down: 15000},
+	connRows := []scopedConnRow{
+		{Key: EvidenceKey{Client: clientIP, Domain: "api.example.com", Layer: logs.L7, GroupID: 1, NodeID: 1}, L7Conns: 4, BytesUp: 100 * 1024, BytesDown: 60 * MiB, FirstConnTS: settledTS + 1000, LastConnTS: settledTS + 5000},
+		{Key: EvidenceKey{Client: clientIP, Domain: "broken.example.com", Layer: logs.L7, GroupID: 1, NodeID: 1}, L7Failed: 2, FirstConnTS: settledTS + 1000, LastConnTS: settledTS + 2000},
+		{Key: EvidenceKey{Client: clientIP, Domain: "matchmaking.game.example.com", Layer: logs.L4, GroupID: 3, NodeID: 1}, L4Conns: 2, BytesUp: 5000, BytesDown: 15000},
 	}
 
-	activeL7 := map[string]int{
-		"ws.chat.example.com": 2,
+	activeL7 := ActiveL7Collection{
+		ByKey: map[EvidenceKey]activeL7Summary{
+			{Client: clientIP, Domain: "ws.chat.example.com", Layer: logs.L7, GroupID: 1, NodeID: 1}: {Count: 2, OldestStarted: settledTS + 500},
+		},
+		NodeStatus: map[int64]NodeCoverageStatus{
+			1:  {NodeID: 1, NodeName: "edge-nl-1", Local: true, ActiveL7Status: "complete", ActiveSampledAt: now.UnixMilli()},
+			2:  {NodeID: 2, NodeName: "edge-de-2", ActiveL7Status: "failed", ActiveError: "connection failed"},
+			99: {NodeID: 99, NodeName: "unrelated-offline-node", ActiveL7Status: "failed", ActiveError: "connection failed"},
+		},
+		NodesQueried:   3,
+		NodesSucceeded: 1,
+		NodesFailed:    2,
 	}
 
-	// Node 2 is referenced by auth.game.example.com; node 99 is unrelated and must not appear in IncompleteNodes.
-	failedNodes := map[int64]string{
-		2:  "edge-de-2",
-		99: "unrelated-offline-node",
-	}
-
-	nodeNames := map[int64]string{
-		1: "edge-nl-1",
-		2: "edge-de-2",
+	nodeMeta := map[int64]nodeEvidenceMeta{
+		1: {ID: 1, Name: "edge-nl-1", Local: true, Enabled: true, L7: true, Joined: true, PollStatus: "local"},
+		2: {ID: 2, Name: "edge-de-2", Local: false, Enabled: true, L7: true, Joined: true, PollStatus: "failed", PollError: "connection failed"},
 	}
 	groupNames := map[int64]string{
 		1: "Web",
 		2: "Gaming L7",
 		3: "Gaming L4",
 	}
-	probeStatus := map[string]string{
-		"direct.example.ir":            "open",
-		"ext-3-40-128-89.blaze.ea.com": "non_http",
+	probes := map[string]ProbeEvidence{
+		"direct.example.ir":            {Domain: "direct.example.ir", Status: "open", Fresh: true, CheckedAt: now.Add(-10 * time.Minute).UnixMilli()},
+		"ext-3-40-128-89.blaze.ea.com": {Domain: "ext-3-40-128-89.blaze.ea.com", Status: "inconclusive", TCPUnreachable: true, Fresh: true, CheckedAt: now.Add(-10 * time.Minute).UnixMilli()},
 	}
 
-	domains, summary, incompleteNodes := classifyClientDiagnostics(
-		dnsRows, connRows, activeL7, failedNodes, nodeNames, groupNames, probeStatus,
-	)
+	classified, summary, _, incompleteNodes := classifyScopedEvidence(scopedEvidenceInput{
+		Now:                   now,
+		WindowStart:           now.Add(-10 * time.Minute),
+		SettlingGrace:         defaultEvidenceSettlingGrace,
+		IncludeConnOnlyScopes: true,
+		DNSRows:               dnsRows,
+		ConnRows:              connRows,
+		ActiveL7:              activeL7,
+		LogCoverage:           LogCoverageStatus{State: "complete", LastCommitAt: now.UnixMilli()},
+		NodeMeta:              nodeMeta,
+		GroupNames:            groupNames,
+		Probes:                probes,
+	})
+	domains := toClientDomainDiagnostics(classified)
 
-	if summary.Total != 6 || summary.L7NoConn != 1 || summary.IncompleteData != 1 ||
-		summary.L7Active != 1 || summary.L7OK != 1 || summary.L4 != 1 || summary.Direct != 1 {
+	if summary.Total != 8 || summary.L7NoConn != 1 || summary.L7Failed != 1 || summary.IncompleteData != 1 ||
+		summary.Inconclusive != 1 || summary.L7Active != 1 || summary.L7OK != 1 || summary.L4 != 1 || summary.Direct != 1 {
 		t.Fatalf("unexpected summary: %+v", summary)
 	}
 
@@ -180,17 +206,18 @@ func TestClassifyClientDiagnostics(t *testing.T) {
 		t.Fatalf("incompleteNodes = %v, want [edge-de-2]", incompleteNodes)
 	}
 
-	// Verify priority ordering: l7_no_conn, incomplete_data, l7_active, l7_ok, l4, direct
 	wantOrder := []struct {
 		domain   string
 		category string
 	}{
-		{"ext-3-40-128-89.blaze.ea.com", "l7_no_conn"},
-		{"auth.game.example.com", "incomplete_data"},
-		{"ws.chat.example.com", "l7_active"},
-		{"api.example.com", "l7_ok"},
-		{"matchmaking.game.example.com", "l4"},
-		{"direct.example.ir", "direct"},
+		{"ext-3-40-128-89.blaze.ea.com", DiagCatL7NoConn},
+		{"broken.example.com", DiagCatL7Failed},
+		{"auth.game.example.com", DiagCatIncompleteData},
+		{"fresh.example.com", DiagCatInconclusive},
+		{"ws.chat.example.com", DiagCatL7Active},
+		{"api.example.com", DiagCatL7OK},
+		{"matchmaking.game.example.com", DiagCatL4},
+		{"direct.example.ir", DiagCatDirect},
 	}
 	if len(domains) != len(wantOrder) {
 		t.Fatalf("len(domains) = %d, want %d", len(domains), len(wantOrder))
@@ -201,30 +228,38 @@ func TestClassifyClientDiagnostics(t *testing.T) {
 		}
 	}
 
-	// Verify folded pattern & probe status on l7_no_conn
+	// Verify folded pattern, probe status, confidence, and recommendation on l7_no_conn.
 	if domains[0].FoldedPattern != "*.blaze.ea.com" {
 		t.Errorf("l7_no_conn FoldedPattern = %q, want *.blaze.ea.com", domains[0].FoldedPattern)
 	}
-	if domains[0].ProbeStatus != "non_http" {
-		t.Errorf("l7_no_conn ProbeStatus = %q, want non_http", domains[0].ProbeStatus)
+	if domains[0].ProbeStatus != "inconclusive" {
+		t.Errorf("l7_no_conn ProbeStatus = %q, want inconclusive", domains[0].ProbeStatus)
+	}
+	if domains[0].Confidence != ConfidenceMedium || domains[0].Recommendation.Action != "investigate_protocol" || !domains[0].Recommendation.ObservationOnly {
+		t.Errorf("unexpected l7_no_conn confidence/rec: conf=%q rec=%+v", domains[0].Confidence, domains[0].Recommendation)
 	}
 
-	// Verify active count on l7_active
-	if domains[2].L7ActiveConns != 2 {
-		t.Errorf("l7_active L7ActiveConns = %d, want 2", domains[2].L7ActiveConns)
+	// Verify l7_failed recommendation.
+	if domains[1].L7Failed != 2 || domains[1].Recommendation.Action != "inspect_l7_failure" {
+		t.Errorf("unexpected l7_failed item: %+v", domains[1])
 	}
 
-	// Verify CDN suspect on high-download l7_ok domain
-	if !domains[3].CDNSuspect {
-		t.Errorf("api.example.com expected CDNSuspect=true")
-	}
-	if domains[3].NodeName != "edge-nl-1" || domains[3].GroupName != "Web" {
-		t.Errorf("api.example.com names = (%q, %q), want (edge-nl-1, Web)", domains[3].NodeName, domains[3].GroupName)
+	// Verify active count and active oldest timestamp on l7_active.
+	if domains[4].L7ActiveConns != 2 || domains[4].Timestamps.ActiveOldestTS != settledTS+500 {
+		t.Errorf("l7_active unexpected: count=%d oldest=%d", domains[4].L7ActiveConns, domains[4].Timestamps.ActiveOldestTS)
 	}
 
-	// Verify probe status on direct domain
-	if domains[5].ProbeStatus != "open" {
-		t.Errorf("direct.example.ir ProbeStatus = %q, want open", domains[5].ProbeStatus)
+	// Verify CDN suspect and recommendation on high-download l7_ok domain.
+	if !domains[5].CDNSuspect || domains[5].Recommendation.Action != "review_cdn_bypass" {
+		t.Errorf("api.example.com expected CDNSuspect=true and review_cdn_bypass, got %+v", domains[5])
+	}
+	if domains[5].NodeName != "edge-nl-1" || domains[5].GroupName != "Web" {
+		t.Errorf("api.example.com names = (%q, %q), want (edge-nl-1, Web)", domains[5].NodeName, domains[5].GroupName)
+	}
+
+	// Verify probe status on direct domain.
+	if domains[7].ProbeStatus != "open" {
+		t.Errorf("direct.example.ir ProbeStatus = %q, want open", domains[7].ProbeStatus)
 	}
 }
 
