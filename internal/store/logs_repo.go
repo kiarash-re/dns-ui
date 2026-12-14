@@ -359,6 +359,7 @@ var allowedDeleteTables = map[string]bool{
 	"roll_outbound_traffic": true,
 	"roll_domain_traffic":   true,
 	"node_sys_stats":        true,
+	"client_status_stats":   true,
 	"dns_logs":              true,
 	"conn_logs":             true,
 	"roll_dns":              true,

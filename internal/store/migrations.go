@@ -328,6 +328,11 @@ var schemaMigrations = []migration{
 		},
 	},
 	{version: 13, stmts: []string{`ALTER TABLE nodes ADD COLUMN IF NOT EXISTS preferred_edge_id BIGINT NOT NULL DEFAULT 0`, `ALTER TABLE nodes ADD COLUMN IF NOT EXISTS edge_overrides JSONB NOT NULL DEFAULT '{}'::jsonb`}},
+	{version: 14, stmts: []string{`CREATE TABLE IF NOT EXISTS client_status_stats (
+		ts TIMESTAMPTZ NOT NULL, node_id BIGINT NOT NULL DEFAULT 0,
+		online BIGINT NOT NULL DEFAULT 0, active BIGINT NOT NULL DEFAULT 0,
+		limited BIGINT NOT NULL DEFAULT 0, expired BIGINT NOT NULL DEFAULT 0,
+		PRIMARY KEY (ts, node_id))`}},
 }
 
 // Non-blocking indexes on standard relational tables (executed outside any transaction).
@@ -350,6 +355,7 @@ var concurrentRelationalIndexes = []string{
 
 // Composite hot-path indexes for time-series tables (compatible with both TimescaleDB hypertables and plain PG).
 var timeSeriesIndexes = []string{
+	`CREATE INDEX IF NOT EXISTS idx_client_status_stats_node_ts ON client_status_stats (node_id, ts DESC)`,
 	`CREATE INDEX IF NOT EXISTS idx_dns_logs_client_ts ON dns_logs (client, ts DESC)`,
 	`CREATE INDEX IF NOT EXISTS idx_dns_logs_group_ts ON dns_logs (group_id, ts DESC)`,
 	`CREATE INDEX IF NOT EXISTS idx_dns_logs_node_ts ON dns_logs (node_id, ts DESC)`,

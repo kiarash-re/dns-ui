@@ -13,6 +13,7 @@ interface ChartData {
   empty: string;
   stack?: boolean;
   brush?: (from: number, to: number) => void;
+  onSeriesClick?: (index: number) => void;
 }
 
 export class AnalyticsChart {
@@ -70,6 +71,12 @@ export class AnalyticsChart {
       this.position = Math.max(0, Math.min(this.data.points.length - 1, this.position + shift));
       this.draw();
     });
+    this.legend.addEventListener('click', e => {
+      const btn = (e.target as HTMLElement).closest<HTMLButtonElement>('[data-series-idx]');
+      if (!btn || !this.data?.onSeriesClick) return;
+      const idx = Number(btn.dataset.seriesIdx);
+      if (Number.isInteger(idx)) this.data.onSeriesClick(idx);
+    });
   }
 
   render(data: ChartData) {
@@ -80,9 +87,14 @@ export class AnalyticsChart {
     this.canvas.hidden = !data.points.length;
     this.empty.hidden = Boolean(data.points.length);
     this.empty.textContent = data.empty;
-    const totals = data.series.map((_, i) => data.points.reduce((sum, p) => sum + p.values[i], 0));
-    this.legend.innerHTML = data.points.length ? data.series.map((s, i) =>
-      `<span><i style="background:${s.color}"></i>${esc(s.label)}${data.mode === 'pie' ? ` · ${esc(data.format(totals[i]))}` : ''}</span>`).join('') : '';
+    const totals = data.series.map((_, i) => data.points.reduce((sum, p) => sum + (p.values[i] || 0), 0));
+    const clickable = Boolean(data.onSeriesClick);
+    this.legend.innerHTML = data.points.length ? data.series.map((s, i) => {
+      const inner = `<i style="background:${s.color}"></i>${esc(s.label)}${data.mode === 'pie' ? ` · <bdi>${esc(data.format(totals[i]))}</bdi>` : ''}`;
+      return clickable
+        ? `<button type="button" class="analytics-legend-btn" data-series-idx="${i}">${inner}</button>`
+        : `<span>${inner}</span>`;
+    }).join('') : '';
     this.draw();
   }
 
@@ -193,19 +205,24 @@ export class AnalyticsChart {
   }
 
   private drawPie(ctx: CanvasRenderingContext2D, width: number, height: number, data: ChartData) {
-    const totals = data.series.map((_, i) => data.points.reduce((sum, p) => sum + p.values[i], 0));
+    const totals = data.series.map((_, i) => data.points.reduce((sum, p) => sum + (p.values[i] || 0), 0));
     const total = totals.reduce((a, b) => a + b, 0);
     const x = width / 2, y = height / 2, radius = Math.max(6, Math.min(x, y) * .79);
+    const style = getComputedStyle(this.parent);
     let angle = -Math.PI / 2;
     ctx.lineWidth = Math.max(4, radius * .4);
-    for (const [i, value] of totals.entries()) {
-      if (!value) continue;
-      const next = angle + value / total * Math.PI * 2;
-      ctx.strokeStyle = data.series[i].color;
-      ctx.beginPath(); ctx.arc(x, y, radius * .72, angle, next); ctx.stroke();
-      angle = next;
+    if (total > 0) {
+      for (const [i, value] of totals.entries()) {
+        if (!value) continue;
+        const next = angle + value / total * Math.PI * 2;
+        ctx.strokeStyle = data.series[i].color;
+        ctx.beginPath(); ctx.arc(x, y, radius * .72, angle, next); ctx.stroke();
+        angle = next;
+      }
+    } else {
+      ctx.strokeStyle = style.getPropertyValue('--surface-2') || '#8883';
+      ctx.beginPath(); ctx.arc(x, y, radius * .72, 0, Math.PI * 2); ctx.stroke();
     }
-    const style = getComputedStyle(this.parent);
     ctx.textAlign = 'center';
     ctx.textBaseline = 'middle';
     ctx.fillStyle = style.getPropertyValue('--text');

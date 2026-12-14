@@ -13,6 +13,9 @@ import (
 	"mime/multipart"
 	"net"
 	"net/http"
+	"net/netip"
+
+	"github.com/Sir-MmD/dns-ui/internal/match"
 	"net/url"
 	"os"
 	"strings"
@@ -201,4 +204,84 @@ func humanBytes(n int64) string {
 		return fmt.Sprintf("%.1f KB", float64(n)/(1<<10))
 	}
 	return fmt.Sprintf("%d B", n)
+}
+
+func FormatAnalyticsDigest(report store.AnalyticsReport, roi analyticsCostROI, nodes []*store.Node, periodLabel string) string {
+	var dns, fail int64
+	var p95Max, p99Max int
+	for _, v := range report.DNSNodeQoE {
+		dns += v.Queries
+		fail += v.Servfail
+		if v.P95 > p95Max {
+			p95Max = v.P95
+		}
+		if v.P99 > p99Max {
+			p99Max = v.P99
+		}
+	}
+	var b strings.Builder
+	fmt.Fprintf(&b, "DNS-UI analytics (%s)\n", periodLabel)
+	fmt.Fprintf(&b, "Traffic: %s\n", humanBytes(report.Comparison.TotalBytes))
+	fmt.Fprintf(&b, "Expensive (1x): %s (%.1f%%) · Foreign direct (0x): %s\n", humanBytes(roi.ExpensiveBytes), roi.ExpensivePct, humanBytes(roi.DirectForeignBytes))
+	fmt.Fprintf(&b, "Estimated saved: %s\n", humanBytes(roi.EstimatedSavedBytes))
+	fmt.Fprintf(&b, "DNS: %d queries · Cache hit: %.1f%% · p95/p99: %d/%dms · SERVFAIL: %d (%.2f%%)\n", dns, report.Comparison.CacheHitPct, p95Max, p99Max, fail, report.Comparison.ServfailPct)
+	fmt.Fprintf(&b, "L7 failure rate: %.2f%% · Active clients: %d\n", report.Comparison.L7FailurePct, report.Comparison.ActiveClients)
+	fmt.Fprintf(&b, "Abuse alerts: %d IP-hopping · %d spikes", len(report.Abuse.IPHopping), len(report.Abuse.Spikes))
+	if len(report.Domains) > 0 {
+		limit := min(5, len(report.Domains))
+		b.WriteString("\nTop domains:")
+		for i := 0; i < limit; i++ {
+			d := report.Domains[i]
+			fmt.Fprintf(&b, "\n  %d. %s (%s)", i+1, d.Dest, humanBytes(d.Total))
+		}
+	}
+	return b.String()
+}
+func (p *Panel) sendAnalyticsDigest(ctx context.Context, period string) error {
+	duration := 24 * time.Hour
+	if period == "weekly" {
+		duration = 168 * time.Hour
+	} else if period != "daily" {
+		return fmt.Errorf("invalid digest period")
+	}
+	nodes, err := p.DB.Nodes()
+	if err != nil {
+		return err
+	}
+	now := time.Now().UTC()
+	f := store.AnalyticsFilter{From: now.Add(-duration), To: now}
+	f.Period, _ = analyticsAutoPeriod(duration)
+	for _, n := range nodes {
+		country := strings.ToUpper(n.Info.CC)
+		if country == "" {
+			for _, host := range []string{n.Addr, n.Addr6} {
+				if addr, e := netip.ParseAddr(host); e == nil {
+					if country = strings.ToUpper(p.Country(addr)); country != "" {
+						break
+					}
+				}
+			}
+		}
+		if country == "IR" {
+			f.IranNodeIDs = append(f.IranNodeIDs, n.ID)
+		} else if !n.Local && (n.L7 || n.L4) && country != "" {
+			f.ForeignNodeIDs = append(f.ForeignNodeIDs, n.ID)
+		}
+	}
+	report, err := p.DB.Analytics(ctx, f)
+	if err != nil {
+		return err
+	}
+	cfg := config.LoadDNS(p.DB)
+	if len(cfg.GlobalBypassDomains) > 0 {
+		bypass := match.Build([]match.Group{{ID: 1, Domains: cfg.GlobalBypassDomains}}, p.geoSite())
+		for i := range report.Domains {
+			report.Domains[i].Bypassed = bypass.Match(report.Domains[i].Dest) != 0
+		}
+	}
+	roi, err := p.analyticsROI(ctx, report, nodes)
+	if err != nil {
+		return err
+	}
+	return p.tgSend(ctx, config.LoadTelegram(p.DB), FormatAnalyticsDigest(report, roi, nodes, period))
 }

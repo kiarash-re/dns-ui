@@ -10,6 +10,20 @@ import (
 	"github.com/jackc/pgx/v5"
 )
 
+const analyticsClientStatusSQL = `WITH recent AS (
+		SELECT DISTINCT client_id FROM conn_logs WHERE ts >= NOW()-INTERVAL '5 minutes'
+			AND ($1::bigint=0 OR node_id=$1) AND client_id<>0 AND result IN ('closed','traffic')
+	), states AS (
+		SELECT id, enabled, status,
+			expires<>'' AND left(expires,10)<to_char(NOW() AT TIME ZONE 'UTC','YYYY-MM-DD') expired,
+			limit_gb>0 AND used_bytes>=limit_gb*1000000000 limited FROM clients
+	)
+	SELECT COUNT(*) FILTER (WHERE r.client_id IS NOT NULL AND enabled AND status<>'disabled' AND status<>'on_hold' AND NOT expired),
+		COUNT(*) FILTER (WHERE enabled AND status<>'disabled' AND status<>'on_hold' AND NOT expired AND NOT limited),
+		COUNT(*) FILTER (WHERE enabled AND status<>'disabled' AND status<>'on_hold' AND NOT expired AND limited),
+		COUNT(*) FILTER (WHERE enabled AND status<>'disabled' AND status<>'on_hold' AND expired)
+	FROM states s LEFT JOIN recent r ON r.client_id=s.id`
+
 type AnalyticsFilter struct {
 	From, To                    time.Time
 	NodeID                      int64
@@ -45,19 +59,22 @@ type AnalyticsDomain struct {
 }
 
 type AnalyticsDNS struct {
-	TS     int64   `json:"ts"`
-	QPS    float64 `json:"qps"`
-	P50    int     `json:"p50"`
-	P95    int     `json:"p95"`
-	Hits   int64   `json:"hits"`
-	Misses int64   `json:"misses"`
-	Direct int64   `json:"direct"`
-	L7     int64   `json:"l7"`
-	L4     int64   `json:"l4"`
-	UDP    int64   `json:"udp"`
-	TCP    int64   `json:"tcp"`
-	DoT    int64   `json:"dot"`
-	DoH    int64   `json:"doh"`
+	TS          int64   `json:"ts"`
+	QPS         float64 `json:"qps"`
+	P50         int     `json:"p50"`
+	P95         int     `json:"p95"`
+	P99         int     `json:"p99"`
+	Servfail    int64   `json:"servfail"`
+	ServfailPct float64 `json:"servfail_pct"`
+	Hits        int64   `json:"hits"`
+	Misses      int64   `json:"misses"`
+	Direct      int64   `json:"direct"`
+	L7          int64   `json:"l7"`
+	L4          int64   `json:"l4"`
+	UDP         int64   `json:"udp"`
+	TCP         int64   `json:"tcp"`
+	DoT         int64   `json:"dot"`
+	DoH         int64   `json:"doh"`
 }
 
 type AnalyticsGroup struct {
@@ -67,8 +84,9 @@ type AnalyticsGroup struct {
 }
 
 type AnalyticsClient struct {
-	ID   int64  `json:"client_id"`
-	Name string `json:"name"`
+	ID      int64  `json:"client_id"`
+	Name    string `json:"name"`
+	Queries int64  `json:"queries"`
 	AnalyticsBytes
 }
 
@@ -89,14 +107,23 @@ type NodeSystemSample struct {
 }
 
 type AnalyticsReport struct {
-	Traffic      []AnalyticsTraffic    `json:"traffic"`
-	Cost         []AnalyticsCost       `json:"cost"`
-	Domains      []AnalyticsDomain     `json:"domains"`
-	DNS          []AnalyticsDNS        `json:"dns"`
-	Groups       []AnalyticsGroup      `json:"groups"`
-	Clients      []AnalyticsClient     `json:"clients"`
-	ClientStatus AnalyticsClientStatus `json:"client_status"`
-	History      []NodeSystemSample    `json:"history"`
+	EdgeQoE             []AnalyticsEdgeQoE           `json:"edge_qoe"`
+	DNSNodeQoE          []AnalyticsDNSNodeQoE        `json:"dns_node_qoe"`
+	OutboundSeries      []AnalyticsOutboundPoint     `json:"outbound_series"`
+	DomainBreakdown     []AnalyticsDomainShare       `json:"domain_breakdown"`
+	Traffic             []AnalyticsTraffic           `json:"traffic"`
+	Cost                []AnalyticsCost              `json:"cost"`
+	Domains             []AnalyticsDomain            `json:"domains"`
+	DNS                 []AnalyticsDNS               `json:"dns"`
+	Groups              []AnalyticsGroup             `json:"groups"`
+	Clients             []AnalyticsClient            `json:"clients"`
+	ClientsByDNS        []AnalyticsClient            `json:"clients_by_dns"`
+	Services            []AnalyticsServiceQoE        `json:"services"`
+	Abuse               AnalyticsAbuseReport         `json:"abuse"`
+	Comparison          AnalyticsComparison          `json:"comparison"`
+	ClientStatus        AnalyticsClientStatus        `json:"client_status"`
+	ClientStatusHistory []AnalyticsClientStatusPoint `json:"client_status_history"`
+	History             []NodeSystemSample           `json:"history"`
 }
 
 // AnalyticsStart returns the first retained analytics sample at the selected node.
@@ -265,19 +292,7 @@ func (d *DB) Analytics(ctx context.Context, f AnalyticsFilter) (AnalyticsReport,
 	FROM ranked r LEFT JOIN clients c ON c.id=r.client_id ORDER BY r.up+r.down DESC,r.client_id,r.ip`,
 		f.From.UTC(), f.To.UTC(), f.NodeID)
 
-	queries.Queue(`WITH recent AS (
-		SELECT DISTINCT client_id FROM conn_logs WHERE ts >= NOW()-INTERVAL '5 minutes'
-			AND ($1::bigint=0 OR node_id=$1) AND client_id<>0 AND result IN ('closed','traffic')
-	), states AS (
-		SELECT id, enabled, status,
-			expires<>'' AND left(expires,10)<to_char(NOW() AT TIME ZONE 'UTC','YYYY-MM-DD') expired,
-			limit_gb>0 AND used_bytes>=limit_gb*1000000000 limited FROM clients
-	)
-	SELECT COUNT(*) FILTER (WHERE r.client_id IS NOT NULL AND enabled AND status<>'disabled' AND status<>'on_hold' AND NOT expired),
-		COUNT(*) FILTER (WHERE enabled AND status<>'disabled' AND status<>'on_hold' AND NOT expired AND NOT limited),
-		COUNT(*) FILTER (WHERE enabled AND status<>'disabled' AND status<>'on_hold' AND NOT expired AND limited),
-		COUNT(*) FILTER (WHERE enabled AND status<>'disabled' AND status<>'on_hold' AND expired)
-	FROM states s LEFT JOIN recent r ON r.client_id=s.id`, f.NodeID)
+	queries.Queue(analyticsClientStatusSQL, f.NodeID)
 
 	queries.Queue(`SELECT `+analyticsBucket("ts", f.Period)+`,node_id,AVG(cpu_pct),AVG(mem_pct),AVG(disk_pct),AVG(load1)
 		FROM node_sys_stats WHERE ts >= $1 AND ts < $2 AND ($3::bigint=0 OR node_id=$3)
@@ -323,7 +338,7 @@ func (d *DB) Analytics(ctx context.Context, f AnalyticsFilter) (AnalyticsReport,
 		var histogram []int64
 		err := rows.Scan(&ts, &total, &v.Hits, &v.Direct, &v.L7, &v.L4, &v.UDP, &v.TCP, &v.DoT, &v.DoH, &histogram)
 		v.TS, v.Misses = ts.UnixMilli(), total-v.Hits
-		v.P50, v.P95 = histogramPercentile(histogram, .50), histogramPercentile(histogram, .95)
+		v.P50, v.P95, v.P99 = histogramPercentile(histogram, .50), histogramPercentile(histogram, .95), histogramPercentile(histogram, .99)
 		begin, end := ts, ts.Add(f.Period)
 		if from := f.From.UTC().Truncate(time.Minute); from.After(begin) {
 			begin = from
@@ -372,7 +387,16 @@ func (d *DB) Analytics(ctx context.Context, f AnalyticsFilter) (AnalyticsReport,
 	if err != nil {
 		return report, fmt.Errorf("system history: %w", err)
 	}
-	return report, batch.Close()
+	if err := batch.Close(); err != nil {
+		return report, err
+	}
+	if err := d.analyticsQoE(ctx, f, &report); err != nil {
+		return report, err
+	}
+	if err := d.analyticsDetails(ctx, f, &report); err != nil {
+		return report, err
+	}
+	return report, nil
 }
 
 type DomainTrafficFilter struct {

@@ -72,6 +72,8 @@ type Notify struct {
 
 // Telegram is Settings > Telegram.
 type Telegram struct {
+	DigestMode      string `json:"digest_mode"`
+	LastDigest      int64  `json:"last_digest"`
 	Enabled         bool   `json:"enabled"`
 	Token           string `json:"token"`
 	ChatID          string `json:"chat_id"`

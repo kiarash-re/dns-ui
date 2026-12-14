@@ -37,6 +37,9 @@ func (p *Panel) jobs(ctx context.Context) {
 			now := time.Now()
 			if now.Sub(lastPrune) > time.Hour {
 				lastPrune = now
+				if _, err := p.DB.BatchedDeleteBefore(ctx, "client_status_stats", "ts", now.AddDate(0, 0, -30), 10000, 50); err != nil {
+					p.Log.Warn("client status retention failed", "comp", "analytics", "err", err)
+				}
 				if !p.DB.HasTimescaleDB() {
 					if _, err := p.DB.BatchedDeleteBefore(ctx, "node_sys_stats", "ts", now.AddDate(0, 0, -30), 10000, 50); err != nil {
 						p.Log.Warn("system history retention failed", "comp", "analytics", "err", err)
@@ -55,6 +58,7 @@ func (p *Panel) jobs(ctx context.Context) {
 			p.geoJob(ctx)
 			p.updateJob(ctx)
 			p.backupJob(ctx)
+			p.digestJob(ctx)
 			p.xraySubJob(ctx)
 			p.discoveryJob(ctx)
 			if now.Sub(lastRenew) >= time.Hour { // short-lived IP certificates last about 6 days
@@ -157,6 +161,30 @@ func (p *Panel) discoveryJob(ctx context.Context) {
 	go func() {
 		if _, _, err := p.RunDiscoverySweep(ctx, false); err != nil {
 			p.Log.Warn("scheduled domain discovery failed", "comp", "discovery", "err", err)
+		}
+	}()
+}
+
+func (p *Panel) digestJob(ctx context.Context) {
+	t := config.LoadTelegram(p.DB)
+	if !t.Enabled || (t.DigestMode != "daily" && t.DigestMode != "weekly") {
+		return
+	}
+	interval := 24 * time.Hour
+	if t.DigestMode == "weekly" {
+		interval = 168 * time.Hour
+	}
+	if time.Since(time.Unix(t.LastDigest, 0)) < interval {
+		return
+	}
+	t.LastDigest = time.Now().Unix()
+	if err := p.DB.PutJSON(config.KeyTelegram, t); err != nil {
+		p.Log.Warn("save digest schedule failed", "comp", "telegram", "err", err)
+		return
+	}
+	go func() {
+		if err := p.sendAnalyticsDigest(ctx, t.DigestMode); err != nil {
+			p.Log.Warn("scheduled analytics digest failed", "comp", "telegram", "err", err)
 		}
 	}()
 }

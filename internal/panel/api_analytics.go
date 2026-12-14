@@ -1,9 +1,13 @@
 package panel
 
 import (
+	"bytes"
 	"context"
+	"encoding/csv"
+	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net/http"
 	"net/netip"
 	"net/url"
@@ -32,6 +36,11 @@ type analyticsNode struct {
 }
 
 type analyticsSystem struct {
+	CPUs      int    `json:"cpus"`
+	MemUsed   uint64 `json:"mem_used"`
+	MemTotal  uint64 `json:"mem_total"`
+	DiskUsed  uint64 `json:"disk_used"`
+	DiskTotal uint64 `json:"disk_total"`
 	store.NodeSystemSample
 	Uptime int64   `json:"uptime"`
 	RxBPS  float64 `json:"rx_bps"`
@@ -44,12 +53,40 @@ type analyticsDatabase struct {
 	Dropped     int64 `json:"dropped"`
 }
 
-type analyticsLiveData struct {
-	System   []analyticsSystem `json:"system"`
-	Database analyticsDatabase `json:"database"`
+type analyticsHardwareTotals struct {
+	CPUs           int    `json:"cpus"`
+	MemUsed        uint64 `json:"mem_used"`
+	MemTotal       uint64 `json:"mem_total"`
+	DiskUsed       uint64 `json:"disk_used"`
+	DiskTotal      uint64 `json:"disk_total"`
+	NodesReporting int    `json:"nodes_reporting"`
 }
 
+type analyticsLiveData struct {
+	HardwareTotals analyticsHardwareTotals `json:"hardware_totals"`
+	System         []analyticsSystem       `json:"system"`
+	Database       analyticsDatabase       `json:"database"`
+}
+
+type analyticsBypassCandidate struct {
+	store.AnalyticsDomain
+	NodeName    string `json:"node_name"`
+	GroupName   string `json:"group_name"`
+	CDNSuspect  bool   `json:"cdn_suspect"`
+	ProbeStatus string `json:"probe_status"`
+}
+type analyticsCostROI struct {
+	ExpensiveBytes        int64                      `json:"expensive_bytes"`
+	DirectForeignBytes    int64                      `json:"direct_foreign_bytes"`
+	OtherDirectBytes      int64                      `json:"other_direct_bytes"`
+	ExpensivePct          float64                    `json:"expensive_pct"`
+	BypassedDomainBytes   int64                      `json:"bypassed_domain_bytes"`
+	EstimatedSavedBytes   int64                      `json:"estimated_saved_bytes"`
+	PotentialSavingsBytes int64                      `json:"potential_savings_bytes"`
+	BypassCandidates      []analyticsBypassCandidate `json:"bypass_candidates"`
+}
 type analyticsOutput struct {
+	CostROI analyticsCostROI `json:"cost_roi"`
 	store.AnalyticsReport
 	analyticsLiveData
 	From   int64           `json:"from"`
@@ -162,7 +199,7 @@ func (p *Panel) analyticsSystems(nodes []*store.Node, id int64, now time.Time) [
 				TS: now.UnixMilli(), NodeID: n.ID, CPUPct: sys.CPUPct,
 				MemPct: analyticsPercent(sys.MemUsed, sys.MemTotal), DiskPct: analyticsPercent(sys.DiskUsed, sys.DiskTotal), Load1: sys.Load1,
 			},
-			Uptime: uptime, RxBPS: sys.RxBPS, TxBPS: sys.TxBPS,
+			Uptime: uptime, RxBPS: sys.RxBPS, TxBPS: sys.TxBPS, CPUs: sys.CPUs, MemUsed: sys.MemUsed, MemTotal: sys.MemTotal, DiskUsed: sys.DiskUsed, DiskTotal: sys.DiskTotal,
 		})
 	}
 	return out
@@ -172,6 +209,15 @@ func (p *Panel) analyticsLiveData(nodes []*store.Node, id int64, now time.Time) 
 	data := analyticsLiveData{
 		System:   p.analyticsSystems(nodes, id, now),
 		Database: analyticsDatabase{TimescaleDB: p.DB.HasTimescaleDB(), PgBouncer: p.DB.Config.PgBouncer},
+	}
+	for _, sys := range data.System {
+		t := &data.HardwareTotals
+		t.CPUs += sys.CPUs
+		t.MemUsed += sys.MemUsed
+		t.MemTotal += sys.MemTotal
+		t.DiskUsed += sys.DiskUsed
+		t.DiskTotal += sys.DiskTotal
+		t.NodesReporting++
 	}
 	if p.Logs != nil {
 		data.Database.Dropped = p.Logs.Dropped()
@@ -190,6 +236,13 @@ func (p *Panel) sampleAnalyticsSystems(ctx context.Context) {
 		ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
 		defer cancel()
 		err = p.DB.AddNodeSystemSamples(ctx, samples)
+		if err == nil {
+			var status store.AnalyticsClientStatus
+			status, err = p.DB.CurrentClientStatus(ctx, 0)
+			if err == nil {
+				err = p.DB.AddClientStatusSample(ctx, time.Now(), 0, status)
+			}
+		}
 	}
 	if err != nil {
 		p.Log.Warn("sample node resources", "comp", "analytics", "err", err)
@@ -269,6 +322,16 @@ func (w *webServer) analytics(rw http.ResponseWriter, r *http.Request) {
 	}
 	for _, n := range nodes {
 		out.Nodes = append(out.Nodes, analyticsNode{ID: n.ID, Name: n.Name, Local: n.Local})
+		for i := range out.EdgeQoE {
+			if out.EdgeQoE[i].NodeID == n.ID && out.EdgeQoE[i].NodeName == "" {
+				out.EdgeQoE[i].NodeName = nodeDisplayName(n)
+			}
+		}
+		for i := range out.DNSNodeQoE {
+			if out.DNSNodeQoE[i].NodeID == n.ID && out.DNSNodeQoE[i].NodeName == "" {
+				out.DNSNodeQoE[i].NodeName = nodeDisplayName(n)
+			}
+		}
 	}
 	cfg := config.LoadDNS(w.p.DB)
 	if len(out.Domains) != 0 && len(cfg.GlobalBypassDomains) != 0 {
@@ -277,7 +340,80 @@ func (w *webServer) analytics(rw http.ResponseWriter, r *http.Request) {
 			out.Domains[i].Bypassed = bypass.Match(out.Domains[i].Dest) != 0
 		}
 	}
+	if out.CostROI, err = w.p.analyticsROI(ctx, out.AnalyticsReport, nodes); err != nil {
+		w.p.Log.Warn("analytics cost ROI", "comp", "analytics", "err", err)
+		writeErr(rw, http.StatusInternalServerError, "could not load analytics")
+		return
+	}
 	writeJSON(rw, out)
+}
+
+func (p *Panel) analyticsROI(ctx context.Context, report store.AnalyticsReport, nodes []*store.Node) (analyticsCostROI, error) {
+	roi := analyticsCostROI{BypassCandidates: []analyticsBypassCandidate{}}
+	var total int64
+	for _, v := range report.Cost {
+		total += v.Total
+		switch {
+		case v.ViaXray || v.Label == "Iran Direct":
+			roi.ExpensiveBytes += v.Total
+		case v.Label == "Foreign Direct":
+			roi.DirectForeignBytes += v.Total
+		case v.Label == "Other Direct":
+			roi.OtherDirectBytes += v.Total
+		}
+	}
+	if total > 0 {
+		roi.ExpensivePct = 100 * float64(roi.ExpensiveBytes) / float64(total)
+	}
+	names := map[int64]string{}
+	for _, n := range nodes {
+		names[n.ID] = nodeDisplayName(n)
+	}
+	groups, err := p.DB.Groups()
+	if err != nil {
+		return roi, err
+	}
+	groupNames := map[int64]string{}
+	for _, g := range groups {
+		groupNames[g.ID] = g.Name
+	}
+	domains := []string{}
+	for _, d := range report.Domains {
+		if d.Bypassed {
+			roi.BypassedDomainBytes += d.Total
+			continue
+		}
+		if len(roi.BypassCandidates) < 10 {
+			suspect, _ := ClassifyDownloadCDN(d.Dest, d.Up, d.Down, 0)
+			roi.BypassCandidates = append(roi.BypassCandidates, analyticsBypassCandidate{AnalyticsDomain: d, NodeName: names[d.NodeID], GroupName: groupNames[d.GroupID], CDNSuspect: suspect})
+			roi.PotentialSavingsBytes += d.Total
+			domains = append(domains, strings.ToLower(strings.TrimSuffix(strings.TrimSpace(d.Dest), ".")))
+		}
+	}
+	roi.EstimatedSavedBytes = roi.DirectForeignBytes + roi.BypassedDomainBytes
+	if len(domains) > 0 {
+		rows, err := p.DB.Pool.Query(ctx, `SELECT domain,status FROM domain_probes WHERE domain=ANY($1::text[])`, domains)
+		if err != nil {
+			return roi, err
+		}
+		defer rows.Close()
+		statuses := map[string]string{}
+		for rows.Next() {
+			var domain, status string
+			if err := rows.Scan(&domain, &status); err != nil {
+				return roi, err
+			}
+			statuses[domain] = status
+		}
+		if err := rows.Err(); err != nil {
+			return roi, err
+		}
+		for i := range roi.BypassCandidates {
+			d := roi.BypassCandidates[i].Dest
+			roi.BypassCandidates[i].ProbeStatus = statuses[strings.ToLower(strings.TrimSuffix(strings.TrimSpace(d), "."))]
+		}
+	}
+	return roi, nil
 }
 
 func (w *webServer) analyticsBypass(rw http.ResponseWriter, r *http.Request) {
@@ -556,4 +692,157 @@ func (w *webServer) diagnosticsProbe(rw http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(rw, res)
+}
+
+func (w *webServer) analyticsDigestSend(rw http.ResponseWriter, r *http.Request) {
+	var req struct {
+		Period string `json:"period"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil && err != io.EOF {
+		writeErr(rw, http.StatusBadRequest, "invalid request")
+		return
+	}
+	if req.Period == "" {
+		req.Period = "daily"
+	}
+	if req.Period != "daily" && req.Period != "weekly" {
+		writeErr(rw, http.StatusBadRequest, "invalid period")
+		return
+	}
+	if err := w.p.sendAnalyticsDigest(r.Context(), req.Period); err != nil {
+		w.p.Log.Warn("analytics digest failed", "comp", "telegram", "err", err)
+		writeErr(rw, http.StatusBadGateway, "could not send digest")
+		return
+	}
+	writeJSON(rw, map[string]bool{"ok": true, "sent": true})
+}
+
+type analyticsCapture struct {
+	header http.Header
+	body   bytes.Buffer
+	status int
+}
+
+func (c *analyticsCapture) Header() http.Header         { return c.header }
+func (c *analyticsCapture) WriteHeader(n int)           { c.status = n }
+func (c *analyticsCapture) Write(b []byte) (int, error) { return c.body.Write(b) }
+func (w *webServer) analyticsExport(rw http.ResponseWriter, r *http.Request) {
+	table := r.URL.Query().Get("table")
+	headers := map[string][]string{
+		"domains":  {"dest", "node_id", "node_name", "group_id", "group_name", "up", "down", "total", "conns", "via_xray", "bypassed", "cdn_suspect", "probe_status"},
+		"services": {"group_id", "name", "up", "down", "total", "conns", "failed_conns", "reset_conns", "timeout_conns", "tls_fail_conns", "failure_rate_pct", "dns_queries", "servfail_count", "servfail_rate_pct"},
+		"clients":  {"client_id", "name", "up", "down", "total", "queries"},
+		"edge_qoe": {"node_id", "node_name", "total_conns", "closed_conns", "failed_conns", "refused_conns", "reset_conns", "timeout_conns", "tls_fail_conns", "failure_rate_pct"},
+		"dns_qoe":  {"node_id", "node_name", "queries", "hits", "cache_hit_pct", "servfail", "servfail_rate_pct", "p50", "p95", "p99"},
+		"abuse":    {"kind", "client_id", "client_name", "distinct_ips", "max_devices", "sample_ips", "total_bytes", "entity_id", "label", "current_value", "previous_value", "ratio", "unit"},
+	}
+	cols, ok := headers[table]
+	if !ok {
+		writeErr(rw, http.StatusBadRequest, "invalid table")
+		return
+	}
+	var items []map[string]any
+	query := r.URL.Query()
+	query.Del("table")
+	if table == "domains" {
+		query.Set("limit", "200")
+	}
+	for offset := 0; ; {
+		if table == "domains" {
+			query.Set("offset", strconv.Itoa(offset))
+		}
+		req := r.Clone(r.Context())
+		u := *r.URL
+		u.RawQuery = query.Encode()
+		req.URL = &u
+		c := &analyticsCapture{header: make(http.Header)}
+		if table == "domains" {
+			w.analyticsDomains(c, req)
+		} else {
+			w.analytics(c, req)
+		}
+		if c.status >= 400 {
+			writeErr(rw, c.status, "could not export analytics")
+			return
+		}
+		var data map[string]json.RawMessage
+		if err := json.Unmarshal(c.body.Bytes(), &data); err != nil {
+			writeErr(rw, http.StatusInternalServerError, "could not export analytics")
+			return
+		}
+		key := table
+		if table == "domains" {
+			key = "items"
+		}
+		if table == "dns_qoe" {
+			key = "dns_node_qoe"
+		}
+		if table == "abuse" {
+			var a struct {
+				IPHopping []map[string]any `json:"ip_hopping"`
+				Spikes    []map[string]any `json:"spikes"`
+			}
+			decoder := json.NewDecoder(bytes.NewReader(data["abuse"]))
+			decoder.UseNumber()
+			if err := decoder.Decode(&a); err != nil {
+				writeErr(rw, http.StatusInternalServerError, "could not export analytics")
+				return
+			}
+			for _, v := range a.IPHopping {
+				v["kind"] = "ip_hopping"
+				items = append(items, v)
+			}
+			items = append(items, a.Spikes...)
+			break
+		}
+		var page []map[string]any
+		decoder := json.NewDecoder(bytes.NewReader(data[key]))
+		decoder.UseNumber()
+		if err := decoder.Decode(&page); err != nil {
+			writeErr(rw, http.StatusInternalServerError, "could not export analytics")
+			return
+		}
+		items = append(items, page...)
+		if table != "domains" || len(page) < 200 || offset+len(page) >= 10000 {
+			break
+		}
+		// Keep the window stable while fetching subsequent pages.
+		if offset == 0 {
+			var from, to int64
+			if json.Unmarshal(data["from"], &from) != nil || json.Unmarshal(data["to"], &to) != nil {
+				writeErr(rw, http.StatusInternalServerError, "could not export analytics")
+				return
+			}
+			query.Set("from", strconv.FormatInt(from, 10))
+			query.Set("to", strconv.FormatInt(to, 10))
+			query.Del("range")
+		}
+		offset += len(page)
+	}
+	rw.Header().Set("Content-Type", "text/csv; charset=utf-8")
+	rw.Header().Set("Content-Disposition", fmt.Sprintf("attachment; filename=\"dns-ui-analytics-%s.csv\"", table))
+	out := csv.NewWriter(rw)
+	out.Write(cols)
+	for _, item := range items {
+		row := make([]string, len(cols))
+		for i, col := range cols {
+			if v, ok := item[col]; ok && v != nil {
+				switch x := v.(type) {
+				case string:
+					row[i] = x
+				case []any:
+					b, _ := json.Marshal(x)
+					row[i] = string(b)
+				default:
+					row[i] = fmt.Sprint(v)
+				}
+				trimmed := strings.TrimLeft(row[i], " ")
+				if len(row[i]) > 0 && (strings.ContainsRune("=+-@\t\r", rune(row[i][0])) || (len(trimmed) > 0 && strings.ContainsRune("=+-@\t\r", rune(trimmed[0])))) {
+					row[i] = "'" + row[i]
+				}
+			}
+		}
+		out.Write(row)
+	}
+	out.Flush()
 }

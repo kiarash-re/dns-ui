@@ -132,6 +132,8 @@ func (w *webServer) routes() []route {
 				p("to", "query", "string", false, "custom end in Unix milliseconds or RFC3339"),
 				p("period", "query", "string", false, "auto, 5m, 1h or 1d")},
 			Returns: `{"period":"5m","nodes":[],"system":[],"traffic":[],"cost":[],"domains":[],"dns":[],"groups":[],"clients":[],"client_status":{},"history":[]}`, h: w.analytics},
+		{Method: "GET", Path: "/analytics/export", Group: "Analytics", Title: "Export analytics CSV", Auth: admin, h: w.analyticsExport},
+		{Method: "POST", Path: "/analytics/digest/send", Group: "Analytics", Title: "Send analytics digest", Auth: admin, h: w.analyticsDigestSend},
 		{Method: "GET", Path: "/analytics/live", Group: "Analytics", Title: "Live system and database statistics", Auth: admin,
 			Params:  []param{p("node_id", "query", "integer", false, "omit for all available nodes")},
 			Returns: `{"system":[],"database":{"timescaledb":true,"pgbouncer":true,"dropped":0}}`, h: w.analyticsLive},

@@ -2,6 +2,7 @@ import { domainDetailButton, probeLabel } from '../domain-detail';
 import { $, busy, bytes, esc, fail, fmt, get, post, start, toast } from '../common';
 import { AnalyticsChart, ChartSeries, chartColors } from '../analytics-chart';
 import { getLang, t } from '../i18n';
+import { openNodeStatsModal } from '../node-stats-modal';
 import { runPolicyReviewFlow } from '../policy-review';
 
 interface Node { id: number; name: string; local?: boolean }
@@ -9,10 +10,21 @@ interface Volume { up: number; down: number; total: number }
 interface System {
   node_id: number; cpu_pct: number; mem_pct: number; disk_pct: number; load1: number;
   uptime: number; rx_bps: number; tx_bps: number;
+  cpus?: number; mem_used?: number; mem_total?: number; disk_used?: number; disk_total?: number;
 }
-interface Live { system: System[]; database: { timescaledb: boolean; pgbouncer: boolean; dropped: number } }
+interface HardwareTotals {
+  cpus: number; mem_used: number; mem_total: number;
+  disk_used: number; disk_total: number; nodes_reporting: number;
+}
+interface Live {
+  system: System[];
+  database: { timescaledb: boolean; pgbouncer: boolean; dropped: number };
+  hardware_totals?: HardwareTotals;
+}
 interface DNS {
-  ts: number; qps: number; p50: number; p95: number; hits: number; misses: number;
+  ts: number; qps: number; p50: number; p95: number; p99?: number;
+  hits: number; misses: number;
+  servfail?: number; servfail_pct?: number;
   direct: number; l7: number; l4: number; udp: number; tcp: number; dot: number; doh: number;
 }
 interface Domain extends Volume {
@@ -43,15 +55,74 @@ interface DomainsResponse {
   limit?: number;
 }
 interface History { ts: number; node_id: number; cpu_pct: number; mem_pct: number }
+interface OutboundPoint extends Volume { ts: number; label: string; via_xray: boolean }
+interface DomainBreakdownItem extends Volume { label: string; is_other: boolean }
+interface ClientRow extends Volume { client_id: number; name: string; queries?: number }
+interface ClientStatusPoint { ts: number; online: number; active: number; limited: number; expired: number }
+interface BypassCandidate extends Volume {
+  dest: string; node_id: number; node_name?: string; group_id: number; group_name?: string;
+  via_xray: boolean; conns: number; cdn_suspect: boolean; probe_status?: string;
+}
+interface CostROI {
+  expensive_bytes: number; direct_foreign_bytes: number; other_direct_bytes: number;
+  expensive_pct: number; bypassed_domain_bytes: number;
+  estimated_saved_bytes: number; potential_savings_bytes: number;
+  bypass_candidates: BypassCandidate[];
+}
+interface ServiceRollup extends Volume {
+  group_id: number; name: string; conns: number; failed_conns: number;
+  reset_conns: number; timeout_conns: number; tls_fail_conns: number;
+  failure_rate_pct: number; dns_queries: number; servfail_count: number; servfail_rate_pct: number;
+}
+interface EdgeQoE {
+  node_id: number; node_name?: string; total_conns: number; closed_conns: number;
+  failed_conns: number; refused_conns: number; reset_conns: number;
+  timeout_conns: number; tls_fail_conns: number; failure_rate_pct: number;
+}
+interface DNSNodeQoE {
+  node_id: number; node_name?: string; queries: number; hits: number;
+  cache_hit_pct: number; servfail: number; servfail_rate_pct: number;
+  p50: number; p95: number; p99: number;
+}
+interface AbuseReport {
+  ip_hopping: {
+    client_id: number; client_name: string; distinct_ips: number;
+    max_devices: number; sample_ips: string[]; total_bytes: number;
+  }[];
+  spikes: {
+    kind: string; entity_id: number; label: string;
+    current_value: number; previous_value: number; ratio: number; unit: string;
+  }[];
+}
+interface Comparison {
+  prev_from: number; prev_to: number;
+  total_bytes: number; prev_total_bytes: number; total_bytes_delta_pct: number | null;
+  expensive_bytes: number; prev_expensive_bytes: number; expensive_delta_pct: number | null;
+  dns_queries: number; prev_dns_queries: number; dns_queries_delta_pct: number | null;
+  cache_hit_pct: number; prev_cache_hit_pct: number; cache_hit_delta_pct: number | null;
+  servfail_pct: number; prev_servfail_pct: number; servfail_delta_pct: number | null;
+  l7_failure_pct: number; prev_l7_failure_pct: number; l7_failure_delta_pct: number | null;
+  active_clients: number; prev_active_clients: number; active_clients_delta_pct: number | null;
+}
 interface Analytics extends Live {
   from: number; to: number; period: string; nodes: Node[];
   traffic: (Volume & { ts: number; node_id: number })[];
   cost: (Volume & { label: string; via_xray: boolean })[];
   domains: Domain[]; dns: DNS[];
   groups: (Volume & { group_id: number; name: string })[];
-  clients: (Volume & { client_id: number; name: string })[];
+  clients: ClientRow[];
+  clients_by_dns?: ClientRow[];
   client_status: Record<'online' | 'active' | 'limited' | 'expired', number>;
+  client_status_history?: ClientStatusPoint[];
   history: History[];
+  outbound_series?: OutboundPoint[];
+  domain_breakdown?: DomainBreakdownItem[];
+  cost_roi?: CostROI;
+  services?: ServiceRollup[];
+  edge_qoe?: EdgeQoE[];
+  dns_node_qoe?: DNSNodeQoE[];
+  abuse?: AbuseReport;
+  comparison?: Comparison;
 }
 
 const L = (key: string) => t('analytics.' + key);
@@ -61,9 +132,11 @@ const elem = (name: string) => $('analytics-' + name);
 const num = (value: number, digits = 1) => new Intl.NumberFormat(getLang(), { maximumFractionDigits: digits }).format(value);
 const gb = (value: number) => num(value / 1e9, 3) + ' GB';
 const pct = (value: number) => num(value, 0) + '%';
+const pct1 = (value: number) => num(value, 1) + '%';
 const series = (labels: string[]): ChartSeries[] => labels.map((label, i) => ({ label, color: chartColors[i % chartColors.length] }));
 const empty = () => '<p class="analytics-empty">' + esc(L('empty')) + '</p>';
 const domainRule = (dest: string) => dest.includes('.') && !dest.includes(':') && !/^\d+(?:\.\d+){3}$/.test(dest);
+const pad2 = (n: number) => (n < 10 ? '0' : '') + n;
 const formatTime = (value: number, timeOnly?: boolean) => new Intl.DateTimeFormat(getLang() === 'fa' ? 'fa-IR-u-ca-persian' : 'en', {
   ...(timeOnly ? {} : { month: 'short', day: 'numeric' }), hour: '2-digit', minute: '2-digit',
 }).format(new Date(value));
@@ -88,6 +161,8 @@ function bars(items: { label: string; value: number; hint?: string }[], format =
     <div class="bar-rail" aria-hidden="true"><i style="width:${100 * item.value / max}%;background:${chartColors[i % chartColors.length]}"></i></div></div>`).join('') + '</div>';
 }
 
+// ---------- Jalali & Gregorian Date Helpers & Calendar Picker ----------
+
 const persianDateInput = new Intl.DateTimeFormat('fa-IR-u-ca-persian', {
   year: 'numeric', month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit',
   hourCycle: 'h23', numberingSystem: 'latn',
@@ -97,61 +172,95 @@ const persianDayUTC = new Intl.DateTimeFormat('en-u-ca-persian', {
 });
 const dateParts = (format: Intl.DateTimeFormat, value: number) => Object.fromEntries(format.formatToParts(value).map(part => [part.type, part.value]));
 
-function readInputDate(field: string) {
-  const date = input(field);
-  if (date.type !== 'text') return new Date(date.value).getTime();
-  const digits = date.value.replace(/[۰-۹٠-٩]/g, digit => String(digit.charCodeAt(0) % 16));
-  const match = /^(\d{1,4})[/-](\d{1,2})[/-](\d{1,2})\s+(\d{1,2}):(\d{2})$/.exec(digits.trim());
-  if (!match) return NaN;
-  const [, year, month, day, hour, minute] = match.map(Number);
-  if (year < 1 || year > 9377 || month < 1 || month > 12 || day < 1 || day > 31 || hour > 23 || minute > 59) return NaN;
+const JALALI_MONTHS_FA = ['فروردین', 'اردیبهشت', 'خرداد', 'تیر', 'مرداد', 'شهریور', 'مهر', 'آبان', 'آذر', 'دی', 'بهمن', 'اسفند'];
+const JALALI_MONTHS_EN = ['Farvardin', 'Ordibehesht', 'Khordad', 'Tir', 'Mordad', 'Shahrivar', 'Mehr', 'Aban', 'Azar', 'Dey', 'Bahman', 'Esfand'];
+const GREG_MONTHS = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
+const DOW_JALALI_FA = ['ش', 'ی', 'د', 'س', 'چ', 'پ', 'ج'];
+const DOW_JALALI_EN = ['Sa', 'Su', 'Mo', 'Tu', 'We', 'Th', 'Fr'];
+const DOW_GREG = ['Su', 'Mo', 'Tu', 'We', 'Th', 'Fr', 'Sa'];
+
+function jalaliDayToUTC(year: number, month: number, day: number): number {
   const wanted = year * 10000 + month * 100 + day;
   const days = 86400000;
-  let first = Date.UTC(year + 620, 0, 1) / days;
-  let last = Date.UTC(year + 623, 0, 1) / days;
+  let first = Math.floor(Date.UTC(year + 620, 0, 1) / days);
+  let last = Math.floor(Date.UTC(year + 623, 0, 1) / days);
   while (first <= last) {
     const midpoint = Math.floor((first + last) / 2);
     const part = dateParts(persianDayUTC, midpoint * days);
     const seen = Number(part.year) * 10000 + Number(part.month) * 100 + Number(part.day);
     if (seen < wanted) { first = midpoint + 1; continue; }
     if (seen > wanted) { last = midpoint - 1; continue; }
-    const base = new Date(midpoint * days);
-    const result = new Date(base.getUTCFullYear(), base.getUTCMonth(), base.getUTCDate(), hour, minute);
-    return result.getHours() === hour && result.getMinutes() === minute ? result.getTime() : NaN;
+    return midpoint * days;
   }
   return NaN;
 }
 
+function jalaliMonthLength(year: number, month: number): number {
+  if (month <= 6) return 31;
+  if (month <= 11) return 30;
+  return Number.isFinite(jalaliDayToUTC(year, 12, 30)) ? 30 : 29;
+}
+
+let calMode: 'jalali' | 'gregorian' = getLang() === 'fa' ? 'jalali' : 'gregorian';
+
+function readInputDate(field: string): number {
+  const raw = input(field).value.replace(/[۰-۹٠-٩]/g, digit => String(digit.charCodeAt(0) % 16)).trim();
+  if (!raw) return NaN;
+  const match = /^(\d{1,4})[/-](\d{1,2})[/-](\d{1,2})[\sT]+(\d{1,2}):(\d{2})$/.exec(raw);
+  if (!match) return NaN;
+  const [, year, month, day, hour, minute] = match.map(Number);
+  if (month < 1 || month > 12 || day < 1 || day > 31 || hour > 23 || minute > 59) return NaN;
+  if (calMode === 'jalali') {
+    if (year < 1 || year > 9377) return NaN;
+    const utcMs = jalaliDayToUTC(year, month, day);
+    if (!Number.isFinite(utcMs)) return NaN;
+    const base = new Date(utcMs);
+    const result = new Date(base.getUTCFullYear(), base.getUTCMonth(), base.getUTCDate(), hour, minute);
+    return result.getHours() === hour && result.getMinutes() === minute ? result.getTime() : NaN;
+  }
+  const result = new Date(year, month - 1, day, hour, minute);
+  if (result.getFullYear() !== year || result.getMonth() !== month - 1 || result.getDate() !== day) return NaN;
+  return result.getTime();
+}
+
 function setInputDate(field: string, value: number) {
   if (!Number.isFinite(value)) return;
-  if (input(field).type === 'text') {
+  if (calMode === 'jalali') {
     const part = dateParts(persianDateInput, value);
     input(field).value = `${part.year}/${part.month}/${part.day} ${part.hour}:${part.minute}`;
     return;
   }
-  const local = new Date(value - new Date(value).getTimezoneOffset() * 60000);
-  input(field).value = local.toISOString().slice(0, 16);
+  const d = new Date(value);
+  input(field).value = `${d.getFullYear()}-${pad2(d.getMonth() + 1)}-${pad2(d.getDate())} ${pad2(d.getHours())}:${pad2(d.getMinutes())}`;
 }
 
-function configureDateInputs() {
-  const persian = getLang() === 'fa';
+function configureDateInputs(mode?: 'jalali' | 'gregorian') {
+  const vals: Record<string, number> = { from: readInputDate('from'), to: readInputDate('to') };
+  if (mode) calMode = mode;
   for (const field of ['from', 'to']) {
     const date = input(field);
-    const value = readInputDate(field);
-    date.type = persian ? 'text' : 'datetime-local';
-    date.placeholder = persian ? L('jalali_format') : '';
+    date.type = 'text';
+    date.placeholder = calMode === 'jalali' ? L('jalali_format') : L('gregorian_format');
     date.title = date.placeholder;
-    date.value = '';
-    setInputDate(field, value);
+    if (Number.isFinite(vals[field])) setInputDate(field, vals[field]);
   }
+  elem('cal-mode').querySelectorAll<HTMLButtonElement>('[data-cal]').forEach(btn => {
+    btn.classList.toggle('is-on', btn.dataset.cal === calMode);
+  });
 }
 
 start(() => {
-  configureDateInputs();
+  configureDateInputs(getLang() === 'fa' ? 'jalali' : 'gregorian');
   const traffic = new AnalyticsChart(elem('traffic'));
+  const outboundChart = new AnalyticsChart(elem('outbound'));
+  const pieCache = new AnalyticsChart(elem('pie-cache'));
+  const pieLayer = new AnalyticsChart(elem('pie-layer'));
+  const pieProto = new AnalyticsChart(elem('pie-proto'));
   const qps = new AnalyticsChart(elem('qps'));
   const latency = new AnalyticsChart(elem('latency'));
+  const clientHistory = new AnalyticsChart(elem('client-history'));
   const resources = new AnalyticsChart(elem('resources'));
+
   let current: Analytics | undefined;
   let live: Live | undefined;
   let liveHistory: History[] = [];
@@ -167,10 +276,120 @@ start(() => {
   let domTotal = 0;
   let domRows: Domain[] = [];
   let domGen = 0;
+  let clientTab: 'bw' | 'dns' = 'bw';
+
+  // Interactive Calendar Popover state
+  let calTarget: 'from' | 'to' | null = null;
+  let calYear = 0;
+  let calMonth = 1;
+  let calHour = 0;
+  let calMin = 0;
+  let calSelectedDay = 0;
+  let calSelectedYear = 0;
+  let calSelectedMonth = 0;
+
+  function openCalendar(field: 'from' | 'to') {
+    calTarget = field;
+    const ts = readInputDate(field);
+    const ref = Number.isFinite(ts) ? ts : Date.now();
+    const d = new Date(ref);
+    calHour = d.getHours();
+    calMin = d.getMinutes();
+    if (calMode === 'jalali') {
+      const part = dateParts(persianDateInput, ref);
+      calYear = calSelectedYear = Number(part.year);
+      calMonth = calSelectedMonth = Number(part.month);
+      calSelectedDay = Number(part.day);
+    } else {
+      calYear = calSelectedYear = d.getFullYear();
+      calMonth = calSelectedMonth = d.getMonth() + 1;
+      calSelectedDay = d.getDate();
+    }
+    renderCalendar();
+    elem('cal-pop').hidden = false;
+  }
+
+  function renderCalendar() {
+    const pop = elem('cal-pop');
+    if (!calTarget) { pop.hidden = true; return; }
+    const isJalali = calMode === 'jalali';
+    const isFa = getLang() === 'fa';
+    const monthNames = isJalali ? (isFa ? JALALI_MONTHS_FA : JALALI_MONTHS_EN) : GREG_MONTHS;
+    const dows = isJalali ? (isFa ? DOW_JALALI_FA : DOW_JALALI_EN) : DOW_GREG;
+
+    let firstDow = 0;
+    let totalDays = 30;
+    let todayY = 0, todayM = 0, todayD = 0;
+    const now = new Date();
+    if (isJalali) {
+      const firstUtc = jalaliDayToUTC(calYear, calMonth, 1);
+      // JS getUTCDay(): 0=Sun..6=Sat -> Jalali Sat=0..Fri=6
+      firstDow = Number.isFinite(firstUtc) ? (new Date(firstUtc).getUTCDay() + 1) % 7 : 0;
+      totalDays = jalaliMonthLength(calYear, calMonth);
+      const tp = dateParts(persianDateInput, now.getTime());
+      todayY = Number(tp.year); todayM = Number(tp.month); todayD = Number(tp.day);
+    } else {
+      firstDow = new Date(calYear, calMonth - 1, 1).getDay();
+      totalDays = new Date(calYear, calMonth, 0).getDate();
+      todayY = now.getFullYear(); todayM = now.getMonth() + 1; todayD = now.getDate();
+    }
+
+    let cells = dows.map(w => `<span class="analytics-cal-dow">${esc(w)}</span>`).join('');
+    for (let i = 0; i < firstDow; i++) cells += '<span></span>';
+    for (let day = 1; day <= totalDays; day++) {
+      const isSel = calYear === calSelectedYear && calMonth === calSelectedMonth && day === calSelectedDay;
+      const isToday = calYear === todayY && calMonth === todayM && day === todayD;
+      const cls = ['analytics-cal-day', isSel ? 'is-selected' : '', isToday ? 'is-today' : ''].filter(Boolean).join(' ');
+      cells += `<button type="button" class="${cls}" data-cal-day="${day}"><bdi>${day}</bdi></button>`;
+    }
+
+    pop.innerHTML = `<div class="analytics-cal-head">
+        <button type="button" class="btn" data-cal-nav="-1" aria-label="Previous month">&lsaquo;</button>
+        <span class="analytics-cal-title">${esc(monthNames[calMonth - 1])} <bdi>${calYear}</bdi></span>
+        <button type="button" class="btn" data-cal-nav="1" aria-label="Next month">&rsaquo;</button>
+      </div>
+      <div class="analytics-cal-grid">${cells}</div>
+      <div class="analytics-cal-foot">
+        <div class="analytics-cal-time">
+          <span>${esc(L('time'))}</span>
+          <input type="number" id="analytics-cal-hh" min="0" max="23" value="${pad2(calHour)}" aria-label="Hour">
+          <span>:</span>
+          <input type="number" id="analytics-cal-mm" min="0" max="59" value="${pad2(calMin)}" aria-label="Minute">
+        </div>
+        <button type="button" class="btn" data-cal-today>${esc(L('today'))}</button>
+      </div>`;
+  }
+
+  function applyCalSelection(year: number, month: number, day: number) {
+    if (!calTarget) return;
+    const hhEl = document.getElementById('analytics-cal-hh') as HTMLInputElement | null;
+    const mmEl = document.getElementById('analytics-cal-mm') as HTMLInputElement | null;
+    calHour = Math.max(0, Math.min(23, Number(hhEl?.value ?? calHour) || 0));
+    calMin = Math.max(0, Math.min(59, Number(mmEl?.value ?? calMin) || 0));
+    calSelectedYear = year; calSelectedMonth = month; calSelectedDay = day;
+    let ms = NaN;
+    if (calMode === 'jalali') {
+      const utcMs = jalaliDayToUTC(year, month, day);
+      if (Number.isFinite(utcMs)) {
+        const base = new Date(utcMs);
+        ms = new Date(base.getUTCFullYear(), base.getUTCMonth(), base.getUTCDate(), calHour, calMin).getTime();
+      }
+    } else {
+      ms = new Date(year, month - 1, day, calHour, calMin).getTime();
+    }
+    if (Number.isFinite(ms)) setInputDate(calTarget, ms);
+    elem('cal-pop').hidden = true;
+    calTarget = null;
+  }
 
   const nodeName = (id: number) => {
     const node = current?.nodes.find(node => node.id === id);
     return node?.local ? L('panel') : node?.name || (id ? '#' + id : '—');
+  };
+  const nodeBtn = (id: number, fallbackName?: string) => {
+    const label = fallbackName || nodeName(id);
+    if (!id || id <= 0) return esc(label);
+    return `<button type="button" class="analytics-node-btn" data-node-stats="${id}">${esc(label)}</button>`;
   };
   const groupName = (id: number, fallback?: string) => {
     if (fallback) return fallback;
@@ -195,6 +414,11 @@ start(() => {
       : '';
     return `<span class="dom-b ${cls}"${title}>${esc(probeLabel(status))}</span>`;
   };
+  const costLabel = (label: string, viaXray: boolean) => {
+    const map: Record<string, string> = { 'Foreign Direct': 'foreign', 'Iran Direct': 'iran_direct', 'Other Direct': 'other_direct' };
+    return viaXray ? (label === 'Other' ? L('other') : label || L('tunnel')) : L(map[label] || 'other_direct');
+  };
+
   function drawGroupFilterOptions() {
     const sel = select('dom-group');
     const prev = sel.value;
@@ -242,7 +466,7 @@ start(() => {
         return `<tr class="${highBwOpen ? 'dom-open-hi' : ''}">`
           + `<td class="mono" dir="ltr">${domainDetailButton(dest, row.group_id, row.node_id)}${badges}${openHint}</td>`
           + `<td>${esc(groupName(row.group_id, row.group_name))}</td>`
-          + `<td><div>${esc(row.node_name || nodeName(row.node_id))}</div><div>${routeBadge}</div></td>`
+          + `<td><div>${nodeBtn(row.node_id, row.node_name)}</div><div>${routeBadge}</div></td>`
           + `<td class="mono money"><bdi>${esc(bytes(row.down))}</bdi></td>`
           + `<td class="mono money"><bdi>${esc(bytes(row.up))}</bdi></td>`
           + `<td class="mono money"><bdi>${esc(bytes(row.total))}</bdi></td>`
@@ -261,14 +485,26 @@ start(() => {
     $<HTMLButtonElement>('analytics-dom-next').disabled = domPage >= pages;
   }
 
+  function drawDomainChart() {
+    if (current?.domain_breakdown && current.domain_breakdown.length) {
+      elem('domain-chart').innerHTML = bars(
+        current.domain_breakdown.map(item => ({
+          label: item.is_other ? L('other') : item.label,
+          value: item.total,
+          hint: `${L('down')} ${bytes(item.down)} · ${L('up')} ${bytes(item.up)}`,
+        })),
+        gb,
+      );
+      return;
+    }
+    const src = domRows.length ? domRows : current?.domains || [];
+    elem('domain-chart').innerHTML = bars(src.slice(0, 8).map(item => ({ label: domName(item), value: item.total })), gb);
+  }
+
   async function loadDomains(resetPage = false) {
     if (resetPage) domPage = 1;
-    const params = query();
-    const selected = select('range').value;
-    const fixed = activeRange();
-    if (selected === 'custom' && !fixed) return;
-    if (fixed) { params.set('from', String(fixed[0])); params.set('to', String(fixed[1])); }
-    else params.set('range', selected);
+    const params = filterParams();
+    if (!params) return;
     const q = input('dom-q').value.trim();
     const gid = select('dom-group').value;
     const layer = select('dom-layer').value;
@@ -284,27 +520,35 @@ start(() => {
       if (stamp !== domGen) return;
       domRows = res.rows || res.domains || res.items || [];
       domTotal = res.total ?? domRows.length;
-      if (domPage === 1 && !q && !gid && !layer) {
-        elem('domain-chart').innerHTML = bars(domRows.slice(0, 8).map(item => ({ label: domName(item), value: item.total })), gb);
-      }
+      if (domPage === 1 && !q && !gid && !layer) drawDomainChart();
       drawDomainsTable();
     } catch {
       if (stamp !== domGen) return;
-      // Fallback to analytics.domains if /analytics/domains is unavailable
       if (current?.domains) {
         domRows = current.domains;
         domTotal = current.domains.length;
-        elem('domain-chart').innerHTML = bars(domRows.slice(0, 8).map(item => ({ label: domName(item), value: item.total })), gb);
+        drawDomainChart();
         drawDomainsTable();
       }
     }
   }
+
   const activeRange = () => zoomed || (select('range').value === 'custom' ? custom : undefined);
   const query = () => {
     const params = new URLSearchParams();
     if (select('node').value) params.set('node_id', select('node').value);
     return params;
   };
+  const filterParams = () => {
+    const params = query();
+    const selected = select('range').value;
+    const fixed = activeRange();
+    if (selected === 'custom' && !fixed) return null;
+    if (fixed) { params.set('from', String(fixed[0])); params.set('to', String(fixed[1])); }
+    else params.set('range', selected);
+    return params;
+  };
+
   const showMessage = () => {
     const fixed = activeRange();
     const from = fixed?.[0] ?? current?.from;
@@ -319,18 +563,64 @@ start(() => {
   };
   const gauge = (label: string, value: string, progress?: number, detail?: string) => {
     const ring = progress === undefined ? '' : `<div class="analytics-gauge" aria-hidden="true" style="--progress:${Math.max(0, Math.min(100, progress))}%"></div>`;
-    return `<article class="c-card analytics-kpi">${ring}<div><span class="label">${esc(label)}</span><bdi class="value">${esc(value)}</bdi>${detail ? `<small dir="auto">${esc(detail)}</small>` : ''}</div></article>`;
+    return `<article class="c-card analytics-kpi">${ring}<div><span class="label">${esc(label)}</span><bdi class="value">${esc(value)}</bdi>${detail ? `<small dir="auto"><bdi>${esc(detail)}</bdi></small>` : ''}</div></article>`;
   };
+
+  function drawKPIs() {
+    const c = current?.comparison;
+    const wrap = elem('kpis');
+    if (!c) { wrap.innerHTML = ''; wrap.hidden = true; return; }
+    wrap.hidden = false;
+    const deltaHtml = (delta: number | null | undefined, lowerIsBetter: boolean) => {
+      if (delta === null || delta === undefined || !Number.isFinite(delta)) {
+        return `<span class="kpi-delta kpi-delta--flat">—</span>`;
+      }
+      const rounded = Math.abs(delta) < 0.05 ? 0 : delta;
+      const sign = rounded > 0 ? '+' : '';
+      const cls = rounded === 0
+        ? 'kpi-delta--flat'
+        : (lowerIsBetter ? (rounded < 0 ? 'kpi-delta--good' : 'kpi-delta--bad') : (rounded > 0 ? 'kpi-delta--good' : 'kpi-delta--bad'));
+      return `<span class="kpi-delta ${cls}"><bdi>${sign}${esc(num(rounded, 1))}%</bdi></span>`;
+    };
+    const card = (label: string, value: string, delta: number | null | undefined, lowerIsBetter = false) =>
+      `<article class="c-card analytics-kpi-card"><span class="label">${esc(label)}</span><bdi class="value">${esc(value)}</bdi><div class="kpi-foot">${deltaHtml(delta, lowerIsBetter)}<span>${esc(L('vs_prev'))}</span></div></article>`;
+
+    wrap.innerHTML = [
+      card(L('kpi_total_traffic'), bytes(c.total_bytes || 0), c.total_bytes_delta_pct, false),
+      card(L('kpi_expensive'), bytes(c.expensive_bytes || 0), c.expensive_delta_pct, true),
+      card(L('kpi_dns_queries'), num(c.dns_queries || 0, 0), c.dns_queries_delta_pct, false),
+      card(L('kpi_cache_hit'), pct1(c.cache_hit_pct || 0), c.cache_hit_delta_pct, false),
+      card(L('kpi_servfail'), num(c.servfail_pct || 0, 2) + '%', c.servfail_delta_pct, true),
+      card(L('kpi_l7_fail'), num(c.l7_failure_pct || 0, 2) + '%', c.l7_failure_delta_pct, true),
+      card(L('kpi_active_clients'), num(c.active_clients || 0, 0), c.active_clients_delta_pct, false),
+    ].join('');
+  }
+
   function drawSystem() {
     if (!live) return;
     const data = live.system;
     const average = (field: 'cpu_pct' | 'mem_pct' | 'disk_pct') => data.reduce((sum, node) => sum + node[field], 0) / data.length;
     const speed = (sum: number) => `${num(sum * 8 / 1e6, 2)} Mbps · ${num(sum / 1e6, 2)} MB/s`;
     const db = live.database;
+
+    const hw: HardwareTotals = live.hardware_totals || {
+      cpus: data.reduce((s, x) => s + (x.cpus || 0), 0),
+      mem_used: data.reduce((s, x) => s + (x.mem_used || 0), 0),
+      mem_total: data.reduce((s, x) => s + (x.mem_total || 0), 0),
+      disk_used: data.reduce((s, x) => s + (x.disk_used || 0), 0),
+      disk_total: data.reduce((s, x) => s + (x.disk_total || 0), 0),
+      nodes_reporting: data.length,
+    };
+    const cpuDetail = hw.cpus > 0
+      ? t('analytics.cores', { count: num(hw.cpus, 0) }) + (hw.nodes_reporting > 1 ? ' · ' + t('analytics.nodes_reporting', { count: num(hw.nodes_reporting, 0) }) : '')
+      : undefined;
+    const ramDetail = hw.mem_total > 0 ? `${bytes(hw.mem_used)} / ${bytes(hw.mem_total)}` : undefined;
+    const diskDetail = hw.disk_total > 0 ? `${bytes(hw.disk_used)} / ${bytes(hw.disk_total)}` : undefined;
+
     elem('system').innerHTML = (data.length ? [
-      gauge(L('cpu'), pct(average('cpu_pct')), average('cpu_pct')),
-      gauge(L('ram'), pct(average('mem_pct')), average('mem_pct')),
-      gauge(L('disk'), pct(average('disk_pct')), average('disk_pct')),
+      gauge(L('cpu'), pct(average('cpu_pct')), average('cpu_pct'), cpuDetail),
+      gauge(L('ram'), pct(average('mem_pct')), average('mem_pct'), ramDetail),
+      gauge(L('disk'), pct(average('disk_pct')), average('disk_pct'), diskDetail),
       gauge(L('uptime'), duration(Math.min(...data.map(x => x.uptime)))),
       gauge(L('up'), speed(data.reduce((sum, x) => sum + x.tx_bps, 0))),
       gauge(L('down'), speed(data.reduce((sum, x) => sum + x.rx_bps, 0))),
@@ -338,23 +628,356 @@ start(() => {
       gauge(L('db'), db.timescaledb ? 'TimescaleDB' : 'PostgreSQL', undefined, db.pgbouncer ? 'PgBouncer' : undefined) +
       gauge(L('dropped'), num(db.dropped, 0));
   }
+
+  function drawNodeSplit() {
+    const a = current;
+    if (!a || !a.traffic.length) { elem('node-split').innerHTML = empty(); return; }
+    const byNode = new Map<number, Volume>();
+    for (const row of a.traffic) {
+      const cur = byNode.get(row.node_id) || { up: 0, down: 0, total: 0 };
+      cur.up += row.up; cur.down += row.down; cur.total += row.total;
+      byNode.set(row.node_id, cur);
+    }
+    const list = [...byNode.entries()].sort((x, y) => y[1].total - x[1].total);
+    const maxTotal = list[0]?.[1].total || 1;
+    elem('node-split').innerHTML = '<div class="analytics-split-list">' + list.map(([id, v]) => {
+      const downPct = Math.max(0, Math.min(100, (v.down / maxTotal) * 100));
+      const upPct = Math.max(0, Math.min(100 - downPct, (v.up / maxTotal) * 100));
+      return `<div class="analytics-split-row">
+        <div class="analytics-split-head">
+          ${nodeBtn(id)}
+          <div class="analytics-split-vals mono">
+            <span title="${esc(L('down'))}">↓ <bdi>${esc(bytes(v.down))}</bdi></span>
+            <span title="${esc(L('up'))}">↑ <bdi>${esc(bytes(v.up))}</bdi></span>
+          </div>
+        </div>
+        <div class="analytics-split-bar" aria-hidden="true">
+          <i class="analytics-split-down" style="width:${downPct}%"></i>
+          <i class="analytics-split-up" style="width:${upPct}%"></i>
+        </div>
+      </div>`;
+    }).join('') + '</div>';
+  }
+
+  function drawOutboundSeries() {
+    const list = current?.outbound_series || [];
+    if (!list.length) {
+      outboundChart.render({ title: L('outbound_series'), series: [], points: [], mode: 'area', format: bytes, time: formatTime, empty: L('empty') });
+      return;
+    }
+    const tagTotals = new Map<string, { label: string; via_xray: boolean; total: number }>();
+    for (const p of list) {
+      const key = `${p.via_xray ? 'x' : 'd'}:${p.label}`;
+      const cur = tagTotals.get(key) || { label: p.label, via_xray: p.via_xray, total: 0 };
+      cur.total += p.total;
+      tagTotals.set(key, cur);
+    }
+    const ordered = [...tagTotals.entries()].sort((a, b) => b[1].total - a[1].total);
+    const keys = ordered.map(([k]) => k);
+    const labels = ordered.map(([, v]) => costLabel(v.label, v.via_xray));
+    const mode = select('outbound-mode').value as 'area' | 'bar';
+    outboundChart.render({
+      title: L('outbound_series'),
+      series: series(labels),
+      points: rows(list, r => ({ ts: r.ts, index: keys.indexOf(`${r.via_xray ? 'x' : 'd'}:${r.label}`), values: [r.total] }), keys.length),
+      mode,
+      stack: true,
+      format: bytes,
+      time: formatTime,
+      empty: L('empty'),
+    });
+  }
+
+  function drawCostAndROI() {
+    const a = current;
+    if (!a) return;
+    const roi = a.cost_roi;
+    if (roi) {
+      const total = (roi.expensive_bytes || 0) + (roi.direct_foreign_bytes || 0) + (roi.other_direct_bytes || 0);
+      const expBar = total > 0 ? `<div class="analytics-roi-bar" aria-hidden="true">
+        ${roi.expensive_bytes > 0 ? `<i class="roi-exp" style="flex:${roi.expensive_bytes}"></i>` : ''}
+        ${roi.direct_foreign_bytes > 0 ? `<i class="roi-dir" style="flex:${roi.direct_foreign_bytes}"></i>` : ''}
+        ${roi.other_direct_bytes > 0 ? `<i class="roi-oth" style="flex:${roi.other_direct_bytes}"></i>` : ''}
+      </div>` : '';
+      const legend = `<div class="analytics-roi-legend">
+        <span><i style="background:#cf6f31"></i>${esc(L('expensive_tunnel'))}: <bdi class="mono">${esc(bytes(roi.expensive_bytes || 0))} (${esc(pct1(roi.expensive_pct || 0))})</bdi></span>
+        <span><i style="background:#4b9b5b"></i>${esc(L('direct_foreign'))}: <bdi class="mono">${esc(bytes(roi.direct_foreign_bytes || 0))}</bdi></span>
+        ${roi.other_direct_bytes > 0 ? `<span><i style="background:#6074af"></i>${esc(L('other_direct'))}: <bdi class="mono">${esc(bytes(roi.other_direct_bytes))}</bdi></span>` : ''}
+      </div>`;
+      const metrics = `<div class="analytics-roi-metrics">
+        <div class="analytics-roi-box"><small>${esc(L('saved_bandwidth'))}</small><b class="mono"><bdi>${esc(bytes(roi.estimated_saved_bytes || 0))}</bdi></b></div>
+        <div class="analytics-roi-box"><small>${esc(L('potential_savings'))}</small><b class="mono"><bdi>${esc(bytes(roi.potential_savings_bytes || 0))}</bdi></b></div>
+      </div>`;
+      const cands = roi.bypass_candidates || [];
+      const candHtml = cands.length
+        ? `<h3>${esc(L('bypass_candidates'))}</h3><div class="analytics-table-wrap"><table class="analytics-table">
+            <thead><tr><th>${esc(L('domain'))}</th><th>${esc(L('total'))}</th><th>${esc(L('action'))}</th></tr></thead>
+            <tbody>${cands.slice(0, 6).map(c => {
+              const badges = (c.cdn_suspect ? '<span class="dom-b dom-b--cdn">CDN</span>' : '') + probeBadge(c.probe_status);
+              return `<tr>
+                <td class="mono" dir="ltr"><bdi>${esc(c.dest)}</bdi>${badges ? ` <span class="dom-badges">${badges}</span>` : ''}</td>
+                <td class="mono money"><bdi>${esc(bytes(c.total))}</bdi></td>
+                <td>${domainRule(c.dest) ? `<button type="button" class="btn" data-roi-bypass="${esc(c.dest)}">${esc(L('bypass'))}</button>` : '—'}</td>
+              </tr>`;
+            }).join('')}</tbody>
+          </table></div>`
+        : '';
+      elem('roi').innerHTML = expBar + legend + metrics + candHtml;
+    } else {
+      elem('roi').innerHTML = '';
+    }
+
+    const cost = a.cost.map(item => ({
+      label: costLabel(item.label, item.via_xray),
+      value: item.total,
+      hint: `${L('up')} ${bytes(item.up)} · ${L('down')} ${bytes(item.down)}`,
+    }));
+    const costTotal = cost.reduce((sum, item) => sum + item.value, 0);
+    const costStrip = !roi && costTotal ? '<div class="analytics-cost-strip" aria-hidden="true">' + cost.map((item, i) =>
+      `<i style="flex:${item.value};background:${chartColors[i % chartColors.length]}"></i>`).join('') + '</div>' : '';
+    elem('cost').innerHTML = costStrip + bars(cost, bytes, costTotal);
+  }
+
+  function drawDNSPies() {
+    const d = current?.dns || [];
+    const sumField = (field: keyof Omit<DNS, 'ts'>) => d.reduce((s, r) => s + (Number(r[field]) || 0), 0);
+    const renderPie = (chart: AnalyticsChart, title: string, items: [string, number][], colors: string[]) => {
+      const total = items.reduce((s, [, v]) => s + v, 0);
+      chart.render({
+        title,
+        series: items.map(([label], i) => ({ label, color: colors[i % colors.length] })),
+        points: total > 0 ? [{ ts: 0, values: items.map(([, v]) => v) }] : [],
+        mode: 'pie',
+        format: v => num(v, 0),
+        time: formatTime,
+        empty: L('empty'),
+      });
+    };
+    renderPie(pieCache, L('cache'), [[L('hits'), sumField('hits')], [L('misses'), sumField('misses')]], ['#4b9b5b', '#cf6f31']);
+    renderPie(pieLayer, L('layer'), [[L('direct'), sumField('direct')], ['L7', sumField('l7')], ['L4', sumField('l4')]], ['#4378dd', '#955ccc', '#168f93']);
+    renderPie(pieProto, L('protocol'), [['UDP', sumField('udp')], ['TCP', sumField('tcp')], ['DoT', sumField('dot')], ['DoH', sumField('doh')]], ['#4378dd', '#168f93', '#d34d86', '#a0792b']);
+  }
+
+  function drawDNSQoETable() {
+    const list = current?.dns_node_qoe || [];
+    const wrap = elem('dns-qoe');
+    if (!list.length) { wrap.innerHTML = empty(); return; }
+    wrap.innerHTML = `<table class="analytics-table">
+      <thead><tr>
+        <th>${esc(L('server'))}</th>
+        <th>${esc(L('queries'))}</th>
+        <th>${esc(L('cache_hit_pct'))}</th>
+        <th>p50</th>
+        <th>p95</th>
+        <th>p99</th>
+        <th>${esc(L('servfail_rate'))}</th>
+      </tr></thead>
+      <tbody>${list.map(r => {
+        const sfCls = r.servfail_rate_pct >= 5 ? 'analytics-badge--err' : r.servfail_rate_pct >= 1 ? 'analytics-badge--warn' : 'analytics-badge--ok';
+        return `<tr>
+          <td>${nodeBtn(r.node_id, r.node_name)}</td>
+          <td class="mono money"><bdi>${esc(num(r.queries, 0))}</bdi></td>
+          <td class="mono money"><bdi>${esc(pct1(r.cache_hit_pct))}</bdi></td>
+          <td class="mono money"><bdi>${esc(num(r.p50, 1))} ms</bdi></td>
+          <td class="mono money"><bdi>${esc(num(r.p95, 1))} ms</bdi></td>
+          <td class="mono money"><bdi>${esc(num(r.p99, 1))} ms</bdi></td>
+          <td class="mono money"><span class="analytics-badge ${sfCls}"><bdi>${esc(num(r.servfail_rate_pct, 2))}%</bdi></span></td>
+        </tr>`;
+      }).join('')}</tbody>
+    </table>`;
+  }
+
+  function drawServicesTable() {
+    const list = current?.services || [];
+    const wrap = elem('services');
+    if (!list.length) { wrap.innerHTML = empty(); return; }
+    wrap.innerHTML = `<table class="analytics-table">
+      <thead><tr>
+        <th>${esc(L('service_group'))}</th>
+        <th>${esc(L('down'))}</th>
+        <th>${esc(L('up'))}</th>
+        <th>${esc(L('total'))}</th>
+        <th>${esc(L('conns'))}</th>
+        <th>${esc(L('l7_fail_pct'))}</th>
+        <th>${esc(L('reset_timeout_tls'))}</th>
+        <th>${esc(L('dns_queries'))}</th>
+        <th>${esc(L('servfail_rate'))}</th>
+      </tr></thead>
+      <tbody>${list.map(r => {
+        const failCls = r.failure_rate_pct >= 5 ? 'analytics-badge--err' : r.failure_rate_pct >= 1 ? 'analytics-badge--warn' : 'analytics-badge--ok';
+        return `<tr>
+          <td>${esc(r.name || '#' + r.group_id)}</td>
+          <td class="mono money"><bdi>${esc(bytes(r.down))}</bdi></td>
+          <td class="mono money"><bdi>${esc(bytes(r.up))}</bdi></td>
+          <td class="mono money"><bdi>${esc(bytes(r.total))}</bdi></td>
+          <td class="mono money"><bdi>${esc(num(r.conns, 0))}</bdi></td>
+          <td class="mono money"><span class="analytics-badge ${failCls}"><bdi>${esc(num(r.failure_rate_pct, 2))}%</bdi></span></td>
+          <td class="mono money"><bdi>${esc(num(r.reset_conns, 0))} / ${esc(num(r.timeout_conns, 0))} / ${esc(num(r.tls_fail_conns, 0))}</bdi></td>
+          <td class="mono money"><bdi>${esc(num(r.dns_queries, 0))}</bdi></td>
+          <td class="mono money"><bdi>${esc(num(r.servfail_rate_pct, 2))}%</bdi></td>
+        </tr>`;
+      }).join('')}</tbody>
+    </table>`;
+  }
+
+  function drawEdgeQoETable() {
+    const list = current?.edge_qoe || [];
+    const wrap = elem('edge-qoe');
+    if (!list.length) { wrap.innerHTML = empty(); return; }
+    wrap.innerHTML = `<table class="analytics-table">
+      <thead><tr>
+        <th>${esc(L('edge_node'))}</th>
+        <th>${esc(L('total_conns'))}</th>
+        <th>${esc(L('closed'))}</th>
+        <th>${esc(L('failed'))}</th>
+        <th>${esc(L('refused'))}</th>
+        <th>${esc(L('reset'))}</th>
+        <th>${esc(L('timeout'))}</th>
+        <th>${esc(L('tls_fail'))}</th>
+        <th>${esc(L('failure_rate'))}</th>
+      </tr></thead>
+      <tbody>${list.map(r => {
+        const failCls = r.failure_rate_pct >= 5 ? 'analytics-badge--err' : r.failure_rate_pct >= 1 ? 'analytics-badge--warn' : 'analytics-badge--ok';
+        return `<tr>
+          <td>${nodeBtn(r.node_id, r.node_name)}</td>
+          <td class="mono money"><bdi>${esc(num(r.total_conns, 0))}</bdi></td>
+          <td class="mono money"><bdi>${esc(num(r.closed_conns, 0))}</bdi></td>
+          <td class="mono money"><bdi>${esc(num(r.failed_conns, 0))}</bdi></td>
+          <td class="mono money"><bdi>${esc(num(r.refused_conns, 0))}</bdi></td>
+          <td class="mono money"><bdi>${esc(num(r.reset_conns, 0))}</bdi></td>
+          <td class="mono money"><bdi>${esc(num(r.timeout_conns, 0))}</bdi></td>
+          <td class="mono money"><bdi>${esc(num(r.tls_fail_conns, 0))}</bdi></td>
+          <td class="mono money"><span class="analytics-badge ${failCls}"><bdi>${esc(num(r.failure_rate_pct, 2))}%</bdi></span></td>
+        </tr>`;
+      }).join('')}</tbody>
+    </table>`;
+  }
+
+  function drawClients() {
+    const a = current;
+    if (!a) return;
+    if (clientTab === 'dns') {
+      const list = a.clients_by_dns && a.clients_by_dns.length
+        ? a.clients_by_dns
+        : [...a.clients].filter(c => (c.queries || 0) > 0).sort((x, y) => (y.queries || 0) - (x.queries || 0));
+      elem('clients').innerHTML = bars(
+        list.slice(0, 10).map(r => ({
+          label: r.name || '#' + r.client_id,
+          value: r.queries || 0,
+          hint: r.total ? bytes(r.total) : undefined,
+        })),
+        v => num(v, 0),
+      );
+    } else {
+      elem('clients').innerHTML = bars(
+        a.clients.slice(0, 10).map(r => ({
+          label: r.name || '#' + r.client_id,
+          value: r.total,
+          hint: r.queries ? `${num(r.queries, 0)} ${L('queries')}` : undefined,
+        })),
+        gb,
+      );
+    }
+    const hist = a.client_status_history || [];
+    clientHistory.render({
+      title: L('client_status_history'),
+      series: [
+        { label: L('online'), color: '#4b9b5b' },
+        { label: L('active'), color: '#4378dd' },
+        { label: L('limited'), color: '#cf6f31' },
+        { label: L('expired'), color: '#d34d86' },
+      ],
+      points: hist.map(p => ({ ts: p.ts, values: [p.online, p.active, p.limited, p.expired] })),
+      mode: 'area',
+      stack: true,
+      format: v => num(v, 0),
+      time: formatTime,
+      empty: L('empty'),
+    });
+    elem('client-status').innerHTML = Object.entries(a.client_status).map(([status, value]) => `<strong>${esc(L(status))} <bdi>${esc(num(value, 0))}</bdi></strong>`).join('');
+  }
+
+  function drawAbuse() {
+    const ab = current?.abuse;
+    const hopEl = elem('abuse-hopping');
+    const spkEl = elem('abuse-spikes');
+    const hops = ab?.ip_hopping || [];
+    if (!hops.length) {
+      hopEl.innerHTML = `<p class="analytics-empty">${esc(L('no_abuse'))}</p>`;
+    } else {
+      hopEl.innerHTML = `<table class="analytics-table">
+        <thead><tr>
+          <th>${esc(L('client'))}</th>
+          <th>${esc(L('distinct_ips'))}</th>
+          <th>${esc(L('sample_ips'))}</th>
+          <th>${esc(L('total'))}</th>
+        </tr></thead>
+        <tbody>${hops.map(h => `<tr>
+          <td>${esc(h.client_name || '#' + h.client_id)}</td>
+          <td class="mono money"><span class="analytics-badge analytics-badge--err"><bdi>${esc(num(h.distinct_ips, 0))} / ${esc(num(h.max_devices, 0))}</bdi></span></td>
+          <td class="mono" dir="ltr"><bdi>${esc((h.sample_ips || []).slice(0, 4).join(', '))}</bdi></td>
+          <td class="mono money"><bdi>${esc(bytes(h.total_bytes || 0))}</bdi></td>
+        </tr>`).join('')}</tbody>
+      </table>`;
+    }
+    const spikes = ab?.spikes || [];
+    if (!spikes.length) {
+      spkEl.innerHTML = `<p class="analytics-empty">${esc(L('no_abuse'))}</p>`;
+    } else {
+      const fmtVal = (v: number, unit: string) => unit === 'bytes' ? bytes(v) : `${num(v, 1)}${unit ? ' ' + unit : ''}`;
+      spkEl.innerHTML = `<table class="analytics-table">
+        <thead><tr>
+          <th>${esc(L('spike_type'))}</th>
+          <th>${esc(L('spike_target'))}</th>
+          <th>${esc(L('spike_current'))}</th>
+          <th>${esc(L('spike_prev'))}</th>
+          <th>${esc(L('spike_ratio'))}</th>
+        </tr></thead>
+        <tbody>${spikes.map(s => `<tr>
+          <td><span class="analytics-badge analytics-badge--warn">${esc(s.kind)}</span></td>
+          <td><bdi>${esc(s.label)}</bdi></td>
+          <td class="mono money"><bdi>${esc(fmtVal(s.current_value, s.unit))}</bdi></td>
+          <td class="mono money"><bdi>${esc(fmtVal(s.previous_value, s.unit))}</bdi></td>
+          <td class="mono money"><span class="analytics-badge analytics-badge--err"><bdi>${esc(num(s.ratio, 1))}×</bdi></span></td>
+        </tr>`).join('')}</tbody>
+      </table>`;
+    }
+  }
+
   function drawResources() {
     const history = select('history-mode').value === 'live' ? liveHistory : current?.history || [];
     const ids = [...new Set(history.map(item => item.node_id))];
     const labels = ids.flatMap(id => [`${nodeName(id)} · ${L('cpu')}`, `${nodeName(id)} · ${L('ram')}`]);
-    resources.render({ title: L('resources'), points: rows(history, r => ({ ts: r.ts, index: 2 * ids.indexOf(r.node_id), values: [r.cpu_pct, r.mem_pct] }), labels.length),
-      series: series(labels), mode: 'area', format: pct, time: formatTime, empty: L('empty') });
+    resources.render({
+      title: L('resources'),
+      points: rows(history, r => ({ ts: r.ts, index: 2 * ids.indexOf(r.node_id), values: [r.cpu_pct, r.mem_pct] }), labels.length),
+      series: series(labels),
+      mode: 'area',
+      format: pct,
+      time: formatTime,
+      empty: L('empty'),
+    });
   }
+
   function draw() {
     showMessage();
+    drawKPIs();
     drawSystem();
     drawResources();
     if (!current) return;
     const a = current;
     const ids = [...new Set(a.traffic.map(item => item.node_id))];
     const mode = select('mode').value as 'bar' | 'area' | 'pie';
-    traffic.render({ title: L('traffic'), series: series(ids.map(nodeName)), points: rows(a.traffic, r => ({ ts: r.ts, index: ids.indexOf(r.node_id), values: [r.total] }), ids.length),
-      mode, format: bytes, time: formatTime, empty: L('empty'), stack: true,
+    traffic.render({
+      title: L('traffic'),
+      series: series(ids.map(nodeName)),
+      points: rows(a.traffic, r => ({ ts: r.ts, index: ids.indexOf(r.node_id), values: [r.total] }), ids.length),
+      mode,
+      format: bytes,
+      time: formatTime,
+      empty: L('empty'),
+      stack: true,
+      onSeriesClick: i => { const id = ids[i]; if (id) void openNodeStatsModal(id); },
       brush: (from, to) => {
         const bucket = a.period === '1d' ? 86400000 : a.period === '1h' ? 3600000 : 300000;
         zoomed = [Math.max(a.from, from), Math.min(a.to, to + bucket)];
@@ -362,31 +985,42 @@ start(() => {
         void load();
       },
     });
-    const costLabels: Record<string, string> = { 'Foreign Direct': 'foreign', 'Iran Direct': 'iran_direct', 'Other Direct': 'other_direct' };
-    const cost = a.cost.map(item => ({
-      label: item.via_xray ? (item.label === 'Other' ? L('other') : item.label || L('tunnel')) : L(costLabels[item.label] || 'other_direct'),
-      value: item.total, hint: `${L('up')} ${bytes(item.up)} · ${L('down')} ${bytes(item.down)}`,
-    }));
-    const costTotal = cost.reduce((sum, item) => sum + item.value, 0);
-    const costStrip = costTotal ? '<div class="analytics-cost-strip" aria-hidden="true">' + cost.map((item, i) =>
-      `<i style="flex:${item.value};background:${chartColors[i % chartColors.length]}"></i>`).join('') + '</div>' : '';
-    elem('cost').innerHTML = costStrip + bars(cost, bytes, costTotal);
+    drawNodeSplit();
+    drawOutboundSeries();
+    drawCostAndROI();
+    drawDNSPies();
     drawGroupFilterOptions();
-    if (!domRows.length && a.domains.length) {
-      elem('domain-chart').innerHTML = bars(a.domains.slice(0, 8).map(item => ({ label: domName(item), value: item.total })), gb);
-    }
+    drawDomainChart();
+
     const d = a.dns;
     qps.render({ title: L('qps'), series: series([L('qps')]), points: d.map(p => ({ ts: p.ts, values: [p.qps] })), mode: 'area', format: v => num(v) + ' q/s', time: formatTime, empty: L('empty') });
-    latency.render({ title: L('latency'), series: series(['p50', 'p95']), points: d.map(p => ({ ts: p.ts, values: [p.p50, p.p95] })), mode: 'area', format: v => num(v) + ' ms', time: formatTime, empty: L('empty') });
-    const breakdown = (key: string, entries: [string, keyof Omit<DNS, 'ts'>][]) => {
-      const items = entries.map(([label, field]) => ({ label, value: d.reduce((sum, row) => sum + row[field], 0) }));
-      const total = items.reduce((sum, item) => sum + item.value, 0);
-      return `<div class="analytics-breakdown"><h3>${esc(L(key))}</h3>${total ? bars(items, v => `${pct(100 * v / total)} · ${num(v, 0)}`, total) : empty()}</div>`;
-    };
-    elem('distribution').innerHTML = d.length ? breakdown('cache', [[L('hits'), 'hits'], [L('misses'), 'misses']]) + breakdown('layer', [[L('direct'), 'direct'], ['L7', 'l7'], ['L4', 'l4']]) + breakdown('protocol', [['UDP', 'udp'], ['TCP', 'tcp'], ['DoT', 'dot'], ['DoH', 'doh']]) : empty();
+    latency.render({
+      title: L('latency'),
+      series: series(['p50', 'p95', 'p99']),
+      points: d.map(p => ({ ts: p.ts, values: [p.p50, p.p95, p.p99 ?? 0] })),
+      mode: 'area',
+      format: v => num(v) + ' ms',
+      time: formatTime,
+      empty: L('empty'),
+    });
+    const sfBadge = elem('servfail-badge');
+    const totalHitsMisses = d.reduce((s, r) => s + r.hits + r.misses, 0);
+    const totalServfail = d.reduce((s, r) => s + (r.servfail || 0), 0);
+    const sfPct = a.comparison ? a.comparison.servfail_pct : (totalHitsMisses > 0 ? (100 * totalServfail / totalHitsMisses) : null);
+    if (sfPct !== null && Number.isFinite(sfPct)) {
+      sfBadge.hidden = false;
+      sfBadge.className = 'analytics-badge ' + (sfPct >= 5 ? 'analytics-badge--err' : sfPct >= 1 ? 'analytics-badge--warn' : 'analytics-badge--ok');
+      sfBadge.innerHTML = `${esc(L('servfail_rate'))}: <bdi class="mono">${esc(num(sfPct, 2))}%</bdi>`;
+    } else {
+      sfBadge.hidden = true;
+    }
+
+    drawDNSQoETable();
+    drawServicesTable();
+    drawEdgeQoETable();
     elem('groups').innerHTML = bars(a.groups.map(r => ({ label: r.name || '#' + r.group_id, value: r.total })));
-    elem('clients').innerHTML = bars(a.clients.map(r => ({ label: r.name || '#' + r.client_id, value: r.total })));
-    elem('client-status').innerHTML = Object.entries(a.client_status).map(([status, value]) => `<strong>${esc(L(status))} <bdi>${esc(num(value, 0))}</bdi></strong>`).join('');
+    drawClients();
+    drawAbuse();
   }
 
   function acceptLive(data: Live) {
@@ -403,13 +1037,9 @@ start(() => {
     picker.value = current.nodes.some(n => String(n.id) === previous) ? previous : '';
   }
   async function load(background = false) {
-    const params = query();
-    const selected = select('range').value;
-    const fixed = activeRange();
-    if (selected === 'custom' && !fixed) return;
+    const params = filterParams();
+    if (!params) return;
     if (refreshing && background) return;
-    if (fixed) { params.set('from', String(fixed[0])); params.set('to', String(fixed[1])); }
-    else params.set('range', selected);
     params.set('period', select('period').value);
     const stamp = ++generation;
     refreshing = true;
@@ -442,22 +1072,146 @@ start(() => {
     } catch { /* full poll owns error status */ }
     finally { refreshingLive = false; }
   }
+
+  async function exportCSV(table: string, btn: HTMLElement) {
+    const params = filterParams();
+    if (!params) return;
+    params.set('table', table);
+    await busy(btn, async () => {
+      const res = await fetch('api/v1/analytics/export?' + params, {
+        headers: { 'X-DNS-UI': '1' },
+        credentials: 'same-origin',
+      });
+      if (!res.ok) throw new Error(await res.text() || res.statusText);
+      const blob = await res.blob();
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement('a');
+      a.href = url;
+      a.download = `analytics-${table}.csv`;
+      document.body.appendChild(a);
+      a.click();
+      a.remove();
+      URL.revokeObjectURL(url);
+    }).catch(fail);
+  }
+
   const unzoom = () => { zoomed = undefined; elem('reset').hidden = true; };
+
   select('range').addEventListener('change', () => {
     unzoom();
     elem('custom').hidden = select('range').value !== 'custom';
+    elem('cal-pop').hidden = true;
     if (select('range').value === 'custom' && !custom && current) { setInputDate('from', current.from); setInputDate('to', current.to); }
     void load();
   });
   elem('custom').addEventListener('submit', event => {
     event.preventDefault();
+    elem('cal-pop').hidden = true;
     const from = readInputDate('from'), to = readInputDate('to');
     if (!Number.isFinite(from) || !Number.isFinite(to) || from >= to) { message = 'dates_invalid'; showMessage(); return; }
     custom = [from, to]; unzoom(); void load();
   });
+
+  // Calendar mode & popover events
+  elem('cal-mode').addEventListener('click', e => {
+    const btn = (e.target as HTMLElement).closest<HTMLButtonElement>('[data-cal]');
+    if (!btn) return;
+    const next = btn.dataset.cal as 'jalali' | 'gregorian';
+    if (next === calMode) return;
+    configureDateInputs(next);
+    if (calTarget) openCalendar(calTarget);
+  });
+  elem('custom').addEventListener('click', e => {
+    const openBtn = (e.target as HTMLElement).closest<HTMLButtonElement>('[data-cal-open]');
+    if (openBtn) {
+      const field = openBtn.dataset.calOpen as 'from' | 'to';
+      if (calTarget === field && !elem('cal-pop').hidden) { elem('cal-pop').hidden = true; calTarget = null; }
+      else openCalendar(field);
+    }
+  });
+  elem('cal-pop').addEventListener('click', e => {
+    const target = e.target as HTMLElement;
+    const nav = target.closest<HTMLButtonElement>('[data-cal-nav]');
+    if (nav) {
+      const delta = Number(nav.dataset.calNav);
+      calMonth += delta;
+      if (calMonth < 1) { calMonth = 12; calYear -= 1; }
+      else if (calMonth > 12) { calMonth = 1; calYear += 1; }
+      renderCalendar();
+      return;
+    }
+    const dayBtn = target.closest<HTMLButtonElement>('[data-cal-day]');
+    if (dayBtn) {
+      applyCalSelection(calYear, calMonth, Number(dayBtn.dataset.calDay));
+      return;
+    }
+    if (target.closest('[data-cal-today]')) {
+      const now = new Date();
+      calHour = now.getHours(); calMin = now.getMinutes();
+      if (calMode === 'jalali') {
+        const tp = dateParts(persianDateInput, now.getTime());
+        applyCalSelection(Number(tp.year), Number(tp.month), Number(tp.day));
+      } else {
+        applyCalSelection(now.getFullYear(), now.getMonth() + 1, now.getDate());
+      }
+    }
+  });
+  document.addEventListener('click', e => {
+    const pop = elem('cal-pop');
+    if (pop.hidden) return;
+    const target = e.target as HTMLElement;
+    if (!pop.contains(target) && !target.closest('[data-cal-open]')) {
+      pop.hidden = true;
+      calTarget = null;
+    }
+  });
+
+  // Send Telegram Digest
+  elem('send-digest').addEventListener('click', e => {
+    const period = select('digest-period').value as 'daily' | 'weekly';
+    void busy(e.currentTarget as HTMLElement, async () => {
+      await post('analytics/digest/send', { period });
+      toast(L('digest_sent'));
+    }).catch(fail);
+  });
+
+  // Client tab toggle
+  elem('client-tab').addEventListener('click', e => {
+    const btn = (e.target as HTMLElement).closest<HTMLButtonElement>('[data-ctab]');
+    if (!btn) return;
+    clientTab = btn.dataset.ctab as 'bw' | 'dns';
+    elem('client-tab').querySelectorAll<HTMLButtonElement>('[data-ctab]').forEach(b => b.classList.toggle('is-on', b.dataset.ctab === clientTab));
+    drawClients();
+  });
+
+  // Delegated handlers for NodeStatsModal, CSV Export, and ROI Bypass
+  document.querySelector('.analytics')?.addEventListener('click', async e => {
+    const target = e.target as HTMLElement;
+    const nodeLink = target.closest<HTMLButtonElement>('[data-node-stats]');
+    if (nodeLink) {
+      const id = Number(nodeLink.dataset.nodeStats);
+      if (id > 0) void openNodeStatsModal(id);
+      return;
+    }
+    const exportBtn = target.closest<HTMLButtonElement>('[data-export]');
+    if (exportBtn && exportBtn.dataset.export) {
+      void exportCSV(exportBtn.dataset.export, exportBtn);
+      return;
+    }
+    const roiBypass = target.closest<HTMLButtonElement>('[data-roi-bypass]');
+    if (roiBypass && roiBypass.dataset.roiBypass) {
+      const domain = roiBypass.dataset.roiBypass;
+      await busy(roiBypass, async () => {
+        const res = await runPolicyReviewFlow({ action: 'global_bypass', domain, pattern: domain });
+        if (res) await load();
+      }).catch(fail);
+    }
+  });
+
   select('node').addEventListener('change', () => { liveHistory = []; void load(); });
   select('period').addEventListener('change', () => { void load(); });
   select('mode').addEventListener('change', draw);
+  select('outbound-mode').addEventListener('change', drawOutboundSeries);
   select('history-mode').addEventListener('change', drawResources);
   elem('reset').addEventListener('click', () => { unzoom(); void load(); });
   let domSearchTimer = 0;
@@ -515,7 +1269,8 @@ start(() => {
     }).catch(fail);
   });
   window.addEventListener('dns-ui:lang', () => {
-    configureDateInputs();
+    configureDateInputs(getLang() === 'fa' ? 'jalali' : 'gregorian');
+    if (calTarget && !elem('cal-pop').hidden) renderCalendar();
     drawNodeOptions();
     drawDomainsTable();
     draw();

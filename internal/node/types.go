@@ -12,6 +12,7 @@ var ErrUnsupported = errors.New("node version does not support this action (upgr
 
 // SysStats reports lightweight host telemetry collected on a remote node.
 type SysStats struct {
+	CPUs      int     `json:"cpus,omitempty"`
 	CPUPct    float64 `json:"cpu_pct"`
 	MemUsed   uint64  `json:"mem_used"`
 	MemTotal  uint64  `json:"mem_total"`

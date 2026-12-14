@@ -656,6 +656,7 @@ func (sm *sysSampler) read() *SysStats {
 		return nil
 	}
 	var stats SysStats
+	stats.CPUs = runtime.NumCPU()
 	var anyOK bool
 
 	// Memory from /proc/meminfo

@@ -43,15 +43,51 @@ tr.dom-open-hi{ background:color-mix(in srgb,var(--ok, #16a34a) 6%,transparent);
             <option value="all" data-i18n="analytics.all_time">All time</option><option value="custom" data-i18n="analytics.custom">Custom</option>
           </select></label>
           <label><span data-i18n="analytics.period">Period</span><select id="analytics-period"><option value="auto" data-i18n="analytics.auto">Auto</option><option>5m</option><option>1h</option><option>1d</option></select></label>
+          <div class="analytics-digest">
+            <select class="select" id="analytics-digest-period" aria-label="Digest period">
+              <option value="daily" data-i18n="analytics.digest_daily">Daily</option>
+              <option value="weekly" data-i18n="analytics.digest_weekly">Weekly</option>
+            </select>
+            <button type="button" class="btn" id="analytics-send-digest">
+              <svg class="icon icon-14"><use href="#i-send"></use></svg>
+              <span data-i18n="analytics.send_digest">Send digest</span>
+            </button>
+          </div>
         </div>
       </div>
+
       <form class="analytics-filters analytics-dates" id="analytics-custom" hidden>
-        <label><span data-i18n="analytics.from">From</span><input id="analytics-from" type="datetime-local" dir="ltr" required></label>
-        <label><span data-i18n="analytics.to">To</span><input id="analytics-to" type="datetime-local" dir="ltr" required></label>
-        <button class="btn" data-i18n="analytics.apply">Apply</button>
+        <div class="analytics-seg" id="analytics-cal-mode" role="group" aria-label="Calendar system">
+          <button type="button" data-cal="gregorian" data-i18n="analytics.cal_gregorian">Gregorian</button>
+          <button type="button" data-cal="jalali" data-i18n="analytics.cal_jalali">Jalali</button>
+        </div>
+        <label>
+          <span data-i18n="analytics.from">From</span>
+          <div class="analytics-date-field">
+            <input id="analytics-from" type="text" dir="ltr" required>
+            <button type="button" class="btn" data-cal-open="from" data-i18n="analytics.pick_date">Calendar</button>
+          </div>
+        </label>
+        <label>
+          <span data-i18n="analytics.to">To</span>
+          <div class="analytics-date-field">
+            <input id="analytics-to" type="text" dir="ltr" required>
+            <button type="button" class="btn" data-cal-open="to" data-i18n="analytics.pick_date">Calendar</button>
+          </div>
+        </label>
+        <button class="btn btn--primary" data-i18n="analytics.apply">Apply</button>
+        <div id="analytics-cal-pop" class="analytics-cal-pop" hidden></div>
       </form>
+
       <div class="analytics-status" id="analytics-status" role="status" aria-live="polite"></div>
+
+      <!-- KPI Summary Cards with Period-over-Period Deltas -->
+      <section id="analytics-kpis" class="analytics-kpis" aria-label="Period summary"></section>
+
+      <!-- Live System Statistics (with Hardware Totals) -->
       <section id="analytics-system" class="analytics-system" data-i18n-aria="analytics.system"></section>
+
+      <!-- Fleet Traffic + Per-Node Upload / Download Split -->
       <section class="c-card analytics-card analytics-traffic" aria-labelledby="analytics-traffic-title">
         <header class="analytics-section-head">
           <h2 id="analytics-traffic-title" data-i18n="analytics.traffic">Fleet traffic</h2>
@@ -62,19 +98,52 @@ tr.dom-open-hi{ background:color-mix(in srgb,var(--ok, #16a34a) 6%,transparent);
         </header>
         <div id="analytics-traffic" class="analytics-chart"></div>
       </section>
+
+      <div class="analytics-columns">
+        <section class="c-card analytics-card" aria-labelledby="analytics-node-split-title">
+          <h2 id="analytics-node-split-title" data-i18n="analytics.node_up_down">Per-node upload / download</h2>
+          <div id="analytics-node-split"></div>
+        </section>
+        <section class="c-card analytics-card" aria-labelledby="analytics-outbound-title">
+          <header class="analytics-section-head">
+            <h2 id="analytics-outbound-title" data-i18n="analytics.outbound_series">Outbound traffic over time</h2>
+            <label class="analytics-inline"><select id="analytics-outbound-mode" aria-label="Outbound chart type"><option value="area" data-i18n="analytics.area">Area</option><option value="bar" data-i18n="analytics.bar">Stacked bar</option></select></label>
+          </header>
+          <div id="analytics-outbound" class="analytics-chart"></div>
+        </section>
+      </div>
+
+      <!-- Cost & Bypass ROI + DNS Breakdown (3 Donut/Pie Charts) -->
       <div class="analytics-columns">
         <section class="c-card analytics-card" aria-labelledby="analytics-cost-title">
-          <h2 id="analytics-cost-title" data-i18n="analytics.cost">Traffic cost breakdown</h2>
+          <h2 id="analytics-cost-title" data-i18n="analytics.cost">Traffic cost &amp; bypass ROI</h2>
+          <div id="analytics-roi"></div>
           <div id="analytics-cost"></div>
         </section>
         <section class="c-card analytics-card" aria-labelledby="analytics-distribution-title">
           <h2 id="analytics-distribution-title" data-i18n="analytics.dns_split">DNS breakdown</h2>
-          <div id="analytics-distribution"></div>
+          <div id="analytics-distribution" class="analytics-pies">
+            <div class="analytics-pie-box">
+              <h3 data-i18n="analytics.cache">Cache</h3>
+              <div id="analytics-pie-cache" class="analytics-chart"></div>
+            </div>
+            <div class="analytics-pie-box">
+              <h3 data-i18n="analytics.layer">Layer</h3>
+              <div id="analytics-pie-layer" class="analytics-chart"></div>
+            </div>
+            <div class="analytics-pie-box">
+              <h3 data-i18n="analytics.protocol">Protocol</h3>
+              <div id="analytics-pie-proto" class="analytics-chart"></div>
+            </div>
+          </div>
         </section>
       </div>
+
+      <!-- Top Domains by Bandwidth -->
       <section class="c-card analytics-card" aria-labelledby="analytics-domains-title">
         <header class="analytics-section-head">
           <h2 id="analytics-domains-title" data-i18n="analytics.domains">Top domains by bandwidth</h2>
+          <button type="button" class="btn analytics-export-btn" data-export="domains"><svg class="icon icon-14"><use href="#i-download"></use></svg><span data-i18n="analytics.export_csv">Export CSV</span></button>
         </header>
         <div id="analytics-domain-chart"></div>
         <div class="dom-toolbar">
@@ -113,14 +182,79 @@ tr.dom-open-hi{ background:color-mix(in srgb,var(--ok, #16a34a) 6%,transparent);
           </div>
         </div>
       </section>
+
+      <!-- DNS Performance & Per-Node DNS QoE -->
       <section class="c-card analytics-card" aria-labelledby="analytics-dns-title">
-        <h2 id="analytics-dns-title" data-i18n="analytics.dns">DNS performance</h2>
+        <header class="analytics-section-head">
+          <h2 id="analytics-dns-title" data-i18n="analytics.dns">DNS performance</h2>
+          <div class="analytics-actions">
+            <span id="analytics-servfail-badge" class="analytics-badge" hidden></span>
+            <button type="button" class="btn analytics-export-btn" data-export="dns_qoe"><svg class="icon icon-14"><use href="#i-download"></use></svg><span data-i18n="analytics.export_csv">Export CSV</span></button>
+          </div>
+        </header>
         <div class="analytics-columns"><div id="analytics-qps" class="analytics-chart"></div><div id="analytics-latency" class="analytics-chart"></div></div>
+        <h3 data-i18n="analytics.dns_node_qoe">Per-node DNS QoE</h3>
+        <div class="analytics-table-wrap" id="analytics-dns-qoe"></div>
       </section>
+
+      <!-- Service / Group Rollup & Per-Edge L7 QoE -->
+      <div class="analytics-columns">
+        <section class="c-card analytics-card" aria-labelledby="analytics-services-title">
+          <header class="analytics-section-head">
+            <h2 id="analytics-services-title" data-i18n="analytics.services_title">Service / Group rollup</h2>
+            <button type="button" class="btn analytics-export-btn" data-export="services"><svg class="icon icon-14"><use href="#i-download"></use></svg><span data-i18n="analytics.export_csv">Export CSV</span></button>
+          </header>
+          <div class="analytics-table-wrap" id="analytics-services"></div>
+        </section>
+        <section class="c-card analytics-card" aria-labelledby="analytics-edge-qoe-title">
+          <header class="analytics-section-head">
+            <h2 id="analytics-edge-qoe-title" data-i18n="analytics.edge_qoe_title">Per-edge L7 QoE</h2>
+            <button type="button" class="btn analytics-export-btn" data-export="edge_qoe"><svg class="icon icon-14"><use href="#i-download"></use></svg><span data-i18n="analytics.export_csv">Export CSV</span></button>
+          </header>
+          <div class="analytics-table-wrap" id="analytics-edge-qoe"></div>
+        </section>
+      </div>
+
+      <!-- Traffic by Group & Top Clients (Bandwidth / DNS Queries + Status History) -->
       <div class="analytics-columns">
         <section class="c-card analytics-card"><h2 data-i18n="analytics.groups">Traffic by group</h2><div id="analytics-groups"></div></section>
-        <section class="c-card analytics-card"><h2 data-i18n="analytics.clients">Top clients</h2><div id="analytics-clients"></div><div id="analytics-client-status" class="analytics-client-status"></div></section>
+        <section class="c-card analytics-card">
+          <header class="analytics-section-head">
+            <h2 data-i18n="analytics.clients">Top clients</h2>
+            <div class="analytics-actions">
+              <div class="analytics-seg" id="analytics-client-tab" role="group" aria-label="Client sort">
+                <button type="button" class="is-on" data-ctab="bw" data-i18n="analytics.by_bandwidth">By bandwidth</button>
+                <button type="button" data-ctab="dns" data-i18n="analytics.by_dns_queries">By DNS queries</button>
+              </div>
+              <button type="button" class="btn analytics-export-btn" data-export="clients"><svg class="icon icon-14"><use href="#i-download"></use></svg><span data-i18n="analytics.export_csv">Export CSV</span></button>
+            </div>
+          </header>
+          <div id="analytics-clients"></div>
+          <h3 data-i18n="analytics.client_status_history">Client status history</h3>
+          <div id="analytics-client-history" class="analytics-chart analytics-chart--sm"></div>
+          <div id="analytics-client-status" class="analytics-client-status"></div>
+        </section>
       </div>
+
+      <!-- Abuse Detection (IP-Hopping & Spikes) -->
+      <section class="c-card analytics-card" aria-labelledby="analytics-abuse-title">
+        <header class="analytics-section-head">
+          <h2 id="analytics-abuse-title" data-i18n="analytics.abuse_title">Abuse detection</h2>
+          <button type="button" class="btn analytics-export-btn" data-export="abuse"><svg class="icon icon-14"><use href="#i-download"></use></svg><span data-i18n="analytics.export_csv">Export CSV</span></button>
+        </header>
+        <div class="analytics-columns">
+          <div>
+            <h3 data-i18n="analytics.ip_hopping">IP-hopping (account sharing)</h3>
+            <div class="analytics-table-wrap" id="analytics-abuse-hopping"></div>
+          </div>
+          <div>
+            <h3 data-i18n="analytics.spikes">Traffic &amp; query spikes</h3>
+            <div class="analytics-table-wrap" id="analytics-abuse-spikes"></div>
+          </div>
+        </div>
+      </section>
+
+      <!-- CPU and RAM -->
       <section class="c-card analytics-card" aria-labelledby="analytics-resource-title">
         <header class="analytics-section-head"><h2 id="analytics-resource-title" data-i18n="analytics.resources">CPU and RAM</h2>
           <label class="analytics-inline"><span data-i18n="analytics.range">Range</span><select id="analytics-history-mode"><option value="history" data-i18n="analytics.history">Historical</option><option value="live" data-i18n="analytics.live">Live</option></select></label>

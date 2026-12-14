@@ -7,8 +7,10 @@ import (
 	"fmt"
 	"net/http"
 	"net/netip"
+	"net/url"
 	"os"
 	"runtime"
+	"strconv"
 	"strings"
 	"time"
 
@@ -475,6 +477,53 @@ func (w *webServer) registerMCPTools(s *mcp.Server, admin *store.Admin) {
 				return nil, err
 			}
 			return w.p.DomainDetail(ctx, q)
+		},
+	})
+
+	regSuper(mcp.Tool{
+		Name: "get_analytics_summary", Description: "Read analytics KPIs, cost, QoE, services and abuse counts.", ReadOnly: true, Annotations: ro,
+		InputSchema: schema(map[string]any{"range": map[string]any{"type": "string"}, "node_id": map[string]any{"type": "integer", "minimum": 0}}),
+		Handler: func(ctx context.Context, raw json.RawMessage) (any, error) {
+			var in struct {
+				Range  string `json:"range"`
+				NodeID int64  `json:"node_id"`
+			}
+			if len(raw) > 0 {
+				if err := json.Unmarshal(raw, &in); err != nil {
+					return nil, err
+				}
+			}
+			if in.NodeID < 0 {
+				return nil, errors.New("invalid node ID")
+			}
+			if in.Range == "" {
+				in.Range = "24h"
+			}
+			q := url.Values{"range": {in.Range}, "node_id": {strconv.FormatInt(in.NodeID, 10)}}
+			req, err := http.NewRequestWithContext(ctx, http.MethodGet, "/analytics?"+q.Encode(), nil)
+			if err != nil {
+				return nil, err
+			}
+			capture := &analyticsCapture{header: make(http.Header)}
+			w.analytics(capture, req)
+			if capture.status >= 400 {
+				return nil, fmt.Errorf("analytics request failed (%d)", capture.status)
+			}
+			var out struct {
+				Comparison store.AnalyticsComparison   `json:"comparison"`
+				CostROI    analyticsCostROI            `json:"cost_roi"`
+				EdgeQoE    []store.AnalyticsEdgeQoE    `json:"edge_qoe"`
+				DNSNodeQoE []store.AnalyticsDNSNodeQoE `json:"dns_node_qoe"`
+				Services   []store.AnalyticsServiceQoE `json:"services"`
+				Abuse      store.AnalyticsAbuseReport  `json:"abuse"`
+			}
+			if err := json.Unmarshal(capture.body.Bytes(), &out); err != nil {
+				return nil, err
+			}
+			if len(out.Services) > 10 {
+				out.Services = out.Services[:10]
+			}
+			return map[string]any{"comparison": out.Comparison, "cost_roi": out.CostROI, "edge_qoe": out.EdgeQoE, "dns_node_qoe": out.DNSNodeQoE, "services": out.Services, "abuse": map[string]int{"ip_hopping": len(out.Abuse.IPHopping), "spikes": len(out.Abuse.Spikes)}}, nil
 		},
 	})
 

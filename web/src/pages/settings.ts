@@ -11,7 +11,7 @@ interface Settings {
   cert: { domain: string; issuer: string; expires: number; days: number; valid: boolean; short: boolean };
   dns: { panel_dns?: boolean; listeners: Listener[]; upstreams: string[]; cache: boolean; ttl: number; global_bypass_domains?: string[]; auto_learn_ttl_h?: number };
   geo: { interval_h: number };
-  telegram: { enabled: boolean; token: string; chat_id: string; via: number; notify: { login: boolean; failed_login: boolean; node_down: boolean; cert_expiry: boolean }; backup: boolean; backup_interval_h: number; backup_password: string };
+  telegram: { enabled: boolean; token: string; chat_id: string; via: number; notify: { login: boolean; failed_login: boolean; node_down: boolean; cert_expiry: boolean }; backup: boolean; backup_interval_h: number; backup_password: string; digest_mode?: string };
   api: { enabled: boolean; mcp_enabled: boolean; mcp_read_only: boolean; metrics_enabled?: boolean };
   update: { nodes_too: boolean; check_daily: boolean; last_check: number; latest: string; latest_date: string; notes: string[] };
   account: { username: string; totp: boolean };
@@ -344,6 +344,7 @@ start(async () => {
     sel('tg-via').innerHTML = '<option value="0">Direct</option>' + nodes.filter(n => !n.local && n.l7 && n.joined).map(n => '<option value="' + n.id + '">Node ' + esc(n.name) + '</option>').join('');
     sel('tg-via').value = String(t.via || 0);
     inp('tg-n-login').checked = t.notify.login; inp('tg-n-fail').checked = t.notify.failed_login; inp('tg-n-node').checked = t.notify.node_down; inp('tg-n-cert').checked = t.notify.cert_expiry;
+    sel('tg-digest').value = t.digest_mode || 'off';
     inp('tg-bk').checked = t.backup; sel('tg-int').value = String(t.backup_interval_h); inp('tg-pw').value = t.backup_password;
   }
   fillTelegram().catch(fail);
@@ -351,6 +352,7 @@ start(async () => {
     enabled: inp('tg-on').checked, token: inp('tg-token').value, chat_id: inp('tg-chat').value, via: +sel('tg-via').value,
     notify: { login: inp('tg-n-login').checked, failed_login: inp('tg-n-fail').checked, node_down: inp('tg-n-node').checked, cert_expiry: inp('tg-n-cert').checked },
     backup: inp('tg-bk').checked, backup_interval_h: +sel('tg-int').value, backup_password: inp('tg-pw').value,
+    digest_mode: sel('tg-digest').value || 'off',
   });
   $('tg-test').addEventListener('click', async () => {
     const b = $('tg-test'); b.classList.add('busy');

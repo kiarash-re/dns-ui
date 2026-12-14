@@ -426,6 +426,16 @@ func (w *webServer) putSettings(rw http.ResponseWriter, r *http.Request) {
 		v.Token = keep(v.Token, old.Token)
 		v.BackupPassword = keep(v.BackupPassword, old.BackupPassword)
 		v.ChatID = strings.TrimSpace(v.ChatID)
+		v.DigestMode = strings.ToLower(strings.TrimSpace(v.DigestMode))
+		switch v.DigestMode {
+		case "", "off":
+			v.DigestMode = "off"
+		case "daily", "weekly":
+		default:
+			fail("invalid digest mode")
+			return
+		}
+		v.LastDigest = old.LastDigest
 		v.LastBackup = old.LastBackup
 		w.p.DB.PutJSON(config.KeyTelegram, v)
 		w.audit(r, "change", "Settings changed", "Telegram", "saved")
