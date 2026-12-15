@@ -200,10 +200,11 @@ func (e *Engine) handle(c net.Conn, tlsPort bool) {
 		port = 80
 	}
 	ev := logs.Conn{TS: start.UnixMilli(), Layer: logs.L7, Client: client.String(), Port: port, Proto: "tcp", NodeID: e.Config().NodeID}
+	synthetic := false
 	finish := func(result string) {
 		ev.End = time.Now().UnixMilli()
 		ev.Result = result
-		if e.events != nil {
+		if e.events != nil && !synthetic {
 			e.events(ev)
 		}
 	}
@@ -234,6 +235,7 @@ func (e *Engine) handle(c net.Conn, tlsPort bool) {
 	}
 
 	cfg := e.cfg.Load()
+	synthetic = tlsPort && syntheticConnection(cfg.cfg.ProbeAccounting, head, name, client, start)
 	gid := cfg.matcher.Match(name)
 	ev.GroupID = gid
 	cl, ok := cfg.client(client)
@@ -297,11 +299,15 @@ func (e *Engine) handle(c net.Conn, tlsPort bool) {
 	e.counters.l7conns.Add(1)
 	e.counters.open.Add(1)
 	defer e.counters.open.Add(-1)
-	untrackActive := e.trackActiveL7(ev.Client, name, port, gid)
-	defer untrackActive()
-
+	if !synthetic {
+		untrackActive := e.trackActiveL7(ev.Client, name, port, gid)
+		defer untrackActive()
+	}
 	b := e.acquireBucket(client)
 	defer e.releaseBucket(client, b)
+	if synthetic {
+		client = netip.Addr{}
+	}
 	ev.Up = int64(len(head))
 	var wg sync.WaitGroup
 	wg.Add(1)
@@ -327,7 +333,9 @@ func (e *Engine) handle(c net.Conn, tlsPort bool) {
 		up.Close()
 		<-done
 	}
-	e.addUsage(ev.Client, int64(len(head)))
+	if !synthetic {
+		e.addUsage(ev.Client, int64(len(head)))
+	}
 	finish("closed")
 }
 
@@ -339,7 +347,7 @@ func (e *Engine) pipe(dst, src net.Conn, b *bucket, client netip.Addr, upstream 
 	var total, pending int64
 	ip := client.String()
 	defer func() {
-		if pending > 0 {
+		if pending > 0 && client.IsValid() {
 			e.addUsage(ip, pending)
 		}
 	}()
@@ -355,7 +363,9 @@ func (e *Engine) pipe(dst, src net.Conn, b *bucket, client netip.Addr, upstream 
 				return total + int64(n)
 			}
 			total += int64(n)
-			pending += int64(n)
+			if client.IsValid() {
+				pending += int64(n)
+			}
 			if upstream {
 				e.counters.l7up.Add(int64(n))
 			} else {

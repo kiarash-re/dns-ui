@@ -295,7 +295,28 @@ func (p *Panel) rebuildWithReport() (PolicyReconcileReport, error) {
 			}
 		}
 	}
+	pw, err := p.packetSettings()
+	if err != nil {
+		return PolicyReconcileReport{}, err
+	}
+	actions, err := p.activeActions()
+	if err != nil {
+		return PolicyReconcileReport{}, err
+	}
+	synthetic := p.SyntheticConfigForNode(0)
+	if p.DNS != nil {
+		if err := p.DNS.SetAdmission(pw.Admission); err != nil {
+			return PolicyReconcileReport{}, err
+		}
+		if err := p.DNS.SetAbuse(pw.Abuse, actions, pw.Revision); err != nil {
+			return PolicyReconcileReport{}, err
+		}
+		if err := p.DNS.SetSyntheticConfig(synthetic); err != nil {
+			return PolicyReconcileReport{}, err
+		}
+	}
 	edgeDNS := &engine.DNSConfig{
+		Synthetic: synthetic, Admission: pw.Admission, AdmissionRevision: pw.Revision, Abuse: pw.Abuse, Containment: actions,
 		Enabled:             !s.dns.Stopped,
 		TTL:                 s.dns.TTL,
 		Cache:               s.dns.Cache,
@@ -339,7 +360,12 @@ func (p *Panel) rebuildWithReport() (PolicyReconcileReport, error) {
 			GlobalBypassDomains: s.dns.GlobalBypassDomains,
 			Whitelist:           s.gen.Whitelist, Clients: ccs, Throttle: throttle, Upstreams: s.dns.Upstreams, Geo: geoVer,
 			XrayEnabled: n.Enabled && n.Xray && xcfg.Enabled, XrayKillSwitch: xcfg.KillSwitch, XrayTUN: xcfg.TUNName}
+		if cfg.L7 && synthetic.Enabled {
+			cfg.ProbeAccounting = synthetic
+			cfg.ProbeAccounting.PolicyRevision = ""
+		}
 		if !n.Local {
+			cfg.PathMonitor = pw.Path
 			cfg.ProbePeers = p.monitorPeers(monitoring, n.ID, nodeByID)
 			cfg.Trusted = trusted
 			if n.Enabled && n.DNS {

@@ -86,7 +86,8 @@ type analyticsCostROI struct {
 	BypassCandidates      []analyticsBypassCandidate `json:"bypass_candidates"`
 }
 type analyticsOutput struct {
-	CostROI analyticsCostROI `json:"cost_roi"`
+	PacketWayActive *int             `json:"packetway_active,omitempty"`
+	CostROI         analyticsCostROI `json:"cost_roi"`
 	store.AnalyticsReport
 	analyticsLiveData
 	From   int64           `json:"from"`
@@ -319,6 +320,13 @@ func (w *webServer) analytics(rw http.ResponseWriter, r *http.Request) {
 	var out = analyticsOutput{
 		AnalyticsReport: report, analyticsLiveData: w.p.analyticsLiveData(nodes, f.NodeID, now),
 		From: f.From.UnixMilli(), To: f.To.UnixMilli(), Period: period, Nodes: []analyticsNode{},
+	}
+	// Only fleet-wide views can include the current temporary overlay.
+	if f.NodeID == 0 {
+		if actions, err := w.p.activeActions(); err == nil {
+			n := len(actions)
+			out.PacketWayActive = &n
+		}
 	}
 	for _, n := range nodes {
 		out.Nodes = append(out.Nodes, analyticsNode{ID: n.ID, Name: n.Name, Local: n.Local})

@@ -76,6 +76,7 @@ type Server struct {
 	mapFlight     singleflight.Group
 	mapGeneration atomic.Uint64
 	rrl           rrl
+	admission     admissionState
 }
 
 type mapKey struct {
@@ -532,6 +533,18 @@ func (s *Server) Answer(ctx context.Context, r *dns.Msg, client netip.Addr, prot
 
 // AnswerWithToken builds the reply to one query, optionally authenticating the client by token.
 func (s *Server) AnswerWithToken(ctx context.Context, r *dns.Msg, client netip.Addr, proto, token string) *dns.Msg {
+	client = client.Unmap()
+	if m, ok := s.AnswerSyntheticProbe(ctx, r, client, proto); ok {
+		return m
+	}
+	if !s.admitToken(client, proto, token) {
+		if proto == "udp" || r == nil {
+			return nil
+		}
+		m := new(dns.Msg)
+		m.SetRcode(r, dns.RcodeRefused)
+		return m
+	}
 	m, _, _ := s.answerWithToken(ctx, r, client, proto, token, true)
 	return m
 }
@@ -742,7 +755,11 @@ func (s *Server) ServeDoHWithToken(w http.ResponseWriter, r *http.Request, clien
 		http.Error(w, "dns server stopped", http.StatusServiceUnavailable)
 		return
 	}
-	m := s.AnswerWithToken(r.Context(), q, client, "doh", token)
+	if !s.admitToken(client, "doh", token) {
+		http.Error(w, "too many requests", http.StatusTooManyRequests)
+		return
+	}
+	m, _, _ := s.answerWithToken(r.Context(), q, client.Unmap(), "doh", token, true)
 	b, err := m.Pack()
 	if err != nil {
 		http.Error(w, "server error", http.StatusInternalServerError)

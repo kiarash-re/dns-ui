@@ -100,6 +100,37 @@
 #probe-settings .probe-list li { background: var(--surface-2); border-radius: 8px; padding: 8px 10px; display: flex; flex-wrap: wrap; align-items: center; gap: 6px 12px; overflow-wrap: anywhere; }
 #probe-settings .probe-diff { max-height: 200px; overflow: auto; overflow-wrap: anywhere; }
 #probe-settings .probe-empty { color: var(--text-3); }
+#pw-settings { margin-top: 16px; }
+#pw-settings summary { cursor: pointer; font-weight: 650; display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
+#pw-settings .pw-form { display: grid; gap: 16px; margin-block-start: 16px; }
+#pw-settings .pw-fields { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 190px), 1fr)); gap: 12px; align-items: end; }
+#pw-settings .pw-fields label, #pw-settings .pw-block { display: grid; gap: 6px; }
+#pw-settings .pw-fields .select, #pw-settings .pw-fields .input, #pw-settings .pw-textarea { min-width: 0; width: 100%; }
+#pw-settings .pw-textarea { min-height: 92px; padding: 8px 10px; font-family: var(--font-mono); font-size: calc(12.5px*var(--fs)); line-height: 1.5; resize: vertical; }
+#pw-settings .pw-textarea--json { min-height: 160px; }
+#pw-settings .pw-textarea[aria-invalid="true"] { border-color: var(--error); }
+#pw-settings .pw-json-bar { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; justify-content: space-between; }
+#pw-settings .pw-json-status { font-size: calc(12px*var(--fs)); }
+#pw-settings .pw-status { padding: 8px 12px; border-radius: 8px; font-size: calc(12.5px*var(--fs)); background: var(--surface-2); border: 1px solid var(--border); }
+#pw-settings .pw-status--err { background: var(--error-weak); border-color: var(--error); color: var(--error); }
+#pw-settings .pw-status--ok { background: var(--ok-weak); color: var(--text); }
+#pw-settings .pw-status--warn { background: var(--warn-weak); color: var(--warn); }
+#pw-settings .pw-callout { padding: 9px 12px; border-radius: 9px; font-size: calc(12.5px*var(--fs)); margin-bottom: 10px; }
+#pw-settings .pw-callout--warn { background: var(--warn-weak); color: var(--warn); }
+#pw-settings .pw-callout--err { background: var(--error-weak); color: var(--error); }
+#pw-settings .pw-kpis { display: grid; grid-template-columns: repeat(auto-fit, minmax(110px, 1fr)); gap: 8px; margin-bottom: 10px; }
+#pw-settings .pw-kpi { background: var(--surface-2); border: 1px solid var(--border); border-radius: 8px; padding: 8px 10px; display: grid; gap: 2px; }
+#pw-settings .pw-kpi span { font-size: calc(11.5px*var(--fs)); color: var(--text-3); }
+#pw-settings .pw-kpi b { font-size: calc(15px*var(--fs)); }
+#pw-settings .pw-ok { color: var(--ok, #16a34a); }
+#pw-settings .pw-err { color: var(--error); }
+#pw-settings .pw-warn { color: var(--warn); }
+#pw-settings .pw-empty { color: var(--text-3); margin: 4px 0; font-size: calc(13px*var(--fs)); }
+#pw-settings .pw-sub { font-size: calc(11px*var(--fs)); color: var(--text-3); margin-top: 2px; }
+#pw-settings .pw-times { font-size: calc(11.5px*var(--fs)); white-space: nowrap; }
+#pw-settings .pw-filter-bar { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; }
+#pw-settings .pw-filter-bar .select, #pw-settings .pw-filter-bar .input { width: auto; min-height: 32px; }
+#pw-settings .pw-total td { border-top: 1px solid var(--border-strong); }
 @media (max-width:760px){
   .prow{ grid-template-columns:minmax(0,1fr) 18px minmax(0,1fr) 28px; }
   .prow .radios{ grid-column:1 / -1; width:auto; }
@@ -175,6 +206,79 @@
           <ul class="probe-list" id="probe-suggestions"></ul>
           <h3 data-i18n="probes.results">Latest probe results</h3>
           <ul class="probe-list" id="probe-results"></ul>
+        </div>
+      </details>
+
+      <details class="c-card" id="pw-settings">
+        <summary>
+          <span data-pw-i18n="packetway.dns_title">PacketWay admission &amp; path health</span>
+          <span class="pill pill--off mono" dir="ltr"><span data-pw-i18n="packetway.revision">Revision</span> <b id="pw-rev">#0</b></span>
+        </summary>
+        <div class="pw-form">
+          <div id="pw-dns-status" class="pw-status" role="status" aria-live="polite" hidden></div>
+
+          <h3 data-pw-i18n="packetway.admission_heading">DNS request admission (A1)</h3>
+          <div class="pw-fields">
+            <label>
+              <span data-pw-i18n="packetway.admission_mode">Admission mode</span>
+              <select class="select" id="pw-adm-mode">
+                <option value="off" data-pw-i18n="packetway.mode_off">Off</option>
+                <option value="observe" data-pw-i18n="packetway.mode_observe">Observe</option>
+                <option value="enforce" data-pw-i18n="packetway.mode_enforce">Enforce</option>
+              </select>
+            </label>
+            <label>
+              <span data-pw-i18n="packetway.qps">Per-IP QPS</span>
+              <input type="number" class="input mono" id="pw-adm-qps" min="0" step="1" value="0">
+            </label>
+            <label>
+              <span data-pw-i18n="packetway.burst">Burst</span>
+              <input type="number" class="input mono" id="pw-adm-burst" min="0" step="1" value="0">
+            </label>
+            <label>
+              <span data-pw-i18n="packetway.ceiling">Node-wide ceiling</span>
+              <input type="number" class="input mono" id="pw-adm-ceiling" min="0" step="1" value="0">
+            </label>
+          </div>
+          <label class="pw-block">
+            <span data-pw-i18n="packetway.exceptions">Trusted exceptions (one IP or CIDR per line)</span>
+            <textarea class="input pw-textarea" id="pw-adm-exceptions" dir="ltr" spellcheck="false" data-pw-i18n-placeholder="packetway.exceptions_placeholder" placeholder="198.51.100.10&#10;203.0.113.0/24"></textarea>
+          </label>
+
+          <h3 data-pw-i18n="packetway.path_heading">Path verification config (A3 · Advanced JSON)</h3>
+          <div class="pw-block">
+            <div class="pw-json-bar">
+              <span class="hint" data-pw-i18n="packetway.path_hint">Edit the path verification JSON object. Invalid JSON prevents saving.</span>
+              <div class="btn-row">
+                <button type="button" class="btn" id="pw-path-format" data-pw-i18n="packetway.path_format">Format JSON</button>
+                <button type="button" class="btn" id="pw-path-reset" data-pw-i18n="packetway.path_reset">Reset</button>
+              </div>
+            </div>
+            <textarea class="input pw-textarea pw-textarea--json" id="pw-path-json" dir="ltr" spellcheck="false" aria-describedby="pw-path-status">{}</textarea>
+            <div id="pw-path-status" class="pw-json-status" aria-live="polite"></div>
+          </div>
+
+          <div class="btn-row">
+            <button type="button" class="btn btn--primary" id="pw-save" data-pw-i18n="packetway.save">Save PacketWay settings</button>
+            <button type="button" class="btn btn--danger" id="pw-disable-adm" data-pw-i18n="packetway.disable_admission">Disable enforcement</button>
+            <button type="button" class="btn" id="pw-refresh" data-pw-i18n="packetway.refresh">Refresh</button>
+          </div>
+
+          <h3 data-pw-i18n="packetway.stats_heading">Admission counters by resolver &amp; protocol</h3>
+          <div id="pw-dns-stats"></div>
+
+          <h3 data-pw-i18n="packetway.health_heading">User path health (A3 · v1)</h3>
+          <div class="pw-filter-bar">
+            <select class="select" id="pw-dns-health-outcome" aria-label="Filter health outcome">
+              <option value="" data-pw-i18n="packetway.health_filter_all">All outcomes</option>
+              <option value="pass" data-pw-i18n="packetway.health_pass">Pass</option>
+              <option value="fail" data-pw-i18n="packetway.health_fail">Fail</option>
+              <option value="unknown" data-pw-i18n="packetway.health_unknown">Unknown</option>
+              <option value="stale" data-pw-i18n="packetway.health_stale">Stale</option>
+            </select>
+            <input type="search" class="input mono" id="pw-dns-health-vantage" dir="ltr" data-pw-i18n-placeholder="packetway.health_filter_vantage" placeholder="Filter by vantage…">
+          </div>
+          <div id="pw-dns-health"></div>
         </div>
       </details>
       </div>

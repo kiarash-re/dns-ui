@@ -804,5 +804,109 @@ func (p *Panel) evaluateMonitorL7Evidence(
 		findings = append(findings, f)
 	}
 
+	if pathRep := p.PathHealthReport(now); pathRep.Enabled {
+		mergePathCoverageIntoReport(&reportCov, pathRep)
+	}
+
 	return findings, reportCov, nil
+}
+
+// PathEvidenceFinding surfaces a failing stage or unknown coverage gap from PacketWay A3
+// user-path verification inside monitoring evidence without probing arbitrary report text.
+type PathEvidenceFinding struct {
+	VantageID        string   `json:"vantage_id"`
+	VantageNetwork   string   `json:"vantage_network,omitempty"`
+	ResolverID       int64    `json:"resolver_id"`
+	GroupID          int64    `json:"group_id"`
+	EdgeID           int64    `json:"edge_id"`
+	Hostname         string   `json:"hostname,omitempty"`
+	Protocol         string   `json:"protocol"`
+	Outcome          string   `json:"outcome"`
+	FailingStage     string   `json:"failing_stage"`
+	CorrelationState string   `json:"correlation_state,omitempty"`
+	Reason           string   `json:"reason,omitempty"`
+	DNSLatencyMS     float64  `json:"dns_latency_ms"`
+	ConnectLatencyMS float64  `json:"connect_latency_ms"`
+	TLSLatencyMS     float64  `json:"tls_latency_ms"`
+	AppLatencyMS     float64  `json:"app_latency_ms"`
+	Gaps             []string `json:"gaps,omitempty"`
+}
+
+// PathEvidenceSummary provides a monitoring-evidence view of A3 path health, failing stages,
+// unknown coverage gaps, and beta readiness.
+type PathEvidenceSummary struct {
+	Enabled            bool                  `json:"enabled"`
+	Status             string                `json:"status"`
+	Unavailable        bool                  `json:"unavailable"`
+	SuppressAutomation bool                  `json:"suppress_automation"`
+	Coverage           PathCoverage          `json:"coverage"`
+	BetaReadiness      BetaReadiness         `json:"beta_readiness"`
+	Issues             []PathEvidenceFinding `json:"issues"`
+}
+
+// MonitorPathEvidence summarizes active A3 path-verification issues and unknown coverage
+// for the monitoring evidence surface.
+func (p *Panel) MonitorPathEvidence(now time.Time) PathEvidenceSummary {
+	rep := p.PathHealthReport(now)
+	out := PathEvidenceSummary{
+		Enabled:            rep.Enabled,
+		Status:             rep.Status,
+		Unavailable:        rep.Unavailable,
+		SuppressAutomation: rep.SuppressAutomation,
+		Coverage:           rep.Coverage,
+		BetaReadiness:      rep.BetaReadiness,
+		Issues:             []PathEvidenceFinding{},
+	}
+	if !rep.Enabled {
+		return out
+	}
+	for _, r := range rep.Results {
+		if r.Outcome == probe.HealthOutcomePass {
+			continue
+		}
+		stage := r.FailingStage
+		if stage == "" {
+			stage = probe.PathStageCoverage
+		}
+		out.Issues = append(out.Issues, PathEvidenceFinding{
+			VantageID:        r.VantageID,
+			VantageNetwork:   r.VantageNetwork,
+			ResolverID:       r.ResolverID,
+			GroupID:          r.GroupID,
+			EdgeID:           r.EdgeID,
+			Hostname:         r.Hostname,
+			Protocol:         r.Protocol,
+			Outcome:          r.Outcome,
+			FailingStage:     stage,
+			CorrelationState: r.CorrelationState,
+			Reason:           r.Reason,
+			DNSLatencyMS:     r.DNSLatencyMS,
+			ConnectLatencyMS: r.ConnectLatencyMS,
+			TLSLatencyMS:     r.TLSLatencyMS,
+			AppLatencyMS:     r.AppLatencyMS,
+		})
+	}
+	for _, missing := range rep.Coverage.MissingVantages {
+		out.Issues = append(out.Issues, PathEvidenceFinding{
+			VantageID:    missing,
+			Protocol:     "all",
+			Outcome:      probe.HealthOutcomeUnknown,
+			FailingStage: probe.PathStageCoverage,
+			Reason:       "missing_vantage",
+			Gaps:         append([]string(nil), rep.Coverage.Gaps...),
+		})
+	}
+	return out
+}
+
+func mergePathCoverageIntoReport(cov *ReportCoverage, rep PathHealthReport) {
+	if cov == nil || !rep.Enabled {
+		return
+	}
+	if rep.Coverage.State != "complete" || rep.Unavailable {
+		cov.Complete = false
+	}
+	for _, gap := range rep.Coverage.Gaps {
+		cov.Gaps = append(cov.Gaps, "path_verify: "+gap)
+	}
 }

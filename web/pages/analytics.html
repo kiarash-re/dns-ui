@@ -26,6 +26,30 @@ tr.dom-open-hi{ background:color-mix(in srgb,var(--ok, #16a34a) 6%,transparent);
 .dom-sub{ display:block; font-size:calc(11px*var(--fs)); color:var(--text-3); }
 .dom-pager{ display:flex; flex-wrap:wrap; gap:10px; align-items:center; justify-content:space-between; margin-top:10px; font-size:var(--fs-sm); color:var(--text-2); }
 .dom-pager-nav{ display:flex; gap:6px; align-items:center; }
+.pw-grid{ display:grid; grid-template-columns:repeat(auto-fit, minmax(min(100%, 240px), 1fr)); gap:12px; align-items:start; margin:10px 0 12px; }
+.pw-grid label{ display:grid; gap:6px; font-size:calc(12.5px*var(--fs)); color:var(--text-2); }
+.pw-grid .select, .pw-grid .input, .pw-textarea{ width:100%; min-width:0; }
+.pw-textarea{ min-height:84px; padding:8px 10px; font-family:var(--font-mono); font-size:calc(12.5px*var(--fs)); line-height:1.5; resize:vertical; }
+.pw-status{ padding:8px 12px; border-radius:8px; font-size:calc(12.5px*var(--fs)); background:var(--surface-2); border:1px solid var(--border); margin-bottom:10px; }
+.pw-status--err{ background:var(--error-weak); border-color:var(--error); color:var(--error); }
+.pw-status--ok{ background:var(--ok-weak); color:var(--text); }
+.pw-status--warn{ background:var(--warn-weak); color:var(--warn); }
+.pw-callout{ padding:9px 12px; border-radius:9px; font-size:calc(12.5px*var(--fs)); margin-bottom:10px; }
+.pw-callout--warn{ background:var(--warn-weak); color:var(--warn); }
+.pw-callout--err{ background:var(--error-weak); color:var(--error); }
+.pw-kpis{ display:grid; grid-template-columns:repeat(auto-fit, minmax(110px, 1fr)); gap:8px; margin-bottom:10px; }
+.pw-kpi{ background:var(--surface-2); border:1px solid var(--border); border-radius:8px; padding:8px 10px; display:grid; gap:2px; }
+.pw-kpi span{ font-size:calc(11.5px*var(--fs)); color:var(--text-3); }
+.pw-kpi b{ font-size:calc(15px*var(--fs)); }
+.pw-ok{ color:var(--ok, #16a34a); }
+.pw-err{ color:var(--error); }
+.pw-warn{ color:var(--warn); }
+.pw-empty{ color:var(--text-3); margin:4px 0; font-size:calc(13px*var(--fs)); }
+.pw-sub{ font-size:calc(11px*var(--fs)); color:var(--text-3); margin-top:2px; }
+.pw-times{ font-size:calc(11.5px*var(--fs)); white-space:nowrap; }
+.pw-filter-bar{ display:flex; flex-wrap:wrap; gap:8px; align-items:center; margin:8px 0; }
+.pw-filter-bar .select, .pw-filter-bar .input{ width:auto; min-height:32px; }
+.pw-total td{ border-top:1px solid var(--border-strong); }
 </style>
 </head>
 <body>
@@ -252,6 +276,63 @@ tr.dom-open-hi{ background:color-mix(in srgb,var(--ok, #16a34a) 6%,transparent);
             <div class="analytics-table-wrap" id="analytics-abuse-spikes"></div>
           </div>
         </div>
+      </section>
+
+      <!-- PacketWay A2 Abuse Containment Policy & Review Queue -->
+      <section class="c-card analytics-card" id="pw-analytics-abuse" aria-labelledby="pw-an-abuse-title">
+        <header class="analytics-section-head">
+          <h2 id="pw-an-abuse-title" data-pw-i18n="packetway.abuse_heading">PacketWay abuse containment &amp; review queue (A2)</h2>
+          <div class="analytics-actions">
+            <span class="pill pill--off mono" dir="ltr"><span data-pw-i18n="packetway.revision">Revision</span> <b id="pw-an-rev">#0</b></span>
+            <button type="button" class="btn" id="pw-an-refresh" data-pw-i18n="packetway.refresh">Refresh</button>
+          </div>
+        </header>
+        <div id="pw-an-status" class="pw-status" role="status" aria-live="polite" hidden></div>
+        <div class="pw-grid">
+          <label>
+            <span data-pw-i18n="packetway.abuse_mode">Abuse enforcement mode</span>
+            <select class="select" id="pw-abuse-mode">
+              <option value="report" data-pw-i18n="packetway.abuse_report">Report only</option>
+              <option value="throttle" data-pw-i18n="packetway.abuse_throttle">Temporary throttle</option>
+              <option value="block" data-pw-i18n="packetway.abuse_block">Short block</option>
+              <option value="off" data-pw-i18n="packetway.abuse_off">Off (disabled)</option>
+            </select>
+          </label>
+          <label>
+            <span data-pw-i18n="packetway.abuse_exclusions">Operator exclusions (one IP or CIDR per line)</span>
+            <textarea class="input pw-textarea" id="pw-abuse-exclusions" dir="ltr" spellcheck="false" data-pw-i18n-placeholder="packetway.abuse_exclusions_placeholder" placeholder="198.51.100.20&#10;203.0.113.0/24"></textarea>
+          </label>
+        </div>
+        <div class="btn-row" style="margin-bottom:14px">
+          <button type="button" class="btn btn--primary" id="pw-abuse-save" data-pw-i18n="packetway.save_abuse">Save abuse policy</button>
+          <button type="button" class="btn btn--danger" id="pw-abuse-disable" data-pw-i18n="packetway.disable_abuse">Emergency disable</button>
+        </div>
+        <h3 data-pw-i18n="packetway.queue_heading">Active containment review queue</h3>
+        <div class="pw-filter-bar">
+          <input type="search" class="input mono" id="pw-queue-q" dir="ltr" data-pw-i18n-placeholder="packetway.queue_search" placeholder="Filter by subject, reason, or ID…">
+        </div>
+        <div class="analytics-table-wrap" id="pw-queue-wrap"></div>
+      </section>
+
+      <!-- PacketWay A1 Admission Stats & A3 Path Health Observability -->
+      <section class="c-card analytics-card" id="pw-analytics-observability" aria-labelledby="pw-an-obs-title">
+        <header class="analytics-section-head">
+          <h2 id="pw-an-obs-title" data-pw-i18n="packetway.observability_heading">PacketWay admission &amp; path health (A1 / A3)</h2>
+        </header>
+        <h3 data-pw-i18n="packetway.stats_heading">Admission counters by resolver &amp; protocol</h3>
+        <div class="analytics-table-wrap" id="pw-an-stats"></div>
+        <h3 style="margin-top:14px" data-pw-i18n="packetway.health_heading">User path health (A3 · v1)</h3>
+        <div class="pw-filter-bar">
+          <select class="select" id="pw-an-health-outcome" aria-label="Filter health outcome">
+            <option value="" data-pw-i18n="packetway.health_filter_all">All outcomes</option>
+            <option value="pass" data-pw-i18n="packetway.health_pass">Pass</option>
+            <option value="fail" data-pw-i18n="packetway.health_fail">Fail</option>
+            <option value="unknown" data-pw-i18n="packetway.health_unknown">Unknown</option>
+            <option value="stale" data-pw-i18n="packetway.health_stale">Stale</option>
+          </select>
+          <input type="search" class="input mono" id="pw-an-health-vantage" dir="ltr" data-pw-i18n-placeholder="packetway.health_filter_vantage" placeholder="Filter by vantage…">
+        </div>
+        <div class="analytics-table-wrap" id="pw-an-health"></div>
       </section>
 
       <!-- CPU and RAM -->

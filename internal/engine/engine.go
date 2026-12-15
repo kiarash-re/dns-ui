@@ -7,6 +7,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"github.com/Sir-MmD/dns-ui/internal/probe"
 	"log/slog"
 	"net"
 	"net/netip"
@@ -16,7 +17,9 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/Sir-MmD/dns-ui/internal/abuse"
 	"github.com/Sir-MmD/dns-ui/internal/config"
+	"github.com/Sir-MmD/dns-ui/internal/dnssrv"
 	"github.com/Sir-MmD/dns-ui/internal/geo"
 	"github.com/Sir-MmD/dns-ui/internal/logs"
 	"github.com/Sir-MmD/dns-ui/internal/match"
@@ -83,20 +86,25 @@ type DNSGroup struct {
 
 // DNSConfig is pushed to remote nodes that run as Secondary / Edge DNS servers (port 53).
 type DNSConfig struct {
-	Enabled             bool              `json:"enabled"`
-	TTL                 int               `json:"ttl"`
-	Cache               bool              `json:"cache"`
-	Upstreams           []string          `json:"upstreams"`
-	Targets             []DNSTarget       `json:"targets"`
-	Groups              []DNSGroup        `json:"groups"`
-	GlobalBypassDomains []string          `json:"global_bypass_domains,omitempty"`
-	Listeners           []config.Listener `json:"listeners,omitempty"`
-	Domain              string            `json:"domain,omitempty"`
-	TLSCertPEM          string            `json:"tls_cert_pem,omitempty"`
-	TLSKeyPEM           string            `json:"tls_key_pem,omitempty"`
-	AutoLearnTTLH       int               `json:"auto_learn_ttl_h,omitempty"`
-	RelayToken          string            `json:"relay_token,omitempty"`
-	PanelURL            string            `json:"panel_url,omitempty"`
+	Synthetic           dnssrv.SyntheticConfig `json:"synthetic"`
+	AdmissionRevision   int64                  `json:"admission_revision,omitempty"`
+	Admission           dnssrv.AdmissionConfig `json:"admission"`
+	Abuse               abuse.Config           `json:"abuse"`
+	Containment         []abuse.Action         `json:"containment,omitempty"`
+	Enabled             bool                   `json:"enabled"`
+	TTL                 int                    `json:"ttl"`
+	Cache               bool                   `json:"cache"`
+	Upstreams           []string               `json:"upstreams"`
+	Targets             []DNSTarget            `json:"targets"`
+	Groups              []DNSGroup             `json:"groups"`
+	GlobalBypassDomains []string               `json:"global_bypass_domains,omitempty"`
+	Listeners           []config.Listener      `json:"listeners,omitempty"`
+	Domain              string                 `json:"domain,omitempty"`
+	TLSCertPEM          string                 `json:"tls_cert_pem,omitempty"`
+	TLSKeyPEM           string                 `json:"tls_key_pem,omitempty"`
+	AutoLearnTTLH       int                    `json:"auto_learn_ttl_h,omitempty"`
+	RelayToken          string                 `json:"relay_token,omitempty"`
+	PanelURL            string                 `json:"panel_url,omitempty"`
 }
 
 // ProbePeer is an enrolled target allowed for dedicated edge connectivity probes.
@@ -108,28 +116,30 @@ type ProbePeer struct {
 
 // Config is what the panel sends to a node (and to its own engine).
 type Config struct {
-	Version             int64          `json:"version"`
-	ClientRevision      int64          `json:"client_revision,omitempty"`
-	NodeID              int64          `json:"node_id"`
-	L7                  bool           `json:"l7"`
-	L4                  bool           `json:"l4"`
-	Pool                []string       `json:"pool"`
-	Groups              []GroupConf    `json:"groups"`
-	GlobalBypassDomains []string       `json:"global_bypass_domains,omitempty"`
-	Whitelist           bool           `json:"whitelist"`
-	Clients             []ClientConf   `json:"clients"`
-	Throttle            []Throttle     `json:"throttle"`
-	Upstreams           []string       `json:"upstreams"`
-	Reserved            []store.Port   `json:"reserved,omitempty"`
-	Trusted             []string       `json:"trusted,omitempty"` // the panel: may reach any name (Telegram through a node)
-	Geo                 string         `json:"geo,omitempty"`     // the panel's geo files version: an older node updates its own
-	XrayEnabled         bool           `json:"xray_enabled,omitempty"`
-	XrayKillSwitch      bool           `json:"xray_kill_switch,omitempty"`
-	XrayTUN             string         `json:"xray_tun,omitempty"`
-	XrayVersion         string         `json:"xray_version,omitempty"`
-	XrayConfig          *xray.Settings `json:"xray_config,omitempty"`
-	DNS                 *DNSConfig     `json:"dns,omitempty"`
-	ProbePeers          []ProbePeer    `json:"probe_peers,omitempty"`
+	ProbeAccounting     dnssrv.SyntheticConfig `json:"probe_accounting"`
+	PathMonitor         probe.PathConfig       `json:"path_monitor"`
+	Version             int64                  `json:"version"`
+	ClientRevision      int64                  `json:"client_revision,omitempty"`
+	NodeID              int64                  `json:"node_id"`
+	L7                  bool                   `json:"l7"`
+	L4                  bool                   `json:"l4"`
+	Pool                []string               `json:"pool"`
+	Groups              []GroupConf            `json:"groups"`
+	GlobalBypassDomains []string               `json:"global_bypass_domains,omitempty"`
+	Whitelist           bool                   `json:"whitelist"`
+	Clients             []ClientConf           `json:"clients"`
+	Throttle            []Throttle             `json:"throttle"`
+	Upstreams           []string               `json:"upstreams"`
+	Reserved            []store.Port           `json:"reserved,omitempty"`
+	Trusted             []string               `json:"trusted,omitempty"` // the panel: may reach any name (Telegram through a node)
+	Geo                 string                 `json:"geo,omitempty"`     // the panel's geo files version: an older node updates its own
+	XrayEnabled         bool                   `json:"xray_enabled,omitempty"`
+	XrayKillSwitch      bool                   `json:"xray_kill_switch,omitempty"`
+	XrayTUN             string                 `json:"xray_tun,omitempty"`
+	XrayVersion         string                 `json:"xray_version,omitempty"`
+	XrayConfig          *xray.Settings         `json:"xray_config,omitempty"`
+	DNS                 *DNSConfig             `json:"dns,omitempty"`
+	ProbePeers          []ProbePeer            `json:"probe_peers,omitempty"`
 }
 
 // Stats is a snapshot of counters since the last call (deltas) plus gauges.
