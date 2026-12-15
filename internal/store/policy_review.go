@@ -53,6 +53,10 @@ type ReviewOperation struct {
 }
 
 type reviewRevisionGroup struct {
+	StandbyNodeID int64  `json:"standby_node_id,omitempty"`
+	StandbyPoolIP string `json:"standby_pool_ip,omitempty"`
+	StandbyPorts  []Port `json:"standby_ports,omitempty"`
+
 	ID             int64    `json:"id"`
 	Position       int      `json:"position"`
 	Enabled        bool     `json:"enabled"`
@@ -105,15 +109,16 @@ func computeReviewRevision(groups []*Group, nodes []*Node, bypass []string, norm
 			ports = []Port{}
 		}
 		rg = append(rg, reviewRevisionGroup{
-			ID:             g.ID,
-			Position:       g.Position,
-			Enabled:        g.Enabled,
-			Layer:          g.Layer,
-			NodeID:         g.NodeID,
-			NodeIDs:        nodeIDs,
-			AllNodes:       g.AllNodes,
-			PoolIP:         g.PoolIP,
-			PoolAuto:       g.PoolAuto,
+			ID:            g.ID,
+			Position:      g.Position,
+			Enabled:       g.Enabled,
+			Layer:         g.Layer,
+			NodeID:        g.NodeID,
+			NodeIDs:       nodeIDs,
+			AllNodes:      g.AllNodes,
+			PoolIP:        g.PoolIP,
+			PoolAuto:      g.PoolAuto,
+			StandbyNodeID: g.StandbyNodeID, StandbyPoolIP: g.StandbyPoolIP, StandbyPorts: g.StandbyPorts,
 			Ports:          ports,
 			Domains:        nonNilStrings(g.Domains),
 			ExcludeDomains: nonNilStrings(g.ExcludeDomains),

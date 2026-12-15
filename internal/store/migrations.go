@@ -354,6 +354,7 @@ var schemaMigrations = []migration{
 	},
 	packetWayA,
 	packetwayBMigration,
+	packetWayC,
 }
 
 // Non-blocking indexes on standard relational tables (executed outside any transaction).

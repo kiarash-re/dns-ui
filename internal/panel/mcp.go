@@ -692,6 +692,9 @@ func (w *webServer) registerMCPTools(s *mcp.Server, admin *store.Admin) {
 			"exclude_domains": map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "description": "Optional domain rules excluded from this group"},
 			"geosite":         map[string]any{"type": "array", "items": map[string]any{"type": "string"}},
 			"ports":           map[string]any{"type": "array"},
+			"standby_node_id": map[string]any{"type": "integer"},
+			"standby_pool_ip": map[string]any{"type": "string"},
+			"standby_ports":   map[string]any{"type": "array"},
 			"pool_auto":       map[string]any{"type": "boolean"},
 			"pool_ip":         map[string]any{"type": "string"},
 			"xray_outbound":   map[string]any{"type": "string", "description": "Optional Xray outbound tag to route this group through"},
@@ -786,6 +789,11 @@ func (w *webServer) registerMCPTools(s *mcp.Server, admin *store.Admin) {
 				return nil, errors.New("group not found")
 			}
 			g.Enabled = in.Enabled
+			if g.Enabled && g.StandbyNodeID > 0 {
+				if err := w.p.validateGroup(g); err != nil {
+					return nil, err
+				}
+			}
 			if err := w.p.DB.SaveGroup(g); err != nil {
 				return nil, err
 			}
@@ -1673,7 +1681,7 @@ func (w *webServer) mcpGroups() ([]groupOut, error) {
 	}
 	out := make([]groupOut, 0, len(gs))
 	for _, g := range gs {
-		out = append(out, groupOut{g, counts[g.ID]})
+		out = append(out, w.p.groupOutput(g, counts[g.ID]))
 	}
 	return out, nil
 }

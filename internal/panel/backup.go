@@ -169,6 +169,10 @@ type snapNode struct {
 }
 
 type snapGroup struct {
+	StandbyNodeID int64           `json:"standby_node_id,omitempty"`
+	StandbyPoolIP string          `json:"standby_pool_ip,omitempty"`
+	StandbyPorts  json.RawMessage `json:"standby_ports,omitempty"`
+
 	ID             int64           `json:"id"`
 	Name           string          `json:"name"`
 	Enabled        bool            `json:"enabled"`
@@ -387,14 +391,14 @@ func (p *Panel) exportSnapshot(ctx context.Context) (*backupSnapshot, error) {
 	rows.Close()
 
 	// groups
-	rows, err = tx.Query(ctx, `SELECT id, name, enabled, position, domains::text, exclude_domains::text, geosite::text, layer, node_id, node_ids::text, all_nodes, pool_ip, pool_auto, ports::text, xray_outbound, created, updated FROM groups ORDER BY id`)
+	rows, err = tx.Query(ctx, `SELECT id, name, enabled, position, domains::text, exclude_domains::text, geosite::text, layer, node_id, node_ids::text, all_nodes, pool_ip, pool_auto, ports::text, xray_outbound, created, updated, standby_node_id, standby_pool_ip, standby_ports FROM groups ORDER BY id`)
 	if err != nil {
 		return nil, fmt.Errorf("groups: %w", err)
 	}
 	for rows.Next() {
 		var r snapGroup
 		var domains, excludeDomains, geosite, nodeIDs, ports string
-		if err := rows.Scan(&r.ID, &r.Name, &r.Enabled, &r.Position, &domains, &excludeDomains, &geosite, &r.Layer, &r.NodeID, &nodeIDs, &r.AllNodes, &r.PoolIP, &r.PoolAuto, &ports, &r.XrayOutbound, &r.Created, &r.Updated); err != nil {
+		if err := rows.Scan(&r.ID, &r.Name, &r.Enabled, &r.Position, &domains, &excludeDomains, &geosite, &r.Layer, &r.NodeID, &nodeIDs, &r.AllNodes, &r.PoolIP, &r.PoolAuto, &ports, &r.XrayOutbound, &r.Created, &r.Updated, &r.StandbyNodeID, &r.StandbyPoolIP, &r.StandbyPorts); err != nil {
 			rows.Close()
 			return nil, err
 		}
@@ -794,8 +798,8 @@ func importSnapshotTx(ctx context.Context, tx pgx.Tx, snap *backupSnapshot) erro
 			excl = []string{}
 		}
 		exclJSON, _ := json.Marshal(excl)
-		if _, err := tx.Exec(ctx, `INSERT INTO groups(id, name, enabled, position, domains, exclude_domains, geosite, layer, node_id, node_ids, all_nodes, pool_ip, pool_auto, ports, xray_outbound, created, updated) VALUES($1,$2,$3,$4,$5::jsonb,$6::jsonb,$7::jsonb,$8,$9,$10::jsonb,$11,$12,$13,$14::jsonb,$15,$16,$17)`,
-			r.ID, r.Name, r.Enabled, r.Position, jsonOrDefault(r.Domains, "[]"), string(exclJSON), jsonOrDefault(r.Geosite, "[]"), r.Layer, r.NodeID, jsonOrDefault(r.NodeIDs, "[]"), r.AllNodes, r.PoolIP, r.PoolAuto, jsonOrDefault(r.Ports, "[]"), r.XrayOutbound, r.Created, r.Updated); err != nil {
+		if _, err := tx.Exec(ctx, `INSERT INTO groups(id, name, enabled, position, domains, exclude_domains, geosite, layer, node_id, node_ids, all_nodes, pool_ip, pool_auto, ports, xray_outbound, created, updated,standby_node_id,standby_pool_ip,standby_ports) VALUES($1,$2,$3,$4,$5::jsonb,$6::jsonb,$7::jsonb,$8,$9,$10::jsonb,$11,$12,$13,$14::jsonb,$15,$16,$17,$18,$19,$20::jsonb)`,
+			r.ID, r.Name, r.Enabled, r.Position, jsonOrDefault(r.Domains, "[]"), string(exclJSON), jsonOrDefault(r.Geosite, "[]"), r.Layer, r.NodeID, jsonOrDefault(r.NodeIDs, "[]"), r.AllNodes, r.PoolIP, r.PoolAuto, jsonOrDefault(r.Ports, "[]"), r.XrayOutbound, r.Created, r.Updated, r.StandbyNodeID, r.StandbyPoolIP, jsonOrDefault(r.StandbyPorts, "[]")); err != nil {
 			return fmt.Errorf("groups %d: %w", r.ID, err)
 		}
 	}

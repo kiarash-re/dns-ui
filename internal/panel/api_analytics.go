@@ -70,20 +70,44 @@ type analyticsLiveData struct {
 
 type analyticsBypassCandidate struct {
 	store.AnalyticsDomain
-	NodeName    string `json:"node_name"`
-	GroupName   string `json:"group_name"`
-	CDNSuspect  bool   `json:"cdn_suspect"`
-	ProbeStatus string `json:"probe_status"`
+	NodeName            string  `json:"node_name"`
+	GroupName           string  `json:"group_name"`
+	CDNSuspect          bool    `json:"cdn_suspect"`
+	ProbeStatus         string  `json:"probe_status"`
+	Confidence          string  `json:"confidence"`
+	Evidence            string  `json:"evidence"`
+	ImpactedGroups      []int64 `json:"impacted_groups"`
+	EstimatedSavings    *string `json:"estimated_savings"`
+	Currency            string  `json:"currency"`
+	Eligible            bool    `json:"eligible"`
+	TransferCount       int64   `json:"transfer_count"`
+	LargeTransfers      int64   `json:"large_transfers"`
+	DownstreamSharePct  float64 `json:"downstream_share_pct"`
+	CostStatus          string  `json:"cost_status"`
+	EvidenceStatus      string  `json:"evidence_status"`
+	EvidenceCheckedAt   int64   `json:"evidence_checked_at"`
+	SuppressionReason   string  `json:"suppression_reason,omitempty"`
+	RecheckStatus       string  `json:"recheck_status,omitempty"`
+	RollbackRecommended bool    `json:"rollback_recommended"`
+	LastOperationID     string  `json:"last_operation_id,omitempty"`
+	RankScore           float64 `json:"rank_score"`
 }
 type analyticsCostROI struct {
-	ExpensiveBytes        int64                      `json:"expensive_bytes"`
-	DirectForeignBytes    int64                      `json:"direct_foreign_bytes"`
-	OtherDirectBytes      int64                      `json:"other_direct_bytes"`
-	ExpensivePct          float64                    `json:"expensive_pct"`
-	BypassedDomainBytes   int64                      `json:"bypassed_domain_bytes"`
-	EstimatedSavedBytes   int64                      `json:"estimated_saved_bytes"`
-	PotentialSavingsBytes int64                      `json:"potential_savings_bytes"`
-	BypassCandidates      []analyticsBypassCandidate `json:"bypass_candidates"`
+	ExpensiveBytes              int64                      `json:"expensive_bytes"`
+	DirectForeignBytes          int64                      `json:"direct_foreign_bytes"`
+	OtherDirectBytes            int64                      `json:"other_direct_bytes"`
+	ExpensivePct                float64                    `json:"expensive_pct"`
+	BypassedDomainBytes         int64                      `json:"bypassed_domain_bytes"`
+	EstimatedSavedBytes         int64                      `json:"estimated_saved_bytes"`
+	PotentialSavingsBytes       int64                      `json:"potential_savings_bytes"`
+	BypassCandidates            []analyticsBypassCandidate `json:"bypass_candidates"`
+	CostProviderStatus          string                     `json:"cost_provider_status"`
+	HealthProviderStatus        string                     `json:"health_provider_status"`
+	MeasuredBypassedBytes       int64                      `json:"measured_bypassed_bytes"`
+	MeasuredExpensiveDeltaBytes *int64                     `json:"measured_expensive_delta_bytes"`
+	MeasuredExpensiveDeltaPct   *float64                   `json:"measured_expensive_delta_pct"`
+	ForecastSavings             *string                    `json:"forecast_savings"`
+	ForecastCurrency            string                     `json:"forecast_currency"`
 }
 type analyticsOutput struct {
 	PacketWayActive *int             `json:"packetway_active,omitempty"`
@@ -348,80 +372,12 @@ func (w *webServer) analytics(rw http.ResponseWriter, r *http.Request) {
 			out.Domains[i].Bypassed = bypass.Match(out.Domains[i].Dest) != 0
 		}
 	}
-	if out.CostROI, err = w.p.analyticsROI(ctx, out.AnalyticsReport, nodes); err != nil {
+	if out.CostROI, err = w.p.buildCostROI(ctx, f, out.AnalyticsReport, nodes); err != nil {
 		w.p.Log.Warn("analytics cost ROI", "comp", "analytics", "err", err)
 		writeErr(rw, http.StatusInternalServerError, "could not load analytics")
 		return
 	}
 	writeJSON(rw, out)
-}
-
-func (p *Panel) analyticsROI(ctx context.Context, report store.AnalyticsReport, nodes []*store.Node) (analyticsCostROI, error) {
-	roi := analyticsCostROI{BypassCandidates: []analyticsBypassCandidate{}}
-	var total int64
-	for _, v := range report.Cost {
-		total += v.Total
-		switch {
-		case v.ViaXray || v.Label == "Iran Direct":
-			roi.ExpensiveBytes += v.Total
-		case v.Label == "Foreign Direct":
-			roi.DirectForeignBytes += v.Total
-		case v.Label == "Other Direct":
-			roi.OtherDirectBytes += v.Total
-		}
-	}
-	if total > 0 {
-		roi.ExpensivePct = 100 * float64(roi.ExpensiveBytes) / float64(total)
-	}
-	names := map[int64]string{}
-	for _, n := range nodes {
-		names[n.ID] = nodeDisplayName(n)
-	}
-	groups, err := p.DB.Groups()
-	if err != nil {
-		return roi, err
-	}
-	groupNames := map[int64]string{}
-	for _, g := range groups {
-		groupNames[g.ID] = g.Name
-	}
-	domains := []string{}
-	for _, d := range report.Domains {
-		if d.Bypassed {
-			roi.BypassedDomainBytes += d.Total
-			continue
-		}
-		if len(roi.BypassCandidates) < 10 {
-			suspect, _ := ClassifyDownloadCDN(d.Dest, d.Up, d.Down, 0)
-			roi.BypassCandidates = append(roi.BypassCandidates, analyticsBypassCandidate{AnalyticsDomain: d, NodeName: names[d.NodeID], GroupName: groupNames[d.GroupID], CDNSuspect: suspect})
-			roi.PotentialSavingsBytes += d.Total
-			domains = append(domains, strings.ToLower(strings.TrimSuffix(strings.TrimSpace(d.Dest), ".")))
-		}
-	}
-	roi.EstimatedSavedBytes = roi.DirectForeignBytes + roi.BypassedDomainBytes
-	if len(domains) > 0 {
-		rows, err := p.DB.Pool.Query(ctx, `SELECT domain,status FROM domain_probes WHERE domain=ANY($1::text[])`, domains)
-		if err != nil {
-			return roi, err
-		}
-		defer rows.Close()
-		statuses := map[string]string{}
-		for rows.Next() {
-			var domain, status string
-			if err := rows.Scan(&domain, &status); err != nil {
-				return roi, err
-			}
-			statuses[domain] = status
-		}
-		if err := rows.Err(); err != nil {
-			return roi, err
-		}
-		for i := range roi.BypassCandidates {
-			d := roi.BypassCandidates[i].Dest
-			roi.BypassCandidates[i].ProbeStatus = statuses[strings.ToLower(strings.TrimSuffix(strings.TrimSpace(d), "."))]
-		}
-	}
-	return roi, nil
 }
 
 func (w *webServer) analyticsBypass(rw http.ResponseWriter, r *http.Request) {

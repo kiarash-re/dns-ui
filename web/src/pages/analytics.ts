@@ -3,6 +3,7 @@ import { $, busy, bytes, download, esc, fail, fmt, get, post, start, toast } fro
 import { AnalyticsChart, ChartSeries, chartColors } from '../analytics-chart';
 import { getLang, t } from '../i18n';
 import { openNodeStatsModal } from '../node-stats-modal';
+import { BypassCandidateMeta, confidenceBadgeInfo, ensurePacketWayCStyles, formatSavingsAmount, pwT } from '../packetway-c';
 import { runPolicyReviewFlow } from '../policy-review';
 import { mountPacketWayAnalytics } from '../packetway-analytics';
 import { mountPacketWayCosts } from '../packetway-costs';
@@ -61,14 +62,14 @@ interface OutboundPoint extends Volume { ts: number; label: string; via_xray: bo
 interface DomainBreakdownItem extends Volume { label: string; is_other: boolean }
 interface ClientRow extends Volume { client_id: number; name: string; queries?: number }
 interface ClientStatusPoint { ts: number; online: number; active: number; limited: number; expired: number }
-interface BypassCandidate extends Volume {
+interface BypassCandidate extends Volume, BypassCandidateMeta {
   dest: string; node_id: number; node_name?: string; group_id: number; group_name?: string;
   via_xray: boolean; conns: number; cdn_suspect: boolean; probe_status?: string;
 }
 interface CostROI {
   expensive_bytes: number; direct_foreign_bytes: number; other_direct_bytes: number;
   expensive_pct: number; bypassed_domain_bytes: number;
-  estimated_saved_bytes: number; potential_savings_bytes: number;
+  estimated_saved_bytes: number; measured_bypassed_bytes: number; potential_savings_bytes: number;
   bypass_candidates: BypassCandidate[];
 }
 interface ServiceRollup extends Volume {
@@ -252,6 +253,7 @@ function configureDateInputs(mode?: 'jalali' | 'gregorian') {
 }
 
 start(() => {
+  ensurePacketWayCStyles();
   configureDateInputs(getLang() === 'fa' ? 'jalali' : 'gregorian');
   const traffic = new AnalyticsChart(elem('traffic'));
   const outboundChart = new AnalyticsChart(elem('outbound'));
@@ -279,6 +281,13 @@ start(() => {
   let domRows: Domain[] = [];
   let domGen = 0;
   let clientTab: 'bw' | 'dns' = 'bw';
+  let lastAppliedBypass: { domain: string; operation_id?: string; result?: { status: string; reason: string; rollback_offered: boolean; rollback_of?: string; measured_traffic?: { measured_total_delta_bytes: number } | null } } | null = null;
+
+  async function recheckBypass(domain: string, operation_id?: string) {
+    const result = await post<NonNullable<NonNullable<typeof lastAppliedBypass>['result']>>('analytics/bypass/recheck', { domain, ...(operation_id ? { operation_id } : {}) });
+    lastAppliedBypass = { domain, operation_id, result };
+    return result;
+  }
 
   // Interactive Calendar Popover state
   let calTarget: 'from' | 'to' | null = null;
@@ -711,24 +720,71 @@ start(() => {
         ${roi.other_direct_bytes > 0 ? `<span><i style="background:#6074af"></i>${esc(L('other_direct'))}: <bdi class="mono">${esc(bytes(roi.other_direct_bytes))}</bdi></span>` : ''}
       </div>`;
       const metrics = `<div class="analytics-roi-metrics">
-        <div class="analytics-roi-box"><small>${esc(L('saved_bandwidth'))}</small><b class="mono"><bdi>${esc(bytes(roi.estimated_saved_bytes || 0))}</bdi></b></div>
-        <div class="analytics-roi-box"><small>${esc(L('potential_savings'))}</small><b class="mono"><bdi>${esc(bytes(roi.potential_savings_bytes || 0))}</bdi></b></div>
-      </div>`;
+        <div class="analytics-roi-box"><small>${esc(pwT('packetway_c.c1.bypassed'))} · ${esc(pwT('packetway_c.c1.measured_badge'))}</small><b class="mono"><bdi>${esc(bytes(roi.measured_bypassed_bytes || 0))}</bdi></b></div>
+        <div class="analytics-roi-box"><small>${esc(L('potential_savings'))} · ${esc(pwT('packetway_c.c1.forecast_badge'))}</small><b class="mono"><bdi>${esc(bytes(roi.potential_savings_bytes || 0))}</bdi></b></div>
+      </div>
+      <p class="pw-c1-note">${esc(pwT('packetway_c.c1.forecast_note'))}</p>`;
+      const appliedBanner = lastAppliedBypass
+        ? `<div class="pw-c1-banner" role="status">
+            <span>${esc(pwT(lastAppliedBypass.operation_id ? 'packetway_c.c1.applied_banner' : 'packetway_c.c1.checked_banner', { domain: lastAppliedBypass.domain }))}${lastAppliedBypass.result ? `<br>${esc(lastAppliedBypass.result.status)}: ${esc(lastAppliedBypass.result.reason)}${lastAppliedBypass.result.measured_traffic ? ` · ${esc(pwT('packetway_c.c1.col_measured'))}: ${esc(bytes(lastAppliedBypass.result.measured_traffic.measured_total_delta_bytes))}` : ''}` : ''}</span>
+            <div class="pw-c1-banner-acts">
+              <button type="button" class="btn" data-roi-recheck="${esc(lastAppliedBypass.domain)}">${esc(pwT('packetway_c.c1.recheck'))}</button>
+              ${lastAppliedBypass.operation_id && lastAppliedBypass.result?.rollback_offered ? `<button type="button" class="btn btn--danger" data-roi-rollback="${esc(lastAppliedBypass.result.rollback_of || lastAppliedBypass.operation_id)}" data-roi-domain="${esc(lastAppliedBypass.domain)}">${esc(pwT('packetway_c.c1.rollback'))}</button>` : ''}
+              <button type="button" class="btn btn--ghost" data-roi-dismiss>${esc(pwT('packetway_c.c1.dismiss'))}</button>
+            </div>
+          </div>`
+        : '';
       const cands = roi.bypass_candidates || [];
       const candHtml = cands.length
         ? `<h3>${esc(L('bypass_candidates'))}</h3><div class="analytics-table-wrap"><table class="analytics-table">
-            <thead><tr><th>${esc(L('domain'))}</th><th>${esc(L('total'))}</th><th>${esc(L('action'))}</th></tr></thead>
-            <tbody>${cands.slice(0, 6).map(c => {
-              const badges = (c.cdn_suspect ? '<span class="dom-b dom-b--cdn">CDN</span>' : '') + probeBadge(c.probe_status);
-              return `<tr>
-                <td class="mono" dir="ltr"><bdi>${esc(c.dest)}</bdi>${badges ? ` <span class="dom-badges">${badges}</span>` : ''}</td>
-                <td class="mono money"><bdi>${esc(bytes(c.total))}</bdi></td>
-                <td>${domainRule(c.dest) ? `<button type="button" class="btn" data-roi-bypass="${esc(c.dest)}">${esc(L('bypass'))}</button>` : '—'}</td>
+            <thead><tr>
+              <th>${esc(L('domain'))}</th>
+              <th>${esc(pwT('packetway_c.c1.col_confidence'))}</th>
+              <th>${esc(pwT('packetway_c.c1.col_measured'))}</th>
+              <th>${esc(pwT('packetway_c.c1.col_savings'))}</th>
+              <th>${esc(L('action'))}</th>
+            </tr></thead>
+            <tbody>${cands.slice(0, 10).map(c => {
+              const isSuppressed = c.eligible !== true;
+              const eligBadge = c.eligible !== true
+                ? `<span class="pill pill--off" title="${esc(pwT('packetway_c.c1.suppressed_tip'))}">${esc(pwT('packetway_c.c1.suppressed'))}</span>`
+                : c.eligible === true
+                  ? `<span class="pill pill--ok">${esc(pwT('packetway_c.c1.eligible'))}</span>`
+                  : '';
+              const badges = (c.cdn_suspect ? '<span class="dom-b dom-b--cdn">CDN</span>' : '') + probeBadge(c.probe_status) + eligBadge;
+              const groupIds = Array.isArray(c.impacted_groups) && c.impacted_groups.length > 0
+                ? c.impacted_groups
+                : (c.group_id > 0 ? [c.group_id] : []);
+              const groupsHtml = groupIds.length
+                ? `<div class="pw-c1-groups" title="${esc(pwT('packetway_c.c1.col_groups'))}">${groupIds.map(gid => `<span class="dtag sm">${esc(groupName(gid, gid === c.group_id ? c.group_name : undefined))}</span>`).join('')}</div>`
+                : '';
+              const evidenceHtml = c.evidence
+                ? `<span class="pw-c1-ev" title="${esc(c.evidence)}">${esc(c.evidence)}</span>`
+                : '';
+              const conf = confidenceBadgeInfo(c.confidence);
+              const downPct = c.total > 0 && c.down >= 0 ? Math.round((100 * c.down) / c.total) : null;
+              const savingsStr = formatSavingsAmount(c.estimated_savings, c.currency);
+              const savingsHtml = savingsStr
+                ? `<bdi class="mono">${esc(savingsStr)}</bdi><span class="pw-c1-sub">${esc(pwT('packetway_c.c1.forecast_badge'))}</span>`
+                : `<span class="dim">${esc(pwT('packetway_c.c1.savings_unavailable'))}</span>`;
+              const canRule = domainRule(c.dest);
+              const actsHtml = canRule
+                ? `<div class="pw-c1-acts">
+                    <button type="button" class="btn" data-roi-bypass="${esc(c.dest)}"${isSuppressed ? ` disabled title="${esc(pwT('packetway_c.c1.suppressed_tip'))}"` : ''}>${esc(L('bypass'))}</button>
+                    <button type="button" class="btn" data-roi-recheck="${esc(c.dest)}">${esc(pwT('packetway_c.c1.recheck'))}</button>
+                  </div>`
+                : '—';
+              return `<tr${isSuppressed ? ' class="pw-c1-row-suppressed"' : ''}>
+                <td><span class="mono" dir="ltr"><bdi>${esc(c.dest)}</bdi></span>${badges ? ` <span class="dom-badges">${badges}</span>` : ''}${evidenceHtml}${groupsHtml}</td>
+                <td><span class="pill ${conf.cls}">${esc(conf.label)}</span></td>
+                <td class="mono money"><bdi>${esc(bytes(c.total))}</bdi>${downPct !== null ? `<span class="pw-c1-sub">${esc(pwT('packetway_c.c1.down_share', { pct: downPct }))}</span>` : ''}</td>
+                <td class="money">${savingsHtml}</td>
+                <td>${actsHtml}</td>
               </tr>`;
             }).join('')}</tbody>
           </table></div>`
         : '';
-      elem('roi').innerHTML = expBar + legend + metrics + candHtml;
+      elem('roi').innerHTML = expBar + legend + metrics + appliedBanner + candHtml;
     } else {
       elem('roi').innerHTML = '';
     }
@@ -1198,12 +1254,46 @@ start(() => {
       return;
     }
     const roiBypass = target.closest<HTMLButtonElement>('[data-roi-bypass]');
-    if (roiBypass && roiBypass.dataset.roiBypass) {
+    if (roiBypass && roiBypass.dataset.roiBypass && !roiBypass.disabled) {
       const domain = roiBypass.dataset.roiBypass;
       await busy(roiBypass, async () => {
         const res = await runPolicyReviewFlow({ action: 'global_bypass', domain, pattern: domain });
-        if (res) await load();
+        if (res) {
+          if (res.applied || res.persisted) {
+            lastAppliedBypass = { domain, operation_id: res.operation_id };
+            try { await recheckBypass(domain, res.operation_id); } catch (e) { fail(e); }
+          }
+          await load();
+        }
       }).catch(fail);
+      return;
+    }
+    const roiRecheck = target.closest<HTMLButtonElement>('[data-roi-recheck]');
+    if (roiRecheck && roiRecheck.dataset.roiRecheck) {
+      const domain = roiRecheck.dataset.roiRecheck;
+      await busy(roiRecheck, async () => {
+        const res = await recheckBypass(domain, lastAppliedBypass?.domain === domain ? lastAppliedBypass.operation_id : undefined);
+        toast(domain + ': ' + res.status + (res.reason ? ' — ' + res.reason : ''));
+        await load();
+      }).catch(fail);
+      return;
+    }
+    const roiRollback = target.closest<HTMLButtonElement>('[data-roi-rollback]');
+    if (roiRollback && roiRollback.dataset.roiRollback) {
+      const opId = roiRollback.dataset.roiRollback;
+      const domain = roiRollback.dataset.roiDomain || '';
+      await busy(roiRollback, async () => {
+        const res = await runPolicyReviewFlow({ action: 'global_bypass', domain, rollback_of: opId });
+        if (res) {
+          lastAppliedBypass = null;
+          await load();
+        }
+      }).catch(fail);
+      return;
+    }
+    if (target.closest('[data-roi-dismiss]')) {
+      lastAppliedBypass = null;
+      drawCostAndROI();
     }
   });
 

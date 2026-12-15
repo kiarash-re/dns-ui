@@ -61,7 +61,7 @@ type Server struct {
 	stopped     atomic.Bool
 
 	mu         sync.Mutex
-	servers    []*dns.Server
+	servers    map[string][]*dns.Server
 	running    bool
 	started    time.Time
 	status     []ListenerStatus
@@ -257,42 +257,78 @@ func (s *Server) Total() int64 { return s.total.Load() }
 
 // Start opens the enabled listeners (DoH is served by the panel web server, not here).
 func (s *Server) Start(cfg config.DNS) error {
-	s.Stop()
+	return s.StartWithCommit(cfg, nil)
+}
+
+// StartWithCommit reuses unchanged sockets and discards newly opened sockets
+// if another bind or the companion DoH deployment fails.
+func (s *Server) StartWithCommit(cfg config.DNS, commit func() error) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	s.stopped.Store(false)
-	s.status = nil
-	var errs []string
-	for _, l := range cfg.Listeners {
-		if !l.Enabled || l.Proto == "doh" || l.Proto == "doq" {
-			if l.Enabled && l.Proto == "doq" {
-				s.status = append(s.status, ListenerStatus{Proto: l.Proto, Addr: hostPort(l.IP, l.Port), Error: "DNS over QUIC is not available in this version"})
+	next := map[string][]*dns.Server{}
+	var startupErrors []error
+	var status []ListenerStatus
+	var opened []*dns.Server
+	committed := false
+	defer func() {
+		if !committed {
+			for _, srv := range opened {
+				srv.Shutdown()
 			}
+		}
+	}()
+	for _, l := range cfg.Listeners {
+		if !l.Enabled || l.Proto == "doh" {
 			continue
 		}
-		if ipStr := strings.TrimSpace(l.IP); ipStr != "" {
-			if a, err := netip.ParseAddr(ipStr); err == nil && a.Is6() {
-				continue // IPv4-only DNS: ignore legacy IPv6 listeners
+		addr := hostPort(l.IP, l.Port)
+		if l.Proto == "doq" {
+			status = append(status, ListenerStatus{Proto: l.Proto, Addr: addr, Error: "DNS over QUIC is not available in this version"})
+			continue
+		}
+		if a, err := netip.ParseAddr(strings.TrimSpace(l.IP)); err == nil && a.Is6() {
+			continue
+		}
+		key := l.Proto + " " + addr
+		if next[key] != nil {
+			return fmt.Errorf("duplicate listener %s", key)
+		}
+		srvs := s.servers[key]
+		if srvs == nil {
+			var err error
+			srvs, err = s.listenAll(l.Proto, l.IP, l.Port)
+			if err != nil {
+				if len(s.servers) > 0 || commit != nil {
+					return fmt.Errorf("%s: %w", key, err)
+				}
+				// At initial startup keep available plain DNS even if a separate listener fails.
+				status = append(status, ListenerStatus{Proto: l.Proto, Addr: addr, Error: err.Error()})
+				startupErrors = append(startupErrors, fmt.Errorf("%s: %w", key, err))
+				continue
+			}
+			opened = append(opened, srvs...)
+		}
+		next[key] = srvs
+		status = append(status, ListenerStatus{Proto: l.Proto, Addr: addr, Up: true})
+	}
+	if commit != nil {
+		if err := commit(); err != nil {
+			return err
+		}
+	}
+	committed = true
+	for key, set := range s.servers {
+		if next[key] == nil {
+			for _, srv := range set {
+				srv.Shutdown()
 			}
 		}
-		addr := hostPort(l.IP, l.Port)
-		st := ListenerStatus{Proto: l.Proto, Addr: addr}
-		srvs, err := s.listenAll(l.Proto, l.IP, l.Port)
-		if err != nil {
-			st.Error = err.Error()
-			errs = append(errs, fmt.Sprintf("%s %s: %v", l.Proto, addr, err))
-		} else {
-			st.Up = true
-			s.servers = append(s.servers, srvs...)
-		}
-		s.status = append(s.status, st)
 	}
-	s.running = len(s.servers) > 0
+	s.servers, s.status = next, status
+	s.stopped.Store(false)
+	s.running = len(next) > 0
 	s.started = time.Now()
-	if len(errs) > 0 {
-		return errors.New(strings.Join(errs, "; "))
-	}
-	return nil
+	return errors.Join(startupErrors...)
 }
 
 func hostPort(ip string, port int) string {
@@ -417,8 +453,10 @@ func (s *Server) Stop() {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.stopped.Store(true)
-	for _, srv := range s.servers {
-		srv.Shutdown()
+	for _, set := range s.servers {
+		for _, srv := range set {
+			srv.Shutdown()
+		}
 	}
 	s.servers = nil
 	s.running = false

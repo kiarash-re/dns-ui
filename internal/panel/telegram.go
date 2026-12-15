@@ -311,7 +311,7 @@ func (p *Panel) sendAnalyticsDigest(ctx context.Context, period string) error {
 			report.Domains[i].Bypassed = bypass.Match(report.Domains[i].Dest) != 0
 		}
 	}
-	roi, err := p.analyticsROI(ctx, report, nodes)
+	roi, err := p.buildCostROI(ctx, f, report, nodes)
 	if err != nil {
 		return err
 	}

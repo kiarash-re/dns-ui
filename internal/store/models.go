@@ -35,6 +35,10 @@ func (p Port) Overlaps(q Port) bool {
 
 // Group is a DNS group.
 type Group struct {
+	StandbyNodeID int64  `json:"standby_node_id,omitempty"`
+	StandbyPoolIP string `json:"standby_pool_ip,omitempty"`
+	StandbyPorts  []Port `json:"standby_ports,omitempty"`
+
 	ID             int64    `json:"id"`
 	Name           string   `json:"name"`
 	Enabled        bool     `json:"enabled"`
@@ -406,7 +410,7 @@ func (d *DB) DeleteNode(id int64) error {
 		return err
 	}
 	for _, g := range groups {
-		if g.NodeID == id {
+		if g.NodeID == id || g.StandbyNodeID == id {
 			return errors.New("move or delete the DNS groups that forward to this node first")
 		}
 		for _, nid := range g.NodeIDs {
@@ -434,7 +438,7 @@ func (d *DB) DeleteNode(id int64) error {
 
 // ---- groups ----
 
-const groupCols = `id,name,enabled,position,domains,exclude_domains,geosite,layer,node_id,node_ids,all_nodes,pool_ip,pool_auto,ports,xray_outbound,created,updated`
+const groupCols = `id,name,enabled,position,domains,exclude_domains,geosite,layer,node_id,node_ids,all_nodes,pool_ip,pool_auto,ports,xray_outbound,created,updated,standby_node_id,standby_pool_ip,standby_ports`
 
 func scanGroup(sc interface{ Scan(...any) error }) (*Group, error) {
 	var g Group
@@ -443,7 +447,7 @@ func scanGroup(sc interface{ Scan(...any) error }) (*Group, error) {
 	if err := sc.Scan(
 		&g.ID, &g.Name, &g.Enabled, &g.Position,
 		&doms, &excl, &geo, &g.Layer, &g.NodeID, &nodeIDs, &g.AllNodes,
-		&g.PoolIP, &g.PoolAuto, &ports, &g.XrayOutbound, &created, &updated,
+		&g.PoolIP, &g.PoolAuto, &ports, &g.XrayOutbound, &created, &updated, &g.StandbyNodeID, &g.StandbyPoolIP, &g.StandbyPorts,
 	); err != nil {
 		return nil, err
 	}
@@ -462,6 +466,9 @@ func scanGroup(sc interface{ Scan(...any) error }) (*Group, error) {
 	}
 	if g.Geosite == nil {
 		g.Geosite = []string{}
+	}
+	if g.StandbyPorts == nil {
+		g.StandbyPorts = []Port{}
 	}
 	if g.Ports == nil {
 		g.Ports = []Port{}
@@ -512,6 +519,9 @@ func (d *DB) SaveGroup(g *Group) error {
 	if g.Geosite == nil {
 		g.Geosite = []string{}
 	}
+	if g.StandbyPorts == nil {
+		g.StandbyPorts = []Port{}
+	}
 	if g.Ports == nil {
 		g.Ports = []Port{}
 	}
@@ -529,14 +539,14 @@ func (d *DB) SaveGroup(g *Group) error {
 		}
 		err := d.Pool.QueryRow(ctx, `INSERT INTO groups(
 			name,enabled,position,domains,exclude_domains,geosite,layer,node_id,node_ids,all_nodes,
-			pool_ip,pool_auto,ports,xray_outbound,created,updated
-		) VALUES($1,$2,$3,$4::jsonb,$5::jsonb,$6::jsonb,$7,$8,$9::jsonb,$10,$11,$12,$13::jsonb,$14,$15,$16)
+			pool_ip,pool_auto,ports,xray_outbound,created,updated,standby_node_id,standby_pool_ip,standby_ports
+		) VALUES($1,$2,$3,$4::jsonb,$5::jsonb,$6::jsonb,$7,$8,$9::jsonb,$10,$11,$12,$13::jsonb,$14,$15,$16,$17,$18,$19::jsonb)
 		RETURNING id`,
 			g.Name, g.Enabled, g.Position,
 			marshalJSON(g.Domains), marshalJSON(nonNilStrings(g.ExcludeDomains)), marshalJSON(g.Geosite), g.Layer,
 			g.NodeID, marshalJSON(g.NodeIDs), g.AllNodes,
 			g.PoolIP, g.PoolAuto, marshalJSON(g.Ports), g.XrayOutbound,
-			unixToTime(g.Created), unixToTime(g.Updated),
+			unixToTime(g.Created), unixToTime(g.Updated), g.StandbyNodeID, g.StandbyPoolIP, marshalJSON(g.StandbyPorts),
 		).Scan(&g.ID)
 		return uniq(err, "a group with this name exists")
 	}
@@ -544,13 +554,13 @@ func (d *DB) SaveGroup(g *Group) error {
 	_, err := d.Pool.Exec(ctx, `UPDATE groups SET
 		name=$1,enabled=$2,position=$3,domains=$4::jsonb,exclude_domains=$5::jsonb,geosite=$6::jsonb,layer=$7,
 		node_id=$8,node_ids=$9::jsonb,all_nodes=$10,pool_ip=$11,pool_auto=$12,
-		ports=$13::jsonb,xray_outbound=$14,updated=$15
+		ports=$13::jsonb,xray_outbound=$14,updated=$15,standby_node_id=$17,standby_pool_ip=$18,standby_ports=$19::jsonb
 		WHERE id=$16`,
 		g.Name, g.Enabled, g.Position,
 		marshalJSON(g.Domains), marshalJSON(nonNilStrings(g.ExcludeDomains)), marshalJSON(g.Geosite), g.Layer,
 		g.NodeID, marshalJSON(g.NodeIDs), g.AllNodes,
 		g.PoolIP, g.PoolAuto, marshalJSON(g.Ports), g.XrayOutbound,
-		unixToTime(g.Updated), g.ID,
+		unixToTime(g.Updated), g.ID, g.StandbyNodeID, g.StandbyPoolIP, marshalJSON(g.StandbyPorts),
 	)
 	return uniq(err, "a group with this name exists")
 }

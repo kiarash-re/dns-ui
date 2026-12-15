@@ -227,8 +227,14 @@ func (p *Panel) rebuildWithReport() (PolicyReconcileReport, error) {
 	}
 	byGroup := map[int64]*store.Group{}
 	groupTargets := map[int64][]int64{}
+	effective := map[int64]*store.Group{}
 	var mg []match.Group
-	for _, g := range s.groups {
+	for _, original := range s.groups {
+		g, err := p.effectiveL4(original, nodeByID, time.Now())
+		if err != nil {
+			return PolicyReconcileReport{Error: err.Error()}, err
+		}
+		effective[g.ID] = g
 		targetIDs := eligiblePolicyTargets(g, allL7, nodeByID)
 		if len(targetIDs) == 0 {
 			continue
@@ -287,7 +293,8 @@ func (p *Panel) rebuildWithReport() (PolicyReconcileReport, error) {
 		dnsTargets = append(dnsTargets, engine.DNSTarget{NodeID: n.ID, Name: n.Name, Addr4: n.Addr, Addr6: n.Addr6, Up: up})
 	}
 	var dnsGroups []engine.DNSGroup
-	for _, g := range s.groups {
+	for _, original := range s.groups {
+		g := effective[original.ID]
 		targetIDs := groupTargets[g.ID]
 		if len(targetIDs) == 0 {
 			continue
@@ -405,6 +412,14 @@ func (p *Panel) rebuildWithReport() (PolicyReconcileReport, error) {
 				continue
 			}
 			targeted := false
+			if g.Layer == "L4" && g.StandbyNodeID > 0 {
+				if n.ID == g.StandbyNodeID {
+					g = standbyGroup(g)
+				} else if n.ID != g.NodeID {
+					continue
+				}
+				targeted = n.L4 && n.Enabled
+			}
 			for _, tid := range groupTargets[g.ID] {
 				if tid == n.ID {
 					targeted = true
@@ -430,6 +445,7 @@ func (p *Panel) rebuildWithReport() (PolicyReconcileReport, error) {
 				}
 			}
 			if p.Engine != nil {
+				p.localL4Applied = 0
 				if err := p.Engine.Apply(cfg); err != nil {
 					localErr = fmt.Errorf("local engine: %w", err)
 					if p.Log != nil {
@@ -447,6 +463,7 @@ func (p *Panel) rebuildWithReport() (PolicyReconcileReport, error) {
 						})
 					}
 				} else if n.Enabled {
+					p.localL4Applied = cfg.Version
 					appliedVer := verStr
 					if cur := p.Engine.Config(); cur.Version > 0 {
 						appliedVer = strconv.FormatInt(cur.Version, 10)
