@@ -4,6 +4,8 @@ import (
 	"fmt"
 	"net/netip"
 	"os"
+	"reflect"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -111,6 +113,19 @@ type PolicyReconcileReport struct {
 	Error            string
 	LocalError       error
 	Nodes            []PolicyNodeStatus
+}
+
+// A rebuild gives each changed node a new version. Compare the desired
+// payload, including any client deltas already folded into the previous one.
+// Clients and throttles use the same ordering for full builds and deltas.
+func sameNodeConfig(a, b engine.Config) bool {
+	if !slices.EqualFunc(a.Clients, b.Clients, engine.ClientConf.Equal) || !slices.Equal(a.Throttle, b.Throttle) {
+		return false
+	}
+	a.Clients, b.Clients = nil, nil
+	a.Throttle, b.Throttle = nil, nil
+	a.Version, a.ClientRevision = b.Version, b.ClientRevision
+	return reflect.DeepEqual(a, b)
 }
 
 // Rebuild reads the database and pushes the result to the DNS server, the local engine and
@@ -310,10 +325,14 @@ func (p *Panel) rebuildWithReport() (PolicyReconcileReport, error) {
 		}
 	}
 
+	type remoteRequest struct {
+		node    *store.Node
+		version int64
+	}
 	var (
 		localErr    error
 		nodeReports []PolicyNodeStatus
-		remoteNodes []*store.Node
+		remoteNodes []remoteRequest
 	)
 	for _, n := range s.nodes {
 		cfg := engine.Config{Version: ver, NodeID: n.ID, L7: n.Enabled && n.L7, L4: n.Enabled && n.L4, Pool: n.Pool,
@@ -414,18 +433,18 @@ func (p *Panel) rebuildWithReport() (PolicyReconcileReport, error) {
 			continue
 		}
 		if p.nodes != nil {
-			p.nodes.setConfig(n, cfg)
+			cfg.Version = p.nodes.setConfig(n, cfg)
 		}
 		if n.Enabled {
-			remoteNodes = append(remoteNodes, n)
+			remoteNodes = append(remoteNodes, remoteRequest{n, cfg.Version})
 		}
 	}
 	if p.nodes != nil && p.CA != nil {
 		p.nodes.sync(s.nodes)
 	}
 
-	for _, n := range remoteNodes {
-		nodeReports = append(nodeReports, p.remoteNodeReconcileStatus(n, ver, verStr))
+	for _, req := range remoteNodes {
+		nodeReports = append(nodeReports, p.remoteNodeReconcileStatus(req.node, req.version, strconv.FormatInt(req.version, 10)))
 	}
 
 	return summarizeReconcileReport(verStr, localErr, nodeReports), nil

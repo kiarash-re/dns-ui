@@ -51,6 +51,7 @@ type Panel struct {
 	Started  time.Time
 
 	nodes            *nodeManager
+	availability     atomic.Pointer[availabilitySnapshot]
 	web              *webServer
 	cfgVer           atomic.Int64
 	xrayGen          atomic.Int64
@@ -270,7 +271,11 @@ func (p *Panel) Run(ctx context.Context) error {
 	defer p.web.stop()
 	// after p.web is set: a certificate renewal restarts the web server, and a node update
 	// gives the node the panel's download address
-	workersWG.Add(3)
+	workersWG.Add(4)
+	go func() {
+		defer workersWG.Done()
+		p.runAvailability(workersCtx)
+	}()
 	go func() {
 		defer workersWG.Done()
 		p.automationLoop(workersCtx)

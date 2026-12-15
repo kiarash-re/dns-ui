@@ -149,6 +149,29 @@ starts when the request begins, so it already includes connection and TLS
 setup. If the test succeeds but `PUT /v1/config` times out, check the node
 logs for that request. The test does not upload or apply a configuration.
 
+### Node health and availability
+
+The Nodes page samples management reachability once a minute. For each of
+the last 24 hours, 7 days and 30 days, it shows the success rate and the
+number of observed minutes out of the full window. Missing minutes, including
+panel downtime, do not count as successes or failures. The local row records
+the panel itself. History starts after upgrade and expires after 30 days.
+Uptime measures the age of the running service.
+
+An unchanged remote configuration keeps its version across panel rebuilds.
+**Syncing** means the panel is waiting for confirmation of a revision. A
+previously healthy node can keep serving during this wait. A failed health
+check removes a serving node from the healthy pool immediately. **Recovering**
+means it needs a second successful check at least two seconds after the first
+before rejoining that pool.
+
+Losing the management connection alone does not stop forwarding. A node
+can keep using its last configuration, including its existing access rules.
+DNS prefers healthy alternatives for new answers. If every target is down
+or the group has only one target, DNS can still return that target's address.
+New Layer 4 mappings between distinct nodes require the panel relay, so
+those requests can fail even while Layer 7 traffic continues.
+
 ### GRE4 & GRE6 management tunnels
 
 Remote nodes support four management transports: **Direct**, **Via Panel Xray**,

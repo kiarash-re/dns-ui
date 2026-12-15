@@ -124,6 +124,7 @@ func (w *webServer) validateNodeAffinity(n *store.Node) error {
 }
 
 type nodeOut struct {
+	Availability store.NodeAvailability  `json:"availability,omitempty"`
 	EdgeAffinity *NodeEdgeAffinityStatus `json:"edge_affinity,omitempty"`
 	PoolSummary  *NodePoolSummary        `json:"pool_summary,omitempty"`
 	*store.Node
@@ -143,6 +144,9 @@ func (w *webServer) nodeView(n *store.Node, groups []*store.Group, traffic map[i
 		n = &cp
 	}
 	o := nodeOut{Node: n, Traffic: traffic[n.ID], PoolUse: map[string][]poolUse{}}
+	if snapshot := w.p.availability.Load(); snapshot != nil && time.Since(snapshot.at) < 2*time.Minute {
+		o.Availability = snapshot.nodes[n.ID]
+	}
 	if w.p.nodes != nil {
 		o.Live = w.p.nodes.live(n)
 	}

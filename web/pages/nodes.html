@@ -27,6 +27,11 @@
 .n-stats div{ background:var(--surface-2); border-radius:8px; padding:6px 8px; min-width:0; }
 .n-stats small{ display:block; font-size:calc(10.5px*var(--fs)); color:var(--text-3); }
 .n-stats span{ white-space:nowrap; overflow:hidden; text-overflow:ellipsis; display:block; font-family:var(--font-mono); font-size:calc(12.5px*var(--fs)); font-weight:600; margin-top:2px; }
+.n-availability{ width:100%; border-collapse:collapse; font-size:calc(11px*var(--fs)); font-variant-numeric:tabular-nums; }
+.n-availability :is(th,td){ text-align:center; padding:2px; color:var(--text-2); }
+.n-availability th:first-child{ text-align:start; }
+.n-availability tbody th{ font-weight:400; }
+.n-availability tbody tr:last-child>*{ font-size:calc(10px*var(--fs)); color:var(--text-3); overflow-wrap:anywhere; }
 .n-ver{ display:flex; align-items:center; gap:4px; flex-wrap:wrap; }
 .n-affinity{ display:flex; align-items:center; gap:6px; flex-wrap:wrap; font-size:calc(12px*var(--fs)); color:var(--text-2); }
 .n-affinity .aff-badge{ display:inline-flex; align-items:center; gap:5px; padding:2px 8px; border-radius:999px; font-weight:600; font-size:calc(11.5px*var(--fs)); max-width:100%; }

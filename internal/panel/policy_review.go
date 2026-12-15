@@ -751,15 +751,20 @@ func (p *Panel) confirmedReview(snap store.ReviewSnapshot, res *DiscoveryReviewR
 	statuses := slices.Clone(res.Nodes)
 	for i, status := range statuses {
 		n := nodes[status.NodeID]
-		if n == nil || status.RequestedVersion != v {
+		if n == nil {
 			return false
 		}
 		if !n.Local {
-			statuses[i] = p.remoteNodeReconcileStatus(n, ver, v)
-		} else if p.Engine == nil || p.Engine.Config().Version != ver {
+			// A remote may still be serving an unchanged, earlier generation.
+			requested, err := strconv.ParseInt(status.RequestedVersion, 10, 64)
+			if err != nil || requested <= 0 {
+				return false
+			}
+			statuses[i] = p.remoteNodeReconcileStatus(n, requested, status.RequestedVersion)
+		} else if status.RequestedVersion != v || p.Engine == nil || p.Engine.Config().Version != ver {
 			return false
 		}
-		if statuses[i].Status != "applied" || statuses[i].AppliedVersion != v {
+		if statuses[i].Status != "applied" || statuses[i].AppliedVersion != status.RequestedVersion {
 			return false
 		}
 	}

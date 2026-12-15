@@ -340,6 +340,18 @@ var schemaMigrations = []migration{
 			`ALTER TABLE nodes ADD COLUMN IF NOT EXISTS mgmt_gre_state JSONB NOT NULL DEFAULT '{}'::jsonb`,
 		},
 	},
+	{
+		version: 16,
+		stmts: []string{
+			`CREATE TABLE node_availability (
+				ts TIMESTAMPTZ NOT NULL,
+				node_id BIGINT NOT NULL REFERENCES nodes(id) ON DELETE CASCADE,
+				available BOOLEAN NOT NULL,
+				PRIMARY KEY (ts, node_id)
+			)`,
+			`CREATE INDEX node_availability_node ON node_availability (node_id)`,
+		},
+	},
 }
 
 // Non-blocking indexes on standard relational tables (executed outside any transaction).

@@ -73,6 +73,11 @@ const (
   "info": {"version": "v0.2.0", "arch": "amd64", "addrs": ["203.0.113.11"], "last_seen": 1796556477},
   "created": 1796500000, "cc": "NL",
   "live": {"status": "ok", "last_seen": 1796556477, "latency_ms": 41.5, "version": "v0.2.0", "open": 12, "l4_maps": 3, "spark": [0, 5321], "synced": true},
+  "availability": {
+    "24h": {"percent": 100, "samples": 1440, "expected": 1440},
+    "7d": {"percent": 99.9, "samples": 10000, "expected": 10080},
+    "30d": {"percent": 99.9, "samples": 40000, "expected": 43200}
+  },
   "traffic_24h": 7340032, "pool_use": {"203.0.113.21": [{"group": "Games", "ports": [{"proto": "udp", "from": 27000, "to": 27100}]}]},
   "detected": ["203.0.113.11", "203.0.113.21", "203.0.113.22"]
 }`
@@ -303,7 +308,7 @@ func (w *webServer) routes() []route {
 			Returns: `{"version": "202612052203", "sites": [{"name": "netflix", "rules": 34}, {"name": "spotify", "rules": 21}, ...]}`, h: w.geoSites},
 
 		// ---- nodes ----
-		{Method: "GET", Path: "/nodes", Group: "Nodes", Title: "List nodes", Auth: admin, Desc: "Every server, the panel itself included (local: true), with its live state, 24 h traffic and how its pool IPs are used.", Returns: "[" + nodeJSON + "]", h: w.listNodes},
+		{Method: "GET", Path: "/nodes", Group: "Nodes", Title: "List nodes", Auth: admin, Desc: "Every server, the panel itself included (local: true), with its live state, 24 h traffic, pool usage and management availability. Percent is based on observed one-minute samples. Zero samples means unknown. Missing minutes reduce coverage (samples / expected).", Returns: "[" + nodeJSON + "]", h: w.listNodes},
 		{Method: "GET", Path: "/nodes/{id}", Group: "Nodes", Title: "Get a node", Auth: admin, Params: []param{idParam}, Returns: nodeJSON, h: w.getNode},
 		{Method: "POST", Path: "/nodes", Group: "Nodes", Title: "Add a node", Auth: admin,
 			Desc: "Adds a node and answers with its install command (install) and the same for Docker (install_docker): run one on the new server as root within 30 minutes.",

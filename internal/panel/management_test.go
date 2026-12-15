@@ -121,7 +121,7 @@ func TestIndependentManagementLoops(t *testing.T) {
 		t.Fatal("management operation did not complete")
 	}
 	wait(func() bool { return !r.pollBusy && r.seq == 1 })
-	check("degraded", false)
+	check("syncing", false)
 	m.tick(ctx, r, time.Now().Add(4*time.Second))
 	wait(func() bool { return !r.healthBusy && !r.pollBusy && r.seq == 2 && hellos.Load() >= 2 })
 	if d := r.client.DiagnosePersistent(ctx, 2); d.SuccessCount != 2 || d.ReusedCount != 1 {
@@ -316,13 +316,51 @@ func TestHealthRecoversAfterNetworkAndAuthFailures(t *testing.T) {
 	denied.Store(true)
 	check("auth_failed", false)
 	denied.Store(false)
+	check("recovering", false)
+	check("recovering", false)
+	r.recoveryFirstOK = time.Now().Add(-recoveryMinGap)
 	check("online", true)
 	offline.Store(true)
 	r.client.ResetConnections()
 	r.lastSeen = time.Now().Add(-20 * time.Second)
 	check("unreachable", false)
 	offline.Store(false)
+	check("recovering", false)
+	r.recoveryFirstOK = time.Now().Add(-recoveryMinGap)
+	offline.Store(true)
+	r.client.ResetConnections()
+	check("degraded", false)
+	offline.Store(false)
+	check("recovering", false)
+	r.recoveryFirstOK = time.Now().Add(-recoveryMinGap)
 	check("online", true)
+}
+
+func TestServingNodeSyncHealth(t *testing.T) {
+	m, n, r := setupLiveRemoteNode(engine.Config{Version: 1}, 1, 0)
+	observeAndMarkSeen(r, node.Hello{Config: 1})
+	m.setConfig(n, engine.Config{Version: 2, L7: true})
+	check := func(state, status string) {
+		t.Helper()
+		if l := m.live(n); l.HealthState != state || l.Status != status || l.Synced || !l.TrafficEligible {
+			t.Fatalf("want %s/%s while serving, got %+v", state, status, l)
+		}
+	}
+	check("syncing", "ok")
+	r.configApplied(r.cfg)
+	check("syncing", "ok")
+	r.pollErr = "timeout"
+	check("degraded", "warn")
+	r.pollErr = ""
+	r.lastPollOK = time.Now().Add(-time.Minute)
+	check("degraded", "warn")
+	r.lastPollOK = time.Now()
+	r.syncPendingSince = time.Now().Add(-time.Hour)
+	check("degraded", "warn")
+	observeAndMarkSeen(r, node.Hello{Config: 2})
+	if l := m.live(n); !l.Synced || l.HealthState != "online" {
+		t.Fatalf("failed to converge: %+v", l)
+	}
 }
 
 func TestManagementSettingsAPI(t *testing.T) {

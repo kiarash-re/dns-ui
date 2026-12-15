@@ -135,7 +135,9 @@ interface GREApplyResponse {
   error?: string;
   hint?: string;
 }
+const availabilityWindows = ['24h', '7d', '30d'] as const;
 interface Node {
+  availability?: Record<typeof availabilityWindows[number], { percent: number; samples: number; expected: number }>;
   id: number; name: string; local: boolean; enabled: boolean; drain?: boolean; addr: string; addr6: string; api_port: number;
   mgmt_settings?: { protocol?: string; [key: string]: string | number | undefined };
   mgmt_addr?: string; mgmt_port?: number; mgmt_mode?: string; mgmt_xray_tag?: string;
@@ -415,6 +417,23 @@ start(async () => {
     return '<div class="n-pool">' + head + '<div class="n-pool-ips">' + esc(tr('nodes.pool_ips', 'Pool IPs')) + ': ' + ipsHtml + mapsHtml + '</div></div>';
   }
 
+  function availabilityHtml(n: Node): string {
+    if (!n.enabled || (!n.local && !n.joined)) return '';
+    const cells = availabilityWindows.map(window => {
+      const row = n.availability?.[window];
+      const value = row?.samples ? row.percent.toFixed(row.percent < 100 && row.percent > 99.99 ? 3 : 2) + '%' : '—';
+      const coverage = row?.samples ? '<bdi dir="ltr">' + row.samples + '/' + row.expected + '</bdi>' : '—';
+      return { label: esc(t('nodes.window.' + window)), value, coverage };
+    });
+    return '<table class="n-availability" title="' + esc(t('nodes.availability_tip')) + '">'
+      + '<thead><tr><th scope="col">' + esc(t('nodes.availability')) + '</th>'
+      + cells.map(c => '<th scope="col">' + c.label + '</th>').join('') + '</tr></thead>'
+      + '<tbody><tr><th scope="row">' + esc(t('nodes.reachable')) + '</th>'
+      + cells.map(c => '<td dir="ltr">' + c.value + '</td>').join('') + '</tr>'
+      + '<tr><th scope="row">' + esc(t('nodes.samples')) + '</th>'
+      + cells.map(c => '<td>' + c.coverage + '</td>').join('') + '</tr></tbody></table>';
+  }
+
   function card(n: Node): string {
     const l = n.live;
     const ok = isOnline(n);
@@ -478,6 +497,7 @@ start(async () => {
       + '<div><small>' + esc(tr('nodes.uptime', 'Uptime')) + '</small><span>' + (ok ? up : 'n/a') + '</span></div>'
       + '<div><small>' + esc(tr('nodes.version', 'Version')) + '</small><span class="n-ver"' + (outdated ? ' style="color:var(--warn)" title="The panel runs ' + esc(status!.version) + '"' : '') + '>' + esc(ver) + (outdated ? ' <span class="badge warn">' + esc(tr('nodes.outdated', 'Outdated')) + '</span>' : '') + '</span></div>'
       + '</div>'
+      + availabilityHtml(n)
       + sysHtml(l.sys)
       + '<svg data-sp="' + n.id + '"></svg>'
       + poolHtml(n)

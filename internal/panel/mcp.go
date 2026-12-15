@@ -196,7 +196,7 @@ func (w *webServer) registerMCPTools(s *mcp.Server, admin *store.Admin) {
 	})
 
 	regSuper(mcp.Tool{
-		Name: "list_nodes", Description: "List all forwarding servers (including the local panel server) with live status, roles (L7/L4/DNS/Xray), pool IPs and 24h traffic.",
+		Name: "list_nodes", Description: "List all forwarding servers (including the local panel server) with live status, roles (L7/L4/DNS/Xray), pool IPs, 24h traffic and observed management availability over 24h/7d/30d. Check samples vs expected for coverage. Zero samples means unknown.",
 		ReadOnly: true, Annotations: ro,
 		Handler: func(ctx context.Context, _ json.RawMessage) (any, error) { return w.mcpNodes() },
 	})

@@ -110,6 +110,10 @@ type remoteNode struct {
 	unhealthy       bool
 	seenOnce        bool
 
+	syncPendingSince time.Time
+	recovering       bool
+	recoveryFirstOK  time.Time
+
 	renewTry time.Time // last certificate renewal attempt
 	updTry   time.Time // last update to the panel's version (see nodeupdate.go)
 	updating bool
@@ -227,7 +231,42 @@ func (r *remoteNode) observeHello(hello node.Hello) {
 	r.hello, r.err = hello, helloErr
 }
 
-const nodeHealthyAge = 12 * time.Second
+const (
+	nodeHealthyAge = 12 * time.Second
+	recoveryMinGap = 2 * time.Second
+)
+
+// Require two spaced health checks after losing a serving node. Config pushes
+// can trigger immediate Hello requests, which must not bypass the hold.
+func (r *remoteNode) confirmRecovery(now time.Time) {
+	if !r.recovering {
+		return
+	}
+	if r.recoveryFirstOK.IsZero() || now.Sub(r.recoveryFirstOK) >= nodeHealthyAge {
+		r.recoveryFirstOK = now
+	}
+	if now.Sub(r.recoveryFirstOK) >= recoveryMinGap {
+		r.recovering = false
+		r.recoveryFirstOK = time.Time{}
+		return
+	}
+	if deadline := r.recoveryFirstOK.Add(recoveryMinGap); r.nextHealth.After(deadline) {
+		r.nextHealth = deadline
+	}
+}
+
+// A queued write or its confirmation is normal. Bound the grace period so
+// repeated writes cannot hide a peer that never confirms the new revision.
+func (r *remoteNode) syncing() bool {
+	if r.cfg.Version == 0 || r.syncPendingSince.IsZero() {
+		return false
+	}
+	if cs := r.hello.ConfigStatus; cs != nil && cs.Durable != cs.Applied {
+		return false
+	}
+	timeout := time.Duration(r.settings.ConfigSyncTimeoutMS) * time.Millisecond
+	return time.Since(r.syncPendingSince) < timeout+nodeHealthyAge
+}
 
 type sparkline struct {
 	vals  []int64
@@ -343,6 +382,9 @@ func (m *nodeManager) sync(nodes []*store.Node) {
 			r.client = m.p.managementClient(n, mode)
 			r.settings = settings
 			r.since = time.Now()
+			r.syncPendingSince = r.since
+			r.recovering, r.recoveryFirstOK = false, time.Time{}
+			r.unhealthy = false
 			r.nextHealth, r.nextPoll, r.lastSeen, r.lastSyncOK, r.lastPollOK = time.Time{}, time.Time{}, time.Time{}, time.Time{}, time.Time{}
 			r.reachable, r.apiResponsive, r.authOK, r.authFailed, r.seenOnce = false, false, false, false, false
 			r.hello = node.Hello{}
@@ -436,7 +478,7 @@ func (p *Panel) notifyXrayChanged() {
 	p.nodes.sync(nodes)
 }
 
-func (m *nodeManager) setConfig(n *store.Node, cfg engine.Config) {
+func (m *nodeManager) setConfig(n *store.Node, cfg engine.Config) int64 {
 	m.mu.Lock()
 	r := m.remote[n.ID]
 	if r == nil {
@@ -445,12 +487,18 @@ func (m *nodeManager) setConfig(n *store.Node, cfg engine.Config) {
 	}
 	m.mu.Unlock()
 	r.mu.Lock()
-	if r.cfg.Version != cfg.Version || r.cfg.ClientRevision != cfg.ClientRevision {
-		r.resetRetry()
+	defer r.mu.Unlock()
+	if r.cfg.Version > 0 && sameNodeConfig(r.cfg, cfg) {
+		// Preserve pending writes and retry backoff through unrelated rebuilds.
+		return r.cfg.Version
+	}
+	r.resetRetry()
+	if r.syncPendingSince.IsZero() {
+		r.syncPendingSince = time.Now()
 	}
 	r.cfg = cfg
 	r.clientDelta = engine.ClientDelta{}
-	r.mu.Unlock()
+	return cfg.Version
 }
 
 func (m *nodeManager) get(id int64) *remoteNode {
@@ -480,7 +528,7 @@ func (m *nodeManager) isUp(n *store.Node) bool {
 
 func (r *remoteNode) eligible() bool {
 	applied, _ := r.appliedConfig()
-	if r.drain || !r.reachable || !r.authOK || r.unhealthy || applied.Version == 0 || r.syncErr != "" || r.hasConfigError() {
+	if r.drain || r.recovering || !r.reachable || !r.authOK || r.unhealthy || applied.Version == 0 || r.syncErr != "" || r.hasConfigError() {
 		return false
 	}
 	if r.lastSeen.IsZero() {
@@ -491,6 +539,10 @@ func (r *remoteNode) eligible() bool {
 
 // transition runs under r.mu, including on timer expiry without a response.
 func (m *nodeManager) transition(r *remoteNode) {
+	if (r.trafficEligible || r.recovering) && !r.lastSeen.IsZero() &&
+		(r.unhealthy || !r.authOK || time.Since(r.lastSeen) >= nodeHealthyAge) {
+		r.recovering, r.recoveryFirstOK = true, time.Time{}
+	}
 	if up := r.eligible(); up != r.trafficEligible {
 		r.trafficEligible = up
 		go m.p.Rebuild()
@@ -583,6 +635,9 @@ func (m *nodeManager) tick(ctx context.Context, r *remoteNode, now time.Time) {
 		go m.poll(ctx, r, c, r.seq)
 	}
 	if !r.syncBusy && r.needsSync() && !now.Before(r.nextSyncRetryAt) {
+		if r.syncPendingSince.IsZero() {
+			r.syncPendingSince = time.Now()
+		}
 		r.syncBusy = true
 		go func() {
 			defer func() { r.mu.Lock(); r.syncBusy = false; r.mu.Unlock() }()
@@ -649,14 +704,21 @@ func (m *nodeManager) health(ctx context.Context, r *remoteNode, c *node.Client)
 		return
 	}
 	previous := r.hello.Xray
-	back, name := r.wasDown, r.name
-	r.wasDown, r.unhealthy, r.authFailed = false, false, false
+	r.unhealthy, r.authFailed = false, false
 	r.reachable, r.apiResponsive, r.authOK = true, true, true
 	r.lastSeen = time.Now()
+	r.confirmRecovery(r.lastSeen)
+	back, name := r.wasDown && !r.recovering, r.name
+	if back {
+		r.wasDown = false
+	}
 	r.latency = time.Since(start)
 	// A hello started before a successful write can report the previous revision.
 	if !start.Before(r.lastSyncOK) {
 		r.observeHello(h)
+		if r.synced() {
+			r.syncPendingSince = time.Time{}
+		}
 	}
 	r.seenOnce = true
 	m.transition(r)
@@ -848,8 +910,17 @@ func (m *nodeManager) live(n *store.Node) Live {
 		l.HealthState = "config_error"
 	case r.syncErr != "":
 		l.HealthState = "online_sync_failed"
-	case !l.Synced || r.pollErr != "" || time.Since(cmp.Or(r.lastPollOK, r.since)) > max(nodeHealthyAge, 2*time.Duration(r.settings.PollIntervalSec)*time.Second):
+	case r.pollErr != "" || time.Since(cmp.Or(r.lastPollOK, r.since)) > max(nodeHealthyAge, 2*time.Duration(r.settings.PollIntervalSec)*time.Second):
 		l.HealthState = "degraded"
+	case !l.Synced && !r.syncing():
+		l.HealthState = "degraded"
+	case r.recovering:
+		l.HealthState = "recovering"
+	case !l.Synced:
+		l.HealthState = "syncing"
+		if l.TrafficEligible {
+			l.Status = "ok"
+		}
 	default:
 		l.HealthState = "online"
 		l.Status = "ok"
@@ -979,6 +1050,7 @@ func (m *nodeManager) sendConfig(ctx context.Context, r *remoteNode, force bool)
 	r.mu.Lock()
 	if force {
 		r.resetRetry()
+		r.syncPendingSince = time.Now()
 		r.pushed = 0
 		r.pushedClients = 0
 	} else if !r.needsSync() || time.Now().Before(r.nextSyncRetryAt) || !r.reachable || !r.authOK {
@@ -1069,9 +1141,17 @@ func (m *nodeManager) queueClientDelta(delta engine.ClientDelta) {
 	defer m.mu.Unlock()
 	for _, r := range m.remote {
 		r.mu.Lock()
-		if cfg, err := delta.Apply(r.cfg); err == nil {
+		// buildMu serializes all client changes with rebuilds. The same edits
+		// may now follow a different base version and revision on each node.
+		d := delta
+		d.Version = r.cfg.Version
+		d.BaseRevision, d.Revision = r.cfg.ClientRevision, r.cfg.ClientRevision+1
+		if cfg, err := d.Apply(r.cfg); err == nil {
+			if r.syncPendingSince.IsZero() {
+				r.syncPendingSince = time.Now()
+			}
 			r.cfg = cfg
-			r.clientDelta = engine.MergeClientDeltas(r.clientDelta, delta)
+			r.clientDelta = engine.MergeClientDeltas(r.clientDelta, d)
 		}
 		r.mu.Unlock()
 	}
