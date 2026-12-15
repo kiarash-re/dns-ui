@@ -28,10 +28,15 @@ import (
 // Telegram's limit for files sent by bots.
 const tgPart = 49 << 20
 
-// telegram returns an HTTP client for the Bot API, through a node when chosen.
+// telegramClient returns an HTTP client for the Bot API, through local Xray or a node when chosen.
 func (p *Panel) telegramClient(t config.Telegram) *http.Client {
 	tr := &http.Transport{TLSHandshakeTimeout: 15 * time.Second, ForceAttemptHTTP2: true}
-	if t.Via != 0 {
+	switch {
+	case t.Via == config.TelegramViaXray:
+		tr.DialContext = func(ctx context.Context, _, addr string) (net.Conn, error) {
+			return p.dialTelegramViaXray(ctx, addr)
+		}
+	case t.Via > 0:
 		if n, err := p.DB.Node(t.Via); err == nil && n.Addr != "" {
 			// connect to the node's Layer 7 port; it forwards api.telegram.org for the panel
 			addr := net.JoinHostPort(n.Addr, "443")
@@ -44,11 +49,34 @@ func (p *Panel) telegramClient(t config.Telegram) *http.Client {
 	return &http.Client{Timeout: 10 * time.Minute, Transport: tr}
 }
 
+func (p *Panel) dialTelegramViaXray(ctx context.Context, targetAddr string) (net.Conn, error) {
+	dctx, cancel := context.WithTimeout(ctx, 15*time.Second)
+	defer cancel()
+	if p.telegramXrayDial != nil {
+		return p.telegramXrayDial(dctx, targetAddr)
+	}
+	if p.Xray == nil {
+		return nil, errors.New("panel xray is not available")
+	}
+	return p.Xray.Dial(dctx, "", targetAddr)
+}
+
+func (p *Panel) telegramXrayAvailable() bool {
+	if p.telegramXrayDial != nil {
+		return true
+	}
+	return p.Xray != nil && p.Xray.Status().Running
+}
+
 func (p *Panel) tgCall(ctx context.Context, t config.Telegram, method string, body io.Reader, ctype string) error {
 	if t.Token == "" || t.ChatID == "" {
 		return errors.New("enter the bot token and the admin chat ID")
 	}
-	req, _ := http.NewRequestWithContext(ctx, "POST", "https://api.telegram.org/bot"+t.Token+"/"+method, body)
+	base := strings.TrimRight(p.telegramAPIBase, "/")
+	if base == "" {
+		base = "https://api.telegram.org"
+	}
+	req, _ := http.NewRequestWithContext(ctx, "POST", base+"/bot"+t.Token+"/"+method, body)
 	req.Header.Set("Content-Type", ctype)
 	resp, err := p.telegramClient(t).Do(req)
 	if err != nil {
@@ -79,19 +107,23 @@ type tgAPIError string
 
 func (e tgAPIError) Error() string { return string(e) }
 
-// tgSend sends a text message to the admin chat. When the chosen node cannot be reached
-// (the alert may well be about that node) it tries the other nodes, then the panel directly.
+// tgSend sends a text message to the admin chat. When a chosen node cannot be reached
+// (the alert may well be about that node) it tries the other nodes, local Xray if running,
+// and finally the panel directly.
 func (p *Panel) tgSend(ctx context.Context, t config.Telegram, text string) error {
 	b, _ := json.Marshal(map[string]any{"chat_id": t.ChatID, "text": text, "disable_web_page_preview": true})
 	routes := []int64{t.Via}
-	if t.Via != 0 {
+	if t.Via > 0 {
 		nodes, _ := p.DB.Nodes()
 		for _, n := range nodes {
 			if !n.Local && n.Enabled && n.Joined && n.L7 && n.ID != t.Via {
 				routes = append(routes, n.ID)
 			}
 		}
-		routes = append(routes, 0)
+		if p.telegramXrayAvailable() {
+			routes = append(routes, config.TelegramViaXray)
+		}
+		routes = append(routes, config.TelegramViaDirect)
 	}
 	var err error
 	for _, via := range routes {

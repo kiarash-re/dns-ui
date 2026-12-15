@@ -56,6 +56,8 @@ type Panel struct {
 	cfgVer           atomic.Int64
 	xrayGen          atomic.Int64
 	mgmtXrayDial     func(ctx context.Context, tag, targetAddr string) (net.Conn, error) // optional override for tests
+	telegramXrayDial func(ctx context.Context, targetAddr string) (net.Conn, error)      // optional override for tests
+	telegramAPIBase  string                                                              // optional override for tests
 	greProbeDial     node.DialFunc                                                       // optional override for tests
 	rebuildFn        func() (PolicyReconcileReport, error)                               // optional override for tests
 	greMgr           *gre.Manager

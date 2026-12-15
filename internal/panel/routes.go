@@ -620,7 +620,7 @@ func (w *webServer) routes() []route {
 		section("telegram", "Telegram", "Alerts and backups through a Telegram bot. POST /telegram/test checks them.",
 			[]param{
 				p("enabled", "body", "boolean", false, ""), p("token", "body", "string", false, "bot token (secret)"), p("chat_id", "body", "string", false, "admin chat ID"),
-				p("via", "body", "integer", false, "0 to reach Telegram directly, or a node id whose Layer 7 forwards it"),
+				p("via", "body", "integer", false, "0 to reach Telegram directly, -1 for the panel's local Xray, or a node id whose Layer 7 forwards it"),
 				p("notify", "body", "object", false, `{"login": true, "failed_login": true, "node_down": true, "cert_expiry": true}`),
 				p("backup", "body", "boolean", false, "send backups"), p("backup_interval_h", "body", "integer", false, "hours between backups"),
 				p("backup_password", "body", "string", false, "encrypts the backups (secret)"),

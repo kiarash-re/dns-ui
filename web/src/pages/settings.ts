@@ -341,8 +341,8 @@ start(async () => {
     const t = S.telegram;
     inp('tg-on').checked = t.enabled; inp('tg-token').value = t.token; inp('tg-chat').value = t.chat_id;
     const nodes = await get<{ id: number; name: string; local: boolean; l7: boolean; joined: boolean }[]>('nodes');
-    sel('tg-via').innerHTML = '<option value="0">Direct</option>' + nodes.filter(n => !n.local && n.l7 && n.joined).map(n => '<option value="' + n.id + '">Node ' + esc(n.name) + '</option>').join('');
-    sel('tg-via').value = String(t.via || 0);
+    sel('tg-via').innerHTML = '<option value="0">Direct</option><option value="-1">Panel Xray (local)</option>' + nodes.filter(n => !n.local && n.l7 && n.joined).map(n => '<option value="' + n.id + '">Node ' + esc(n.name) + '</option>').join('');
+    sel('tg-via').value = String(t.via ?? 0);
     inp('tg-n-login').checked = t.notify.login; inp('tg-n-fail').checked = t.notify.failed_login; inp('tg-n-node').checked = t.notify.node_down; inp('tg-n-cert').checked = t.notify.cert_expiry;
     sel('tg-digest').value = t.digest_mode || 'off';
     inp('tg-bk').checked = t.backup; sel('tg-int').value = String(t.backup_interval_h); inp('tg-pw').value = t.backup_password;

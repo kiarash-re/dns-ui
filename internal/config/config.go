@@ -70,6 +70,11 @@ type Notify struct {
 	CertExpiry  bool `json:"cert_expiry"`
 }
 
+const (
+	TelegramViaDirect int64 = 0
+	TelegramViaXray   int64 = -1
+)
+
 // Telegram is Settings > Telegram.
 type Telegram struct {
 	DigestMode      string `json:"digest_mode"`
@@ -77,7 +82,7 @@ type Telegram struct {
 	Enabled         bool   `json:"enabled"`
 	Token           string `json:"token"`
 	ChatID          string `json:"chat_id"`
-	Via             int64  `json:"via"` // 0 direct, else a node id whose L7 proxy is used
+	Via             int64  `json:"via"` // 0 direct, -1 local panel Xray, else a node id whose L7 proxy is used
 	Notify          Notify `json:"notify"`
 	Backup          bool   `json:"backup"`
 	BackupIntervalH int    `json:"backup_interval_h"`

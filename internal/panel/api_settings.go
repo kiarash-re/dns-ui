@@ -426,6 +426,10 @@ func (w *webServer) putSettings(rw http.ResponseWriter, r *http.Request) {
 		v.Token = keep(v.Token, old.Token)
 		v.BackupPassword = keep(v.BackupPassword, old.BackupPassword)
 		v.ChatID = strings.TrimSpace(v.ChatID)
+		if v.Via < config.TelegramViaXray {
+			fail("invalid telegram route")
+			return
+		}
 		v.DigestMode = strings.ToLower(strings.TrimSpace(v.DigestMode))
 		switch v.DigestMode {
 		case "", "off":
