@@ -705,7 +705,7 @@ func importSnapshotTx(ctx context.Context, tx pgx.Tx, snap *backupSnapshot) erro
 			}
 		}
 	}
-	tables := `TRUNCATE settings, admins, sessions, api_tokens, nodes, groups, templates, webhooks, clients, public_usage, audit, roll_dns, roll_traffic, roll_outbound_traffic, roll_domain_traffic, node_sys_stats, domain_probes`
+	tables := `TRUNCATE abuse_actions, settings, admins, sessions, api_tokens, nodes, groups, templates, webhooks, clients, public_usage, audit, roll_dns, roll_traffic, roll_outbound_traffic, roll_domain_traffic, node_sys_stats, domain_probes`
 	if hasClientStatus {
 		tables += ", client_status_stats"
 	}

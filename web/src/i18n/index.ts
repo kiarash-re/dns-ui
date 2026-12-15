@@ -1,4 +1,5 @@
 // Lightweight zero-dependency i18n runtime (English + Persian RTL).
+import { packetway } from './packetway';
 import { en } from './en';
 import { automationEn, automationFa } from './automation';
 import { probesEn, probesFa } from './probes';
@@ -10,8 +11,8 @@ export type Lang = 'en' | 'fa';
 
 const STORE_KEY = 'dns-ui-lang';
 const dict: Record<Lang, Record<string, string>> = {
-  en: { ...en, ...analyticsEn, ...probesEn, ...commercialEn, ...automationEn },
-  fa: { ...fa, ...analyticsFa, ...probesFa, ...commercialFa, ...automationFa },
+  en: { ...en, ...packetway.en, ...analyticsEn, ...probesEn, ...commercialEn, ...automationEn },
+  fa: { ...fa, ...packetway.fa, ...analyticsFa, ...probesFa, ...commercialFa, ...automationFa },
 };
 
 function readSavedLang(): Lang {

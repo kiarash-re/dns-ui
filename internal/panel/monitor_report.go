@@ -8,6 +8,7 @@ import (
 // MonitorReport reads the last published sample without triggering network work.
 // Re-check operator decisions because they can change between monitoring cycles.
 type MonitorReport struct {
+	Path      *PathEvidenceSummary     `json:"path,omitempty"`
 	CheckedAt int64                    `json:"checked_at,omitempty"`
 	Findings  []MonitorEvidenceFinding `json:"findings"`
 	Coverage  ReportCoverage           `json:"coverage"`
@@ -16,6 +17,9 @@ type MonitorReport struct {
 
 func (p *Panel) MonitorReport(ctx context.Context) (MonitorReport, error) {
 	out := MonitorReport{Findings: []MonitorEvidenceFinding{}, Stale: true}
+	if path := p.MonitorPathEvidence(time.Now()); path.Enabled {
+		out.Path = &path
+	}
 	settings, err := p.monitoring()
 	if err != nil || !settings.Enabled {
 		return out, err
@@ -28,7 +32,11 @@ func (p *Panel) MonitorReport(ctx context.Context) (MonitorReport, error) {
 	sampled := p.monitor.evidenceAt
 	rows := p.monitor.evidenceFindings
 	out.Coverage = p.monitor.evidenceCoverage
+	out.Coverage.Gaps = append([]string(nil), out.Coverage.Gaps...)
 	p.monitor.mu.RUnlock()
+	if out.Path != nil {
+		mergePathCoverageIntoReport(&out.Coverage, p.PathHealthReport(time.Now()))
+	}
 	if sampled.IsZero() {
 		return out, nil
 	}

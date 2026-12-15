@@ -10,6 +10,8 @@ import (
 	"net"
 	"net/http"
 	"net/netip"
+	"net/url"
+	"strconv"
 	"strings"
 	"time"
 
@@ -256,5 +258,30 @@ func (c *Client) ServiceProbe(ctx context.Context, raw string) (probe.ServiceRes
 func (c *Client) EdgeProbe(ctx context.Context, peerID int64) (EdgeProbeResult, error) {
 	var out EdgeProbeResult
 	err := c.do(ctx, http.MethodPost, "/v1/probe/edge", EdgeProbeRequest{PeerID: peerID}, &out)
+	return out, err
+}
+
+// PathProbe executes a bounded operator-approved PacketWay A3 path verification from this node.
+func (c *Client) PathProbe(ctx context.Context, req probe.PathProbeRequest) (probe.PathProbeResult, error) {
+	var out probe.PathProbeResult
+	err := c.do(ctx, http.MethodPost, "/v1/probe/path", req, &out)
+	return out, err
+}
+
+// PathObservations fetches synthetic DNS path-probe observations recorded by this resolver node.
+func (c *Client) PathObservations(ctx context.Context, sinceMS int64, testID string) (PathObservationsResponse, error) {
+	q := url.Values{}
+	if sinceMS > 0 {
+		q.Set("since_ms", strconv.FormatInt(sinceMS, 10))
+	}
+	if id := strings.TrimSpace(testID); id != "" {
+		q.Set("test_id", id)
+	}
+	path := "/v1/probe/path/observations"
+	if enc := q.Encode(); enc != "" {
+		path += "?" + enc
+	}
+	var out PathObservationsResponse
+	err := c.do(ctx, http.MethodGet, path, nil, &out)
 	return out, err
 }

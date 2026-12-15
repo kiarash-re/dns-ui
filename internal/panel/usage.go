@@ -507,6 +507,8 @@ func (u *usageTracker) freezePendingLocked(dbAlreadyFailed bool) (err error, use
 
 	var frozen []store.UsageBatch
 	for _, ch := range chunks {
+		// The edge removes authenticated probe bytes before aggregation. An IP
+		// may also carry ordinary customer traffic, so never discard it here.
 		capturedAt := ch.capturedAt
 		if capturedAt.IsZero() {
 			capturedAt = u.now().UTC().Truncate(time.Microsecond)

@@ -4,6 +4,7 @@ import { t } from '../i18n';
 import { PolicyReviewResponse, runPolicyReviewFlow } from '../policy-review';
 import { renderPresetGroups, togglePresetDomains } from '../presets';
 import { mountProbes } from '../probes';
+import { mountPacketWayDNS } from '../packetway-dns';
 
 interface Port { proto: string; from: number | ''; to?: number | '' }
 interface Group {
@@ -144,6 +145,7 @@ start(async () => {
   }
   await load();
   mountProbes(load);
+  mountPacketWayDNS();
 
   // ---- tabs (DNS Groups / Discovery) ----
   const dnsTabs = $('dns-tabs');

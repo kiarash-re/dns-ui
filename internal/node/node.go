@@ -14,6 +14,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"github.com/Sir-MmD/dns-ui/internal/abuse"
 	"io"
 	"log/slog"
 	"net"
@@ -146,21 +147,23 @@ type ConfigStatus struct {
 
 // Hello is a node's description of itself.
 type Hello struct {
-	Version        string        `json:"version"`
-	Arch           string        `json:"arch"`
-	Addrs          []string      `json:"addrs"`
-	Started        int64         `json:"started"`
-	Config         int64         `json:"config"` // version of the config in use
-	ClientRevision int64         `json:"client_revision,omitempty"`
-	ClientDeltas   bool          `json:"client_deltas,omitempty"`
-	ConfigStatus   *ConfigStatus `json:"config_status,omitempty"`
-	Errors         string        `json:"errors,omitempty"`
-	Docker         bool          `json:"docker,omitempty"` // runs in the Docker image: updated by pulling it
-	Xray           *xray.Status  `json:"xray,omitempty"`
-	Sys            *SysStats     `json:"sys,omitempty"`
-	GeoVersion     string        `json:"geo_version,omitempty"`
-	DNSRunning     bool          `json:"dns_running,omitempty"`
-	DNSTotal       int64         `json:"dns_total,omitempty"`
+	Incidents      []abuse.Decision       `json:"incidents,omitempty"`
+	Admission      []dnssrv.AdmissionStat `json:"admission,omitempty"`
+	Version        string                 `json:"version"`
+	Arch           string                 `json:"arch"`
+	Addrs          []string               `json:"addrs"`
+	Started        int64                  `json:"started"`
+	Config         int64                  `json:"config"` // version of the config in use
+	ClientRevision int64                  `json:"client_revision,omitempty"`
+	ClientDeltas   bool                   `json:"client_deltas,omitempty"`
+	ConfigStatus   *ConfigStatus          `json:"config_status,omitempty"`
+	Errors         string                 `json:"errors,omitempty"`
+	Docker         bool                   `json:"docker,omitempty"` // runs in the Docker image: updated by pulling it
+	Xray           *xray.Status           `json:"xray,omitempty"`
+	Sys            *SysStats              `json:"sys,omitempty"`
+	GeoVersion     string                 `json:"geo_version,omitempty"`
+	DNSRunning     bool                   `json:"dns_running,omitempty"`
+	DNSTotal       int64                  `json:"dns_total,omitempty"`
 }
 
 // Poll is the panel's periodic pull.
@@ -411,6 +414,7 @@ func Run(ctx context.Context, dir string, log *slog.Logger) error {
 	mux.HandleFunc("GET /v1/logs", s.nodeLogs)
 	mux.HandleFunc("GET /v1/l7/active", s.activeL7)
 	mux.HandleFunc("POST /v1/probe", s.serviceProbe)
+	s.RegisterPathRoutes(mux)
 	mux.HandleFunc("POST /v1/probe/edge", s.edgeProbe)
 	mux.HandleFunc("POST /v1/probe/domain", s.domainProbe)
 	mux.HandleFunc("POST /v1/geo/update", s.geoUpdate)
@@ -588,9 +592,13 @@ func (s *Server) hello() Hello {
 	}
 	var dnsRunning bool
 	var dnsTotal int64
+	var incidents []abuse.Decision
+	var admission []dnssrv.AdmissionStat
 	if s.dns != nil {
 		dnsRunning, _, _ = s.dns.Running()
 		dnsTotal = s.dns.Total()
+		incidents = s.dns.Incidents(time.Now())
+		admission = s.dns.AdmissionStats()
 	}
 	sys := s.collectSysStats()
 	var engRev ConfigRevision
@@ -640,6 +648,7 @@ func (s *Server) hello() Hello {
 		GeoVersion:     geoVer,
 		DNSRunning:     dnsRunning,
 		DNSTotal:       dnsTotal,
+		Incidents:      incidents, Admission: admission,
 	}
 }
 
@@ -1166,6 +1175,7 @@ func (s *Server) runApplyDNS(cfg engine.Config) error {
 	if s.applyDNSFn != nil {
 		return s.applyDNSFn(cfg)
 	}
+	s.SetPathProbeAllowlist(cfg.PathMonitor)
 	return s.applyDNS(cfg)
 }
 
@@ -1388,6 +1398,9 @@ func (s *Server) applyDNS(cfg engine.Config) error {
 			cr.Groups[gid] = true
 		}
 		pol.AddClient(cr, c.IPs)
+	}
+	if err := s.applyPacketWay(dc); err != nil {
+		return err
 	}
 	s.dns.SetPolicy(pol)
 	s.dns.SetLearnTTL(time.Duration(dc.AutoLearnTTLH) * time.Hour)

@@ -38,6 +38,7 @@ import (
 
 // Panel is the running panel.
 type Panel struct {
+	packetMu sync.Mutex
 	Dir      string
 	DB       *store.DB
 	Log      *slog.Logger
@@ -253,6 +254,8 @@ func (p *Panel) Run(ctx context.Context) error {
 	if err := p.rebuild(); err != nil {
 		return fmt.Errorf("initial policy: %w", err)
 	}
+	go p.RunPathMonitor(ctx)
+	go p.runIncidents(ctx)
 	dcfg, err := config.ReadDNS(p.DB)
 	if err != nil {
 		return err
