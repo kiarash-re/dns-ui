@@ -4,6 +4,10 @@
 
 <h1 align="center">DNS-UI</h1>
 
+<p align="center">
+  <a href="#install">Install</a> · <a href="#uninstall">Uninstall</a> · <a href="#docker">Docker</a>
+</p>
+
 <p align="center">Smart DNS server and web panel for reaching services that block your country.</p>
 
 <p align="center">
@@ -48,9 +52,9 @@ Gemini and Spotify.
 
 ## Install
 
-Run as root on the panel server:
+Run this command in a root Bash shell on the panel server.
 
-```sh
+```bash
 bash <(curl -fsSL https://raw.githubusercontent.com/kiarash-re/dns-ui/main/install.sh)
 ```
 
@@ -61,6 +65,22 @@ password; it can be changed later but not shown again.
 
 Run the same command again to update. It only installs when a newer release
 exists, and keeps your data.
+
+## Uninstall
+
+For installations made with `install.sh`, run the built-in uninstaller from
+the server menu as root.
+
+```bash
+dns-ui
+```
+
+Select **9 – Uninstall**. Check the directory shown in the confirmation prompt
+before you answer **yes**.
+
+> **Warning:** This deletes the entire local data directory (by default
+> `/etc/dns-ui`). Save a backup outside that directory first. The uninstaller
+> also removes the systemd service, DNS-UI's nftables table and the binary.
 
 ## Docker
 
