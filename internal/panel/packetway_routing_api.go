@@ -31,7 +31,13 @@ func (p *Panel) packetwayRouting(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
-	observations := p.packetwayHealth()
+	healthyEvidence := false
+	for _, o := range p.packetwayHealth() {
+		if (o.Stage == "application" || o.Stage == "http" || o.Stage == "https") && o.Outcome != "unknown" {
+			healthyEvidence = true
+			break
+		}
+	}
 	if r.Method == http.MethodPut {
 		oldHosts := cfg.Hosts
 		cfg.Hosts = nil
@@ -59,7 +65,7 @@ func (p *Panel) packetwayRouting(w http.ResponseWriter, r *http.Request) {
 				return
 			}
 		}
-		if cfg.Enabled && len(observations) == 0 {
+		if cfg.Enabled && !healthyEvidence {
 			writeErr(w, 503, "health_unavailable")
 			return
 		}
@@ -79,7 +85,7 @@ func (p *Panel) packetwayRouting(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	available, reason := "unavailable", "health_unavailable"
-	if len(observations) > 0 {
+	if healthyEvidence {
 		available, reason = "available", ""
 	}
 	choices := []routingChoice{}

@@ -439,6 +439,14 @@ func (p *Panel) buildPublicStatusSnapshot(cfg store.PacketwayPublicSettings, now
 	}
 
 	observations := p.packetwayHealth()
+	// Intermediate DNS and TLS passes cannot mask a failed application check.
+	complete := observations[:0]
+	for _, o := range observations {
+		if o.Stage == "complete" || o.Stage == "http" || o.Stage == "https" {
+			complete = append(complete, o)
+		}
+	}
+	observations = complete
 	expiresAt := now.Add(ttl)
 
 	services := make([]packetwayPublicServiceView, 0, len(cfg.Services))

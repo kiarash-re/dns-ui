@@ -817,11 +817,14 @@ func (s *Server) ServeDoHWithToken(w http.ResponseWriter, r *http.Request, clien
 		http.Error(w, "dns server stopped", http.StatusServiceUnavailable)
 		return
 	}
-	if !s.admitToken(client, "doh", token) {
+	m, synthetic := s.AnswerSyntheticProbe(r.Context(), q, client.Unmap(), "doh")
+	if !synthetic && !s.admitToken(client, "doh", token) {
 		http.Error(w, "too many requests", http.StatusTooManyRequests)
 		return
 	}
-	m, _, _ := s.answerWithToken(r.Context(), q, client.Unmap(), "doh", token, true)
+	if !synthetic {
+		m, _, _ = s.answerWithToken(r.Context(), q, client.Unmap(), "doh", token, true)
+	}
 	b, err := m.Pack()
 	if err != nil {
 		http.Error(w, "server error", http.StatusInternalServerError)

@@ -239,7 +239,9 @@ func (p *Panel) refreshPacketway(ctx context.Context) {
 			last = now
 		}
 		next.switched[k] = last
-		next.decisions[k] = d
+		if d.Edge != 0 || len(d.Unhealthy) > 0 {
+			next.decisions[k] = d
+		}
 		next.choices = append(next.choices, choice)
 	}
 	if s.routing.Affinity && len(samples) > 0 {
@@ -275,7 +277,7 @@ func (p *Panel) refreshPacketway(ctx context.Context) {
 		}
 	}
 	p.pwSnapshot.Store(next)
-	if s.routing.Mode == "active" && (len(next.decisions) > 0 || (prev != nil && len(prev.decisions) > 0)) {
+	if s.routing.Mode == "active" && (len(next.decisions) > 0 || len(next.exits) > 0 || (prev != nil && (len(prev.decisions) > 0 || len(prev.exits) > 0))) {
 		p.Rebuild()
 	}
 }

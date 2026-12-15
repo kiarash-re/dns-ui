@@ -23,36 +23,36 @@ import (
 
 // Live is what the panel knows about a node right now (not stored).
 type Live struct {
-	HealthState     string         `json:"health_state"`
-	Reachable       bool           `json:"reachable"`
-	APIResponsive   bool           `json:"api_responsive"`
-	AuthOK          bool           `json:"auth_ok"`
-	TrafficEligible bool           `json:"traffic_eligible"`
-	LastHealthOK    int64          `json:"last_health_ok,omitempty"`
-	LastSyncOK      int64          `json:"last_sync_ok,omitempty"`
-	LastPollOK      int64          `json:"last_poll_ok,omitempty"`
-	SyncError       string         `json:"sync_error,omitempty"`
-	SyncRetryCount  int            `json:"sync_retry_count,omitempty"`
-	NextSyncRetryAt int64          `json:"next_sync_retry_at,omitempty"`
-	HealthError     string         `json:"health_error,omitempty"`
-	PollError       string         `json:"poll_error,omitempty"`
-	Status          string         `json:"status"` // ok, warn, down, pending (not joined), off
-	LastSeen        int64          `json:"last_seen"`
-	Latency         float64        `json:"latency_ms"`
-	Error           string         `json:"error,omitempty"`
-	Version         string         `json:"version,omitempty"`
-	Started         int64          `json:"started,omitempty"`
-	Addrs           []string       `json:"addrs,omitempty"`
-	Open            int64          `json:"open"`
-	L4Maps          int            `json:"l4_maps"`
-	Spark           []int64        `json:"spark"` // bytes per 30 s, oldest first
-	Synced          bool           `json:"synced"`
-	Updating        bool           `json:"updating,omitempty"`     // moving to the panel's version right now
-	UpdErr          string         `json:"update_error,omitempty"` // the last update attempt failed with this
-	Docker          bool           `json:"docker,omitempty"`       // runs in the Docker image: updated by pulling it
-	Xray            *xray.Status   `json:"xray,omitempty"`
-	Sys             *node.SysStats `json:"sys,omitempty"`
-	GeoVersion      string         `json:"geo_version,omitempty"`
+	HealthState     string               `json:"health_state"`
+	Reachable       bool                 `json:"reachable"`
+	APIResponsive   bool                 `json:"api_responsive"`
+	AuthOK          bool                 `json:"auth_ok"`
+	TrafficEligible bool                 `json:"traffic_eligible"`
+	LastHealthOK    int64                `json:"last_health_ok,omitempty"`
+	LastSyncOK      int64                `json:"last_sync_ok,omitempty"`
+	LastPollOK      int64                `json:"last_poll_ok,omitempty"`
+	SyncError       string               `json:"sync_error,omitempty"`
+	SyncRetryCount  int                  `json:"sync_retry_count,omitempty"`
+	NextSyncRetryAt int64                `json:"next_sync_retry_at,omitempty"`
+	HealthError     string               `json:"health_error,omitempty"`
+	PollError       string               `json:"poll_error,omitempty"`
+	Status          string               `json:"status"` // ok, warn, down, pending (not joined), off
+	LastSeen        int64                `json:"last_seen"`
+	Latency         float64              `json:"latency_ms"`
+	Error           string               `json:"error,omitempty"`
+	Version         string               `json:"version,omitempty"`
+	Started         int64                `json:"started,omitempty"`
+	Addrs           []string             `json:"addrs,omitempty"`
+	Open            int64                `json:"open"`
+	L4Maps          int                  `json:"l4_maps"`
+	Spark           []int64              `json:"spark"` // bytes per 30 s, oldest first
+	Synced          bool                 `json:"synced"`
+	Updating        bool                 `json:"updating,omitempty"`     // moving to the panel's version right now
+	UpdErr          string               `json:"update_error,omitempty"` // the last update attempt failed with this
+	Docker          bool                 `json:"docker,omitempty"`       // runs in the Docker image: updated by pulling it
+	Xray            *xray.Status         `json:"xray,omitempty"`
+	Sys             *node.SysStats       `json:"sys,omitempty"`
+	GeoVersion      string               `json:"geo_version,omitempty"`
 	DNSRunning      bool                 `json:"dns_running,omitempty"`
 	DNSTotal        int64                `json:"dns_total,omitempty"`
 	DesiredConfig   *node.ConfigRevision `json:"desired_config,omitempty"`
@@ -377,7 +377,16 @@ func (m *nodeManager) sync(nodes []*store.Node) {
 			r.xrayGen = curXrayGen
 			if mode == store.MgmtModeGRE4 || mode == store.MgmtModeGRE6 {
 				nodeCopy := *n
-				go m.p.ensurePanelGRE(&nodeCopy)
+				// Reserve synchronously so a queued repair cannot race a later disconnect.
+				if unlock, ok := m.p.tryLockNodeGRE(n.ID); ok {
+					go func() {
+						defer unlock()
+						cfg := nodeCopy.MgmtGRE.Normalize(nodeCopy.ID)
+						if nodeCopy.Enabled && !nodeCopy.Local && cfg.Validate() == nil {
+							m.p.ensurePanelGRELocked(&nodeCopy, cfg)
+						}
+					}()
+				}
 			}
 			r.client = m.p.managementClient(n, mode)
 			r.settings = settings

@@ -185,7 +185,7 @@ func (p *Panel) rebuildWithReport() (PolicyReconcileReport, error) {
 	}
 	ver := time.Now().UnixNano()
 	verStr := strconv.FormatInt(ver, 10)
-	p.cfgVer.Store(ver)
+	// Keep the observed revision active until standby decisions consume it.
 
 	// DNS policy
 	pol := dnssrv.NewPolicy()
@@ -318,6 +318,8 @@ func (p *Panel) rebuildWithReport() (PolicyReconcileReport, error) {
 	if err != nil {
 		return PolicyReconcileReport{}, err
 	}
+	p.updatePathRevision(s, pw, tlsCertPEM, ver)
+	p.cfgVer.Store(ver)
 	synthetic := p.SyntheticConfigForNode(0)
 	if p.DNS != nil {
 		if err := p.DNS.SetAdmission(pw.Admission); err != nil {
@@ -380,7 +382,7 @@ func (p *Panel) rebuildWithReport() (PolicyReconcileReport, error) {
 			cfg.ProbeAccounting.PolicyRevision = ""
 		}
 		if !n.Local {
-			cfg.PathMonitor = pw.Path
+			cfg.PathMonitor = withStandbyTargets(monitoredListeners(pw.Path, s.gen, s.dns, p.localNodeID.Load()), s.groups)
 			cfg.ProbePeers = p.monitorPeers(monitoring, n.ID, nodeByID)
 			cfg.Trusted = trusted
 			if n.Enabled && n.DNS {

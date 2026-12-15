@@ -99,7 +99,7 @@ export function mountPacketWaySettings(containerId = 'packetway-settings'): void
         <label><input id="pws-strict" type="checkbox" ${routing?.strict ? 'checked' : ''}> ${esc(pwt('pw.config.strict'))}</label></div>
         <div class="set-foot">
           <a class="btn" href="dns#monitoring" style="margin-inline-end:auto;text-decoration:none">${esc(pwt('pw.open_monitoring'))}</a>
-          <button type="button" class="btn btn--primary" id="pws-routing-save">${esc(pwt('pw.save'))}</button>
+          <button type="button" class="btn btn--primary" id="pws-routing-save"${!routing ? ' disabled' : ''}>${esc(pwt('pw.save'))}</button>
         </div>
       </div>
 
@@ -122,7 +122,7 @@ export function mountPacketWaySettings(containerId = 'packetway-settings'): void
         ${editor('tariffs', costs?.tariffs || [], '[{"provider":"Example","edge_id":2,"path":"","effective":"2026-04-01","currency":"USD","timezone":"UTC","cycle_day":1,"unit":"GB","included":200,"fixed":"0","direction":"both","tiers":[{"until":0,"price":"0.10"}],"samples":{"2026-04-01":10000000000}}]')}
         <div class="set-foot">
           <a class="btn" href="analytics#packetway-costs" style="margin-inline-end:auto;text-decoration:none">${esc(pwt('pw.open_costs'))}</a>
-          <button type="button" class="btn btn--primary" id="pws-costs-save">${esc(pwt('pw.save'))}</button>
+          <button type="button" class="btn btn--primary" id="pws-costs-save"${!costs ? ' disabled' : ''}>${esc(pwt('pw.save'))}</button>
         </div>
       </div>
 
@@ -204,7 +204,7 @@ export function mountPacketWaySettings(containerId = 'packetway-settings'): void
         ${editor('maintenance', s?.maintenance || [], '[{"id":"upgrade","title_en":"Upgrade","title_fa":"ارتقا","starts_at":"2027-01-01T10:00:00Z","ends_at":"2027-01-01T11:00:00Z","approved":false}]')}
         <div class="set-foot">
           <a class="btn" href="dns#monitoring" style="margin-inline-end:auto;text-decoration:none">${esc(pwt('pw.open_monitoring'))}</a>
-          <button type="button" class="btn btn--primary" id="pws-reports-save">${esc(pwt('pw.save'))}</button>
+          <button type="button" class="btn btn--primary" id="pws-reports-save"${!reports?.available ? ' disabled' : ''}>${esc(pwt('pw.save'))}</button>
         </div>
       </div>
     `;

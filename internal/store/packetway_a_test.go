@@ -9,7 +9,7 @@ func TestPacketWayUpgradeFrom16(t *testing.T) {
 		t.Fatal(err)
 	}
 	var v int
-	if err := db.Pool.QueryRow(ctx, "SELECT max(version) FROM schema_migrations").Scan(&v); err != nil || v != 16 {
+	if err := db.Pool.QueryRow(ctx, "SELECT count(*) FROM schema_migrations WHERE version=17").Scan(&v); err != nil || v != 0 {
 		t.Fatal(v, err)
 	}
 	for range 2 {

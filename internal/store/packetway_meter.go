@@ -13,20 +13,21 @@ type PacketwayTier struct {
 	Price string `json:"price"`
 }
 type PacketwayTariff struct {
-	Provider  string           `json:"provider"`
-	Edge      int64            `json:"edge_id"`
-	Path      string           `json:"path"`
-	Effective string           `json:"effective"`
-	Currency  string           `json:"currency"`
-	Zone      string           `json:"timezone"`
-	Cycle     int              `json:"cycle_day"`
-	Unit      string           `json:"unit"`
-	Included  int64            `json:"included"`
-	Fixed     string           `json:"fixed"`
-	Direction string           `json:"direction"`
-	Tiers     []PacketwayTier  `json:"tiers"`
-	Budget    string           `json:"budget,omitempty"`
-	Samples   map[string]int64 `json:"samples"`
+	FreeBypass bool             `json:"free_bypass,omitempty"`
+	Provider   string           `json:"provider"`
+	Edge       int64            `json:"edge_id"`
+	Path       string           `json:"path"`
+	Effective  string           `json:"effective"`
+	Currency   string           `json:"currency"`
+	Zone       string           `json:"timezone"`
+	Cycle      int              `json:"cycle_day"`
+	Unit       string           `json:"unit"`
+	Included   int64            `json:"included"`
+	Fixed      string           `json:"fixed"`
+	Direction  string           `json:"direction"`
+	Tiers      []PacketwayTier  `json:"tiers"`
+	Budget     string           `json:"budget,omitempty"`
+	Samples    map[string]int64 `json:"samples"`
 }
 
 var decimalPrice = regexp.MustCompile(`^[0-9]{1,12}(\.[0-9]{1,8})?$`)
@@ -179,6 +180,16 @@ func (d *DB) PacketwayMeter(ctx context.Context, t PacketwayTariff, now time.Tim
 	f.Projected = projected.FloatString(0)
 	price := t.charge(projected)
 	f.Charge = price.FloatString(2)
+	// Only allocate variable charges when the operator confirms the alternate
+	// path is unmetered. Allocate proportionally to avoid counting tiers twice.
+	if t.FreeBypass && projected.Sign() > 0 {
+		variable := new(big.Rat).Sub(price, t.charge(new(big.Rat)))
+		for i := range costs {
+			share := new(big.Rat).Quo(big.NewRat(costs[i].BillableBytes, 1), projected)
+			savings := share.Mul(share, variable).FloatString(8)
+			costs[i].EstimatedSavings = &savings
+		}
+	}
 	if budget, ok := new(big.Rat).SetString(t.Budget); ok && price.Cmp(budget) >= 0 {
 		f.Alert = true
 	}

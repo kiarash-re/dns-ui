@@ -163,7 +163,7 @@ func parseUTCRFC3339(raw string) (time.Time, error) {
 
 func isValidPathStage(stage string) bool {
 	switch stage {
-	case PathStageDNS, PathStageCorrelation, PathStageAnswer, PathStageConnect, PathStageTLS, PathStageApp, PathStageCoverage, PathStageComplete:
+	case "tls_answer", "l4", PathStageDNS, PathStageCorrelation, PathStageAnswer, PathStageConnect, PathStageTLS, PathStageApp, PathStageCoverage, PathStageComplete:
 		return true
 	default:
 		return false

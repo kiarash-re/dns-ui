@@ -9,7 +9,28 @@ import (
 	"testing"
 
 	"github.com/Sir-MmD/dns-ui/internal/config"
+	"github.com/Sir-MmD/dns-ui/internal/dnssrv"
+	"github.com/Sir-MmD/dns-ui/internal/engine"
 )
+
+func TestInvalidPacketWaySettingsLeaveDNSPolicyIntact(t *testing.T) {
+	d := dnssrv.New(nil, nil, nil, nil, nil)
+	defer d.CloseSyntheticProbe()
+	old := dnssrv.NewPolicy()
+	d.SetPolicy(old)
+	s := &Server{dns: d}
+	for _, dc := range []*engine.DNSConfig{
+		{Enabled: true, Admission: dnssrv.AdmissionConfig{Mode: "enforce"}},
+		{Enabled: true, Synthetic: dnssrv.SyntheticConfig{Enabled: true}},
+	} {
+		if err := s.applyDNS(engine.Config{DNS: dc}); err == nil {
+			t.Fatal("invalid PacketWay settings accepted")
+		}
+		if d.Policy() != old {
+			t.Fatal("invalid snapshot changed policy")
+		}
+	}
+}
 
 func TestDoHFailedRebindRetainsListener(t *testing.T) {
 	log := slog.New(slog.NewTextHandler(io.Discard, nil))

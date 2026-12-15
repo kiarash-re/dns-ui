@@ -30,6 +30,7 @@ const (
 
 	syntheticEDNSPrefix = "pw1:"
 
+	PathTargetKindL4            = "l4"
 	PathTargetKindL7            = "l7"
 	PathTargetKindDirectControl = "direct_control"
 
@@ -79,16 +80,19 @@ type PathVantage struct {
 
 // PathResolver describes one advertised DNS resolver tested explicitly over UDP and TCP.
 type PathResolver struct {
-	ID        int64    `json:"id"`
-	Name      string   `json:"name,omitempty"`
-	Address   string   `json:"address"`
-	Protocols []string `json:"protocols,omitempty"`
-	Enabled   bool     `json:"enabled"`
+	Encrypted map[string]EncryptedPath `json:"encrypted,omitempty"`
+	ID        int64                    `json:"id"`
+	Name      string                   `json:"name,omitempty"`
+	Address   string                   `json:"address"`
+	Protocols []string                 `json:"protocols,omitempty"`
+	Enabled   bool                     `json:"enabled"`
 }
 
 // PathTarget describes one operator-approved L7 or direct-control verification target.
 // Arbitrary report text is never accepted.
 type PathTarget struct {
+	PrimaryPool      string `json:"primary_pool,omitempty"`
+	StandbyPool      string `json:"standby_pool,omitempty"`
 	ID               string `json:"id"`
 	Kind             string `json:"kind"` // "l7" or "direct_control"
 	GroupID          int64  `json:"group_id,omitempty"`
@@ -335,7 +339,7 @@ func (c PathConfig) ValidateWithOptions(opts PathValidationOptions) error {
 		if t.Enabled {
 			if strings.EqualFold(strings.TrimSpace(t.Kind), PathTargetKindL7) {
 				enabledL7++
-			} else {
+			} else if t.Kind == PathTargetKindDirectControl {
 				enabledControl++
 			}
 		}
@@ -377,7 +381,7 @@ func (t PathTarget) ValidateWithOptions(opts PathValidationOptions) error {
 	}
 	kind := strings.ToLower(strings.TrimSpace(t.Kind))
 	switch kind {
-	case PathTargetKindL7:
+	case PathTargetKindL7, PathTargetKindL4:
 		if t.GroupID <= 0 {
 			return fmt.Errorf("l7 target %q requires a positive group_id", id)
 		}
@@ -400,7 +404,7 @@ func (t PathTarget) ValidateWithOptions(opts PathValidationOptions) error {
 	if port == 0 {
 		port = 443
 	}
-	if port < 1 || port > 65535 || (!opts.AllowLoopback && port != 443) {
+	if port < 1 || port > 65535 || (!opts.AllowLoopback && kind != PathTargetKindL4 && port != 443) {
 		return fmt.Errorf("target %q port %d is not allowed", id, port)
 	}
 	p := strings.TrimSpace(t.Path)
@@ -633,15 +637,16 @@ func StripSyntheticEDNS(m *dns.Msg) *dns.Msg {
 
 // PathProbeRequest instructs a vantage node to execute one bounded operator-approved path probe.
 type PathProbeRequest struct {
-	TestID          string     `json:"test_id"`
-	VantageID       string     `json:"vantage_id"`
-	ResolverID      int64      `json:"resolver_id"`
-	ResolverAddr    string     `json:"resolver_addr"`
-	Protocol        string     `json:"protocol"` // "udp" or "tcp"
-	Target          PathTarget `json:"target"`
-	SyntheticSecret string     `json:"synthetic_secret,omitempty"`
-	TimeoutMS       int        `json:"timeout_ms,omitempty"`
-	MaxRetries      int        `json:"max_retries,omitempty"`
+	Endpoint        EncryptedPath `json:"endpoint,omitempty"`
+	TestID          string        `json:"test_id"`
+	VantageID       string        `json:"vantage_id"`
+	ResolverID      int64         `json:"resolver_id"`
+	ResolverAddr    string        `json:"resolver_addr"`
+	Protocol        string        `json:"protocol"` // "udp" or "tcp"
+	Target          PathTarget    `json:"target"`
+	SyntheticSecret string        `json:"synthetic_secret,omitempty"`
+	TimeoutMS       int           `json:"timeout_ms,omitempty"`
+	MaxRetries      int           `json:"max_retries,omitempty"`
 }
 
 // Validate checks PathProbeRequest with strict public-network and operator-approved target rules.
@@ -664,7 +669,11 @@ func (r PathProbeRequest) ValidateWithOptions(opts PathValidationOptions) error 
 		return err
 	}
 	proto := strings.ToLower(strings.TrimSpace(r.Protocol))
-	if proto != "udp" && proto != "tcp" {
+	if proto == "dot" || proto == "doh_get" || proto == "doh_post" {
+		if _, ok := Domain(r.Endpoint.Host); !ok || r.Endpoint.Port < 1 || r.Endpoint.Port > 65535 || (proto != "dot" && !strings.HasPrefix(r.Endpoint.Path, "/")) {
+			return errors.New("invalid encrypted resolver endpoint")
+		}
+	} else if proto != "udp" && proto != "tcp" {
 		return fmt.Errorf("unsupported DNS protocol %q", r.Protocol)
 	}
 	if err := r.Target.ValidateWithOptions(opts); err != nil {
@@ -681,6 +690,8 @@ func (r PathProbeRequest) ValidateWithOptions(opts PathValidationOptions) error 
 
 // PathProbeResult captures separate DNS, connect, TLS, and application stage timings and outcomes.
 type PathProbeResult struct {
+	PrimaryOutcome   string   `json:"primary_outcome,omitempty"`
+	StandbyOutcome   string   `json:"standby_outcome,omitempty"`
 	TestID           string   `json:"test_id"`
 	VantageID        string   `json:"vantage_id"`
 	ResolverID       int64    `json:"resolver_id"`
@@ -724,14 +735,14 @@ type PathProbeDeps struct {
 // RunPathProbe executes an explicit UDP/TCP DNS query against req.ResolverAddr and then
 // verifies TCP connect, TLS SNI/certificate validation, and operator-approved HTTP response
 // against the returned IP using the original hostname.
-func RunPathProbe(ctx context.Context, req PathProbeRequest, deps PathProbeDeps) PathProbeResult {
+func RunPathProbe(ctx context.Context, req PathProbeRequest, deps PathProbeDeps) (res PathProbeResult) {
 	nowFn := deps.Now
 	if nowFn == nil {
 		nowFn = func() time.Time { return time.Now().UTC() }
 	}
 	startWall := time.Now()
 	sentAt := nowFn().UTC()
-	res := PathProbeResult{
+	res = PathProbeResult{
 		TestID:       strings.TrimSpace(req.TestID),
 		VantageID:    strings.TrimSpace(req.VantageID),
 		ResolverID:   req.ResolverID,
@@ -781,6 +792,9 @@ func RunPathProbe(ctx context.Context, req PathProbeRequest, deps PathProbeDeps)
 	exchange := deps.ExchangeDNS
 	if exchange == nil {
 		exchange = func(dctx context.Context, proto, addr string, msg *dns.Msg) (*dns.Msg, error) {
+			if proto == "dot" || proto == "doh_get" || proto == "doh_post" {
+				return req.Endpoint.exchange(dctx, proto, addr, msg, timeout, &tls.Config{ServerName: req.Endpoint.Host, MinVersion: tls.VersionTLS12})
+			}
 			client := &dns.Client{Net: proto, Timeout: timeout}
 			reply, _, err := client.ExchangeContext(dctx, msg, addr)
 			return reply, err
@@ -872,6 +886,41 @@ func RunPathProbe(ctx context.Context, req PathProbeRequest, deps PathProbeDeps)
 	selected := validIPs[0]
 	res.SelectedIP = selected.String()
 
+	if req.Target.Kind == PathTargetKindL4 {
+		// A dedicated canary compares both staged paths, independently of which DNS currently advertises.
+		primary, err1 := netip.ParseAddr(req.Target.PrimaryPool)
+		standby, err2 := netip.ParseAddr(req.Target.StandbyPool)
+		if err1 != nil || err2 != nil || !PublicIP(primary) || !PublicIP(standby) || primary == standby || (selected != primary && selected != standby) {
+			res.FailingStage = PathStageAnswer
+			res.Error = "invalid staged pools"
+			return res
+		}
+		check := func(ip netip.Addr) (PathProbeResult, string) {
+			c, cancel := context.WithTimeout(probeCtx, timeout/3)
+			defer cancel()
+			result := checkPathApplication(c, req, deps, ip, host, timeout/3, res)
+			if result.AppOK {
+				return result, HealthOutcomePass
+			}
+			if probeCtx.Err() != nil {
+				return result, HealthOutcomeUnknown
+			}
+			return result, HealthOutcomeFail
+		}
+		a, oa := check(primary)
+		b, ob := check(standby)
+		if selected == primary {
+			res = a
+		} else {
+			res = b
+		}
+		res.PrimaryOutcome, res.StandbyOutcome = oa, ob
+		return res
+	}
+	return checkPathApplication(probeCtx, req, deps, selected, host, timeout, res)
+}
+
+func checkPathApplication(probeCtx context.Context, req PathProbeRequest, deps PathProbeDeps, selected netip.Addr, host string, timeout time.Duration, res PathProbeResult) PathProbeResult {
 	port := req.Target.Port
 	if port == 0 {
 		port = 443

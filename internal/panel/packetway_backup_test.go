@@ -1,6 +1,44 @@
 package panel
 
-import "testing"
+import (
+	"encoding/json"
+	"testing"
+)
+
+func TestPacketwayBackupStandbyAndLegacySnapshot(t *testing.T) {
+	src := seedBackupPanel(t)
+	ctx := t.Context()
+	if _, err := src.DB.Pool.Exec(ctx, `UPDATE groups SET standby_node_id=42, standby_pool_ip='192.0.2.42', standby_ports='[{"proto":"tcp","from":443}]'::jsonb`); err != nil {
+		t.Fatal(err)
+	}
+	snap, err := src.exportSnapshot(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	dst, _ := openTestPanel(t)
+	if err := dst.importSnapshot(ctx, snap); err != nil {
+		t.Fatal(err)
+	}
+	var id int64
+	var ip string
+	var ports json.RawMessage
+	if err := dst.DB.Pool.QueryRow(ctx, `SELECT standby_node_id, standby_pool_ip, standby_ports FROM groups`).Scan(&id, &ip, &ports); err != nil || id != 42 || ip != "192.0.2.42" || string(ports) == "[]" {
+		t.Fatalf("standby: %d %q %s: %v", id, ip, ports, err)
+	}
+	// Older snapshots have no PacketWay or standby fields.
+	snap.Packetway = packetwayBackup{}
+	for i := range snap.Groups {
+		snap.Groups[i].StandbyNodeID = 0
+		snap.Groups[i].StandbyPoolIP = ""
+		snap.Groups[i].StandbyPorts = nil
+	}
+	if err := dst.importSnapshot(ctx, snap); err != nil {
+		t.Fatal(err)
+	}
+	if err := dst.DB.Pool.QueryRow(ctx, `SELECT standby_node_id, standby_pool_ip, standby_ports FROM groups`).Scan(&id, &ip, &ports); err != nil || id != 0 || ip != "" || string(ports) != "[]" {
+		t.Fatalf("legacy standby: %d %q %s: %v", id, ip, ports, err)
+	}
+}
 
 func TestPacketwayRestoreHonorsDeadline(t *testing.T) {
 	p := seedBackupPanel(t)

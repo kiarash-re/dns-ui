@@ -1,9 +1,13 @@
 package dnssrv
 
 import (
+	"bytes"
 	"context"
+	"encoding/base64"
 	"log/slog"
 	"net"
+	"net/http"
+	"net/http/httptest"
 	"net/netip"
 	"sync/atomic"
 	"testing"
@@ -19,6 +23,49 @@ import (
 
 type spyMapper struct {
 	calls atomic.Int64
+}
+
+func TestSignedDoHProbeBypassesAdmissionButKeepsAuthorization(t *testing.T) {
+	s := New(nil, nil, nil, nil, nil)
+	defer s.CloseSyntheticProbe()
+	p := NewPolicy()
+	p.Whitelist = true
+	s.SetPolicy(p)
+	ip := netip.MustParseAddr("192.0.2.10")
+	if err := s.SetSyntheticConfig(SyntheticConfig{Enabled: true, AllowedSources: []string{ip.String()}, Secret: "fixture"}); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.SetAdmission(AdmissionConfig{Mode: "enforce", QPS: 1, Burst: 1}); err != nil {
+		t.Fatal(err)
+	}
+	if !s.admit(ip, "udp") {
+		t.Fatal("initial admission failed")
+	}
+	q := new(dns.Msg)
+	q.SetQuestion("app.example.com.", dns.TypeA)
+	probe.AttachSyntheticEDNS(q, "test000000000003", "fixture")
+	wire, err := q.Pack()
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, method := range []string{http.MethodGet, http.MethodPost} {
+		url := "/dns-query"
+		if method == http.MethodGet {
+			url += "?dns=" + base64.RawURLEncoding.EncodeToString(wire)
+		}
+		w := httptest.NewRecorder()
+		s.ServeDoH(w, httptest.NewRequest(method, url, bytes.NewReader(wire)), ip)
+		if w.Code != http.StatusOK {
+			t.Fatalf("%s: status %d", method, w.Code)
+		}
+		var answer dns.Msg
+		if err := answer.Unpack(w.Body.Bytes()); err != nil || answer.Rcode != dns.RcodeRefused {
+			t.Fatalf("%s: answer %v, error %v", method, answer.Rcode, err)
+		}
+	}
+	if s.Total() != 0 || len(s.SyntheticObservations(time.Time{}, "")) != 2 {
+		t.Fatal("probe accounting or observations incorrect")
+	}
 }
 
 func (m *spyMapper) MapL4(context.Context, int64, int64, netip.Addr, netip.Addr, string) error {

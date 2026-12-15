@@ -14,6 +14,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/Sir-MmD/dns-ui/internal/config"
 	"github.com/Sir-MmD/dns-ui/internal/dnssrv"
 	"github.com/Sir-MmD/dns-ui/internal/node"
 	"github.com/Sir-MmD/dns-ui/internal/probe"
@@ -28,6 +29,7 @@ const (
 // PathPolicySnapshot captures the effective policy revision, eligible edge addresses,
 // intended beta edges, and log-ingestion health used during a path verification cycle.
 type PathPolicySnapshot struct {
+	StandbyGroups        map[int64]*store.Group
 	PolicyRevision       string
 	EligibleEdgesByGroup map[int64]map[netip.Addr]int64
 	AllEdgeIPs           map[netip.Addr]int64
@@ -125,11 +127,12 @@ type panelPathState struct {
 	hasConfig bool
 	cfg       probe.PathConfig
 
-	report       PathHealthReport
-	hasReport    bool
-	records      []PathProbeRecord
-	lastSnapshot PathPolicySnapshot
-	scheduler    *PathScheduler
+	report         PathHealthReport
+	hasReport      bool
+	records        []PathProbeRecord
+	routingHistory []probe.HealthObservation
+	lastSnapshot   PathPolicySnapshot
+	scheduler      *PathScheduler
 }
 
 var panelPathStates sync.Map // *Panel -> *panelPathState
@@ -175,6 +178,22 @@ func (p *Panel) PathConfig() (probe.PathConfig, error) {
 		return probe.PathConfig{}, err
 	}
 	cfg.Normalize()
+	if cfg.Enabled {
+		gen, err := config.ReadGeneral(p.DB)
+		if err != nil {
+			return cfg, err
+		}
+		d, err := config.ReadDNS(p.DB)
+		if err != nil {
+			return cfg, err
+		}
+		cfg = monitoredListeners(cfg, gen, d, p.localNodeID.Load())
+		groups, err := p.DB.Groups()
+		if err != nil {
+			return cfg, err
+		}
+		cfg = withStandbyTargets(cfg, groups)
+	}
 	p.cachePathConfig(cfg)
 	return cfg, nil
 }
@@ -225,7 +244,25 @@ func (p *Panel) validatePathConfigAgainstStore(cfg probe.PathConfig, nodes []*st
 			return fmt.Errorf("resolver node %d does not have DNS enabled", r.ID)
 		}
 	}
+	canaries := map[int64]bool{}
 	for _, t := range cfg.Targets {
+		if t.Kind == probe.PathTargetKindL4 {
+			if canaries[t.GroupID] {
+				return errors.New("only one L4 canary per group is allowed")
+			}
+			canaries[t.GroupID] = true
+			if !validCanary(groupByID[t.GroupID], t) {
+				return fmt.Errorf("L4 target %q needs a dedicated exact hostname, expected body and matching TCP bindings", t.ID)
+			}
+			for _, v := range cfg.Vantages {
+				if v.Enabled {
+					if ip, err := netip.ParseAddr(v.SourceIP); err != nil || !ip.Is4() || !probe.PublicIP(ip) || nodeByID[v.NodeID].Addr != v.SourceIP {
+						return errors.New("L4 monitoring requires dedicated public IPv4 vantage addresses")
+					}
+				}
+			}
+			continue
+		}
 		if t.Kind != probe.PathTargetKindL7 {
 			continue
 		}
@@ -300,7 +337,7 @@ func (p *Panel) SyntheticConfigForNode(_ int64) dnssrv.SyntheticConfig {
 		}
 	}
 	rev := ""
-	if ver := p.cfgVer.Load(); ver > 0 {
+	if ver := p.pathRevision(); ver > 0 {
 		rev = strconv.FormatInt(ver, 10)
 	}
 	return dnssrv.SyntheticConfig{
@@ -343,7 +380,7 @@ func (p *Panel) PathHealthReport(now time.Time) PathHealthReport {
 	hasReport := st.hasReport
 	st.mu.RUnlock()
 
-	if rev := p.cfgVer.Load(); rev > 0 && snap.PolicyRevision != strconv.FormatInt(rev, 10) {
+	if rev := p.pathRevision(); rev > 0 && (snap.PolicyRevision != strconv.FormatInt(rev, 10) || hasReport && cachedReport.PolicyRevision != snap.PolicyRevision) {
 		return BuildPathHealthReport(cfg, PathPolicySnapshot{}, nil, now)
 	}
 	if !hasCfg {
@@ -533,7 +570,11 @@ func EvaluatePathProbeRecord(
 	}
 
 	// Verify hostname and protocol match what the resolver actually received.
-	if !strings.EqualFold(matched.Hostname, res.Hostname) || !strings.EqualFold(matched.Protocol, res.Protocol) {
+	transport := res.Protocol
+	if transport == "doh_get" || transport == "doh_post" {
+		transport = "doh"
+	}
+	if !strings.EqualFold(matched.Hostname, res.Hostname) || !strings.EqualFold(matched.Protocol, transport) {
 		rec.CorrelationState = "query_mismatch"
 		rec.Outcome = probe.HealthOutcomeUnknown
 		rec.FailingStage = probe.PathStageCorrelation
@@ -543,6 +584,13 @@ func EvaluatePathProbeRecord(
 	}
 
 	// Verify the DNS reply was not rewritten in transit between resolver and vantage.
+	if res.TargetKind == probe.PathTargetKindL4 && (matched.GroupID != res.GroupID || matched.VantageIP != vantage.SourceIP) {
+		rec.Outcome = probe.HealthOutcomeUnknown
+		rec.FailingStage = probe.PathStageCorrelation
+		rec.Reason = "unconfirmed_canary_source"
+		rec.Observations = buildRecordObservations(rec, observedAt, expiresAt, res)
+		return rec
+	}
 	if !stringSetEqual(matched.Answers, res.ResolvedIPs) {
 		rec.CorrelationState = "intercepted"
 		rec.Outcome = probe.HealthOutcomeUnknown
@@ -592,7 +640,7 @@ func EvaluatePathProbeRecord(
 	}
 	selectedAddr = selectedAddr.Unmap()
 
-	if res.TargetKind == probe.PathTargetKindL7 {
+	if res.TargetKind == probe.PathTargetKindL7 || res.TargetKind == probe.PathTargetKindL4 {
 		eligible := snap.EligibleEdgesByGroup[res.GroupID]
 		edgeID, ok := eligible[selectedAddr]
 		if !ok {
@@ -1105,4 +1153,32 @@ func ValidateApprovedPathTarget(cfg probe.PathConfig, rawHostname string) (probe
 		}
 	}
 	return probe.PathTarget{}, fmt.Errorf("hostname %q is not an operator-approved path target", host)
+}
+
+// Derive destinations from active settings, never from user-supplied probe overrides.
+func monitoredListeners(cfg probe.PathConfig, gen config.General, d config.DNS, local int64) probe.PathConfig {
+	cfg = clonePathConfig(cfg)
+	for i := range cfg.Resolvers {
+		r := &cfg.Resolvers[i]
+		r.Encrypted = nil
+		if !cfg.Enabled || !r.Enabled || d.Stopped || gen.Domain == "" {
+			continue
+		}
+		r.Encrypted = map[string]probe.EncryptedPath{}
+		for _, l := range d.Listeners {
+			if !l.Enabled {
+				continue
+			}
+			e := probe.EncryptedPath{Host: gen.Domain, Port: encryptedPort(l, r.ID == local, gen)}
+			switch l.Proto {
+			case "dot":
+				r.Encrypted["dot"] = e
+			case "doh":
+				e.Path = dohPath(&l)
+				r.Encrypted["doh_get"] = e
+				r.Encrypted["doh_post"] = e
+			}
+		}
+	}
+	return cfg
 }

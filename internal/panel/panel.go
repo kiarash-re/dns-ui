@@ -60,6 +60,8 @@ type Panel struct {
 	availability     atomic.Pointer[availabilitySnapshot]
 	web              *webServer
 	cfgVer           atomic.Int64
+	pathVersion      atomic.Int64
+	pathDigest       [32]byte
 	xrayGen          atomic.Int64
 	mgmtXrayDial     func(ctx context.Context, tag, targetAddr string) (net.Conn, error) // optional override for tests
 	telegramXrayDial func(ctx context.Context, targetAddr string) (net.Conn, error)      // optional override for tests
@@ -120,6 +122,7 @@ func OpenWithConfig(dir string, cfg store.Config) (*Panel, error) {
 		return nil, fmt.Errorf("database: %w", err)
 	}
 	p := &Panel{standbyEvents: make(chan struct{}, 1), Dir: dir, DB: db, Started: time.Now(), restart: make(chan struct{}, 1), m: newMetrics(), greMgr: gre.NewManager(nil)}
+	p.bindPacketWay()
 	p.usage = newUsageTracker(p)
 	p.sys = newSysHandler(slog.NewTextHandler(os.Stderr, &slog.HandlerOptions{Level: slog.LevelInfo}), db)
 	p.Log = slog.New(p.sys)
@@ -261,8 +264,9 @@ func (p *Panel) Run(ctx context.Context) error {
 	if err := p.rebuild(); err != nil {
 		return fmt.Errorf("initial policy: %w", err)
 	}
-	go p.RunPathMonitor(ctx)
-	go p.runIncidents(ctx)
+	workersWG.Add(2)
+	go func() { defer workersWG.Done(); p.RunPathMonitor(workersCtx) }()
+	go func() { defer workersWG.Done(); p.runIncidents(workersCtx) }()
 	dcfg, err := config.ReadDNS(p.DB)
 	if err != nil {
 		return err
@@ -318,6 +322,7 @@ func (p *Panel) Run(ctx context.Context) error {
 // Close closes the database.
 func (p *Panel) Close() {
 	ClearDownloadEvidenceHooks(p)
+	p.ClosePathMonitor()
 	p.stopPortalClientSync()
 	p.DB.Close()
 }

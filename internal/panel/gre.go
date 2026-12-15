@@ -291,7 +291,9 @@ func (p *Panel) ensurePanelGRE(n *store.Node) {
 		return
 	}
 	defer unlock()
-
+	p.ensurePanelGRELocked(n, cfg)
+}
+func (p *Panel) ensurePanelGRELocked(n *store.Node, cfg store.NodeGREConfig) {
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 	recreated, err := p.greManager().Ensure(ctx, panelGRESpec(cfg))
@@ -453,19 +455,19 @@ func (w *webServer) getNodeGRE(rw http.ResponseWriter, r *http.Request) {
 	}
 
 	writeJSON(rw, map[string]any{
-		"node_id":          n.ID,
-		"mgmt_mode":        n.EffectiveMgmtMode(),
-		"config":           n.MgmtGRE,
-		"state":            n.MgmtGREState,
-		"panel_status":     panelStatus,
-		"panel_preflight":  panelPreflight,
-		"node_reachable":   nodeReachable,
-		"node_unsupported": nodeUnsupported,
-		"node_status":      nodeStatus,
-		"node_error":       nodeError,
+		"node_id":           n.ID,
+		"mgmt_mode":         n.EffectiveMgmtMode(),
+		"config":            n.MgmtGRE,
+		"state":             n.MgmtGREState,
+		"panel_status":      panelStatus,
+		"panel_preflight":   panelPreflight,
+		"node_reachable":    nodeReachable,
+		"node_unsupported":  nodeUnsupported,
+		"node_status":       nodeStatus,
+		"node_error":        nodeError,
 		"detected_panel_v4": detectedV4,
 		"detected_panel_v6": detectedV6,
-		"defaults":         suggestNodeGREDefaults(n, local, allNodes, mgr.HostUsedPrefixes(r.Context(), n.MgmtGRE.Interface)...),
+		"defaults":          suggestNodeGREDefaults(n, local, allNodes, mgr.HostUsedPrefixes(r.Context(), n.MgmtGRE.Interface)...),
 	})
 }
 

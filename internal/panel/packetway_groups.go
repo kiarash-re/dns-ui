@@ -62,6 +62,28 @@ func (p *Panel) validateStandby(g *store.Group) error {
 			}
 		}
 	}
+	for _, b := range g.Ports {
+		for _, proto := range []string{"tcp", "udp"} {
+			if b.Proto != proto && b.Proto != "both" {
+				continue
+			}
+			for port := b.From; port <= b.Last(); {
+				if port < 1 || b.Last() > 65535 {
+					return errors.New("invalid Layer 4 port range")
+				}
+				next := port
+				for _, sb := range g.StandbyPorts {
+					if (sb.Proto == proto || sb.Proto == "both") && sb.From <= port && sb.Last() >= port && sb.Last() <= 65535 {
+						next = max(next, sb.Last()+1)
+					}
+				}
+				if next == port {
+					return errors.New("standby must cover every primary protocol and port")
+				}
+				port = next
+			}
+		}
+	}
 	c, err := p.check(standbyGroup(g))
 	if err != nil {
 		return err

@@ -156,7 +156,7 @@ func (w *webServer) encryptedDNS(rw http.ResponseWriter, r *http.Request) {
 			row.Requested = append(row.Requested, l.Proto+" "+net.JoinHostPort(ip, strconv.Itoa(port)))
 		}
 		known := false
-		revision := w.p.cfgVer.Load()
+		revision := w.p.pathRevision()
 		if n.Local && w.p.DNS != nil {
 			known = true
 			_, _, status := w.p.DNS.Running()
@@ -173,7 +173,10 @@ func (w *webServer) encryptedDNS(rw http.ResponseWriter, r *http.Request) {
 		} else if !n.Local && w.p.nodes != nil {
 			if remote := w.p.nodes.get(n.ID); remote != nil {
 				remote.mu.Lock()
-				revision = remote.cfg.Version
+				revision = 0
+				if remote.cfg.DNS != nil {
+					revision, _ = strconv.ParseInt(remote.cfg.DNS.Synthetic.PolicyRevision, 10, 64)
+				}
 				known = remote.authOK && time.Since(remote.lastSeen) < 2*time.Minute && remote.hello.ListenerTelemetry
 				if known {
 					row.Bound = append(row.Bound, remote.hello.DNSBound...)

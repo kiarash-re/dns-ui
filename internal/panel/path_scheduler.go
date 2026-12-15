@@ -168,21 +168,27 @@ func (s *PathScheduler) RunCycle(ctx context.Context) (PathHealthReport, error) 
 			if len(protos) == 0 {
 				protos = []string{"udp", "tcp"}
 			}
+			protos = slices.Clone(protos)
+			for _, method := range []string{"doh_get", "doh_post", "dot"} {
+				if _, ok := r.Encrypted[method]; ok {
+					protos = append(protos, method)
+				}
+			}
 			for _, proto := range protos {
 				proto = strings.ToLower(strings.TrimSpace(proto))
-				if proto != "udp" && proto != "tcp" {
+				if _, ok := r.Encrypted[proto]; !ok && proto != "udp" && proto != "tcp" {
 					continue
 				}
 				for _, t := range cfg.Targets {
-					if !t.Enabled {
+					if !t.Enabled || (t.Kind == probe.PathTargetKindL4 && proto != "tcp") {
 						continue
 					}
 					req := probe.PathProbeRequest{
-						TestID:          s.opts.NewTestID(),
-						VantageID:       v.ID,
-						ResolverID:      r.ID,
-						ResolverAddr:    r.Address,
-						Protocol:        proto,
+						TestID:       s.opts.NewTestID(),
+						VantageID:    v.ID,
+						ResolverID:   r.ID,
+						ResolverAddr: r.Address,
+						Protocol:     proto, Endpoint: r.Encrypted[proto],
 						Target:          t,
 						SyntheticSecret: secret,
 						TimeoutMS:       cfg.TimeoutMS,
@@ -335,6 +341,16 @@ func (s *PathScheduler) RunCycle(ctx context.Context) (PathHealthReport, error) 
 		}
 		obs := obsByResolver[job.resolver.ID]
 		rec := EvaluatePathProbeRecord(cfg, job.vantage, raw.res, obs.resp, obs.err, snap, evalNow)
+		if job.target.Kind == probe.PathTargetKindL4 {
+			appendStandbyObservation(&rec, raw.res, job, snap, evalNow, ttl)
+		}
+		if job.req.Endpoint.Host != "" {
+			outcome := probe.HealthOutcomeUnknown
+			if rec.Correlated && rec.AnswerValid && rec.ObservedPolicyRevision == snap.PolicyRevision && raw.res.Protocol == job.protocol && raw.res.TestID == job.req.TestID && raw.res.ResolverID == job.resolver.ID && raw.res.Hostname == job.target.Hostname && raw.res.VantageID == job.vantage.ID {
+				outcome = probe.HealthOutcomePass
+			}
+			rec.Observations = append(rec.Observations, probe.NewHealthObservation(evalNow, evalNow.Add(ttl), probe.HealthObservation{VantageID: strings.ToLower(strings.TrimSpace(job.vantage.Network)), ResolverID: job.resolver.ID, Hostname: job.req.Endpoint.Host, Protocol: job.protocol, Stage: "tls_answer", Outcome: outcome, Synthetic: true, PolicyRevision: snap.PolicyRevision}))
+		}
 		records = append(records, rec)
 	}
 
@@ -406,6 +422,11 @@ func (p *Panel) ensurePathScheduler() *PathScheduler {
 			if err != nil {
 				return probe.PathProbeResult{}, err
 			}
+			if req.Target.Kind == probe.PathTargetKindL4 {
+				if err := p.mapCanary(ctx, vantage, req.Target); err != nil {
+					return probe.PathProbeResult{}, err
+				}
+			}
 			return c.PathProbe(ctx, req)
 		},
 		FetchObservations: func(ctx context.Context, resolver probe.PathResolver, since time.Time) (node.PathObservationsResponse, error) {
@@ -441,10 +462,35 @@ func (p *Panel) ensurePathScheduler() *PathScheduler {
 func (p *Panel) recordPathReport(report PathHealthReport) {
 	st := p.pathState()
 	st.mu.Lock()
+	// Routing uses three complete minute windows. Keep only bounded, fresh
+	// application data for this exact revision, separate from the public snapshot.
+	history := st.routingHistory[:0]
+	if report.Enabled {
+		for _, o := range st.routingHistory {
+			if o.PolicyRevision == report.PolicyRevision && !o.IsExpired(time.Now()) {
+				history = append(history, o)
+			}
+		}
+		for _, o := range report.Observations {
+			if o.Stage == probe.PathStageApp && o.PolicyRevision == report.PolicyRevision {
+				history = append(history, o)
+			}
+		}
+	}
+	if len(history) > 4096 {
+		history = slices.Clone(history[len(history)-4096:])
+	}
+	st.routingHistory = history
 	st.report = report
 	st.records = append([]PathProbeRecord(nil), report.Results...)
 	st.hasReport = true
 	st.mu.Unlock()
+	for _, o := range report.Observations {
+		if o.Stage == "l4" {
+			p.NotifyStandbyHealth()
+			break
+		}
+	}
 }
 
 func (p *Panel) buildPathPolicySnapshot(cfg probe.PathConfig) (PathPolicySnapshot, error) {
@@ -453,7 +499,7 @@ func (p *Panel) buildPathPolicySnapshot(cfg probe.PathConfig) (PathPolicySnapsho
 		AllEdgeIPs:           make(map[netip.Addr]int64),
 		VantageNodes:         make(map[int64]*store.Node),
 	}
-	if ver := p.cfgVer.Load(); ver > 0 {
+	if ver := p.pathRevision(); ver > 0 {
 		snap.PolicyRevision = strconv.FormatInt(ver, 10)
 	}
 	if p.Logs != nil {
@@ -495,6 +541,7 @@ func (p *Panel) buildPathPolicySnapshot(cfg probe.PathConfig) (PathPolicySnapsho
 		}
 	}
 
+	snap.StandbyGroups = map[int64]*store.Group{}
 	intendedSet := make(map[int64]bool)
 	monitored := map[int64]bool{}
 	for _, target := range cfg.Targets {
@@ -504,6 +551,13 @@ func (p *Panel) buildPathPolicySnapshot(cfg probe.PathConfig) (PathPolicySnapsho
 	}
 	for _, g := range groups {
 		if g == nil || !g.Enabled {
+			continue
+		}
+		if g.Layer == "L4" && g.StandbyNodeID > 0 {
+			a, _ := netip.ParseAddr(g.PoolIP)
+			b, _ := netip.ParseAddr(g.StandbyPoolIP)
+			snap.EligibleEdgesByGroup[g.ID] = map[netip.Addr]int64{a: g.NodeID, b: g.StandbyNodeID}
+			snap.StandbyGroups[g.ID] = g
 			continue
 		}
 		targetIDs := eligiblePolicyTargets(g, allL7, nodeByID)

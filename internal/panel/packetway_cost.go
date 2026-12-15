@@ -2,10 +2,11 @@ package panel
 
 import (
 	"encoding/json"
-	"github.com/Sir-MmD/dns-ui/internal/store"
 	"io"
 	"net/http"
 	"time"
+
+	"github.com/Sir-MmD/dns-ui/internal/store"
 )
 
 const packetwayCostsSetting = "packetway_costs"
@@ -77,6 +78,7 @@ func (p *Panel) packetwayCosts(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	forecasts := []store.PacketwayForecast{}
+	daily := []map[string]any{}
 	reason := "missing_tariff"
 	available := false
 	for _, t := range active {
@@ -86,6 +88,11 @@ func (p *Panel) packetwayCosts(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		forecasts = append(forecasts, f)
+		zone, _ := time.LoadLocation(t.Zone)
+		today := now.In(zone).Format(time.DateOnly)
+		for day, b := range f.Daily {
+			daily = append(daily, map[string]any{"day": day, "bytes": b, "path": t.Path, "provider": t.Provider, "currency": t.Currency, "partial": day == today})
+		}
 		if f.Reason == "" {
 			available = true
 		} else {
@@ -97,5 +104,5 @@ func (p *Panel) packetwayCosts(w http.ResponseWriter, r *http.Request) {
 	} else if available {
 		reason = ""
 	}
-	writeJSON(w, map[string]any{"enabled": cfg.Enabled, "tariffs": cfg.Tariffs, "available": available, "reason": reason, "daily": []any{}, "forecasts": forecasts})
+	writeJSON(w, map[string]any{"enabled": cfg.Enabled, "tariffs": cfg.Tariffs, "available": available, "reason": reason, "daily": daily, "forecasts": forecasts})
 }

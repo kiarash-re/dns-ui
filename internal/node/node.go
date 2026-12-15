@@ -1370,6 +1370,21 @@ func (s *Server) applyDNS(cfg engine.Config) error {
 		return errors.New("dns server not available")
 	}
 	dc := cfg.DNS
+	// Validate all live PacketWay settings before replacing any listeners or
+	// mutating their policy, so a rejected snapshot leaves the old DNS intact.
+	if err := dc.Admission.Validate(); err != nil {
+		return err
+	}
+	abuseConfig := dc.Abuse
+	if abuseConfig.Mode == "" {
+		abuseConfig.Mode = "report"
+	}
+	if err := abuseConfig.Validate(); err != nil {
+		return err
+	}
+	if err := dc.Synthetic.Validate(); err != nil {
+		return err
+	}
 	pol := dnssrv.NewPolicy()
 	pol.Whitelist = cfg.Whitelist
 	pol.Domain = strings.ToLower(strings.TrimSpace(dc.Domain))

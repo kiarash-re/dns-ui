@@ -174,8 +174,8 @@ after(async () => {
 });
 
 describe('PacketWay Phase A translations & HTML templates', () => {
-  it('maintains 100% EN/FA key & placeholder parity in web/src/i18n/packetway.ts', async () => {
-    const raw = await readFile(join(REPO_DIR, 'web/src/i18n/packetway.ts'), 'utf8');
+  it('maintains 100% EN/FA key & placeholder parity in web/src/i18n/admission.ts', async () => {
+    const raw = await readFile(join(REPO_DIR, 'web/src/i18n/admission.ts'), 'utf8');
     const parsed = JSON.parse(raw.slice(raw.indexOf("{"),raw.lastIndexOf("}")+1));
     assert.ok(parsed.en && typeof parsed.en === 'object');
     assert.ok(parsed.fa && typeof parsed.fa === 'object');

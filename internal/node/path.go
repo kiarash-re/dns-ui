@@ -121,6 +121,19 @@ func (s *Server) pathProbe(w http.ResponseWriter, r *http.Request) {
 			http.Error(w, "path probe target is not in the operator-approved target list", http.StatusForbidden)
 			return
 		}
+		if in.Protocol == "dot" || strings.HasPrefix(in.Protocol, "doh_") {
+			approved = false
+			for _, r := range allowlist.Resolvers {
+				if r.Enabled && r.ID == in.ResolverID && r.Address == in.ResolverAddr && r.Encrypted[in.Protocol] == in.Endpoint {
+					approved = true
+					break
+				}
+			}
+			if !approved {
+				http.Error(w, "unapproved encrypted resolver", http.StatusForbidden)
+				return
+			}
+		}
 		if !allowlist.ResolverAllowed(in.ResolverAddr) {
 			http.Error(w, "path probe resolver is not in the operator-approved resolver list", http.StatusForbidden)
 			return
