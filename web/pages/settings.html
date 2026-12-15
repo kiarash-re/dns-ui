@@ -7,6 +7,7 @@
 <link rel="stylesheet" href="assets/base.css">
 <link rel="stylesheet" href="assets/console.css">
 <link rel="stylesheet" href="assets/app.css">
+<link rel="stylesheet" href="assets/packetway.css">
 <style>
 .spane{ display:none; } .spane.on{ display:block; }
 .vtabs{ top:76px; }
@@ -53,6 +54,7 @@
           <button class="vtab" data-tab="backup"><svg class="icon icon-16"><use href="#i-archive"></use></svg><span data-i18n="settings.tab_backup">Backup</span></button>
           <button class="vtab" data-tab="telegram"><svg class="icon icon-16"><use href="#i-send"></use></svg><span data-i18n="settings.tab_telegram">Telegram</span></button>
           <button class="vtab" data-tab="webhooks"><svg class="icon icon-16"><use href="#i-zap"></use></svg><span data-i18n="settings.tab_webhooks">Webhooks</span></button>
+          <button class="vtab" data-tab="packetway"><svg class="icon icon-16"><use href="#i-activity"></use></svg><span data-pw-i18n="pw.tab_settings">PacketWay</span></button>
           <button class="vtab" data-tab="admins"><svg class="icon icon-16"><use href="#i-users"></use></svg><span data-i18n="settings.tab_admins">Resellers &amp; Admins</span></button>
           <button class="vtab" data-tab="api"><svg class="icon icon-16"><use href="#i-key"></use></svg><span data-i18n="settings.tab_api">API</span></button>
           <button class="vtab" data-tab="account"><svg class="icon icon-16"><use href="#i-user"></use></svg><span data-i18n="settings.tab_account">Account</span></button>
@@ -203,6 +205,9 @@
               </table>
             </div>
           </section>
+
+          <!-- PACKETWAY -->
+          <section class="spane" data-pane="packetway" id="packetway-settings"></section>
 
           <!-- RESELLERS & ADMINS -->
           <section class="spane" data-pane="admins">

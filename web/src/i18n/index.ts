@@ -1,5 +1,5 @@
 // Lightweight zero-dependency i18n runtime (English + Persian RTL).
-import { packetway } from './packetway';
+import { packetway } from './admission';
 import { en } from './en';
 import { automationEn, automationFa } from './automation';
 import { probesEn, probesFa } from './probes';

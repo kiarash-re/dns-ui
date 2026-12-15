@@ -111,6 +111,7 @@ func (p *Panel) runMonitoring(ctx context.Context) {
 	var revision int64
 	var probesRunning, analysisRunning, subscriptionsRunning atomic.Bool
 	var wg sync.WaitGroup
+	var packetwayRunning atomic.Bool
 	defer func() {
 		wg.Wait()
 		p.stopMonitorProber()
@@ -118,6 +119,9 @@ func (p *Panel) runMonitoring(ctx context.Context) {
 	for {
 		select {
 		case <-ticker.C:
+			if packetwayRunning.CompareAndSwap(false, true) {
+				wg.Go(func() { defer packetwayRunning.Store(false); p.refreshPacketway(ctx) })
+			}
 			s, err := p.monitoring()
 			if err != nil || !s.Enabled {
 				continue

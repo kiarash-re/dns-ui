@@ -109,7 +109,7 @@ func (w *webServer) routes() []route {
 			Returns: `{"running": true, "since": 1796556000, "stopped": false, "listeners": [...], "queries": 1834420, "cache": 9120}`,
 			h:       withPath("action", action, w.dnsAction)}
 	}
-	return []route{
+	return append(w.packetwayRoutes(), []route{
 		// ---- sign in ----
 		{Method: "POST", Path: "/login", Group: "Sign in", Title: "Sign in", Auth: public,
 			Desc:   "Signs in and sets the session cookie, for scripts that prefer a session to a token. Five wrong tries in 15 minutes block the address for 15 minutes. With two-factor sign-in on, the first call without a code answers need_code. Calls with a session cookie (not a token) must also send the header X-DNS-UI: 1 on every request that is not a GET.",
@@ -732,7 +732,7 @@ func (w *webServer) routes() []route {
 			Returns: `{"secret": "JBSWY3DPEHPK3PXP", "url": "otpauth://totp/DNS-UI:admin?secret=JBSWY3DPEHPK3PXP&issuer=DNS-UI"}`, h: w.totpSetup},
 		{Method: "POST", Path: "/panel/restart", Group: "Account", Title: "Restart the panel", Auth: admin, Desc: "Restarts DNS-UI on the panel server (systemd starts it again in a few seconds).", Returns: okJSON, h: w.panelRestart},
 		{Method: "GET", Path: "/docs", Group: "Account", Title: "This documentation", Auth: admin, AllowReseller: true, Desc: "Every API call, as JSON. The API page of the panel is made from it.", Returns: `{"version": "v0.2.0", "base": "https://panel.example.com:2053/secret/api/v1", "enabled": true, "routes": [{"method": "GET", "path": "/groups", ...}]}`, h: w.docs},
-	}
+	}...)
 }
 
 // api registers the routes under /api/v1 (paths here are relative to the panel path).

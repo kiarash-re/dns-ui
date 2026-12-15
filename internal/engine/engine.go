@@ -23,6 +23,7 @@ import (
 	"github.com/Sir-MmD/dns-ui/internal/geo"
 	"github.com/Sir-MmD/dns-ui/internal/logs"
 	"github.com/Sir-MmD/dns-ui/internal/match"
+	"github.com/Sir-MmD/dns-ui/internal/packetway"
 	"github.com/Sir-MmD/dns-ui/internal/resolver"
 	"github.com/Sir-MmD/dns-ui/internal/store"
 	"github.com/Sir-MmD/dns-ui/internal/xray"
@@ -72,6 +73,8 @@ type DNSTarget struct {
 
 // DNSGroup is one active DNS group pushed to a DNS Edge node.
 type DNSGroup struct {
+	Packetway *packetway.Policy `json:"packetway,omitempty"`
+
 	PreferredNodeID int64    `json:"preferred_node_id,omitempty"`
 	ID              int64    `json:"id"`
 	Name            string   `json:"name"`

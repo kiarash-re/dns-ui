@@ -40,6 +40,8 @@ func LayerName(l int) string {
 
 // Query is one DNS query.
 type Query struct {
+	ResolverID int64 `json:"-"` // in-memory poll provenance for PacketWay
+
 	ID      int64  `json:"id"`
 	TS      int64  `json:"ts"` // unix ms
 	Client  string `json:"client"`

@@ -2,6 +2,8 @@ import { $, ago, busy, bytes, closeModals, confirmBox, copyText, currentUser, da
 import { t } from '../i18n';
 import { renderPresetGroups, togglePresetDomains } from '../presets';
 import { bindSvc, refresh as refreshDns } from '../svc';
+import { applyPacketWayI18n } from '../i18n/packetway';
+import { mountPacketWaySettings } from '../packetway-settings';
 
 interface Listener { proto: string; ip: string; port: number; path?: string; enabled: boolean }
 interface Settings {
@@ -46,6 +48,8 @@ start(async () => {
   }
   tabs.forEach(b => b.addEventListener('click', () => go(b.getAttribute('data-tab')!)));
   window.addEventListener('hashchange', () => go(location.hash.slice(1)));
+  applyPacketWayI18n();
+  window.addEventListener('dns-ui:lang', () => applyPacketWayI18n());
   go(location.hash.slice(1) || (superAdmin ? 'general' : 'api'));
 
   function bindTokens() {
@@ -110,6 +114,8 @@ start(async () => {
     bindAccount({ username: meObj?.username || '', totp: !!meObj?.totp });
     return;
   }
+
+  mountPacketWaySettings();
 
   let S: Settings = await get<Settings>('settings');
   let logInfo: {

@@ -760,6 +760,9 @@ func (m *nodeManager) poll(ctx context.Context, r *remoteNode, c *node.Client, s
 	if m.p.DB == nil {
 		return
 	}
+	if m.p.DNS != nil && len(poll.Leases) > 0 {
+		m.p.DNS.Affinity.Merge(poll.Leases, time.Now())
+	}
 	m.p.ingestStats(r.id, poll.Stats)
 	m.renewCert(ctx, r, c)
 	m.syncVersion(r, poll.Hello.Version, poll.Hello.Arch, poll.Hello.Docker)
@@ -779,6 +782,7 @@ func (m *nodeManager) poll(ctx context.Context, r *remoteNode, c *node.Client, s
 				q.CC = m.p.Country(a)
 			}
 		}
+		q.ResolverID = r.id
 		m.p.Logs.AddQuery(q)
 	}
 	// keep the stored info fresh for restarts of the panel

@@ -41,6 +41,7 @@ import (
 	"github.com/Sir-MmD/dns-ui/internal/gre"
 	"github.com/Sir-MmD/dns-ui/internal/logs"
 	"github.com/Sir-MmD/dns-ui/internal/match"
+	"github.com/Sir-MmD/dns-ui/internal/packetway"
 	"github.com/Sir-MmD/dns-ui/internal/pki"
 	"github.com/Sir-MmD/dns-ui/internal/probe"
 	"github.com/Sir-MmD/dns-ui/internal/resolver"
@@ -168,6 +169,8 @@ type Hello struct {
 
 // Poll is the panel's periodic pull.
 type Poll struct {
+	Leases []packetway.Lease `json:"packetway_leases,omitempty"`
+
 	Hello   Hello        `json:"hello"`
 	Stats   engine.Stats `json:"stats"`
 	Events  []logs.Conn  `json:"events"`
@@ -416,6 +419,7 @@ func Run(ctx context.Context, dir string, log *slog.Logger) error {
 	mux.HandleFunc("POST /v1/probe", s.serviceProbe)
 	s.RegisterPathRoutes(mux)
 	mux.HandleFunc("POST /v1/probe/edge", s.edgeProbe)
+	mux.HandleFunc("POST /v1/probe/country", s.packetwayCountry)
 	mux.HandleFunc("POST /v1/probe/domain", s.domainProbe)
 	mux.HandleFunc("POST /v1/geo/update", s.geoUpdate)
 	mux.HandleFunc("PATCH /v1/clients", s.patchClients)
@@ -1366,7 +1370,7 @@ func (s *Server) applyDNS(cfg engine.Config) error {
 	}
 	var mg []match.Group
 	for _, g := range dc.Groups {
-		r := &dnssrv.GroupRule{ID: g.ID, Name: g.Name, Layer: logs.L7, NodeID: g.NodeID, NodeIDs: g.NodeIDs, PreferredNodeID: g.PreferredNodeID}
+		r := &dnssrv.GroupRule{Packetway: g.Packetway, ID: g.ID, Name: g.Name, Layer: logs.L7, NodeID: g.NodeID, NodeIDs: g.NodeIDs, PreferredNodeID: g.PreferredNodeID}
 		if g.Layer == "L4" {
 			r.Layer = logs.L4
 			r.Pool, _ = netip.ParseAddr(g.PoolIP)
@@ -1721,6 +1725,9 @@ func (s *Server) poll(w http.ResponseWriter, r *http.Request) {
 	var after int64
 	fmt.Sscan(r.URL.Query().Get("after"), &after)
 	p := Poll{Hello: s.hello(), Stats: s.eng.Stats()}
+	if s.dns != nil {
+		p.Leases = s.dns.Affinity.Snapshot(0, true, time.Now())
+	}
 	s.mu.Lock()
 	// events up to "after" reached the panel: drop them, then send the next ones
 	first := s.seq - int64(len(s.events)) + 1

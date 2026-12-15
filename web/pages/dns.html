@@ -7,6 +7,7 @@
 <link rel="stylesheet" href="assets/base.css">
 <link rel="stylesheet" href="assets/console.css">
 <link rel="stylesheet" href="assets/app.css">
+<link rel="stylesheet" href="assets/packetway.css">
 <style>
 .chips{ display:flex; gap:4px; flex-wrap:wrap; max-width:440px; }
 .chips .more{ font-size:calc(11.5px*var(--fs)); color:var(--text-3); align-self:center; margin-left:2px; }
@@ -159,8 +160,9 @@
       </div>
 
       <div class="tabs dns-tabs" role="tablist" id="dns-tabs">
-        <button class="tab on" data-t="groups"><svg class="icon icon-14"><use href="#i-globe"></use></svg><span>DNS Groups</span> <b id="n-groups"></b></button>
-        <button class="tab" data-t="discovery"><svg class="icon icon-14"><use href="#i-search"></use></svg><span>Discovery / Suggested Domains</span> <b id="n-disc"></b></button>
+        <button type="button" class="tab on" data-t="groups" role="tab" aria-selected="true"><svg class="icon icon-14"><use href="#i-globe"></use></svg><span>DNS Groups</span> <b id="n-groups"></b></button>
+        <button type="button" class="tab" data-t="discovery" role="tab" aria-selected="false"><svg class="icon icon-14"><use href="#i-search"></use></svg><span>Discovery / Suggested Domains</span> <b id="n-disc"></b></button>
+        <button type="button" class="tab" data-t="monitoring" role="tab" aria-selected="false"><svg class="icon icon-14"><use href="#i-activity"></use></svg><span data-pw-i18n="pw.tab_monitoring">PacketWay Monitoring</span></button>
       </div>
 
       <div class="pane on" data-p="groups">
@@ -340,6 +342,10 @@
             </div>
           </div>
         </section>
+      </div>
+
+      <div class="pane" data-p="monitoring" role="tabpanel">
+        <div id="packetway-monitoring"></div>
       </div>
           </main>
   </div>

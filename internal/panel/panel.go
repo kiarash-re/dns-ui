@@ -38,7 +38,11 @@ import (
 
 // Panel is the running panel.
 type Panel struct {
-	packetMu sync.Mutex
+	packetMu              sync.Mutex
+	pwPublic              packetwayPublicState
+	pwSnapshot            atomic.Pointer[routingSnapshot]
+	packetwayObservations func() []packetwayHealthObservation // immutable A3 snapshot provider, installed before startup
+
 	Dir      string
 	DB       *store.DB
 	Log      *slog.Logger
