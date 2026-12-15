@@ -4,10 +4,8 @@ import (
 	"bytes"
 	"context"
 	"crypto/sha256"
-	"crypto/tls"
 	"encoding/hex"
 	"encoding/json"
-	"errors"
 	"fmt"
 	"html"
 	"io"
@@ -21,6 +19,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/Sir-MmD/dns-ui/internal/config"
@@ -33,6 +32,11 @@ import (
 const sessionCookie = "dns-ui-session"
 
 type webServer struct {
+	sharedDoH atomic.Pointer[http.ServeMux]
+	extraDoH  atomic.Pointer[http.ServeMux]
+
+	boundDoH string
+
 	p                  *Panel
 	relayAuth          node.RelayAuthorizer
 	mu                 sync.Mutex
@@ -71,24 +75,15 @@ func (w *webServer) start() error {
 	if err != nil {
 		return err
 	}
+	previousBase, previousTLS := w.base, w.tls
+	published := false
+	defer func() {
+		if !published {
+			w.base, w.tls = previousBase, previousTLS
+		}
+	}()
 	w.base = panelBasePath(gen.Path)
-	var doh *config.Listener
-	if dns.PanelDNS {
-		for i := range dns.Listeners {
-			if l := dns.Listeners[i]; l.Proto == "doh" && l.Enabled {
-				doh = &dns.Listeners[i]
-			}
-		}
-	}
-	cert := w.p.Cert()
-	w.tls = cert != nil
-	tc := &tls.Config{MinVersion: tls.VersionTLS12, GetCertificate: func(*tls.ClientHelloInfo) (*tls.Certificate, error) {
-		if c := w.p.Cert(); c != nil {
-			return c, nil
-		}
-		return nil, errors.New("no certificate")
-	}}
-
+	w.tls = w.p.Cert() != nil
 	main := http.NewServeMux()
 	if err := handle(main, w.base, http.StripPrefix(strings.TrimSuffix(w.base, "/"), w.app())); err != nil {
 		return fmt.Errorf("panel path %q: %w", w.base, err)
@@ -98,31 +93,51 @@ func (w *webServer) start() error {
 	}
 	w.mountPortal(main, gen)
 	_ = handle(main, "/metrics", http.HandlerFunc(w.prometheusMetrics))
-	if doh != nil && (doh.Port == 0 || doh.Port == gen.Port) {
-		dp := strings.TrimRight(dohPath(doh), "/")
-		if err := handle(main, dp, http.HandlerFunc(w.doh)); err != nil {
-			w.p.Log.Error("DoH path cannot be served, DoH is off", "comp", "dns", "err", err)
-		} else if err := handle(main, dp+"/{token}", http.HandlerFunc(w.doh)); err != nil {
-			w.p.Log.Error("DoH tokenized path cannot be served", "comp", "dns", "err", err)
-		}
-	}
 	addr := net.JoinHostPort(gen.ListenIP, strconv.Itoa(gen.Port))
-	if err := w.serve(addr, main, tc); err != nil {
+	handler := http.HandlerFunc(func(rw http.ResponseWriter, r *http.Request) {
+		if mux := w.sharedDoH.Load(); mux != nil {
+			if _, pattern := mux.Handler(r); pattern != "" {
+				mux.ServeHTTP(rw, r)
+				return
+			}
+		}
+		main.ServeHTTP(rw, r)
+	})
+	var old *http.Server
+	var oldListener net.Listener
+	if len(w.srvs) > 0 {
+		old, oldListener = w.srvs[0], w.lns[0]
+	}
+	ln, err := replacementSocket(addr, old, oldListener)
+	if err != nil {
 		return fmt.Errorf("panel port %d: %w", gen.Port, err)
 	}
-	if doh != nil && doh.Port != 0 && doh.Port != gen.Port {
-		mux := http.NewServeMux()
-		dp := strings.TrimRight(dohPath(doh), "/")
-		if err := handle(mux, dp, http.HandlerFunc(w.doh)); err != nil {
-			w.p.Log.Error("DoH path cannot be served, DoH is off", "comp", "dns", "err", err)
-		} else {
-			if err := handle(mux, dp+"/{token}", http.HandlerFunc(w.doh)); err != nil {
-				w.p.Log.Error("DoH tokenized path cannot be served", "comp", "dns", "err", err)
-			}
-			if err := w.serve(net.JoinHostPort(doh.IP, strconv.Itoa(doh.Port)), mux, tc); err != nil {
-				w.p.Log.Error("DoH listener", "comp", "dns", "err", err)
-			}
+	srv := &http.Server{Addr: addr, Handler: securityHeaders(handler), ReadHeaderTimeout: 15 * time.Second, IdleTimeout: 2 * time.Minute, TLSConfig: w.webTLS()}
+	if old == nil {
+		w.srvs = []*http.Server{srv}
+		w.lns = []net.Listener{ln}
+	}
+	if err := w.configureDoHLocked(gen, dns, func() error { return nil }); err != nil {
+		if old != nil {
+			ln.Close()
+			return err
 		}
+		w.p.Log.Error("DoH listener", "comp", "dns", "err", err)
+	}
+	w.srvs[0], w.lns[0] = srv, ln
+	published = true
+	if w.tls {
+		go srv.ServeTLS(ln, "", "")
+	} else {
+		go srv.Serve(ln)
+	}
+	if old != nil {
+		oldListener.Close()
+		go func() {
+			ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
+			defer cancel()
+			old.Shutdown(ctx)
+		}()
 	}
 	return nil
 }
@@ -149,22 +164,19 @@ func dohPath(l *config.Listener) string {
 	return p
 }
 
-func (w *webServer) serve(addr string, h http.Handler, tc *tls.Config) error {
-	ln, err := net.Listen("tcp", addr)
-	if err != nil {
-		return err
+// Duplicate an unchanged listening socket before retiring its HTTP server.
+func replacementSocket(addr string, old *http.Server, ln net.Listener) (net.Listener, error) {
+	if old != nil && old.Addr == addr {
+		if tcp, ok := ln.(*net.TCPListener); ok {
+			f, err := tcp.File()
+			if err != nil {
+				return nil, err
+			}
+			defer f.Close()
+			return net.FileListener(f)
+		}
 	}
-	srv := &http.Server{Handler: securityHeaders(h), ReadHeaderTimeout: 15 * time.Second, IdleTimeout: 2 * time.Minute, ErrorLog: nil}
-	w.srvs = append(w.srvs, srv)
-	w.lns = append(w.lns, ln)
-	if w.tls {
-		// ServeTLS (not a tls.NewListener) so HTTP/2 is offered: DNS-over-HTTPS clients need it
-		srv.TLSConfig = tc
-		go srv.ServeTLS(ln, "", "")
-		return nil
-	}
-	go srv.Serve(ln)
-	return nil
+	return net.Listen("tcp", addr)
 }
 
 func (w *webServer) stop() {
@@ -185,30 +197,21 @@ func (w *webServer) detach() []*http.Server {
 	}
 	old := w.srvs
 	w.srvs, w.lns = nil, nil
+	w.sharedDoH.Store(nil)
+	w.boundDoH = ""
 	return old
 }
 
-// restart applies new port, path or certificate settings after the current reply is sent.
-// restart opens the listeners again with the current settings. The new ones are up a moment
-// after the old ones close; requests already running finish on the old servers.
+// Keep the serving sockets until the replacement binds and its routes validate.
 func (w *webServer) restart() {
 	go func() {
 		time.Sleep(500 * time.Millisecond)
-		old := w.detach()
 		if err := w.start(); err != nil {
 			w.p.Log.Error("panel restart failed", "comp", "panel", "err", err)
-		}
-		for _, s := range old {
-			go func(s *http.Server) {
-				ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
-				defer cancel()
-				s.Shutdown(ctx)
-			}(s)
 		}
 	}()
 }
 
-// baseURL is the panel address nodes and links use.
 func (w *webServer) baseURL(r *http.Request) string {
 	return panelBaseURL(config.LoadGeneral(w.p.DB), w.p.Cert() != nil, r)
 }

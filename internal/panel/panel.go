@@ -38,6 +38,8 @@ import (
 
 // Panel is the running panel.
 type Panel struct {
+	standbyEvents chan struct{}
+
 	Dir      string
 	DB       *store.DB
 	Log      *slog.Logger
@@ -67,6 +69,7 @@ type Panel struct {
 	automationCursor string
 	automationMu     sync.Mutex
 	buildMu          sync.Mutex
+	localL4Applied   int64
 	lastDNSKey       string
 	overviewCache    overviewCache
 	portalMu         sync.Mutex
@@ -112,7 +115,7 @@ func OpenWithConfig(dir string, cfg store.Config) (*Panel, error) {
 	if err != nil {
 		return nil, fmt.Errorf("database: %w", err)
 	}
-	p := &Panel{Dir: dir, DB: db, Started: time.Now(), restart: make(chan struct{}, 1), m: newMetrics(), greMgr: gre.NewManager(nil)}
+	p := &Panel{standbyEvents: make(chan struct{}, 1), Dir: dir, DB: db, Started: time.Now(), restart: make(chan struct{}, 1), m: newMetrics(), greMgr: gre.NewManager(nil)}
 	p.usage = newUsageTracker(p)
 	p.sys = newSysHandler(slog.NewTextHandler(os.Stderr, &slog.HandlerOptions{Level: slog.LevelInfo}), db)
 	p.Log = slog.New(p.sys)
@@ -239,6 +242,7 @@ func (p *Panel) Run(ctx context.Context) error {
 		p.learnMu.Unlock()
 	}()
 	p.nodes = newNodeManager(p)
+	p.bindApprovedArtifacts()
 	p.Geo.OnChange(func(f *geo.Files) {
 		p.Log.Info("geo files loaded", "comp", "geo", "version", f.Version)
 		if ns, err := p.DB.Nodes(); err == nil {
@@ -273,7 +277,11 @@ func (p *Panel) Run(ctx context.Context) error {
 	defer p.web.stop()
 	// after p.web is set: a certificate renewal restarts the web server, and a node update
 	// gives the node the panel's download address
-	workersWG.Add(4)
+	workersWG.Add(5)
+	go func() { defer workersWG.Done(); p.runStandby(workersCtx) }()
+	if provider, _, _ := p.downloadHooks(); provider != nil {
+		p.NotifyStandbyHealth()
+	}
 	go func() {
 		defer workersWG.Done()
 		p.runAvailability(workersCtx)
@@ -303,6 +311,7 @@ func (p *Panel) Run(ctx context.Context) error {
 
 // Close closes the database.
 func (p *Panel) Close() {
+	ClearDownloadEvidenceHooks(p)
 	p.stopPortalClientSync()
 	p.DB.Close()
 }
@@ -382,6 +391,22 @@ func (p *Panel) loadCert() error {
 			p.Log.Warn("certificate not loaded", "comp", "acme", "err", err)
 		}
 		return err
+	}
+	dcfg, err := config.ReadDNS(p.DB)
+	if err != nil {
+		return err
+	}
+	for _, l := range dcfg.Listeners {
+		if l.Enabled && (l.Proto == "dot" || l.Proto == "doh") {
+			gen, err := config.ReadGeneral(p.DB)
+			if err != nil {
+				return err
+			}
+			if err := dnssrv.VerifyCertificate(&c, gen.Domain, nil, time.Now()); err != nil {
+				return err
+			}
+			break
+		}
 	}
 	p.certMu.Lock()
 	p.cert = &c

@@ -352,6 +352,7 @@ var schemaMigrations = []migration{
 			`CREATE INDEX node_availability_node ON node_availability (node_id)`,
 		},
 	},
+	packetWayC,
 }
 
 // Non-blocking indexes on standard relational tables (executed outside any transaction).

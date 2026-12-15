@@ -1,12 +1,13 @@
 import { domainDetailButton, probeLabel } from '../domain-detail';
 import { $, busy, bytes, closeModals, confirmBox, del, esc, fail, flag, fmt, get, icon, openModal, patch, post, put, short, start, toast } from '../common';
 import { t } from '../i18n';
+import { ensurePacketWayCStyles, L4StandbyFields, pwT } from '../packetway-c';
 import { PolicyReviewResponse, runPolicyReviewFlow } from '../policy-review';
 import { renderPresetGroups, togglePresetDomains } from '../presets';
 import { mountProbes } from '../probes';
 
 interface Port { proto: string; from: number | ''; to?: number | '' }
-interface Group {
+interface Group extends L4StandbyFields {
   id: number; name: string; enabled: boolean; position: number; domains: string[]; geosite: string[]; exclude_domains?: string[]; layer: string;
   node_id: number; node_ids?: number[]; all_nodes?: boolean;
   pool_ip: string; pool_auto: boolean; ports: Port[]; xray_outbound?: string; queries_24h: number;
@@ -88,6 +89,7 @@ const invalidPortRows = (list: Port[]): number[] => {
 const kind = (d: string) => d.indexOf('regexp:') === 0 ? 're' : d.indexOf('*') > -1 ? 'wild' : 'exact';
 
 start(async () => {
+  ensurePacketWayCStyles();
   let groups: Group[] = [], nodes: Node[] = [], sites: { name: string; rules: number }[] = [];
   let xrayEnabled = false;
   let xrayOutbounds: { tag: string; name: string; enabled: boolean }[] = [];
@@ -109,7 +111,20 @@ start(async () => {
     const targetId = (g.layer === 'L7' && g.node_ids && g.node_ids.length === 1) ? g.node_ids[0] : g.node_id;
     const n = nodeOf(targetId);
     let h = '<span class="fwd">' + (n && !n.local && n.cc ? flag(n.cc) : icon('i-server', 'icon-14" style="color:var(--text-3)')) + esc(n ? nodeName(n) : '?') + xrayBadge + '</span>';
-    if (g.layer === 'L4') h += '<div class="fwd-sub" title="' + esc(g.ports.map(portText).join(', ')) + '"><b>' + esc(g.pool_ip) + '</b> · ' + g.ports.slice(0, 2).map(portText).join(', ') + (g.ports.length > 2 ? ' +' + (g.ports.length - 2) : '') + '</div>';
+    if (g.layer === 'L4') {
+      h += '<div class="fwd-sub" title="' + esc(g.ports.map(portText).join(', ')) + '"><b>' + esc(g.pool_ip) + '</b> · ' + g.ports.slice(0, 2).map(portText).join(', ') + (g.ports.length > 2 ? ' +' + (g.ports.length - 2) : '') + '</div>';
+      if (g.standby_node_id && g.standby_node_id > 0) {
+        const sn = nodeOf(g.standby_node_id);
+        const status = ['primary', 'standby'].includes(g.standby_status || '') ? g.standby_status : 'unavailable';
+        const stPorts = Array.isArray(g.standby_ports) ? g.standby_ports : [];
+        const stTitle = stPorts.map(portText).join(', ');
+        h += '<div class="pw-c3-sub" title="' + esc(stTitle) + '"><span class="dtag sm">' + esc(pwT('packetway_c.c3.tag_standby')) + '</span><span>' + esc(sn ? nodeName(sn) : '#' + g.standby_node_id) + '</span>'
+          + ' · <span class="dtag sm">' + esc(pwT('packetway_c.c3.status_' + status)) + '</span>'
+          + (g.standby_pool_ip ? ' · <b dir="ltr">' + esc(g.standby_pool_ip) + '</b>' : '')
+          + (stPorts.length ? ' · <span dir="ltr">' + esc(stPorts.slice(0, 2).map(portText).join(', ') + (stPorts.length > 2 ? ' +' + (stPorts.length - 2) : '')) + '</span>' : '')
+          + '</div>';
+      }
+    }
     return h;
   }
   function chipsHtml(g: Group): string {
@@ -591,10 +606,131 @@ start(async () => {
     });
   }
 
+  // ---- C3 Standby L4 modal section (injected after #r-pool without touching dns.html) ----
+  let standbyNodeId = 0;
+  let standbyPoolPick = 'auto';
+  let standbyResolvedPool = '';
+  let standbyPorts: Port[] = [];
+  let primaryL4Ok = true;
+  let standbyL4Ok = true;
+  let standbyCheckSeq = 0;
+  let standbyCheckPending = false;
+
+  const standbySection = document.createElement('div');
+  standbySection.id = 'r-standby';
+  standbySection.className = 'pw-c3-sep reveal';
+  standbySection.hidden = true;
+  standbySection.innerHTML = '<div class="frow"><label for="f-standby-fwd" id="l-standby-fwd"></label><div>'
+    + '<select class="select" id="f-standby-fwd"></select>'
+    + '<div class="hint" id="h-standby-fwd"></div>'
+    + '</div></div>'
+    + '<div id="r-standby-detail" hidden>'
+    + '<div class="frow"><label id="l-standby-ports"></label><div>'
+    + '<div id="f-standby-ports" class="prows"></div>'
+    + '<div class="pw-c3-port-acts">'
+    + '<button type="button" class="btn btn--ghost" id="f-standby-port-add" style="padding-inline-start:2px">' + icon('i-plus', 'icon-14') + '<span id="t-standby-add-port"></span></button>'
+    + '<button type="button" class="btn btn--ghost" id="f-standby-copy-ports"><span id="t-standby-copy-ports"></span></button>'
+    + '</div>'
+    + '</div></div>'
+    + '<div class="frow"><label for="f-standby-pool" id="l-standby-pool"></label><div>'
+    + '<select class="select mono" id="f-standby-pool"></select>'
+    + '<div id="f-standby-check"></div>'
+    + '</div></div>'
+    + '</div>';
+  $('r-pool').insertAdjacentElement('afterend', standbySection);
+
+  function applyStandbyLabels() {
+    $('l-standby-fwd').textContent = pwT('packetway_c.c3.standby_label');
+    $('h-standby-fwd').textContent = pwT('packetway_c.c3.standby_hint');
+    $('l-standby-ports').textContent = pwT('packetway_c.c3.standby_ports');
+    $('l-standby-pool').textContent = pwT('packetway_c.c3.standby_pool');
+    $('t-standby-add-port').textContent = pwT('packetway_c.c3.add_port');
+    $('t-standby-copy-ports').textContent = pwT('packetway_c.c3.copy_primary');
+  }
+  applyStandbyLabels();
+
+  function syncSaveDisabled() {
+    const save = $<HTMLButtonElement>('f-save');
+    if (layer !== 'L4') {
+      save.disabled = false;
+      return;
+    }
+    save.disabled = checkPending || standbyCheckPending || !primaryL4Ok || !standbyL4Ok;
+  }
+
+  function drawStandbySelect() {
+    const primaryId = +sel('f-fwd').value || 0;
+    if (standbyNodeId > 0 && standbyNodeId === primaryId) {
+      standbyNodeId = 0;
+      standbyPoolPick = 'auto';
+      standbyResolvedPool = '';
+    }
+    const usable = (n: Node) => n.enabled && n.l4 && n.pool.length > 0 && n.id !== primaryId;
+    const opts = ['<option value="0">' + esc(pwT('packetway_c.c3.standby_none')) + '</option>'];
+    for (const n of nodes) {
+      const why = n.id === primaryId
+        ? ' ' + pwT('packetway_c.c3.same_as_primary')
+        : !n.enabled
+          ? ' ' + pwT('packetway_c.c3.off')
+          : !n.l4
+            ? ' ' + pwT('packetway_c.c3.no_l4')
+            : n.pool.length
+              ? ' · ' + n.pool.length + ' pool IP' + (n.pool.length > 1 ? 's' : '')
+              : ' ' + pwT('packetway_c.c3.no_pool');
+      const allow = usable(n) || n.id === standbyNodeId;
+      opts.push('<option value="' + n.id + '"' + (allow ? '' : ' disabled') + '>' + esc(n.local ? 'Direct (this server)' : n.name) + esc(why) + '</option>');
+    }
+    sel('f-standby-fwd').innerHTML = opts.join('');
+    sel('f-standby-fwd').value = String(standbyNodeId);
+    $('r-standby-detail').hidden = standbyNodeId <= 0;
+  }
+
+  function drawStandbyPorts(bad: Record<number, string> = {}) {
+    $('f-standby-ports').innerHTML = standbyPorts.map((r, i) => {
+      const ok = portOk(r);
+      const fromSet = r.from !== '' && r.from != null;
+      const fromVal = Number(r.from);
+      const fromBad = fromSet && !(Number.isInteger(fromVal) && fromVal >= 1 && fromVal <= 65535);
+      const toBad = r.to !== '' && r.to != null && !ok && !fromBad;
+      return '<div class="prow' + (bad[i] ? ' clash' : '') + '" data-si="' + i + '">'
+        + '<div class="radios">' + ['tcp', 'udp', 'both'].map(p => '<button type="button" data-sproto="' + p + '"' + (r.proto === p ? ' class="on"' : '') + '>' + (p === 'both' ? 'Both' : p.toUpperCase()) + '</button>').join('') + '</div>'
+        + '<input class="input mono' + (fromBad ? ' bad' : '') + '" type="number" min="1" max="65535" placeholder="Port" value="' + (r.from ?? '') + '" data-sf="from" aria-label="Standby port">'
+        + '<span class="dash">to</span>'
+        + '<input class="input mono' + (toBad ? ' bad' : '') + '" type="number" min="1" max="65535" placeholder="optional" value="' + (r.to ?? '') + '" data-sf="to" aria-label="Standby up to port">'
+        + '<button type="button" class="icon-btn danger" data-srmp="' + i + '" aria-label="Remove standby port">' + icon('i-x', 'icon-14') + '</button>'
+        + (bad[i] ? '<div class="note">' + esc(bad[i]) + '</div>' : '')
+        + '</div>';
+    }).join('');
+  }
+
+  $('f-standby-ports').addEventListener('click', e => {
+    const b = (e.target as HTMLElement).closest('[data-sproto]'); if (!b) return;
+    standbyPorts[+b.closest('.prow')!.getAttribute('data-si')!].proto = b.getAttribute('data-sproto')!;
+    void checkStandbyL4();
+  });
+  $('f-standby-ports').addEventListener('change', e => {
+    const t = e.target as HTMLInputElement, f = t.getAttribute('data-sf'); if (!f) return;
+    (standbyPorts[+t.closest('.prow')!.getAttribute('data-si')!] as any)[f] = t.value === '' ? '' : +t.value;
+    void checkStandbyL4();
+  });
+  $('f-standby-port-add').addEventListener('click', () => {
+    standbyPorts.push({ proto: 'udp', from: '', to: '' });
+    void checkStandbyL4();
+    const ins = $('f-standby-ports').querySelectorAll<HTMLInputElement>('[data-sf="from"]');
+    if (ins.length) ins[ins.length - 1].focus();
+  });
+  $('f-standby-copy-ports').addEventListener('click', () => {
+    standbyPorts = ports.length
+      ? ports.map(r => ({ proto: r.proto, from: r.from, to: r.to ?? '' }))
+      : [{ proto: 'udp', from: '', to: '' }];
+    void checkStandbyL4();
+  });
+
   function drawLayer() {
     $('f-layer').querySelectorAll('button').forEach(b => b.classList.toggle('on', b.getAttribute('data-v') === layer));
     $('i-l7').hidden = layer !== 'L7'; $('i-l4').hidden = layer !== 'L4';
     $('r-ports').hidden = layer !== 'L4'; $('r-pool').hidden = layer !== 'L4';
+    $('r-standby').hidden = layer !== 'L4';
     sel('f-fwd').hidden = layer !== 'L4';
     $('f-l7-nodes').hidden = layer !== 'L7';
     if (layer === 'L7') {
@@ -614,6 +750,7 @@ start(async () => {
       const c = nodeOf(cur);
       if (c && usable(c)) sel('f-fwd').value = String(cur);
       else { const f = nodes.find(usable); if (f) sel('f-fwd').value = String(f.id); }
+      drawStandbySelect();
     }
     drawXraySelect();
     checkL4();
@@ -661,25 +798,134 @@ start(async () => {
   function invalidateL4Check() {
     checkSeq++;
     checkPending = false;
+    standbyCheckSeq++;
+    standbyCheckPending = false;
   }
+
+  async function checkStandbyL4() {
+    const seq = ++standbyCheckSeq;
+    standbyCheckPending = false;
+    if (layer !== 'L4' || standbyNodeId <= 0) {
+      standbyL4Ok = true;
+      standbyResolvedPool = '';
+      $('f-standby-check').innerHTML = '';
+      syncSaveDisabled();
+      return;
+    }
+    const primaryId = +sel('f-fwd').value || 0;
+    const sn = nodeOf(standbyNodeId);
+    if (!sn || sn.id === primaryId) {
+      standbyL4Ok = false;
+      standbyResolvedPool = '';
+      drawStandbyPorts();
+      $('f-standby-check').innerHTML = '<div class="check err">' + icon('i-alert', 'icon-16') + '<div>' + esc(pwT('packetway_c.c3.standby_distinct')) + '</div></div>';
+      syncSaveDisabled();
+      return;
+    }
+    const valid = standbyPorts.filter(portOk);
+    const badIdxs = invalidPortRows(standbyPorts);
+    standbyCheckPending = true;
+    syncSaveDisabled();
+    let c: Check;
+    try {
+      c = await post<Check>('groups/check', {
+        id: self ? self.id : 0,
+        layer: 'L4',
+        node_id: sn.id,
+        pool_auto: standbyPoolPick === 'auto',
+        pool_ip: standbyPoolPick === 'auto' ? '' : standbyPoolPick,
+        ports: standbyPorts.map(p => ({ proto: p.proto, from: +p.from || 0, to: +(p.to || 0) })),
+      });
+    } catch (er) {
+      if (seq !== standbyCheckSeq || layer !== 'L4' || $('m-group').hidden) return;
+      standbyCheckPending = false;
+      standbyL4Ok = false;
+      syncSaveDisabled();
+      fail(er);
+      return;
+    }
+    if (seq !== standbyCheckSeq || layer !== 'L4' || $('m-group').hidden) return;
+
+    const auto = c.ok && standbyPoolPick === 'auto' ? c.pool : (c.pools.find(p => !(p.clashes && p.clashes.length)) || { ip: '' }).ip;
+    if (standbyPoolPick !== 'auto' && sn.pool.indexOf(standbyPoolPick) < 0) standbyPoolPick = 'auto';
+    sel('f-standby-pool').innerHTML = '<option value="auto">' + esc(pwT('packetway_c.c3.auto')) + (auto ? ' (' + esc(auto) + ')' : '') + '</option>' + c.pools.map(p => {
+      const cl = p.clashes || [];
+      return '<option value="' + esc(p.ip) + '"' + (cl.length ? ' disabled' : '') + '>' + esc(p.ip) + (cl.length ? ' · ' + portText(cl[0].theirs) + ' used by ' + esc(cl[0].group) : ' · ' + esc(pwT('packetway_c.c3.free'))) + '</option>';
+    }).join('');
+    sel('f-standby-pool').value = standbyPoolPick;
+    standbyResolvedPool = standbyPoolPick === 'auto' ? (c.pool || auto || '') : standbyPoolPick;
+
+    let html: string;
+    let ok = false;
+    if (badIdxs.length > 0) {
+      const bad: Record<number, string> = {};
+      badIdxs.forEach(i => { bad[i] = 'Enter a valid port or range (1–65535)'; });
+      drawStandbyPorts(bad);
+      html = '<div class="check err">' + icon('i-alert', 'icon-16') + '<div>' + esc(pwT('packetway_c.c3.standby_invalid_port', { rows: badIdxs.map(i => i + 1).join(', ') })) + '</div></div>';
+    } else if (!valid.length || (c.invalid && c.invalid.length)) {
+      drawStandbyPorts();
+      html = '<div class="check err">' + icon('i-alert', 'icon-16') + '<div>' + esc(c.error || pwT('packetway_c.c3.standby_need_port')) + '</div></div>';
+    } else if (c.ok && standbyResolvedPool) {
+      drawStandbyPorts();
+      ok = true;
+      html = '<div class="check ok">' + icon('i-check', 'icon-16') + '<div>' + esc(pwT('packetway_c.c3.standby_ok', { pool: standbyResolvedPool, ports: valid.map(portText).join(', ') })) + '</div></div>';
+      // Also run combined server-side standby validation (capability/version/overlap) when primary ports are valid.
+      const pValid = ports.filter(portOk);
+      if (primaryL4Ok && pValid.length > 0 && invalidPortRows(ports).length === 0 && primaryId > 0) {
+        try {
+          const comb = await post<Check>('groups/check', {
+            id: self ? self.id : 0,
+            enabled: $<HTMLInputElement>('f-on').checked,
+            layer: 'L4',
+            node_id: primaryId,
+            pool_auto: poolPick === 'auto',
+            pool_ip: poolPick === 'auto' ? '' : poolPick,
+            ports: pValid.map(p => ({ proto: p.proto, from: +p.from || 0, to: +(p.to || 0) })),
+            standby_node_id: sn.id,
+            standby_pool_ip: standbyResolvedPool,
+            standby_ports: valid.map(p => ({ proto: p.proto, from: +p.from || 0, to: +(p.to || 0) })),
+          });
+          if (seq !== standbyCheckSeq || layer !== 'L4' || $('m-group').hidden) return;
+          if (!comb.ok && comb.error) {
+            ok = false;
+            html = '<div class="check err">' + icon('i-alert', 'icon-16') + '<div>' + esc(pwT('packetway_c.c3.standby_cap_err', { err: comb.error })) + '</div></div>';
+          }
+        } catch { /* independent check already succeeded; server save still enforces */ }
+      }
+    } else if (c.pools.some(p => p.clashes && p.clashes.length)) {
+      const bad: Record<number, string> = {};
+      c.pools.forEach(p => (p.clashes || []).forEach(x => { if (!bad[x.row]) bad[x.row] = 'Used by ' + x.group + ' (' + portText(x.theirs) + ') on ' + p.ip; }));
+      drawStandbyPorts(bad);
+      const name = sn.local ? 'this server' : sn.name;
+      html = '<div class="check err">' + icon('i-alert', 'icon-16') + '<div>' + esc(pwT('packetway_c.c3.standby_collision', { node: name })) + '</div></div>';
+    } else {
+      drawStandbyPorts();
+      html = '<div class="check err">' + icon('i-alert', 'icon-16') + '<div>' + esc(c.error || pwT('packetway_c.c3.standby_need_pool')) + '</div></div>';
+    }
+    standbyCheckPending = false;
+    standbyL4Ok = ok;
+    $('f-standby-check').innerHTML = html;
+    syncSaveDisabled();
+  }
+
   async function checkL4() {
     const seq = ++checkSeq;
     checkPending = false;
-    const save = $<HTMLButtonElement>('f-save');
-    if (layer !== 'L4') { save.disabled = false; $('f-check').innerHTML = ''; return; }
+    if (layer !== 'L4') { primaryL4Ok = true; standbyL4Ok = true; $('f-check').innerHTML = ''; $('f-standby-check').innerHTML = ''; syncSaveDisabled(); return; }
     const n = nodeOf(+sel('f-fwd').value);
-    if (!n) { save.disabled = true; drawPorts(); $('f-check').innerHTML = '<div class="check err">' + icon('i-alert', 'icon-16') + '<div>No server forwards Layer 4 yet. Turn on Layer 4 and add a pool IP on the <a href="nodes">Nodes</a> page.</div></div>'; return; }
+    if (!n) { primaryL4Ok = false; syncSaveDisabled(); drawPorts(); $('f-check').innerHTML = '<div class="check err">' + icon('i-alert', 'icon-16') + '<div>No server forwards Layer 4 yet. Turn on Layer 4 and add a pool IP on the <a href="nodes">Nodes</a> page.</div></div>'; return; }
     const valid = ports.filter(portOk);
     const badIdxs = invalidPortRows(ports);
     checkPending = true;
-    save.disabled = true;
+    syncSaveDisabled();
     let c: Check;
     try {
       c = await post<Check>('groups/check', { id: self ? self.id : 0, layer: 'L4', node_id: n.id, pool_auto: poolPick === 'auto', pool_ip: poolPick === 'auto' ? '' : poolPick, ports: ports.map(p => ({ proto: p.proto, from: +p.from || 0, to: +(p.to || 0) })) });
     } catch (er) {
       if (seq !== checkSeq || layer !== 'L4' || $('m-group').hidden) return;
       checkPending = false;
-      save.disabled = true;
+      primaryL4Ok = false;
+      syncSaveDisabled();
       fail(er);
       return;
     }
@@ -718,10 +964,28 @@ start(async () => {
       html = '<div class="check err">' + icon('i-alert', 'icon-16') + '<div>' + esc(c.error || 'Cannot use these ports.') + (n.pool.length ? '' : ' <a href="nodes">Add a pool IP</a>.') + '</div></div>';
     }
     $('f-check').innerHTML = html;
-    save.disabled = !c.ok || badIdxs.length > 0;
+    primaryL4Ok = !!c.ok && badIdxs.length === 0;
+    syncSaveDisabled();
+    void checkStandbyL4();
   }
-  sel('f-fwd').addEventListener('change', () => { poolPick = 'auto'; drawXraySelect(); checkL4(); });
+  sel('f-fwd').addEventListener('change', () => { poolPick = 'auto'; drawStandbySelect(); drawXraySelect(); checkL4(); });
   sel('f-pool').addEventListener('change', () => { poolPick = sel('f-pool').value; checkL4(); });
+  sel('f-standby-fwd').addEventListener('change', () => {
+    standbyNodeId = +sel('f-standby-fwd').value || 0;
+    standbyPoolPick = 'auto';
+    standbyResolvedPool = '';
+    if (standbyNodeId > 0 && !standbyPorts.some(portOk)) {
+      const pValid = ports.filter(portOk);
+      standbyPorts = pValid.length
+        ? pValid.map(r => ({ proto: r.proto, from: r.from, to: r.to ?? '' }))
+        : [{ proto: 'udp', from: '', to: '' }];
+    }
+    $('r-standby-detail').hidden = standbyNodeId <= 0;
+    drawStandbyPorts();
+    void checkStandbyL4();
+  });
+  sel('f-standby-pool').addEventListener('change', () => { standbyPoolPick = sel('f-standby-pool').value; void checkStandbyL4(); });
+  $<HTMLInputElement>('f-on').addEventListener('change', () => { if (layer === 'L4' && standbyNodeId > 0) void checkStandbyL4(); });
   $('m-group').addEventListener('click', e => {
     if (e.target === $('m-group') || (e.target as HTMLElement).closest('[data-close]')) invalidateL4Check();
   });
@@ -739,6 +1003,12 @@ start(async () => {
     ports = g && g.ports.length ? g.ports.map(r => ({ proto: r.proto, from: r.from, to: r.to || '' })) : [{ proto: 'udp', from: '', to: '' }];
     layer = g ? g.layer : 'L7';
     poolPick = g && g.layer === 'L4' && !g.pool_auto && g.pool_ip ? g.pool_ip : 'auto';
+    standbyNodeId = g && g.layer === 'L4' && g.standby_node_id ? g.standby_node_id : 0;
+    standbyPoolPick = g && g.layer === 'L4' && g.standby_pool_ip ? g.standby_pool_ip : 'auto';
+    standbyResolvedPool = g && g.layer === 'L4' && g.standby_pool_ip ? g.standby_pool_ip : '';
+    standbyPorts = g && g.standby_ports && g.standby_ports.length
+      ? g.standby_ports.map(r => ({ proto: r.proto, from: r.from, to: r.to || '' }))
+      : [];
     if (g && g.layer === 'L7') {
       allNodes = !!g.all_nodes;
       if (g.node_ids && g.node_ids.length > 0) selectedNodes = g.node_ids.slice();
@@ -753,7 +1023,7 @@ start(async () => {
     $<HTMLInputElement>('f-geo-q').value = ''; $<HTMLInputElement>('f-dom-q').value = ''; $<HTMLInputElement>('f-excl-q').value = '';
     sel('f-fwd').innerHTML = g && g.node_id ? '<option value="' + g.node_id + '"></option>' : '';
     if (g && g.node_id) sel('f-fwd').value = String(g.node_id);
-    drawDoms(); drawGeo(); drawExcl(); drawPorts();
+    drawDoms(); drawGeo(); drawExcl(); drawPorts(); drawStandbyPorts();
     drawLayer();
     drawXraySelect(g ? (g.xray_outbound || '') : '');
   }
@@ -765,6 +1035,8 @@ start(async () => {
       return;
     }
     let validPorts: { proto: string; from: number; to: number }[] = [];
+    let validStandbyPorts: { proto: string; from: number; to: number }[] = [];
+    let resolvedStandbyPool = '';
     if (layer === 'L4') {
       if (checkPending) {
         fail('Layer 4 port check is still in progress');
@@ -784,8 +1056,37 @@ start(async () => {
         fail('Enter at least one valid Layer 4 port between 1 and 65535');
         return;
       }
+      if (standbyNodeId > 0) {
+        if (standbyCheckPending) {
+          fail(pwT('packetway_c.c3.standby_checking'));
+          return;
+        }
+        if (standbyNodeId === +sel('f-fwd').value) {
+          fail(pwT('packetway_c.c3.standby_distinct'));
+          return;
+        }
+        const badSIdxs = invalidPortRows(standbyPorts);
+        if (badSIdxs.length > 0) {
+          const bad: Record<number, string> = {};
+          badSIdxs.forEach(i => { bad[i] = 'Enter a valid port or range (1–65535)'; });
+          drawStandbyPorts(bad);
+          fail(pwT('packetway_c.c3.standby_invalid_port', { rows: badSIdxs.map(i => i + 1).join(', ') }));
+          return;
+        }
+        validStandbyPorts = standbyPorts.filter(p => !isPortBlank(p)).map(p => ({ proto: p.proto, from: +p.from, to: p.to === '' || p.to == null ? 0 : +p.to }));
+        if (validStandbyPorts.length === 0) {
+          fail(pwT('packetway_c.c3.standby_need_port'));
+          return;
+        }
+        resolvedStandbyPool = standbyPoolPick === 'auto' ? standbyResolvedPool : standbyPoolPick;
+        if (!resolvedStandbyPool) {
+          fail(pwT('packetway_c.c3.standby_need_pool'));
+          return;
+        }
+      }
     }
     const xrayAllowed = hasXrayTarget() && (xrayEnabled || xrayOutbounds.some(o => o.enabled));
+    const hasStandby = layer === 'L4' && standbyNodeId > 0;
     const body = {
       name: $<HTMLInputElement>('f-name').value, enabled: $<HTMLInputElement>('f-on').checked, domains: doms, geosite: geo, exclude_domains: excl, layer,
       node_id: layer === 'L4' ? +sel('f-fwd').value : (allNodes ? 0 : (selectedNodes[0] || 0)),
@@ -793,6 +1094,9 @@ start(async () => {
       all_nodes: layer === 'L7' ? allNodes : false,
       pool_auto: poolPick === 'auto', pool_ip: poolPick === 'auto' ? '' : poolPick,
       ports: layer === 'L4' ? validPorts : [],
+      standby_node_id: hasStandby ? standbyNodeId : 0,
+      standby_pool_ip: hasStandby ? resolvedStandbyPool : '',
+      standby_ports: hasStandby ? validStandbyPorts : [],
       xray_outbound: xrayAllowed ? sel('f-xray').value : '',
     };
     busy(e.currentTarget as HTMLElement, async () => {
@@ -901,9 +1205,18 @@ start(async () => {
     const rmd = t.closest('[data-rmd]'); if (rmd) { doms.splice(+rmd.getAttribute('data-rmd')!, 1); drawDoms(); return; }
     const rme = t.closest('[data-rme]'); if (rme) { excl.splice(+rme.getAttribute('data-rme')!, 1); drawExcl(); return; }
     const rmp = t.closest('[data-rmp]'); if (rmp) { ports.splice(+rmp.getAttribute('data-rmp')!, 1); checkL4(); return; }
-    const alt = t.closest('[data-alt]'); if (alt) { sel('f-fwd').value = alt.getAttribute('data-alt')!; poolPick = 'auto'; checkL4(); return; }
+    const srmp = t.closest('[data-srmp]'); if (srmp) { standbyPorts.splice(+srmp.getAttribute('data-srmp')!, 1); void checkStandbyL4(); return; }
+    const alt = t.closest('[data-alt]'); if (alt) { sel('f-fwd').value = alt.getAttribute('data-alt')!; poolPick = 'auto'; drawStandbySelect(); checkL4(); return; }
     const lb = t.closest('#f-layer button'); if (lb) { layer = lb.getAttribute('data-v')!; drawLayer(); return; }
     if (!t.closest('#picker')) $('f-geo-list').hidden = true;
+  });
+  window.addEventListener('dns-ui:lang', () => {
+    applyStandbyLabels();
+    draw();
+    if (!$('m-group').hidden && layer === 'L4') {
+      drawStandbySelect();
+      void checkStandbyL4();
+    }
   });
   document.addEventListener('change', async e => {
     const t = e.target as HTMLInputElement, id = t.getAttribute('data-toggle'); if (!id) return;

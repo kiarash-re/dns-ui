@@ -1,4 +1,5 @@
 import { $, ago, busy, bytes, closeModals, confirmBox, copyText, currentUser, dateOnly, del, esc, fail, get, icon, openModal, post, put, refreshStatus, start, toast } from '../common';
+import { mountEncryptedDns } from '../encrypted-dns';
 import { t } from '../i18n';
 import { renderPresetGroups, togglePresetDomains } from '../presets';
 import { bindSvc, refresh as refreshDns } from '../svc';
@@ -260,6 +261,7 @@ start(async () => {
       await put('settings/ssl', sslBody());
       const r = await post<{ cert: Settings['cert']; reload: boolean }>('ssl/obtain');
       S.cert = r.cert; fillSSL();
+      void encryptedDns.refresh();
       toast('Certificate ready for ' + r.cert.domain);
       if (r.reload) setTimeout(() => { location.href = location.href.replace(/^http:/, 'https:'); }, 1500);
     } catch (e) { fail(e); } finally { b.classList.remove('busy'); b.textContent = old; }
@@ -299,6 +301,7 @@ start(async () => {
   }
   fillDNS();
   refreshDns();
+  const encryptedDns = mountEncryptedDns({ isRemoteOnly: () => S.dns.panel_dns === false });
 
   // ---- geo ----
   async function fillGeo() {
@@ -461,10 +464,13 @@ start(async () => {
         const r = await put<{ warning?: string }>('settings/dns', body);
         S.dns = Object.assign(S.dns, body);
         if (r.warning) toast(r.warning, 'err'); else toast('Saved, listeners restarted');
-        setTimeout(refreshDns, 800);
+        setTimeout(() => { refreshDns(); void encryptedDns.refresh(); }, 800);
       } else if (sec === 'geo') { await put('settings/geo', { interval_h: +sel('geo-int').value }); toast('Saved'); }
       else if (sec === 'telegram') { await put('settings/telegram', tgBody()); toast('Saved'); }
-    } catch (er) { fail(er); } finally { b.classList.remove('busy'); }
+    } catch (er) {
+      if (sec === 'dns') void encryptedDns.refresh();
+      fail(er);
+    } finally { b.classList.remove('busy'); }
   });
 
   // ---- Webhooks (superadmin) ----

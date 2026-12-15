@@ -146,6 +146,10 @@ type ConfigStatus struct {
 
 // Hello is a node's description of itself.
 type Hello struct {
+	L4Standby         bool     `json:"l4_standby,omitempty"`
+	ListenerTelemetry bool     `json:"listener_telemetry,omitempty"`
+	DNSBound          []string `json:"dns_bound,omitempty"`
+
 	Version        string        `json:"version"`
 	Arch           string        `json:"arch"`
 	Addrs          []string      `json:"addrs"`
@@ -293,10 +297,10 @@ type Server struct {
 	events        []logs.Conn
 	queries       []logs.Query
 	dnsOn         bool
-	dnsSig        string
 	dnsResKey     string
 	dohSrv        *http.Server
 	dohSig        string
+	dohMux        atomic.Pointer[http.ServeMux]
 	seq           int64
 	desiredRev    ConfigRevision
 	appliedRev    ConfigRevision
@@ -413,6 +417,8 @@ func Run(ctx context.Context, dir string, log *slog.Logger) error {
 	mux.HandleFunc("POST /v1/probe", s.serviceProbe)
 	mux.HandleFunc("POST /v1/probe/edge", s.edgeProbe)
 	mux.HandleFunc("POST /v1/probe/domain", s.domainProbe)
+	mux.HandleFunc("POST /v1/probe/download", s.downloadArtifact)
+	mux.HandleFunc("POST /v1/dns/preflight", s.preflightDNS)
 	mux.HandleFunc("POST /v1/geo/update", s.geoUpdate)
 	mux.HandleFunc("PATCH /v1/clients", s.patchClients)
 	mux.HandleFunc("POST /v1/clients/delta", s.clientDelta)
@@ -587,9 +593,16 @@ func (s *Server) hello() Hello {
 		}
 	}
 	var dnsRunning bool
+	var bound []string
 	var dnsTotal int64
 	if s.dns != nil {
-		dnsRunning, _, _ = s.dns.Running()
+		var status []dnssrv.ListenerStatus
+		dnsRunning, _, status = s.dns.Running()
+		for _, st := range status {
+			if st.Up && st.Proto == "dot" {
+				bound = append(bound, "dot "+st.Addr)
+			}
+		}
 		dnsTotal = s.dns.Total()
 	}
 	sys := s.collectSysStats()
@@ -600,6 +613,7 @@ func (s *Server) hello() Hello {
 	}
 	s.mu.Lock()
 	if s.dohSrv != nil {
+		bound = append(bound, "doh "+s.dohSrv.Addr)
 		dnsRunning = true
 	}
 	applied := s.appliedRev
@@ -625,6 +639,7 @@ func (s *Server) hello() Hello {
 		SaveErr:  saveErr,
 	}
 	return Hello{
+		L4Standby: true, ListenerTelemetry: true, DNSBound: bound,
 		Version:        version.Version,
 		Arch:           runtime.GOARCH,
 		Addrs:          addrStrings(),
@@ -1330,7 +1345,6 @@ func (s *Server) applyDNS(cfg engine.Config) error {
 		s.mu.Lock()
 		on := s.dnsOn
 		s.dnsOn = false
-		s.dnsSig = ""
 		s.mu.Unlock()
 		if on && s.dns != nil {
 			s.dns.Stop()
@@ -1389,45 +1403,6 @@ func (s *Server) applyDNS(cfg engine.Config) error {
 		}
 		pol.AddClient(cr, c.IPs)
 	}
-	s.dns.SetPolicy(pol)
-	s.dns.SetLearnTTL(time.Duration(dc.AutoLearnTTLH) * time.Hour)
-
-	relayURL := strings.TrimRight(strings.TrimSpace(dc.PanelURL), "/")
-	if relayURL == "" {
-		relayURL = strings.TrimRight(strings.TrimSpace(s.state.Panel), "/")
-	}
-	s.setRelay(relayURL, dc.RelayToken, dc.TLSCertPEM)
-
-	var certHash string
-	if dc.TLSCertPEM != "" && dc.TLSKeyPEM != "" {
-		if pair, err := tls.X509KeyPair([]byte(dc.TLSCertPEM), []byte(dc.TLSKeyPEM)); err == nil {
-			s.dnsCert.Store(&pair)
-			sum := sha256.Sum256([]byte(dc.TLSCertPEM))
-			certHash = hex.EncodeToString(sum[:8])
-		} else {
-			s.log.Warn("invalid DNS TLS certificate from panel", "err", err)
-		}
-	} else if dc.TLSCertPEM == "" && dc.TLSKeyPEM == "" {
-		s.dnsCert.Store(nil)
-	}
-
-	cache := 0
-	if dc.Cache {
-		cache = 50000
-	}
-	resKey := fmt.Sprintf("%d|%s", cache, strings.Join(dc.Upstreams, ","))
-	s.mu.Lock()
-	resChanged := s.dnsResKey != resKey
-	s.mu.Unlock()
-	if resChanged {
-		if r, err := resolver.New(dc.Upstreams, cache); err == nil {
-			s.dns.SetResolver(r)
-			s.mu.Lock()
-			s.dnsResKey = resKey
-			s.mu.Unlock()
-		}
-	}
-
 	listeners := dc.Listeners
 	if len(listeners) == 0 {
 		listeners = []config.Listener{
@@ -1447,60 +1422,79 @@ func (s *Server) applyDNS(cfg engine.Config) error {
 			continue
 		}
 		if cfg.L7 && l.Enabled && (l.Proto == "dot" || l.Proto == "tcp") && (l.Port == 80 || l.Port == 443) {
-			if s.log != nil {
-				s.log.Warn("skipping DNS listener conflicting with L7 proxy port", "proto", l.Proto, "port", l.Port)
-			}
-			continue
+			return fmt.Errorf("%s listener conflicts with L7 on port %d", l.Proto, l.Port)
 		}
 		dnsListeners = append(dnsListeners, l)
 	}
 
-	sigBytes, _ := json.Marshal(dnsListeners)
-	sig := string(sigBytes) + "|" + certHash
-
+	var pair *tls.Certificate
+	for _, l := range listeners {
+		if !l.Enabled || (l.Proto != "dot" && l.Proto != "doh") {
+			continue
+		}
+		parsed, err := tls.X509KeyPair([]byte(dc.TLSCertPEM), []byte(dc.TLSKeyPEM))
+		if err != nil {
+			return fmt.Errorf("DNS TLS key pair: %w", err)
+		}
+		if err := dnssrv.VerifyCertificate(&parsed, dc.Domain, nil, time.Now()); err != nil {
+			return fmt.Errorf("DNS certificate: %w", err)
+		}
+		pair = &parsed
+		break
+	}
+	old := s.dnsCert.Load()
+	if pair != nil {
+		s.dnsCert.Store(pair)
+	}
+	err := s.dns.StartWithCommit(config.DNS{Listeners: dnsListeners}, func() error { return s.applyDoH(cfg.L7, dohListener) })
+	if err != nil {
+		s.dnsCert.Store(old)
+		return err
+	}
+	s.dnsCert.Store(pair)
 	s.mu.Lock()
-	alreadyOn := s.dnsOn
-	prevSig := s.dnsSig
+	s.dnsOn = true
 	s.mu.Unlock()
+	s.dns.SetPolicy(pol)
+	s.dns.SetLearnTTL(time.Duration(dc.AutoLearnTTLH) * time.Hour)
 
-	var errs []error
-	if !alreadyOn || sig != prevSig {
-		edgeCfg := config.DNS{
-			Listeners: dnsListeners,
-			Upstreams: dc.Upstreams,
-			Cache:     dc.Cache,
-			TTL:       dc.TTL,
-		}
-		if err := s.dns.Start(edgeCfg); err != nil {
+	relayURL := strings.TrimRight(strings.TrimSpace(dc.PanelURL), "/")
+	if relayURL == "" {
+		relayURL = strings.TrimRight(strings.TrimSpace(s.state.Panel), "/")
+	}
+	s.setRelay(relayURL, dc.RelayToken, dc.TLSCertPEM)
+
+	cache := 0
+	if dc.Cache {
+		cache = 50000
+	}
+	resKey := fmt.Sprintf("%d|%s", cache, strings.Join(dc.Upstreams, ","))
+	s.mu.Lock()
+	resChanged := s.dnsResKey != resKey
+	s.mu.Unlock()
+	if resChanged {
+		if r, err := resolver.New(dc.Upstreams, cache); err == nil {
+			s.dns.SetResolver(r)
 			s.mu.Lock()
-			s.dnsOn = false
-			s.dnsSig = ""
+			s.dnsResKey = resKey
 			s.mu.Unlock()
-			errs = append(errs, err)
-		} else {
-			s.mu.Lock()
-			s.dnsOn = true
-			s.dnsSig = sig
-			s.mu.Unlock()
-			s.log.Info("edge DNS server started", "listeners", len(dnsListeners))
 		}
 	}
 
-	if err := s.applyDoH(cfg.L7, dohListener); err != nil {
-		errs = append(errs, fmt.Errorf("doh: %w", err))
-	}
-	return errors.Join(errs...)
+	return nil
 }
 
 func (s *Server) applyDoH(l7Enabled bool, l *config.Listener) error {
-	if l == nil || !l.Enabled || s.dnsCert.Load() == nil {
+	if l == nil || !l.Enabled {
 		s.stopDoH()
 		return nil
 	}
+	if s.dnsCert.Load() == nil {
+		return errors.New("DoH requires a valid TLS certificate")
+	}
 	// Avoid port 443 collision with L7 SNI proxy on hybrid nodes.
 	if l7Enabled && (l.Port == 443 || l.Port == 0) {
-		s.stopDoH()
-		return nil
+		return errors.New("DoH listener conflicts with L7 on port 443")
 	}
 	port := l.Port
 	if port == 0 {
@@ -1510,8 +1504,7 @@ func (s *Server) applyDoH(l7Enabled bool, l *config.Listener) error {
 	if ip == "" {
 		ip = "0.0.0.0"
 	} else if a, err := netip.ParseAddr(ip); err == nil && a.Is6() {
-		s.stopDoH()
-		return nil
+		return errors.New("IPv6 DoH listeners are disabled")
 	}
 	dohPath := strings.TrimSpace(l.Path)
 	if dohPath == "" {
@@ -1533,7 +1526,6 @@ func (s *Server) applyDoH(l7Enabled bool, l *config.Listener) error {
 		return nil
 	}
 
-	s.stopDoH()
 	mux := http.NewServeMux()
 	mux.HandleFunc(dohPath, func(w http.ResponseWriter, r *http.Request) {
 		s.dns.ServeDoHWithToken(w, r, remoteIPFromReq(r), "")
@@ -1541,6 +1533,14 @@ func (s *Server) applyDoH(l7Enabled bool, l *config.Listener) error {
 	mux.HandleFunc(dohPath+"/{token}", func(w http.ResponseWriter, r *http.Request) {
 		s.dns.ServeDoHWithToken(w, r, remoteIPFromReq(r), r.PathValue("token"))
 	})
+	s.mu.Lock()
+	if s.dohSrv != nil && s.dohSrv.Addr == addr {
+		s.dohMux.Store(mux)
+		s.dohSig = dohSig
+		s.mu.Unlock()
+		return nil
+	}
+	s.mu.Unlock()
 	tc := &tls.Config{
 		GetCertificate: func(*tls.ClientHelloInfo) (*tls.Certificate, error) {
 			c := s.dnsCert.Load()
@@ -1557,14 +1557,19 @@ func (s *Server) applyDoH(l7Enabled bool, l *config.Listener) error {
 	}
 	srv := &http.Server{
 		Addr:              addr,
-		Handler:           mux,
+		Handler:           http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { s.dohMux.Load().ServeHTTP(w, r) }),
 		TLSConfig:         tc,
 		ReadHeaderTimeout: 10 * time.Second,
 	}
 	s.mu.Lock()
+	old := s.dohSrv
+	s.dohMux.Store(mux)
 	s.dohSrv = srv
 	s.dohSig = dohSig
 	s.mu.Unlock()
+	if old != nil {
+		old.Close()
+	}
 	go func() {
 		if err := srv.ServeTLS(ln, "", ""); err != nil && !errors.Is(err, http.ErrServerClosed) {
 			s.log.Warn("node DoH server stopped", "addr", addr, "err", err)

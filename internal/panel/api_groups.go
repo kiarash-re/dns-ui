@@ -15,6 +15,7 @@ import (
 )
 
 type groupOut struct {
+	StandbyStatus string `json:"standby_status,omitempty"`
 	*store.Group
 	Queries int64 `json:"queries_24h"`
 }
@@ -39,7 +40,7 @@ func (w *webServer) listGroups(rw http.ResponseWriter, r *http.Request) {
 		if !isSuperadmin(admin) && !allowed[g.ID] {
 			continue
 		}
-		out = append(out, groupOut{g, counts[g.ID]})
+		out = append(out, w.p.groupOutput(g, counts[g.ID]))
 	}
 	writeJSON(rw, out)
 }
@@ -139,6 +140,7 @@ func (p *Panel) check(g *store.Group) (*GroupCheck, error) {
 	if err != nil {
 		return nil, err
 	}
+	all = l4Reservations(all)
 	var target *store.Node
 	for _, n := range nodes {
 		if n.ID == g.NodeID {
@@ -286,6 +288,12 @@ func (w *webServer) checkGroupAPI(rw http.ResponseWriter, r *http.Request) {
 		writeErr(rw, 400, err.Error())
 		return
 	}
+	if c.OK {
+		if err := w.p.validateStandby(&g); err != nil {
+			c.OK = false
+			c.Error = err.Error()
+		}
+	}
 	writeJSON(rw, c)
 }
 
@@ -366,6 +374,9 @@ func (p *Panel) validateGroup(g *store.Group) error {
 		return errors.New("add at least one domain or geo category")
 	}
 	g.XrayOutbound = strings.TrimSpace(g.XrayOutbound)
+	if err := p.validateStandby(g); err != nil {
+		return err
+	}
 	var targetNodes []*store.Node
 	switch g.Layer {
 	case "L7":
@@ -447,6 +458,9 @@ func (p *Panel) validateGroup(g *store.Group) error {
 	default:
 		return errors.New("choose Layer 7 or Layer 4")
 	}
+	if err := p.checkStandbyDrain(g); err != nil {
+		return err
+	}
 	if g.XrayOutbound != "" {
 		anyXray := false
 		for _, tn := range targetNodes {
@@ -469,7 +483,7 @@ func (w *webServer) getGroup(rw http.ResponseWriter, r *http.Request) {
 		return
 	}
 	n, _ := w.p.DB.SingleGroupDNS24h(r.Context(), time.Now().Add(-24*time.Hour), g.ID)
-	writeJSON(rw, groupOut{g, n})
+	writeJSON(rw, w.p.groupOutput(g, n))
 }
 
 func (w *webServer) saveGroup(rw http.ResponseWriter, r *http.Request) {
@@ -548,6 +562,9 @@ func groupDiff(a, b *store.Group) string {
 	if a.NodeID != b.NodeID || a.AllNodes != b.AllNodes || fmt.Sprint(a.NodeIDs) != fmt.Sprint(b.NodeIDs) {
 		parts = append(parts, "new forward target")
 	}
+	if a.StandbyNodeID != b.StandbyNodeID || a.StandbyPoolIP != b.StandbyPoolIP || fmt.Sprint(a.StandbyPorts) != fmt.Sprint(b.StandbyPorts) {
+		parts = append(parts, "standby binding changed")
+	}
 	if a.XrayOutbound != b.XrayOutbound {
 		if b.XrayOutbound == "" {
 			parts = append(parts, "xray tunnel off")
@@ -615,6 +632,12 @@ func (w *webServer) toggleGroup(rw http.ResponseWriter, r *http.Request) {
 		}
 	}
 	g.Enabled = in.Enabled
+	if g.Enabled && g.StandbyNodeID > 0 {
+		if err := w.p.validateGroup(g); err != nil {
+			writeErr(rw, 400, err.Error())
+			return
+		}
+	}
 	if err := w.p.DB.SaveGroup(g); err != nil {
 		writeErr(rw, 500, err.Error())
 		return

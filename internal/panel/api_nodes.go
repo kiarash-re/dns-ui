@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/Sir-MmD/dns-ui/internal/config"
+	"github.com/Sir-MmD/dns-ui/internal/dnssrv"
 	"github.com/Sir-MmD/dns-ui/internal/logs"
 	"github.com/Sir-MmD/dns-ui/internal/node"
 	"github.com/Sir-MmD/dns-ui/internal/store"
@@ -248,6 +249,7 @@ func (w *webServer) nodeView(n *store.Node, groups []*store.Group, traffic map[i
 		}
 		o.EdgeAffinity = a
 	}
+	groups = l4Reservations(groups)
 	if n.L4 || len(n.Pool) > 0 {
 		ips := effectiveL4Pool(n)
 		sum := &NodePoolSummary{TotalIPs: len(ips), RecommendedPoolSize: "/28 (8-14 IPs)"}
@@ -512,7 +514,28 @@ func (w *webServer) saveNode(rw http.ResponseWriter, r *http.Request) {
 		}
 	}
 	// pool IPs: IPv4 only; keep the ones groups use
-	groups, _ := w.p.DB.Groups()
+	dcfg, err := config.ReadDNS(w.p.DB)
+	if err != nil {
+		writeErr(rw, 500, "DNS settings unavailable")
+		return
+	}
+	gen, err := config.ReadGeneral(w.p.DB)
+	if err != nil {
+		writeErr(rw, 500, "general settings unavailable")
+		return
+	}
+	if n.Local {
+		dcfg.PanelDNS = in.DNS
+	}
+	if err := checkListenerOwner(n, dcfg, gen); err != nil {
+		writeErr(rw, 400, err.Error())
+		return
+	}
+	groups, err := w.p.DB.Groups()
+	if err != nil {
+		writeErr(rw, 500, "group inventory unavailable")
+		return
+	}
 	pool, err := expandPoolInputs(in.Pool)
 	if err != nil {
 		writeErr(rw, 400, err.Error())
@@ -530,7 +553,7 @@ func (w *webServer) saveNode(rw http.ResponseWriter, r *http.Request) {
 	if !n.L4 {
 		pool = nil
 	}
-	for _, g := range groups {
+	for _, g := range l4Reservations(groups) {
 		if g.Layer == "L4" && g.NodeID == n.ID && g.PoolIP != "" && !seen[g.PoolIP] && !(n.L4 && g.PoolIP == n.Addr) {
 			writeErr(rw, 400, g.PoolIP+" is used by "+g.Name+": move or delete that group first")
 			return
@@ -976,6 +999,13 @@ func (w *webServer) nodeMapL4Relay(rw http.ResponseWriter, r *http.Request) {
 	}
 	if !groupOK {
 		g, err := w.p.DB.Group(req.GroupID)
+		if err == nil && g.StandbyNodeID > 0 {
+			var state dnssrv.StandbyState
+			err = w.p.DB.GetJSON(standbyKey(g.ID), &state)
+			if state.Generation == standbyRevision(g) && state.Current == g.StandbyNodeID {
+				g = standbyGroup(g)
+			}
+		}
 		if err != nil || !g.Enabled || g.Layer != "L4" || g.NodeID != req.TargetNodeID {
 			writeErr(rw, 400, "invalid L4 group or target node")
 			return

@@ -191,25 +191,39 @@ func (w *webServer) applyDNSSettings(old, v config.DNS, restartListeners bool) (
 		v.AutoLearnTTLH = 6
 	}
 	v.Stopped = old.Stopped
-	if err := w.p.DB.PutJSON(config.KeyDNS, v); err != nil {
+	if err := w.preflightEncrypted(old, v); err != nil {
+		return config.DNS{}, "", err
+	}
+	save := func() error { return w.p.DB.PutJSON(config.KeyDNS, v) }
+	restart := w.p.DNS != nil && (restartListeners || old.PanelDNS != v.PanelDNS)
+	commit := func() error {
+		if restart && v.PanelDNS && !v.Stopped {
+			return w.p.DNS.StartWithCommit(v, save)
+		}
+		if err := save(); err != nil {
+			return err
+		}
+		if restart {
+			w.p.DNS.Stop()
+		}
+		return nil
+	}
+	if newDoH := dohListener(v); (old.PanelDNS || v.PanelDNS) && (newDoH != oldDoH || old.PanelDNS != v.PanelDNS) && (oldDoH.Enabled || newDoH.Enabled) {
+		gen, err := config.ReadGeneral(w.p.DB)
+		if err != nil {
+			return config.DNS{}, "", err
+		}
+		w.mu.Lock()
+		err = w.configureDoHLocked(gen, v, commit)
+		w.mu.Unlock()
+		if err != nil {
+			return config.DNS{}, "", err
+		}
+	} else if err := commit(); err != nil {
 		return config.DNS{}, "", err
 	}
 	w.p.Rebuild()
-	var warn string
-	if w.p.DNS != nil && (restartListeners || old.PanelDNS != v.PanelDNS) {
-		if !v.PanelDNS || v.Stopped {
-			w.p.DNS.Stop()
-		} else {
-			if err := w.p.DNS.Start(v); err != nil {
-				warn = err.Error()
-			}
-		}
-	}
-	newDoH := dohListener(v)
-	if oldDoH != newDoH || (old.PanelDNS != v.PanelDNS && (oldDoH.Enabled || newDoH.Enabled)) {
-		w.restart() // DoH lives on the web server
-	}
-	return v, warn, nil
+	return v, "", nil
 }
 
 func (w *webServer) putSettings(rw http.ResponseWriter, r *http.Request) {
