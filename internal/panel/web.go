@@ -97,6 +97,7 @@ func (w *webServer) start() error {
 		handle(main, "/", http.NotFoundHandler())
 	}
 	w.mountPortal(main, gen)
+	w.mountPacketway(main)
 	_ = handle(main, "/metrics", http.HandlerFunc(w.prometheusMetrics))
 	if doh != nil && (doh.Port == 0 || doh.Port == gen.Port) {
 		dp := strings.TrimRight(dohPath(doh), "/")

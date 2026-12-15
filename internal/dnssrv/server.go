@@ -26,6 +26,7 @@ import (
 
 	"github.com/Sir-MmD/dns-ui/internal/config"
 	"github.com/Sir-MmD/dns-ui/internal/logs"
+	"github.com/Sir-MmD/dns-ui/internal/packetway"
 	"github.com/Sir-MmD/dns-ui/internal/resolver"
 )
 
@@ -45,6 +46,8 @@ type QueryCounterKey struct {
 
 // Server is the DNS server.
 type Server struct {
+	Affinity packetway.LeaseBook
+
 	log         *slog.Logger
 	logs        *logs.Logs
 	onQuery     func(logs.Query)
@@ -216,6 +219,17 @@ func (s *Server) CacheHitRatio() float64 {
 
 // SetPolicy swaps the policy (groups, targets, clients) live.
 func (s *Server) SetPolicy(p *Policy) {
+	revisions := map[int64]string{}
+	var leases []packetway.Lease
+	if p != nil {
+		for id, g := range p.Groups {
+			if g != nil && g.Packetway != nil && len(g.Packetway.Seed) > 0 {
+				revisions[id] = g.Packetway.OutboundRevision
+				leases = append(leases, g.Packetway.Leases...)
+			}
+		}
+	}
+	s.Affinity.Configure(revisions, leases, time.Now())
 	s.policy.Store(p)
 	s.mapGeneration.Add(1)
 	s.recent.Clear()
@@ -633,7 +647,17 @@ func (s *Server) answerWithToken(ctx context.Context, r *dns.Msg, client netip.A
 // group answers a name that belongs to a DNS group. handled=false sends it upstream.
 func (s *Server) group(ctx context.Context, r *dns.Msg, p *Policy, g *GroupRule, client netip.Addr, e *logs.Query, doMap bool, generation uint64) (*dns.Msg, bool) {
 	q := r.Question[0]
-	t := g.PickTargetFor(p.Targets, q.Qtype)
+	var leases *packetway.LeaseBook
+	if doMap {
+		leases = &s.Affinity
+	}
+	t := g.pickForClient(p.Targets, q.Qtype, q.Name, client, time.Now(), leases)
+	if t == nil && g.Packetway != nil {
+		m := new(dns.Msg)
+		m.SetRcode(r, dns.RcodeServerFailure)
+		e.GroupID, e.Layer, e.Rcode = g.ID, g.Layer, dns.RcodeServerFailure
+		return m, true
+	}
 	if t == nil {
 		return nil, false
 	}

@@ -30,12 +30,13 @@ type snapshot struct {
 	ssl        config.SSL
 	xray       xray.Settings
 	monitoring monitorSettings
+	routing    routingConfig
 }
 
 func (p *Panel) snapshot() (*snapshot, error) {
 	s := &snapshot{gen: config.DefaultGeneral(), dns: config.DefaultDNS(), ssl: config.DefaultSSL(), xray: xray.DefaultSettings(), monitoring: defaultMonitoring()}
 	rows, err := p.DB.ReadPolicy(map[string]any{
-		config.KeyGeneral: &s.gen, config.KeyDNS: &s.dns, config.KeySSL: &s.ssl, config.KeyXray: &s.xray, monitorKey: &s.monitoring,
+		config.KeyGeneral: &s.gen, config.KeyDNS: &s.dns, config.KeySSL: &s.ssl, config.KeyXray: &s.xray, monitorKey: &s.monitoring, routingSetting: &s.routing,
 	})
 	if err != nil {
 		return nil, err
@@ -220,6 +221,11 @@ func (p *Panel) rebuildWithReport() (PolicyReconcileReport, error) {
 		pol.Targets[n.ID] = t
 	}
 	monitoring := s.monitoring
+	var resolverID int64
+	if localNode != nil {
+		resolverID = localNode.ID
+	}
+	byGroup := map[int64]*store.Group{}
 	groupTargets := map[int64][]int64{}
 	var mg []match.Group
 	for _, g := range s.groups {
@@ -228,12 +234,14 @@ func (p *Panel) rebuildWithReport() (PolicyReconcileReport, error) {
 			continue
 		}
 		groupTargets[g.ID] = targetIDs
+		byGroup[g.ID] = g
 		targetIDs = p.monitorTargets(monitoring, 0, g.ID, targetIDs, nodeByID)
 		r := &dnssrv.GroupRule{ID: g.ID, Name: g.Name, Layer: logs.L7, NodeID: targetIDs[0], NodeIDs: targetIDs, PreferredNodeID: resolvePreferredEdge(localNode, g.ID, targetIDs, nodeByID)}
 		if g.Layer == "L4" {
 			r.Layer = logs.L4
 			r.Pool, _ = netip.ParseAddr(g.PoolIP)
 		}
+		r.Packetway = p.servicePolicy(s, g, resolverID, nodeByID)
 		pol.Groups[g.ID] = r
 		mg = append(mg, match.Group{ID: g.ID, Domains: g.Domains, ExcludeDomains: g.ExcludeDomains, Geosite: g.Geosite})
 	}
@@ -344,7 +352,7 @@ func (p *Panel) rebuildWithReport() (PolicyReconcileReport, error) {
 			cfg.Trusted = trusted
 			if n.Enabled && n.DNS {
 				nodeDNS := *edgeDNS
-				if monitoring.Enabled || n.HasEdgeAffinity() {
+				if monitoring.Enabled || n.HasEdgeAffinity() || s.routing.Enabled {
 					nodeDNS.Groups = append([]engine.DNSGroup(nil), edgeDNS.Groups...)
 					for i, group := range nodeDNS.Groups {
 						ids := group.NodeIDs
@@ -352,6 +360,7 @@ func (p *Panel) rebuildWithReport() (PolicyReconcileReport, error) {
 							ids = p.monitorTargets(monitoring, n.ID, group.ID, ids, nodeByID)
 						}
 						nodeDNS.Groups[i].PreferredNodeID = resolvePreferredEdge(n, group.ID, ids, nodeByID)
+						nodeDNS.Groups[i].Packetway = p.servicePolicy(s, byGroup[group.ID], n.ID, nodeByID)
 						nodeDNS.Groups[i].NodeIDs = ids
 						nodeDNS.Groups[i].NodeID = ids[0]
 					}

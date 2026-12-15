@@ -37,6 +37,9 @@ func (p *Panel) jobs(ctx context.Context) {
 			now := time.Now()
 			if now.Sub(lastPrune) > time.Hour {
 				lastPrune = now
+				if _, err := p.DB.PurgeExpiredPacketwayReports(ctx, now); err != nil {
+					p.Log.Warn("report retention failed", "comp", "packetway", "err", err)
+				}
 				if _, err := p.DB.BatchedDeleteBefore(ctx, "client_status_stats", "ts", now.AddDate(0, 0, -30), 10000, 50); err != nil {
 					p.Log.Warn("client status retention failed", "comp", "analytics", "err", err)
 				}

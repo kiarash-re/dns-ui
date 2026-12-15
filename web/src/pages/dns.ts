@@ -4,6 +4,8 @@ import { t } from '../i18n';
 import { PolicyReviewResponse, runPolicyReviewFlow } from '../policy-review';
 import { renderPresetGroups, togglePresetDomains } from '../presets';
 import { mountProbes } from '../probes';
+import { applyPacketWayI18n } from '../i18n/packetway';
+import { mountPacketWayMonitoring } from '../packetway-monitoring';
 
 interface Port { proto: string; from: number | ''; to?: number | '' }
 interface Group {
@@ -144,20 +146,34 @@ start(async () => {
   }
   await load();
   mountProbes(load);
+  applyPacketWayI18n();
+  window.addEventListener('dns-ui:lang', () => applyPacketWayI18n());
+  const pwMon = mountPacketWayMonitoring();
 
-  // ---- tabs (DNS Groups / Discovery) ----
+  // ---- tabs (DNS Groups / Discovery / PacketWay Monitoring) ----
   const dnsTabs = $('dns-tabs');
   let discLoaded = false;
+  let monLoaded = false;
   function showDnsTab(tab: string) {
-    dnsTabs.querySelectorAll('.tab').forEach(b => b.classList.toggle('on', b.getAttribute('data-t') === tab));
+    if (tab === 'packetway-monitoring') tab = 'monitoring';
+    dnsTabs.querySelectorAll('.tab').forEach(b => {
+      const on = b.getAttribute('data-t') === tab;
+      b.classList.toggle('on', on);
+      b.setAttribute('aria-selected', on ? 'true' : 'false');
+    });
     document.querySelectorAll('.content > .pane').forEach(p => p.classList.toggle('on', p.getAttribute('data-p') === tab));
     if (tab === 'discovery' && !discLoaded) { discLoaded = true; void loadDiscovery(true); }
+    if (tab === 'monitoring' && !monLoaded) { monLoaded = true; void pwMon.reload(); }
     history.replaceState(null, '', tab === 'groups' ? location.pathname + location.search : '#' + tab);
   }
   dnsTabs.addEventListener('click', e => {
     const b = (e.target as HTMLElement).closest('.tab');
     if (b) showDnsTab(b.getAttribute('data-t')!);
   });
+  const initHash = location.hash.slice(1);
+  if (initHash === 'monitoring' || initHash === 'packetway-monitoring') {
+    showDnsTab(initHash);
+  }
 
   // ---- Discovery / Suggested Domains ----
   let discItems: DiscoveryItem[] = [];

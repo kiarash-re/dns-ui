@@ -1,0 +1,661 @@
+<!DOCTYPE html>
+<html {{HTML_ATTRS}}>
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="referrer" content="no-referrer">
+<title>{{PAGE_TITLE}}</title>
+<style>
+:root {
+  color-scheme: light dark;
+  --bg: #f6f7f9;
+  --surface: #ffffff;
+  --border: #d8dee6;
+  --text: #151922;
+  --muted: #596373;
+  --accent: #1d4ed8;
+  --ok-bg: #e7f6ec;
+  --ok-fg: #146c37;
+  --warn-bg: #fef4dd;
+  --warn-fg: #8f5300;
+  --down-bg: #fde8e8;
+  --down-fg: #a61b1b;
+  --unk-bg: #edf0f4;
+  --unk-fg: #4b5563;
+  --radius: 10px;
+}
+@media (prefers-color-scheme: dark) {
+  :root {
+    --bg: #0f131a;
+    --surface: #171d27;
+    --border: #2a3342;
+    --text: #eef2f7;
+    --muted: #9aa6b8;
+    --accent: #60a5fa;
+    --ok-bg: #113221;
+    --ok-fg: #7ae2a6;
+    --warn-bg: #3b2a0b;
+    --warn-fg: #fcd37b;
+    --down-bg: #3d1417;
+    --down-fg: #fca5a5;
+    --unk-bg: #232a36;
+    --unk-fg: #cbd5e1;
+  }
+}
+* { box-sizing: border-box; }
+body {
+  margin: 0;
+  font-family: system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", Tahoma, sans-serif;
+  background: var(--bg);
+  color: var(--text);
+  line-height: 1.55;
+}
+.skip-link {
+  position: absolute;
+  inset-inline-start: 1rem;
+  top: -3rem;
+  background: var(--accent);
+  color: #fff;
+  padding: .5rem .9rem;
+  border-radius: 6px;
+  text-decoration: none;
+}
+.skip-link:focus { top: 1rem; }
+.wrap {
+  max-width: 980px;
+  margin: 0 auto;
+  padding: 1.5rem 1rem 3rem;
+}
+header {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 1rem;
+  margin-bottom: 1.25rem;
+}
+h1 { margin: 0; font-size: 1.5rem; }
+h2 { margin: 0 0 .75rem; font-size: 1.1rem; }
+.toolbar { display: flex; align-items: center; gap: .6rem; }
+button, input, select, textarea {
+  font: inherit;
+  color: inherit;
+}
+.btn {
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  padding: .45rem .85rem;
+  cursor: pointer;
+}
+.btn-primary {
+  background: var(--accent);
+  border-color: var(--accent);
+  color: #fff;
+  font-weight: 600;
+}
+.btn:focus-visible, input:focus-visible, select:focus-visible, textarea:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+}
+.banner {
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  padding: 1rem 1.2rem;
+  margin-bottom: 1.25rem;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: .75rem;
+}
+.stale-alert {
+  background: var(--warn-bg);
+  color: var(--warn-fg);
+  border: 1px solid currentColor;
+  border-radius: var(--radius);
+  padding: .85rem 1rem;
+  margin-bottom: 1.25rem;
+  font-weight: 600;
+}
+.grid {
+  display: grid;
+  grid-template-columns: 1fr;
+  gap: 1.25rem;
+}
+@media (min-width: 820px) {
+  .grid.with-intake { grid-template-columns: 1.25fr .95fr; align-items: start; }
+}
+.card {
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  padding: 1.1rem 1.2rem;
+}
+.service-list { list-style: none; margin: 0; padding: 0; display: grid; gap: .75rem; }
+.service-item {
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  padding: .8rem .95rem;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: .5rem;
+}
+.service-meta { font-size: .85rem; color: var(--muted); }
+.badge {
+  display: inline-flex;
+  align-items: center;
+  gap: .35rem;
+  padding: .2rem .65rem;
+  border-radius: 999px;
+  font-size: .85rem;
+  font-weight: 600;
+}
+.state-healthy { background: var(--ok-bg); color: var(--ok-fg); }
+.state-degraded { background: var(--warn-bg); color: var(--warn-fg); }
+.state-down { background: var(--down-bg); color: var(--down-fg); }
+.state-unknown, .state-stale { background: var(--unk-bg); color: var(--unk-fg); }
+.maint-item {
+  border-inline-start: 3px solid var(--accent);
+  padding: .5rem .85rem;
+  margin-top: .75rem;
+  background: var(--bg);
+  border-radius: 6px;
+}
+.maint-item p { margin: .35rem 0 0; color: var(--muted); font-size: .92rem; }
+.field { margin-bottom: .85rem; }
+.field label { display: block; font-size: .9rem; font-weight: 600; margin-bottom: .25rem; }
+.field input, .field select, .field textarea {
+  width: 100%;
+  padding: .5rem .65rem;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  background: var(--bg);
+}
+.hint { font-size: .82rem; color: var(--muted); margin-top: .25rem; }
+.receipt-box {
+  margin-top: .9rem;
+  padding: .75rem .9rem;
+  border-radius: 8px;
+  background: var(--ok-bg);
+  color: var(--ok-fg);
+  font-weight: 600;
+}
+.err-box {
+  margin-top: .9rem;
+  padding: .75rem .9rem;
+  border-radius: 8px;
+  background: var(--down-bg);
+  color: var(--down-fg);
+}
+.hidden { display: none !important; }
+footer { margin-top: 2rem; font-size: .82rem; color: var(--muted); text-align: center; }
+</style>
+</head>
+<body>
+<a class="skip-link" href="#main-content" id="skip-link">{{SKIP_LABEL}}</a>
+<div class="wrap">
+  <header>
+    <div>
+      <h1 id="page-title">{{PAGE_TITLE}}</h1>
+      <div class="service-meta" id="snapshot-timestamps" aria-live="polite"></div>
+    </div>
+    <div class="toolbar">
+      <button type="button" class="btn" id="refresh-btn"></button>
+      <button type="button" class="btn" id="lang-btn"></button>
+    </div>
+  </header>
+
+  <div id="stale-alert" class="stale-alert hidden" role="alert"></div>
+
+  <div class="banner" role="status" aria-live="polite">
+    <div>
+      <strong id="overall-label"></strong>
+      <div class="service-meta" id="expiry-countdown"></div>
+    </div>
+    <span id="overall-badge" class="badge state-unknown"></span>
+  </div>
+
+  <main id="main-content" class="grid">
+    <div>
+      <section class="card" aria-labelledby="services-heading">
+        <h2 id="services-heading"></h2>
+        <ul class="service-list" id="service-list"></ul>
+      </section>
+
+      <section class="card hidden" id="maintenance-section" aria-labelledby="maint-heading" style="margin-top: 1.25rem;">
+        <h2 id="maint-heading"></h2>
+        <div id="maint-list"></div>
+      </section>
+    </div>
+
+    <section class="card hidden" id="intake-section" aria-labelledby="intake-heading">
+      <h2 id="intake-heading"></h2>
+      <p class="hint" id="intake-privacy"></p>
+      <form id="report-form" novalidate>
+        <div class="field">
+          <label for="rep-service" id="lbl-service"></label>
+          <select id="rep-service" name="service_id"></select>
+        </div>
+        <div class="field">
+          <label for="rep-host" id="lbl-host"></label>
+          <input id="rep-host" name="hostname" type="text" maxlength="255" autocomplete="off" inputmode="url" placeholder="example.com">
+          <div class="hint" id="hint-host"></div>
+        </div>
+        <div class="field">
+          <label for="rep-symptom" id="lbl-symptom"></label>
+          <select id="rep-symptom" name="symptom" required></select>
+        </div>
+        <div class="field">
+          <label for="rep-time" id="lbl-time"></label>
+          <input id="rep-time" name="occurred_at" type="datetime-local">
+        </div>
+        <div class="field">
+          <label for="rep-isp" id="lbl-isp"></label>
+          <input id="rep-isp" name="isp" type="text" maxlength="64" autocomplete="off">
+        </div>
+        <div class="field">
+          <label for="rep-device" id="lbl-device"></label>
+          <select id="rep-device" name="device_class"></select>
+        </div>
+        <div class="field">
+          <label for="rep-notes" id="lbl-notes"></label>
+          <textarea id="rep-notes" name="notes" rows="3" maxlength="280"></textarea>
+        </div>
+        <button type="submit" class="btn btn-primary" id="submit-btn"></button>
+        <div id="form-result" class="hidden" role="status" aria-live="polite"></div>
+      </form>
+    </section>
+  </main>
+
+  <footer id="footer-note"></footer>
+</div>
+
+<script>
+(function () {
+  "use strict";
+
+  var TEXT = {
+    en: {
+      skip: "Skip to content",
+      defaultTitle: "Service Status",
+      refresh: "Refresh",
+      switchLang: "فارسی",
+      overall: "Overall status",
+      services: "Published services",
+      noServices: "No services are published yet.",
+      maintenance: "Scheduled maintenance",
+      intakeTitle: "Report a website or game issue",
+      intakePrivacy: "Reports are private and automatically deleted after the retention window. Do not include passwords, tokens, or attachments.",
+      lblService: "Service (optional if hostname is provided)",
+      otherService: "Other website or game",
+      lblHost: "Website or game hostname",
+      hintHost: "URL paths and queries are removed automatically.",
+      lblSymptom: "Symptom",
+      lblTime: "Approximate time (optional)",
+      lblIsp: "ISP / network (optional)",
+      lblDevice: "Device class (optional)",
+      lblNotes: "Short note (optional, max 280 chars)",
+      submit: "Submit report",
+      updatedAt: "Snapshot generated",
+      expiresAt: "Valid until",
+      remaining: "Expires in",
+      staleBanner: "Status snapshot expired or panel unreachable — live health cannot be confirmed.",
+      staleBadge: "Stale / Unconfirmed",
+      lastObs: "Last observation",
+      noObs: "No recent observation",
+      coverage: "Coverage",
+      cov: { full: "Full", partial: "Partial", none: "None" },
+      states: { healthy: "Healthy", degraded: "Degraded", down: "Down", unknown: "Unknown" },
+      symptoms: [
+        ["unreachable", "Cannot connect / unreachable"],
+        ["slow", "Slow or buffering"],
+        ["blocked", "Blocked / geo-restricted"],
+        ["game_disconnect", "Game disconnect / packet loss"],
+        ["dns_error", "DNS resolution error"],
+        ["other", "Other"]
+      ],
+      devices: [
+        ["", "Unspecified"],
+        ["mobile", "Mobile"],
+        ["desktop", "Desktop"],
+        ["console", "Game console"],
+        ["router", "Router"],
+        ["tv", "Smart TV"],
+        ["other", "Other"]
+      ],
+      receiptPrefix: "Report received. Reference receipt: ",
+      errGeneric: "Unable to submit report. Please check your input and try again.",
+      errRate: "Too many submissions from your network. Please wait and try again.",
+      footer: "Read-only public status snapshot"
+    },
+    fa: {
+      skip: "پرش به محتوا",
+      defaultTitle: "وضعیت سرویس‌ها",
+      refresh: "به‌روزرسانی",
+      switchLang: "English",
+      overall: "وضعیت کلی",
+      services: "سرویس‌های منتشرشده",
+      noServices: "هنوز سرویسی برای نمایش عمومی انتخاب نشده است.",
+      maintenance: "نگهداری برنامه‌ریزی‌شده",
+      intakeTitle: "گزارش مشکل وب‌سایت یا بازی",
+      intakePrivacy: "گزارش‌ها محرمانه هستند و پس از پایان دوره نگهداری حذف می‌شوند. رمز عبور، توکن یا فایل پیوست ارسال نکنید.",
+      lblService: "سرویس (در صورت وارد کردن نام دامنه اختیاری است)",
+      otherService: "سایر وب‌سایت‌ها یا بازی‌ها",
+      lblHost: "نام دامنه وب‌سایت یا بازی",
+      hintHost: "مسیر و پارامترهای آدرس به‌صورت خودکار حذف می‌شوند.",
+      lblSymptom: "نوع مشکل",
+      lblTime: "زمان تقریبی (اختیاری)",
+      lblIsp: "اپراتور / اینترنت (اختیاری)",
+      lblDevice: "نوع دستگاه (اختیاری)",
+      lblNotes: "توضیح کوتاه (اختیاری، حداکثر ۲۸۰ کاراکتر)",
+      submit: "ارسال گزارش",
+      updatedAt: "زمان تولید اسنپ‌شات",
+      expiresAt: "اعتبار تا",
+      remaining: "زمان باقی‌مانده",
+      staleBanner: "اسنپ‌شات وضعیت منقضی شده یا ارتباط با پنل قطع است — امکان تأیید وضعیت فعلی وجود ندارد.",
+      staleBadge: "منقضی / تأییدنشده",
+      lastObs: "آخرین مشاهده",
+      noObs: "مشاهده جدیدی ثبت نشده",
+      coverage: "پوشش",
+      cov: { full: "کامل", partial: "جزئی", none: "بدون پوشش" },
+      states: { healthy: "سالم", degraded: "ناپایدار", down: "قطع", unknown: "نامشخص" },
+      symptoms: [
+        ["unreachable", "عدم اتصال / باز نشدن"],
+        ["slow", "کندی یا بافرینگ"],
+        ["blocked", "مسدودی یا محدودیت منطقه‌ای"],
+        ["game_disconnect", "قطع شدن بازی یا پکت‌لاس"],
+        ["dns_error", "خطای DNS"],
+        ["other", "سایر"]
+      ],
+      devices: [
+        ["", "نامشخص"],
+        ["mobile", "موبایل"],
+        ["desktop", "رایانه"],
+        ["console", "کنسول بازی"],
+        ["router", "روتر"],
+        ["tv", "تلویزیون هوشمند"],
+        ["other", "سایر"]
+      ],
+      receiptPrefix: "گزارش شما ثبت شد. کد پیگیری: ",
+      errGeneric: "ارسال گزارش ناموفق بود. لطفاً ورودی‌ها را بررسی کرده و دوباره تلاش کنید.",
+      errRate: "تعداد درخواست‌ها بیش از حد مجاز است. لطفاً کمی بعد دوباره تلاش کنید.",
+      footer: "صفحه عمومی وضعیت (فقط خواندنی)"
+    }
+  };
+
+  var lang = document.documentElement.lang === "fa" ? "fa" : "en";
+  var snapshot = null;
+  var fetchFailed = false;
+
+  function t() { return TEXT[lang] || TEXT.en; }
+
+  function formatTime(iso) {
+    if (!iso) return "";
+    var d = new Date(iso);
+    if (isNaN(d.getTime())) return iso;
+    try {
+      return d.toLocaleString(lang === "fa" ? "fa-IR" : "en-US", { hour12: false });
+    } catch (_) {
+      return d.toISOString();
+    }
+  }
+
+  function isExpired() {
+    if (fetchFailed || !snapshot || !snapshot.expires_at) return true;
+    var exp = Date.parse(snapshot.expires_at);
+    return isNaN(exp) || Date.now() >= exp;
+  }
+
+  function populateSelect(el, items, keepValue) {
+    var prev = keepValue ? el.value : "";
+    while (el.firstChild) el.removeChild(el.firstChild);
+    for (var i = 0; i < items.length; i++) {
+      var opt = document.createElement("option");
+      opt.value = items[i][0];
+      opt.textContent = items[i][1];
+      el.appendChild(opt);
+    }
+    if (keepValue && prev) el.value = prev;
+  }
+
+  function applyLocale() {
+    var dict = t();
+    document.documentElement.lang = lang;
+    document.documentElement.dir = lang === "fa" ? "rtl" : "ltr";
+    document.getElementById("skip-link").textContent = dict.skip;
+    document.getElementById("refresh-btn").textContent = dict.refresh;
+    document.getElementById("lang-btn").textContent = dict.switchLang;
+    document.getElementById("overall-label").textContent = dict.overall;
+    document.getElementById("services-heading").textContent = dict.services;
+    document.getElementById("maint-heading").textContent = dict.maintenance;
+    document.getElementById("intake-heading").textContent = dict.intakeTitle;
+    document.getElementById("intake-privacy").textContent = dict.intakePrivacy;
+    document.getElementById("lbl-service").textContent = dict.lblService;
+    document.getElementById("lbl-host").textContent = dict.lblHost;
+    document.getElementById("hint-host").textContent = dict.hintHost;
+    document.getElementById("lbl-symptom").textContent = dict.lblSymptom;
+    document.getElementById("lbl-time").textContent = dict.lblTime;
+    document.getElementById("lbl-isp").textContent = dict.lblIsp;
+    document.getElementById("lbl-device").textContent = dict.lblDevice;
+    document.getElementById("lbl-notes").textContent = dict.lblNotes;
+    document.getElementById("submit-btn").textContent = dict.submit;
+    document.getElementById("footer-note").textContent = dict.footer;
+    populateSelect(document.getElementById("rep-symptom"), dict.symptoms, true);
+    populateSelect(document.getElementById("rep-device"), dict.devices, true);
+    render();
+  }
+
+  function render() {
+    var dict = t();
+    var stale = isExpired();
+    var title = dict.defaultTitle;
+    if (snapshot) {
+      title = (lang === "fa" ? snapshot.title_fa : snapshot.title_en) || dict.defaultTitle;
+    }
+    document.getElementById("page-title").textContent = title;
+    document.title = title;
+
+    var staleAlert = document.getElementById("stale-alert");
+    if (stale && (snapshot || fetchFailed)) {
+      staleAlert.textContent = dict.staleBanner;
+      staleAlert.classList.remove("hidden");
+    } else {
+      staleAlert.classList.add("hidden");
+    }
+
+    var tsEl = document.getElementById("snapshot-timestamps");
+    var cdEl = document.getElementById("expiry-countdown");
+    if (snapshot && snapshot.generated_at) {
+      tsEl.textContent = dict.updatedAt + ": " + formatTime(snapshot.generated_at) + " · " + dict.expiresAt + ": " + formatTime(snapshot.expires_at);
+      var remSec = Math.max(0, Math.ceil((Date.parse(snapshot.expires_at) - Date.now()) / 1000));
+      cdEl.textContent = stale ? dict.staleBadge : (dict.remaining + ": " + remSec + "s");
+    } else {
+      tsEl.textContent = "";
+      cdEl.textContent = "";
+    }
+
+    var overallBadge = document.getElementById("overall-badge");
+    if (stale || !snapshot) {
+      overallBadge.className = "badge state-stale";
+      overallBadge.textContent = dict.staleBadge;
+    } else {
+      var st = snapshot.overall_state || "unknown";
+      overallBadge.className = "badge state-" + st;
+      overallBadge.textContent = dict.states[st] || dict.states.unknown;
+    }
+
+    var list = document.getElementById("service-list");
+    while (list.firstChild) list.removeChild(list.firstChild);
+    var services = (snapshot && Array.isArray(snapshot.services)) ? snapshot.services : [];
+    if (services.length === 0) {
+      var emptyLi = document.createElement("li");
+      emptyLi.className = "service-meta";
+      emptyLi.textContent = dict.noServices;
+      list.appendChild(emptyLi);
+    } else {
+      for (var i = 0; i < services.length; i++) {
+        var svc = services[i];
+        var li = document.createElement("li");
+        li.className = "service-item";
+
+        var left = document.createElement("div");
+        var nameEl = document.createElement("div");
+        nameEl.style.fontWeight = "600";
+        nameEl.textContent = (lang === "fa" ? (svc.label_fa || svc.label_en) : (svc.label_en || svc.label_fa)) || svc.id;
+        var meta = document.createElement("div");
+        meta.className = "service-meta";
+        var obsText = svc.last_observed_at ? (dict.lastObs + ": " + formatTime(svc.last_observed_at)) : dict.noObs;
+        var covText = dict.coverage + ": " + (dict.cov[svc.coverage] || dict.cov.none);
+        meta.textContent = obsText + " · " + covText;
+        left.appendChild(nameEl);
+        left.appendChild(meta);
+
+        var badge = document.createElement("span");
+        if (stale) {
+          badge.className = "badge state-stale";
+          badge.textContent = dict.staleBadge;
+        } else {
+          var sst = svc.state || "unknown";
+          badge.className = "badge state-" + sst;
+          badge.textContent = dict.states[sst] || dict.states.unknown;
+        }
+
+        li.appendChild(left);
+        li.appendChild(badge);
+        list.appendChild(li);
+      }
+    }
+
+    var maintSec = document.getElementById("maintenance-section");
+    var maintList = document.getElementById("maint-list");
+    while (maintList.firstChild) maintList.removeChild(maintList.firstChild);
+    var maint = (snapshot && Array.isArray(snapshot.maintenance)) ? snapshot.maintenance : [];
+    if (maint.length > 0 && !stale) {
+      maintSec.classList.remove("hidden");
+      for (var j = 0; j < maint.length; j++) {
+        var m = maint[j];
+        var box = document.createElement("div");
+        box.className = "maint-item";
+        var mt = document.createElement("strong");
+        mt.textContent = (lang === "fa" ? (m.title_fa || m.title_en) : (m.title_en || m.title_fa)) || "";
+        var mw = document.createElement("div");
+        mw.className = "service-meta";
+        mw.textContent = formatTime(m.starts_at) + " — " + formatTime(m.ends_at);
+        var mp = document.createElement("p");
+        mp.textContent = (lang === "fa" ? (m.summary_fa || m.summary_en) : (m.summary_en || m.summary_fa)) || "";
+        box.appendChild(mt);
+        box.appendChild(mw);
+        box.appendChild(mp);
+        maintList.appendChild(box);
+      }
+    } else {
+      maintSec.classList.add("hidden");
+    }
+
+    var mainEl = document.getElementById("main-content");
+    var intakeSec = document.getElementById("intake-section");
+    if (snapshot && snapshot.intake_enabled) {
+      intakeSec.classList.remove("hidden");
+      mainEl.classList.add("with-intake");
+      var svcOpts = [["", dict.otherService]];
+      for (var k = 0; k < services.length; k++) {
+        var s = services[k];
+        svcOpts.push([s.id, (lang === "fa" ? (s.label_fa || s.label_en) : (s.label_en || s.label_fa)) || s.id]);
+      }
+      populateSelect(document.getElementById("rep-service"), svcOpts, true);
+    } else {
+      intakeSec.classList.add("hidden");
+      mainEl.classList.remove("with-intake");
+    }
+  }
+
+  function loadStatus() {
+    fetch("./status", { cache: "no-store", credentials: "omit" })
+      .then(function (res) {
+        if (!res.ok) throw new Error("status " + res.status);
+        return res.json();
+      })
+      .then(function (data) {
+        snapshot = data;
+        fetchFailed = false;
+        render();
+      })
+      .catch(function () {
+        fetchFailed = true;
+        render();
+      });
+  }
+
+  document.getElementById("refresh-btn").addEventListener("click", loadStatus);
+  document.getElementById("lang-btn").addEventListener("click", function () {
+    lang = lang === "fa" ? "en" : "fa";
+    applyLocale();
+  });
+
+  document.getElementById("report-form").addEventListener("submit", function (ev) {
+    ev.preventDefault();
+    var dict = t();
+    var resultEl = document.getElementById("form-result");
+    resultEl.className = "hidden";
+    resultEl.textContent = "";
+
+    var body = {
+      service_id: document.getElementById("rep-service").value.trim(),
+      hostname: document.getElementById("rep-host").value.trim(),
+      symptom: document.getElementById("rep-symptom").value.trim(),
+      isp: document.getElementById("rep-isp").value.trim(),
+      device_class: document.getElementById("rep-device").value.trim(),
+      notes: document.getElementById("rep-notes").value.trim()
+    };
+    var timeVal = document.getElementById("rep-time").value.trim();
+    if (timeVal) {
+      var parsed = new Date(timeVal);
+      if (!isNaN(parsed.getTime())) body.occurred_at = parsed.toISOString();
+    }
+
+    fetch("./reports", {
+      method: "POST",
+      credentials: "omit",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(body)
+    })
+      .then(function (res) {
+        return res.json().catch(function () { return {}; }).then(function (data) {
+          return { status: res.status, ok: res.ok, data: data };
+        });
+      })
+      .then(function (r) {
+        if (r.ok && r.data && r.data.receipt) {
+          resultEl.className = "receipt-box";
+          resultEl.textContent = dict.receiptPrefix + r.data.receipt;
+          document.getElementById("report-form").reset();
+          return;
+        }
+        resultEl.className = "err-box";
+        resultEl.textContent = r.status === 429 ? dict.errRate : ((r.data && r.data.error) || dict.errGeneric);
+      })
+      .catch(function () {
+        resultEl.className = "err-box";
+        resultEl.textContent = dict.errGeneric;
+      });
+  });
+
+  applyLocale();
+  loadStatus();
+
+  setInterval(function () {
+    if (!snapshot) return;
+    render();
+    var exp = Date.parse(snapshot.expires_at);
+    if (!isNaN(exp) && Date.now() >= exp - 5000 && !fetchFailed) {
+      loadStatus();
+    }
+  }, 1000);
+})();
+</script>
+</body>
+</html>

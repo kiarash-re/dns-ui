@@ -4,6 +4,7 @@ import { AnalyticsChart, ChartSeries, chartColors } from '../analytics-chart';
 import { getLang, t } from '../i18n';
 import { openNodeStatsModal } from '../node-stats-modal';
 import { runPolicyReviewFlow } from '../policy-review';
+import { mountPacketWayCosts } from '../packetway-costs';
 
 interface Node { id: number; name: string; local?: boolean }
 interface Volume { up: number; down: number; total: number }
@@ -1273,6 +1274,7 @@ start(() => {
     draw();
   });
   new MutationObserver(draw).observe(document.documentElement, { attributes: true, attributeFilter: ['data-theme', 'style'] });
+  mountPacketWayCosts();
   void load();
   window.setInterval(() => { if (!document.hidden) void load(true); }, 60000);
   window.setInterval(() => { void loadLive(); }, 5000);

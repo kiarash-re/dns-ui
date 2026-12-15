@@ -10,6 +10,7 @@ import (
 	"github.com/miekg/dns"
 
 	"github.com/Sir-MmD/dns-ui/internal/match"
+	"github.com/Sir-MmD/dns-ui/internal/packetway"
 )
 
 // Target is where a group forwards to: the address clients get for L7.
@@ -23,6 +24,7 @@ type Target struct {
 
 // GroupRule is a compiled DNS group.
 type GroupRule struct {
+	Packetway       *packetway.Policy `json:"packetway,omitempty"`
 	PreferredNodeID int64
 	ID              int64
 	Name            string

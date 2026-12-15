@@ -43,6 +43,7 @@ func BackupName(encrypted bool) string {
 // ---- v2 PostgreSQL snapshot schema ----
 
 type backupSnapshot struct {
+	Packetway              packetwayBackup   `json:"packetway,omitempty"`
 	Version                int               `json:"version"`
 	CreatedAt              time.Time         `json:"created_at"`
 	Settings               []snapSetting     `json:"settings"`
@@ -557,6 +558,9 @@ func (p *Panel) exportSnapshot(ctx context.Context) (*backupSnapshot, error) {
 	}
 	rows.Close()
 
+	if err := exportPacketway(ctx, tx, &snap.Packetway); err != nil {
+		return nil, fmt.Errorf("packetway: %w", err)
+	}
 	for _, table := range snap.analyticsTables() {
 		if err := tx.QueryRow(ctx, `SELECT COALESCE(jsonb_agg(t), '[]'::jsonb) FROM `+table.name+` t`).Scan(table.data); err != nil {
 			return nil, fmt.Errorf("%s: %w", table.name, err)
@@ -722,6 +726,9 @@ func importSnapshotTx(ctx context.Context, tx pgx.Tx, snap *backupSnapshot) erro
 		return fmt.Errorf("truncate: %w", err)
 	}
 
+	if err := restorePacketway(ctx, tx, snap.Packetway); err != nil {
+		return fmt.Errorf("packetway: %w", err)
+	}
 	for _, r := range snap.Settings {
 		if _, err := tx.Exec(ctx, `INSERT INTO settings(key, value) VALUES($1, $2::jsonb)`, r.Key, jsonOrDefault(r.Value, "{}")); err != nil {
 			return fmt.Errorf("settings %s: %w", r.Key, err)
