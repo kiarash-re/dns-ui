@@ -118,6 +118,8 @@ func TestApplyGRE4WithKeyAndMSS(t *testing.T) {
 	}
 
 	want := []cmdCall{
+		{name: "ip", args: []string{"-o", "addr", "show"}},
+		{name: "ip", args: []string{"-d", "-o", "link", "show"}},
 		{name: "modprobe", args: []string{"ip_gre"}},
 		{name: "ip", args: []string{"-d", "-o", "link", "show", "dev", "dnsgre2"}},
 		{name: "ip", args: []string{"link", "del", "dev", "dnsgre2"}},
@@ -143,6 +145,8 @@ func TestApplyGRE6InnerIPv6(t *testing.T) {
 	}
 
 	want := []cmdCall{
+		{name: "ip", args: []string{"-o", "addr", "show"}},
+		{name: "ip", args: []string{"-d", "-o", "link", "show"}},
 		{name: "modprobe", args: []string{"ip6_gre"}},
 		{name: "ip", args: []string{"-d", "-o", "link", "show", "dev", "dnsgre3"}},
 		{name: "ip", args: []string{"link", "del", "dev", "dnsgre3"}},
@@ -174,6 +178,8 @@ func TestApplyGRE4InnerIPv6NoKeyNoMSS(t *testing.T) {
 	}
 
 	want := []cmdCall{
+		{name: "ip", args: []string{"-o", "addr", "show"}},
+		{name: "ip", args: []string{"-d", "-o", "link", "show"}},
 		{name: "modprobe", args: []string{"ip_gre"}},
 		{name: "ip", args: []string{"-d", "-o", "link", "show", "dev", "dnsgre2"}},
 		{name: "ip", args: []string{"link", "del", "dev", "dnsgre2"}},
@@ -208,6 +214,62 @@ func TestApplyRefusesNonGREInterface(t *testing.T) {
 		if c.name == "ip" && len(c.args) >= 2 && c.args[0] == "link" && c.args[1] == "del" {
 			t.Fatalf("unexpected ip link del on non-GRE interface wg0")
 		}
+	}
+}
+
+func TestCheckHostConflictsInnerSubnetOverlap(t *testing.T) {
+	r := newFakeLinuxRunner()
+	r.runHandler = func(name string, args []string) ([]byte, error) {
+		if name == "ip" && len(args) == 3 && args[0] == "-o" && args[1] == "addr" && args[2] == "show" {
+			return []byte("4: gre3    inet 10.250.2.1/30 scope global gre3\\       valid_lft forever\n"), nil
+		}
+		return nil, nil
+	}
+	mgr := NewManager(r)
+	err := mgr.CheckHostConflicts(context.Background(), sampleGRE4Spec())
+	if err == nil || !strings.Contains(err.Error(), "overlaps with existing address") || !strings.Contains(err.Error(), "gre3") {
+		t.Fatalf("expected inner subnet overlap error with gre3, got: %v", err)
+	}
+
+	// Same interface recreating itself must be allowed.
+	selfSpec := sampleGRE4Spec()
+	selfSpec.Interface = "gre3"
+	if err := mgr.CheckHostConflicts(context.Background(), selfSpec); err != nil {
+		t.Fatalf("expected self-interface recreation to be allowed, got: %v", err)
+	}
+}
+
+func TestCheckHostConflictsOuterEndpointsAndKey(t *testing.T) {
+	r := newFakeLinuxRunner()
+	r.runHandler = func(name string, args []string) ([]byte, error) {
+		if name == "ip" && len(args) == 4 && args[0] == "-d" && args[1] == "-o" && args[2] == "link" && args[3] == "show" {
+			// Dotted-quad key 0.0.16.146 == 4242, plus a keyless tunnel on gre1.
+			return []byte(
+				"4: gre3@NONE: <POINTOPOINT,NOARP,UP> mtu 1400 link/gre 203.0.113.10 peer 198.51.100.20 gre remote 198.51.100.20 local 203.0.113.10 ttl 64 ikey 0.0.16.146 okey 0.0.16.146\n" +
+					"5: gre1@NONE: <POINTOPOINT,NOARP,UP> mtu 1400 link/gre 203.0.113.10 peer 198.51.100.20 gre remote 198.51.100.20 local 203.0.113.10 ttl 64\n",
+			), nil
+		}
+		return nil, nil
+	}
+	mgr := NewManager(r)
+
+	// Same (local, remote, key=4242) must conflict with gre3.
+	if err := mgr.CheckHostConflicts(context.Background(), sampleGRE4Spec()); err == nil || !strings.Contains(err.Error(), "gre3") {
+		t.Fatalf("expected outer+key conflict with gre3, got: %v", err)
+	}
+
+	// Same (local, remote, key=0) must conflict with gre1.
+	keyless := sampleGRE4Spec()
+	keyless.Key = 0
+	if err := mgr.CheckHostConflicts(context.Background(), keyless); err == nil || !strings.Contains(err.Error(), "gre1") {
+		t.Fatalf("expected keyless outer conflict with gre1, got: %v", err)
+	}
+
+	// Different GRE key (20974) must coexist cleanly!
+	uniqueKey := sampleGRE4Spec()
+	uniqueKey.Key = 20974
+	if err := mgr.CheckHostConflicts(context.Background(), uniqueKey); err != nil {
+		t.Fatalf("expected unique GRE key to coexist, got: %v", err)
 	}
 }
 

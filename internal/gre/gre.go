@@ -366,6 +366,10 @@ func (m *Manager) Apply(ctx context.Context, spec Spec) error {
 		return errNonLinux
 	}
 
+	if err := m.CheckHostConflicts(ctx, spec); err != nil {
+		return err
+	}
+
 	modName := "ip_gre"
 	if vs.mode == ModeGRE6 {
 		modName = "ip6_gre"
@@ -684,4 +688,170 @@ func isGRELinkOutput(out string) bool {
 		}
 	}
 	return false
+}
+
+// HostUsedPrefixes returns all IPv4/IPv6 prefixes currently assigned on host interfaces
+// other than excludeIface (best-effort; returns nil on non-Linux or command error).
+func (m *Manager) HostUsedPrefixes(ctx context.Context, excludeIface string) []netip.Prefix {
+	if m.runner.GOOS() != "linux" {
+		return nil
+	}
+	out, err := m.runner.Run(ctx, "ip", "-o", "addr", "show")
+	if err != nil {
+		return nil
+	}
+	excl := strings.ToLower(strings.TrimSpace(excludeIface))
+	var prefixes []netip.Prefix
+	for _, line := range strings.Split(string(out), "\n") {
+		ifname, pfx, ok := parseIPAddrShowLine(line)
+		if !ok {
+			continue
+		}
+		if excl != "" && strings.ToLower(ifname) == excl {
+			continue
+		}
+		prefixes = append(prefixes, pfx)
+	}
+	return prefixes
+}
+
+// CheckHostConflicts verifies that spec does not collide with any existing host interface
+// (excluding spec.Interface itself):
+//  1. Inner subnet must not overlap any IPv4/IPv6 prefix already assigned on another host interface.
+//  2. Outer (local, remote, key) tuple must not collide with an existing GRE/IP6GRE tunnel on the host.
+func (m *Manager) CheckHostConflicts(ctx context.Context, spec Spec) error {
+	vs, err := spec.parseAndValidate()
+	if err != nil {
+		return err
+	}
+	if m.runner.GOOS() != "linux" {
+		return nil
+	}
+	selfLower := strings.ToLower(vs.iface)
+
+	// 1. Check inner subnet overlap against all host interface addresses.
+	if out, err := m.runner.Run(ctx, "ip", "-o", "addr", "show"); err == nil {
+		for _, line := range strings.Split(string(out), "\n") {
+			ifname, pfx, ok := parseIPAddrShowLine(line)
+			if !ok || strings.ToLower(ifname) == selfLower {
+				continue
+			}
+			if pfx.Overlaps(vs.innerCIDR) {
+				return fmt.Errorf("inner subnet %s overlaps with existing address %s on host interface %s", vs.innerCIDR, pfx, ifname)
+			}
+		}
+	}
+
+	// 2. Check outer (local, remote, key) tuple against all host GRE/IP6GRE tunnels.
+	if out, err := m.runner.Run(ctx, "ip", "-d", "-o", "link", "show"); err == nil {
+		wantType := "gre"
+		if vs.mode == ModeGRE6 {
+			wantType = "ip6gre"
+		}
+		for _, line := range strings.Split(string(out), "\n") {
+			ifname, linkType, localAddr, remoteAddr, key, ok := parseGRELinkDetailLine(line)
+			if !ok || strings.ToLower(ifname) == selfLower {
+				continue
+			}
+			if linkType != wantType {
+				continue
+			}
+			if localAddr == vs.localOuter && remoteAddr == vs.remoteOuter && key == vs.key {
+				return fmt.Errorf("outer endpoints %s <-> %s (key=%d) already in use by host GRE interface %s; set a unique GRE key to coexist", vs.localOuter, vs.remoteOuter, vs.key, ifname)
+			}
+		}
+	}
+	return nil
+}
+
+// parseIPAddrShowLine parses a single line of `ip -o addr show`.
+// Example: "4: gre3    inet 10.247.203.2/30 scope global gre3\       valid_lft forever preferred_lft forever"
+func parseIPAddrShowLine(line string) (ifname string, pfx netip.Prefix, ok bool) {
+	fields := strings.Fields(line)
+	if len(fields) < 4 {
+		return "", netip.Prefix{}, false
+	}
+	ifname = cleanIfaceToken(fields[1])
+	if ifname == "" {
+		return "", netip.Prefix{}, false
+	}
+	for i := 2; i < len(fields)-1; i++ {
+		if fields[i] == "inet" || fields[i] == "inet6" {
+			raw := fields[i+1]
+			// Handle point-to-point "10.0.0.1" + "peer" + "10.0.0.2/30" or plain "10.0.0.1/30".
+			if p, err := netip.ParsePrefix(raw); err == nil {
+				return ifname, p, true
+			}
+			if a, err := netip.ParseAddr(raw); err == nil {
+				bits := 32
+				if a.Is6() {
+					bits = 128
+				}
+				return ifname, netip.PrefixFrom(a, bits), true
+			}
+		}
+	}
+	return "", netip.Prefix{}, false
+}
+
+// parseGRELinkDetailLine parses a single line of `ip -d -o link show` for GRE/IP6GRE interfaces.
+// Example: "4: gre3@NONE: <POINTOPOINT,NOARP,UP> ... link/gre 193.228.168.148 peer 89.58.25.226 ... gre remote 89.58.25.226 local 193.228.168.148 ttl 64 ikey 0.0.81.238 okey 0.0.81.238"
+func parseGRELinkDetailLine(line string) (ifname, linkType string, localAddr, remoteAddr netip.Addr, key uint32, ok bool) {
+	fields := strings.Fields(line)
+	if len(fields) < 5 {
+		return "", "", netip.Addr{}, netip.Addr{}, 0, false
+	}
+	ifname = cleanIfaceToken(fields[1])
+	if ifname == "" {
+		return "", "", netip.Addr{}, netip.Addr{}, 0, false
+	}
+	for i := 2; i < len(fields); i++ {
+		tok := strings.ToLower(fields[i])
+		if tok == "gre" || tok == "ip6gre" {
+			linkType = tok
+			// Parse key-value pairs following linkType.
+			for j := i + 1; j < len(fields)-1; j++ {
+				k := strings.ToLower(fields[j])
+				v := fields[j+1]
+				switch k {
+				case "local":
+					if a, err := netip.ParseAddr(v); err == nil {
+						localAddr = a
+					}
+				case "remote":
+					if a, err := netip.ParseAddr(v); err == nil {
+						remoteAddr = a
+					}
+				case "key", "ikey", "okey":
+					if parsed, valid := parseGREKeyToken(v); valid && key == 0 {
+						key = parsed
+					}
+				}
+			}
+			break
+		}
+	}
+	if linkType == "" || !localAddr.IsValid() || !remoteAddr.IsValid() {
+		return "", "", netip.Addr{}, netip.Addr{}, 0, false
+	}
+	return ifname, linkType, localAddr, remoteAddr, key, true
+}
+
+func cleanIfaceToken(tok string) string {
+	s := strings.TrimSuffix(strings.TrimSpace(tok), ":")
+	if at := strings.IndexByte(s, '@'); at >= 0 {
+		s = s[:at]
+	}
+	return s
+}
+
+func parseGREKeyToken(raw string) (uint32, bool) {
+	if n, err := strconv.ParseUint(raw, 10, 32); err == nil {
+		return uint32(n), true
+	}
+	if a, err := netip.ParseAddr(raw); err == nil && a.Is4() {
+		b := a.As4()
+		return binary.BigEndian.Uint32(b[:]), true
+	}
+	return 0, false
 }

@@ -113,6 +113,10 @@ func classifyGREFailureHint(err error, cfg store.NodeGREConfig) string {
 	}
 	msg := strings.ToLower(err.Error())
 	switch {
+	case strings.Contains(msg, "already in use by host gre interface") || strings.Contains(msg, "file exists"):
+		return "An existing GRE tunnel on this host already uses the same outer IP pair. Set a unique GRE key (e.g. 20974) in Advanced options so both tunnels can coexist."
+	case strings.Contains(msg, "overlaps with existing address"):
+		return "The chosen inner tunnel subnet overlaps an IP already configured on another interface on this host. Choose an unused inner subnet (e.g. 10.251.x.0/30)."
 	case strings.Contains(msg, "require linux"):
 		return "GRE tunnels require Linux hosts with iproute2 installed on both the panel and the remote node."
 	case strings.Contains(msg, "operation not permitted") || strings.Contains(msg, "permission denied") || strings.Contains(msg, "cap_net_admin"):
@@ -158,9 +162,9 @@ func checkNodeGRECollisions(nodeID int64, cfg store.NodeGREConfig, allNodes []*s
 	return nil
 }
 
-func suggestNodeGREDefaults(n, local *store.Node, allNodes []*store.Node) map[string]store.NodeGREConfig {
+func suggestNodeGREDefaults(n, local *store.Node, allNodes []*store.Node, hostUsed ...netip.Prefix) map[string]store.NodeGREConfig {
 	usedIfaces := map[string]bool{}
-	var usedPrefixes []netip.Prefix
+	usedPrefixes := append([]netip.Prefix(nil), hostUsed...)
 	for _, other := range allNodes {
 		if other == nil || other.ID == n.ID || !other.MgmtGRE.IsConfigured() {
 			continue
@@ -461,7 +465,7 @@ func (w *webServer) getNodeGRE(rw http.ResponseWriter, r *http.Request) {
 		"node_error":       nodeError,
 		"detected_panel_v4": detectedV4,
 		"detected_panel_v6": detectedV6,
-		"defaults":         suggestNodeGREDefaults(n, local, allNodes),
+		"defaults":         suggestNodeGREDefaults(n, local, allNodes, mgr.HostUsedPrefixes(r.Context(), n.MgmtGRE.Interface)...),
 	})
 }
 
@@ -564,6 +568,19 @@ func (w *webServer) executeGREApply(r *http.Request, nodeID int64, rawCfg store.
 			Stages:   stages,
 			Error:    errMsg,
 			Hint:     classifyGREFailureHint(errors.New(errMsg), cfg),
+		}
+	}
+
+	if err := mgr.CheckHostConflicts(r.Context(), panelGRESpec(cfg)); err != nil {
+		addStage("validate", "Validate configuration & preflight", "failed", "", err.Error(), t1)
+		return http.StatusConflict, greApplyResponse{
+			OK:       false,
+			MgmtMode: n.EffectiveMgmtMode(),
+			Config:   n.MgmtGRE,
+			State:    n.MgmtGREState,
+			Stages:   stages,
+			Error:    err.Error(),
+			Hint:     classifyGREFailureHint(err, cfg),
 		}
 	}
 
