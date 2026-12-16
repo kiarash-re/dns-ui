@@ -41,6 +41,7 @@ type Panel struct {
 	packetMu              sync.Mutex
 	pwPublic              packetwayPublicState
 	pwSnapshot            atomic.Pointer[routingSnapshot]
+	edgeQuality           atomic.Pointer[edgeQualityStatus]
 	packetwayObservations func() []packetwayHealthObservation // immutable A3 snapshot provider, installed before startup
 	standbyEvents         chan struct{}
 
@@ -287,7 +288,8 @@ func (p *Panel) Run(ctx context.Context) error {
 	defer p.web.stop()
 	// after p.web is set: a certificate renewal restarts the web server, and a node update
 	// gives the node the panel's download address
-	workersWG.Add(5)
+	workersWG.Add(6)
+	go func() { defer workersWG.Done(); p.runEdgeQuality(workersCtx) }()
 	go func() { defer workersWG.Done(); p.runStandby(workersCtx) }()
 	if provider, _, _ := p.downloadHooks(); provider != nil {
 		p.NotifyStandbyHealth()

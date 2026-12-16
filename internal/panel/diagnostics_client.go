@@ -274,6 +274,7 @@ func (p *Panel) diagnoseClientDomainsAt(
 	}
 
 	// Load observations only. Client diagnostics cannot initiate probes.
+	policy := p.diagnosticPolicy()
 	probes := make(map[string]ProbeEvidence)
 	if len(domainSet) > 0 {
 		domains := make([]string, 0, len(domainSet))
@@ -282,13 +283,13 @@ func (p *Panel) diagnoseClientDomainsAt(
 		}
 		if cached, err := p.DB.GetDomainProbesMap(ctx, domains); err == nil {
 			for _, v := range cached {
-				pe := probeEvidenceFromStore(v, now, defaultProbeFreshTTL)
+				pe := policy.probeEvidenceFromStore(v, now, defaultProbeFreshTTL)
 				probes[pe.Domain] = pe
 			}
 		}
 	}
 
-	classified, summary, reportCov, incompleteNodes := classifyScopedEvidence(scopedEvidenceInput{
+	classified, summary, reportCov, incompleteNodes := classifyScopedEvidence(scopedEvidenceInput{Policy: policy,
 		Now:                   now,
 		WindowStart:           since,
 		SettlingGrace:         defaultEvidenceSettlingGrace,

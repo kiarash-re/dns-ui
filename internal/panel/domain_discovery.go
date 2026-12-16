@@ -32,15 +32,18 @@ const (
 
 // DiscoverySettings configures scheduled dual-vantage domain discovery.
 type DiscoverySettings struct {
-	Enabled        bool  `json:"enabled"`
-	IntervalHours  int   `json:"interval_hours"`  // default 6, clamped [1, 24]
-	MinHits        int   `json:"min_hits"`        // default 5, clamped [1, 1000]
-	MaxPerHour     int   `json:"max_per_hour"`    // default 100, clamped [1, 100]
-	Concurrency    int   `json:"concurrency"`     // default 4, clamped [1, 4]
-	IRNodeID       int64 `json:"ir_node_id"`      // 0 = auto-select Iran node (or local if IR)
-	ForeignNodeID  int64 `json:"foreign_node_id"` // 0 = auto-select non-IR online node
-	NotifyTelegram bool  `json:"notify_telegram"`
-	LastRun        int64 `json:"last_run,omitempty"`
+	DirectQualityEnabled bool    `json:"direct_quality_enabled"`
+	DirectMaxLatencyMS   int64   `json:"direct_max_latency_ms"`
+	DirectMaxRatio       float64 `json:"direct_max_ratio"`
+	Enabled              bool    `json:"enabled"`
+	IntervalHours        int     `json:"interval_hours"`  // default 6, clamped [1, 24]
+	MinHits              int     `json:"min_hits"`        // default 5, clamped [1, 1000]
+	MaxPerHour           int     `json:"max_per_hour"`    // default 100, clamped [1, 100]
+	Concurrency          int     `json:"concurrency"`     // default 4, clamped [1, 4]
+	IRNodeID             int64   `json:"ir_node_id"`      // 0 = auto-select Iran node (or local if IR)
+	ForeignNodeID        int64   `json:"foreign_node_id"` // 0 = auto-select non-IR online node
+	NotifyTelegram       bool    `json:"notify_telegram"`
+	LastRun              int64   `json:"last_run,omitempty"`
 }
 
 func defaultDiscoverySettings() DiscoverySettings {
@@ -53,6 +56,14 @@ func defaultDiscoverySettings() DiscoverySettings {
 }
 
 func (s DiscoverySettings) normalized() DiscoverySettings {
+	if s.DirectMaxLatencyMS <= 0 {
+		s.DirectMaxLatencyMS = 400
+	}
+	s.DirectMaxLatencyMS = min(s.DirectMaxLatencyMS, discoveryProbeTimeout.Milliseconds())
+	if s.DirectMaxRatio < 1 {
+		s.DirectMaxRatio = 2
+	}
+	s.DirectMaxRatio = min(s.DirectMaxRatio, 100)
 	if s.IntervalHours <= 0 {
 		s.IntervalHours = discoveryDefaultIntervalH
 	}
@@ -107,7 +118,7 @@ type DualVantageCoverage struct {
 type DualVantageProbeResult struct {
 	Domain         string                  `json:"domain"`
 	RootDomain     string                  `json:"root_domain"`
-	Status         string                  `json:"status"` // open | filtered | sanctioned | non_http | inconclusive
+	Status         string                  `json:"status"` // open | degraded_direct | filtered | sanctioned | non_http | inconclusive
 	Reason         string                  `json:"reason"`
 	Confidence     string                  `json:"confidence"` // high | medium | low
 	Coverage       DualVantageCoverage     `json:"coverage"`
@@ -123,47 +134,49 @@ type DualVantageProbeResult struct {
 
 // DiscoveryReviewRequest is the input for previewing, validating, applying, retrying, or rolling back a policy review action.
 type DiscoveryReviewRequest struct {
-	automationID     string // Set only by the internal M7 executor.
-	Domain           string `json:"domain"`
-	Action           string `json:"action"` // add_to_group | exclude_from_group | move_to_l4 | global_bypass | ignore | restore
-	GroupID          int64  `json:"group_id"`
-	Pattern          string `json:"pattern"`
-	TargetGroupID    int64  `json:"target_group_id,omitempty"`
-	Mode             string `json:"mode,omitempty"` // preview | validate | apply (default) | retry | rollback
-	OperationID      string `json:"operation_id,omitempty"`
-	ExpectedRevision string `json:"expected_revision,omitempty"`
-	RollbackOf       string `json:"rollback_of,omitempty"`
-	ConfirmGlobal    bool   `json:"confirm_global,omitempty"`
-	ConfirmWildcard  bool   `json:"confirm_wildcard,omitempty"`
+	automationID      string // Set only by the internal M7 executor.
+	Domain            string `json:"domain"`
+	Action            string `json:"action"` // add_to_group | exclude_from_group | move_to_l4 | global_bypass | ignore | restore
+	GroupID           int64  `json:"group_id"`
+	Pattern           string `json:"pattern"`
+	TargetGroupID     int64  `json:"target_group_id,omitempty"`
+	Mode              string `json:"mode,omitempty"` // preview | validate | apply (default) | retry | rollback
+	OperationID       string `json:"operation_id,omitempty"`
+	ExpectedRevision  string `json:"expected_revision,omitempty"`
+	RollbackOf        string `json:"rollback_of,omitempty"`
+	ConfirmBypassRisk bool   `json:"confirm_bypass_risk,omitempty"`
+	ConfirmGlobal     bool   `json:"confirm_global,omitempty"`
+	ConfirmWildcard   bool   `json:"confirm_wildcard,omitempty"`
 }
 
 // DiscoveryReviewResult summarizes a previewed, validated, applied, retried, or rolled-back policy review action.
 type DiscoveryReviewResult struct {
-	OK                      bool               `json:"ok"`
-	Domain                  string             `json:"domain"`
-	Action                  string             `json:"action"`
-	Pattern                 string             `json:"pattern,omitempty"`
-	GroupID                 int64              `json:"group_id,omitempty"`
-	GroupName               string             `json:"group_name,omitempty"`
-	TargetGroupID           int64              `json:"target_group_id,omitempty"`
-	TargetGroupName         string             `json:"target_group_name,omitempty"`
-	Mode                    string             `json:"mode"`
-	Revision                string             `json:"revision"`
-	OperationID             string             `json:"operation_id,omitempty"`
-	Scope                   string             `json:"scope"`
-	Before                  EffectiveRoute     `json:"before"`
-	After                   EffectiveRoute     `json:"after"`
-	RollbackHint            string             `json:"rollback_hint,omitempty"`
-	Warnings                []string           `json:"warnings,omitempty"`
-	RequiresConfirmGlobal   bool               `json:"requires_confirm_global,omitempty"`
-	RequiresConfirmWildcard bool               `json:"requires_confirm_wildcard,omitempty"`
-	Persisted               bool               `json:"persisted"`
-	Applied                 bool               `json:"applied"`
-	Partial                 bool               `json:"partial"`
-	ReconcileError          string             `json:"reconcile_error,omitempty"`
-	Nodes                   []PolicyNodeStatus `json:"nodes,omitempty"`
-	State                   string             `json:"state,omitempty"`
-	Changed                 bool               `json:"changed"`
+	OK                        bool               `json:"ok"`
+	Domain                    string             `json:"domain"`
+	Action                    string             `json:"action"`
+	Pattern                   string             `json:"pattern,omitempty"`
+	GroupID                   int64              `json:"group_id,omitempty"`
+	GroupName                 string             `json:"group_name,omitempty"`
+	TargetGroupID             int64              `json:"target_group_id,omitempty"`
+	TargetGroupName           string             `json:"target_group_name,omitempty"`
+	Mode                      string             `json:"mode"`
+	Revision                  string             `json:"revision"`
+	OperationID               string             `json:"operation_id,omitempty"`
+	Scope                     string             `json:"scope"`
+	Before                    EffectiveRoute     `json:"before"`
+	After                     EffectiveRoute     `json:"after"`
+	RollbackHint              string             `json:"rollback_hint,omitempty"`
+	Warnings                  []string           `json:"warnings,omitempty"`
+	RequiresConfirmBypassRisk bool               `json:"requires_confirm_bypass_risk,omitempty"`
+	RequiresConfirmGlobal     bool               `json:"requires_confirm_global,omitempty"`
+	RequiresConfirmWildcard   bool               `json:"requires_confirm_wildcard,omitempty"`
+	Persisted                 bool               `json:"persisted"`
+	Applied                   bool               `json:"applied"`
+	Partial                   bool               `json:"partial"`
+	ReconcileError            string             `json:"reconcile_error,omitempty"`
+	Nodes                     []PolicyNodeStatus `json:"nodes,omitempty"`
+	State                     string             `json:"state,omitempty"`
+	Changed                   bool               `json:"changed"`
 }
 
 // DiscoveryReviewResponse is kept as an alias for backward source compatibility.
@@ -288,6 +301,80 @@ func ClassifyDualVantage(ir, foreign probe.DomainProbeResult) (status, reason st
 	return "inconclusive", "Insufficient signal to classify"
 }
 
+// Only judge quality after both vantages establish clean HTTP reachability.
+// Latency includes DNS, TCP, TLS and the bounded response read, not only TTFB.
+func (s DiscoverySettings) classifyDualVantage(ir, foreign probe.DomainProbeResult) (string, string) {
+	status, reason := ClassifyDualVantage(ir, foreign)
+	if !s.DirectQualityEnabled || status != "open" {
+		return status, reason
+	}
+	s = s.normalized()
+	if ir.LatencyMS > s.DirectMaxLatencyMS ||
+		(foreign.LatencyMS > 0 && float64(ir.LatencyMS) > s.DirectMaxRatio*float64(foreign.LatencyMS)) {
+		return "degraded_direct", fmt.Sprintf("Iran %d ms vs Foreign %d ms. Iran exceeds the %d ms or %gx latency limit.", ir.LatencyMS, foreign.LatencyMS, s.DirectMaxLatencyMS, s.DirectMaxRatio)
+	}
+	if ir.LatencyMS <= 0 || foreign.LatencyMS <= 0 {
+		return "inconclusive", "Missing dual-vantage latency measurement"
+	}
+	return status, reason
+}
+
+// Recheck earlier open observations under current limits. Never upgrade a
+// negative result without a new probe, or rewrite the measurement history.
+func effectiveProbeStatus(dp store.DomainProbe, settings DiscoverySettings) string {
+	if !settings.DirectQualityEnabled || dp.Status != "open" {
+		return dp.Status
+	}
+	var ir, foreign probe.DomainProbeResult
+	if json.Unmarshal(dp.IRResult, &ir) != nil || json.Unmarshal(dp.ForeignResult, &foreign) != nil {
+		return "inconclusive"
+	}
+	status, _ := settings.classifyDualVantage(ir, foreign)
+	return status
+}
+
+// The list filter and totals describe the stored classification. Report the
+// current assessment separately when limits have changed since that probe.
+func (p *Panel) assessDiscoveryList(items []store.DomainProbe) DiscoverySettings {
+	settings := p.loadDiscoverySettings()
+	for i, dp := range items {
+		if status := effectiveProbeStatus(dp, settings); status != dp.Status {
+			items[i].QualityStatus = status
+		}
+	}
+	return settings
+}
+
+// Domain traffic rows only include the stored status. Reassess open rows in
+// one batch so the analytics page, domain detail and MCP agree after opt-in.
+func (p *Panel) domainTraffic(ctx context.Context, filter store.DomainTrafficFilter) (store.DomainTrafficPage, error) {
+	page, err := p.DB.DomainTraffic(ctx, filter)
+	if err != nil {
+		return page, err
+	}
+	settings := p.loadDiscoverySettings()
+	if !settings.DirectQualityEnabled {
+		return page, nil
+	}
+	var hosts []string
+	for _, row := range page.Items {
+		if row.ProbeStatus == "open" {
+			hosts = append(hosts, row.Dest)
+		}
+	}
+	probes, err := p.DB.GetDomainProbesMap(ctx, hosts)
+	if err != nil {
+		return store.DomainTrafficPage{}, err
+	}
+	for i, row := range page.Items {
+		if dp, ok := probes[row.Dest]; ok {
+			page.Items[i].ProbeStatus = effectiveProbeStatus(dp, settings)
+			page.Items[i].ProbeCheckedAt = dp.CheckedAt
+		}
+	}
+	return page, nil
+}
+
 func orUnknownCountry(cc string) string {
 	if cc == "" {
 		return "unknown"
@@ -313,6 +400,8 @@ func dualVantageConfidence(status string, ir, foreign probe.DomainProbeResult, c
 		return "low"
 	}
 	switch status {
+	case "degraded_direct":
+		return "medium"
 	case "open":
 		return "high"
 	case "filtered":
@@ -340,8 +429,10 @@ func dualVantageRecommendation(status string, ir, foreign probe.DomainProbeResul
 		return "Review routing this exact domain through a proxy group; verify client impact and do not broaden to a wildcard automatically."
 	case "sanctioned":
 		return "Review routing this exact domain through a non-sanctioned foreign node after confirming region restriction affects clients."
+	case "degraded_direct":
+		return "Avoid DIRECT and global bypass. Recheck from an affected Iranian ISP before changing this domain’s route."
 	case "open":
-		return "No routing change recommended; domain is reachable from both Iran and Foreign vantages."
+		return "Both vantages reached the domain. Reachability alone does not establish that DIRECT is safe."
 	default:
 		if cov.Cancelled || !cov.IRCompleted || !cov.ForeignCompleted {
 			return "No routing change recommended; probe observations are incomplete or cancelled—retry when both vantages respond."
@@ -723,7 +814,7 @@ func (p *Panel) probeDomainDualVantageWithMetaTracked(ctx context.Context, rawDo
 		Partial:          !irCompleted || !foreignCompleted || !geographyClear || cancelled,
 	}
 
-	status, reason := ClassifyDualVantage(irRes, foreignRes)
+	status, reason := s.classifyDualVantage(irRes, foreignRes)
 	if cancelled || !irCompleted || !foreignCompleted {
 		status, reason = "inconclusive", "Missing, stale or incomplete probe observation"
 	} else if !geographyClear {
@@ -935,7 +1026,7 @@ loop:
 			}
 			mu.Lock()
 			probed++
-			if res.Status == "filtered" || res.Status == "sanctioned" {
+			if res.Status == "filtered" || res.Status == "sanctioned" || res.Status == "degraded_direct" {
 				flaggedItems = append(flaggedItems, discoveryFlaggedItem{
 					Domain: res.Domain,
 					Status: res.Status,
@@ -1042,7 +1133,7 @@ func (w *webServer) discoveryList(rw http.ResponseWriter, r *http.Request) {
 		"total":    total,
 		"limit":    limit,
 		"offset":   offset,
-		"settings": w.p.loadDiscoverySettings(),
+		"settings": w.p.assessDiscoveryList(items),
 	})
 }
 

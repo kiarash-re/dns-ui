@@ -35,7 +35,7 @@ export function domainDetailButton(domain: string, group = 0, node = 0): string 
 }
 export function probeLabel(status?: string): string {
   const key = (status || '').toLowerCase();
-  return ['open', 'sanctioned', 'filtered', 'non_http', 'inconclusive'].includes(key) ? t('detail.probe_' + key) : status || '';
+  return ['open', 'degraded_direct', 'sanctioned', 'filtered', 'non_http', 'inconclusive'].includes(key) ? t('detail.probe_' + key) : status || '';
 }
 
 let dialog: HTMLDialogElement | undefined;

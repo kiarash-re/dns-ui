@@ -89,7 +89,7 @@ func (p *Panel) domainDetailAt(ctx context.Context, q DomainDetailQuery, now tim
 			warn("Probe history reached the 100-observation retention limit and may be incomplete")
 		}
 	}
-	traffic, e := p.DB.DomainTraffic(ctx, store.DomainTrafficFilter{From: since, To: now, Exact: q.Domain, GroupID: q.GroupID, NodeID: q.NodeID, Limit: 500})
+	traffic, e := p.domainTraffic(ctx, store.DomainTrafficFilter{From: since, To: now, Exact: q.Domain, GroupID: q.GroupID, NodeID: q.NodeID, Limit: 500})
 	if e != nil {
 		warn("Traffic unavailable")
 	} else {
@@ -168,13 +168,14 @@ func (p *Panel) domainDetailAt(ctx context.Context, q DomainDetailQuery, now tim
 		if truncated || ne != nil {
 			logCov.State = "degraded"
 		}
+		policy := p.diagnosticPolicy()
 		probes := map[string]ProbeEvidence{}
 		cached, pe := p.DB.GetDomainProbesMap(ctx, []string{q.Domain})
 		if pe != nil {
 			warn("Probe observations unavailable")
 		} else {
 			for _, v := range cached {
-				item := probeEvidenceFromStore(v, now, defaultProbeFreshTTL)
+				item := policy.probeEvidenceFromStore(v, now, defaultProbeFreshTTL)
 				probes[item.Domain] = item
 				if !item.Fresh {
 					out.Stale = true
@@ -182,7 +183,7 @@ func (p *Panel) domainDetailAt(ctx context.Context, q DomainDetailQuery, now tim
 				}
 			}
 		}
-		classified, _, coverage, _ := classifyScopedEvidence(scopedEvidenceInput{Now: now, WindowStart: since, SettlingGrace: defaultEvidenceSettlingGrace, IncludeConnOnlyScopes: true, KeepUnattributed: q.GroupID == 0, DNSRows: dns, ConnRows: conns, UnscopedConnByDomNode: unscoped, ActiveL7: active, LogCoverage: logCov, NodeMeta: p.collectNodeEvidenceMeta(nodes, now), GroupNames: names, Probes: probes})
+		classified, _, coverage, _ := classifyScopedEvidence(scopedEvidenceInput{Policy: policy, Now: now, WindowStart: since, SettlingGrace: defaultEvidenceSettlingGrace, IncludeConnOnlyScopes: true, KeepUnattributed: q.GroupID == 0, DNSRows: dns, ConnRows: conns, UnscopedConnByDomNode: unscoped, ActiveL7: active, LogCoverage: logCov, NodeMeta: p.collectNodeEvidenceMeta(nodes, now), GroupNames: names, Probes: probes})
 		out.Diagnostics = toClientDomainDiagnostics(classified)
 		if !coverage.Complete {
 			warn("Diagnostic telemetry incomplete")

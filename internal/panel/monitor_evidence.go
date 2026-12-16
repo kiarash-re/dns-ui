@@ -717,11 +717,12 @@ func (p *Panel) evaluateMonitorL7Evidence(
 	if cache == nil {
 		cache = p.ensureMonitorProbeCache()
 	}
+	policy := p.diagnosticPolicy()
 	probes := make(map[string]ProbeEvidence, len(activeDomains))
 	for dom := range activeDomains {
 		if dp, ok := dbProbes[dom]; ok {
-			pe := probeEvidenceFromStore(dp, now, monitorProbeCacheTTL)
-			if pe.Fresh {
+			pe := policy.probeEvidenceFromStore(dp, now, monitorProbeCacheTTL)
+			if pe.Fresh || pe.Status == "degraded_direct" {
 				probes[dom] = pe
 				continue
 			}
@@ -736,7 +737,7 @@ func (p *Panel) evaluateMonitorL7Evidence(
 		grace = defaultEvidenceSettlingGrace
 	}
 
-	classified, _, reportCov, _ := classifyScopedEvidence(scopedEvidenceInput{
+	classified, _, reportCov, _ := classifyScopedEvidence(scopedEvidenceInput{Policy: policy,
 		Now:                   now,
 		WindowStart:           now.Add(-60 * time.Minute),
 		SettlingGrace:         grace,

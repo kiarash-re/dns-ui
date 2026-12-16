@@ -12,6 +12,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/Sir-MmD/dns-ui/internal/config"
 	"github.com/Sir-MmD/dns-ui/internal/engine"
 	"github.com/Sir-MmD/dns-ui/internal/logs"
 	"github.com/Sir-MmD/dns-ui/internal/probe"
@@ -127,7 +128,7 @@ type ReportCoverage struct {
 // ProbeEvidence is a normalized, challenge-aware view of a cached domain probe result.
 type ProbeEvidence struct {
 	Domain         string
-	Status         string // open | filtered | sanctioned | inconclusive
+	Status         string // open | degraded_direct | filtered | sanctioned | inconclusive
 	State          string // pending | approved | ignored
 	CheckedAt      int64  // unix ms
 	Fresh          bool
@@ -180,7 +181,27 @@ func isUsableDNSAnswer(qtype uint16, rcode int, answer string) bool {
 	}
 }
 
-func probeEvidenceFromStore(dp store.DomainProbe, now time.Time, freshTTL time.Duration) ProbeEvidence {
+type diagnosticPolicy struct {
+	discovery DiscoverySettings
+	guard     bool
+}
+
+func (p *Panel) diagnosticPolicy() diagnosticPolicy {
+	dns, err := config.ReadDNS(p.DB)
+	return diagnosticPolicy{discovery: p.loadDiscoverySettings(), guard: err != nil || dns.BypassGuardEnabled}
+}
+
+func (policy diagnosticPolicy) suggestBypass(e ClassifiedEvidence) bool {
+	if !e.CDNSuspect || e.ProbeStatus == "degraded_direct" || (policy.guard && (e.ProbeStatus == "filtered" || e.ProbeStatus == "sanctioned")) {
+		return false
+	}
+	if policy.discovery.DirectQualityEnabled && (e.ProbeStatus != "open" || e.Probe == nil || !e.Probe.Fresh) {
+		return false
+	}
+	return !policy.guard || (!protectedBypassHost(e.Key.Domain) && bypassDownloadProfile(e.BytesUp, e.BytesDown, e.L7Conns))
+}
+
+func (policy diagnosticPolicy) probeEvidenceFromStore(dp store.DomainProbe, now time.Time, freshTTL time.Duration) ProbeEvidence {
 	ev := ProbeEvidence{
 		Domain:    normalizeEvidenceDomain(dp.Domain),
 		Status:    strings.TrimSpace(dp.Status),
@@ -196,6 +217,13 @@ func probeEvidenceFromStore(dp store.DomainProbe, now time.Time, freshTTL time.D
 		}
 	}
 
+	// Expiration removes positive evidence. It cannot establish that a
+	// formerly slow direct path recovered, even for an older saved open result.
+	if !ev.Fresh && effectiveProbeStatus(dp, policy.discovery) == "degraded_direct" {
+		ev.Status = "degraded_direct"
+		return ev
+	}
+
 	// A legacy classification, missing vantage, or expired observation cannot
 	// establish protocol or geography. Keep the check time for display.
 	if !ev.Fresh || ev.Status == "non_http" {
@@ -205,6 +233,9 @@ func probeEvidenceFromStore(dp store.DomainProbe, now time.Time, freshTTL time.D
 	if json.Unmarshal(dp.IRResult, &ir) != nil || json.Unmarshal(dp.ForeignResult, &foreign) != nil {
 		ev.Status = "inconclusive"
 		return ev
+	}
+	if ev.Status == "open" && policy.discovery.DirectQualityEnabled {
+		ev.Status, _ = policy.discovery.classifyDualVantage(ir, foreign)
 	}
 	ev.Challenge = ir.Challenge || foreign.Challenge
 	ev.TCP443OK = ir.TCP443OK || foreign.TCP443OK
@@ -698,6 +729,7 @@ type ClassifiedEvidence struct {
 }
 
 type scopedEvidenceInput struct {
+	Policy                diagnosticPolicy
 	Now                   time.Time
 	WindowStart           time.Time
 	SettlingGrace         time.Duration
@@ -1165,7 +1197,7 @@ func classifyScopedEvidence(in scopedEvidenceInput) ([]ClassifiedEvidence, Clien
 				} else if item.L7Failed > 0 {
 					item.Note = fmt.Sprintf("%d completed and %d failed/refused L7 connection(s)", item.L7Conns, item.L7Failed)
 				}
-				if item.CDNSuspect {
+				if in.Policy.suggestBypass(item) {
 					item.Recommendation = EvidenceRecommendation{
 						Action:          "review_cdn_bypass",
 						Reason:          "high download transfer profile observed (" + strings.Join(item.CDNReasons, ", ") + "); review whether global bypass is appropriate",

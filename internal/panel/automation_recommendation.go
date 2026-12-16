@@ -124,6 +124,14 @@ func (p *Panel) evaluateAutomation(ctx context.Context, cfg store.AutomationConf
 			}
 			continue
 		}
+		degraded := automationDirectDegraded(full)
+		if degraded {
+			// A new probe can invalidate an earlier recommendation even if
+			// this five-minute traffic window has already been processed.
+			if err = p.suppressAutomation(ctx, domain, cfg, actor, "exclude_from_group", degradedDirectReason); err != nil {
+				return result, err
+			}
+		}
 		// Rotate the first scope so a high-volume domain cannot permanently
 		// monopolize the scan with its first 25 clients.
 		for i := range recent {
@@ -188,6 +196,9 @@ func (p *Panel) evaluateAutomation(ctx context.Context, cfg store.AutomationConf
 						break
 					}
 				}
+			}
+			if degraded && action == "exclude_from_group" {
+				reason = degradedDirectReason
 			}
 			if err != nil {
 				reason = "policy preview unavailable"
@@ -294,7 +305,7 @@ func (p *Panel) revalidateAutomation(ctx context.Context, cfg store.AutomationCo
 	if err != nil {
 		return err
 	}
-	if automationScopeVeto(full, r.GroupID) != "" {
+	if (r.Action == "exclude_from_group" && automationDirectDegraded(full)) || automationScopeVeto(full, r.GroupID) != "" {
 		return store.ErrSettingConflict
 	}
 	key := p.relaySecret()
@@ -327,13 +338,18 @@ func (p *Panel) revalidateAutomation(ctx context.Context, cfg store.AutomationCo
 // A positive signal invalidates approval even if the prior failure window
 // has already been processed. The CAS preserves concurrent operator changes.
 func (p *Panel) suppressSuccessfulDomain(ctx context.Context, domain string, cfg store.AutomationConfig, actor string) error {
+	return p.suppressAutomation(ctx, domain, cfg, actor, "", "active or successful L7 connection")
+}
+
+func (p *Panel) suppressAutomation(ctx context.Context, domain string, cfg store.AutomationConfig, actor, action, reason string) error {
 	disabled := make([]string, 0)
 	for id, group := range cfg.Groups {
 		if group.Mode == "off" {
 			disabled = append(disabled, id)
 		}
 	}
-	rows, err := p.DB.Pool.Query(ctx, `SELECT id FROM automation_records WHERE data->>'domain'=$1 AND data->>'state'='pending_approval' AND NOT ((data->>'group_id')=ANY($2::text[])) ORDER BY id LIMIT 25`, domain, disabled)
+	rows, err := p.DB.Pool.Query(ctx, `SELECT id FROM automation_records WHERE data->>'domain'=$1 AND (data->>'state'='pending_approval' OR ($3<>'' AND data->>'state' IN ('recommended','dry_run')))
+		AND ($3='' OR data->>'action'=$3) AND NOT ((data->>'group_id')=ANY($2::text[])) ORDER BY id LIMIT 25`, domain, disabled, action)
 	if err != nil {
 		return err
 	}
@@ -355,10 +371,11 @@ func (p *Panel) suppressSuccessfulDomain(ctx context.Context, domain string, cfg
 		if e != nil {
 			return e
 		}
-		if r.State != "pending_approval" || cfg.Effective(r.GroupID).Mode == "off" {
+		eligible := r.State == "pending_approval" || (action != "" && (r.State == "recommended" || r.State == "dry_run"))
+		if !eligible || (action != "" && r.Action != action) || cfg.Effective(r.GroupID).Mode == "off" {
 			continue
 		}
-		r.State, r.AutoEligible, r.ValidUntil, r.ConfigVersion, r.Reason = "insufficient_evidence", false, 0, cfg.Version, "active or successful L7 connection"
+		r.State, r.AutoEligible, r.ValidUntil, r.ConfigVersion, r.Reason = "insufficient_evidence", false, 0, cfg.Version, reason
 		if _, e = p.DB.SaveAutomation(ctx, r, actor); e != nil && !errors.Is(e, store.ErrSettingConflict) {
 			return e
 		}

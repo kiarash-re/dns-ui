@@ -1,6 +1,7 @@
 // Shared M5 Policy Review preview / confirm / apply / retry / rollback workflow.
 import { $, ApiError, busy, esc, fail, icon, post, toast } from './common';
 import { t } from './i18n';
+import { reviewConfirmed } from './bypass-guard';
 
 export type PolicyReviewAction =
   | 'add_to_group'
@@ -23,6 +24,7 @@ export interface PolicyReviewRequest {
   expected_revision?: string;
   rollback_of?: string;
   confirm_global?: boolean;
+  confirm_bypass_risk?: boolean;
   confirm_wildcard?: boolean;
 }
 
@@ -60,6 +62,7 @@ export interface PolicyReviewResponse {
   rollback_hint?: string;
   warnings?: string[];
   requires_confirm_global?: boolean;
+  requires_confirm_bypass_risk?: boolean;
   requires_confirm_wildcard?: boolean;
   persisted: boolean;
   applied: boolean;
@@ -284,14 +287,15 @@ async function showPolicyReview(
       resolve(result);
     };
 
+    const confirmed = () => reviewConfirmed(current,
+      !!modal!.querySelector<HTMLInputElement>('#pr-confirm-global')?.checked,
+      !!modal!.querySelector<HTMLInputElement>('#pr-confirm-wildcard')?.checked,
+      !!modal!.querySelector<HTMLInputElement>('#pr-confirm-risk')?.checked,
+    );
+
     const syncApplyDisabled = () => {
       const applyBtn = modal!.querySelector<HTMLButtonElement>('[data-pr-apply]');
-      if (!applyBtn) return;
-      const gBox = modal!.querySelector<HTMLInputElement>('#pr-confirm-global');
-      const wBox = modal!.querySelector<HTMLInputElement>('#pr-confirm-wildcard');
-      const needsG = !!current.requires_confirm_global && (!gBox || !gBox.checked);
-      const needsW = !!current.requires_confirm_wildcard && (!wBox || !wBox.checked);
-      applyBtn.disabled = !current.ok || inFlight || needsG || needsW;
+      if (applyBtn) applyBtn.disabled = !current.ok || inFlight || !confirmed();
     };
 
     const render = () => {
@@ -335,13 +339,16 @@ async function showPolicyReview(
         : '';
 
       let checksHtml = '';
-      if (phase === 'preview' && (current.requires_confirm_global || current.requires_confirm_wildcard)) {
+      if (phase === 'preview' && (current.requires_confirm_global || current.requires_confirm_wildcard || current.requires_confirm_bypass_risk)) {
         const items: string[] = [];
         if (current.requires_confirm_global) {
           items.push(`<label class="pr-check"><input type="checkbox" id="pr-confirm-global"><span>${esc(t('policy.confirm_global'))}</span></label>`);
         }
         if (current.requires_confirm_wildcard) {
           items.push(`<label class="pr-check"><input type="checkbox" id="pr-confirm-wildcard"><span>${esc(t('policy.confirm_wildcard'))}</span></label>`);
+        }
+        if (current.requires_confirm_bypass_risk) {
+          items.push(`<label class="pr-check"><input type="checkbox" id="pr-confirm-risk"><span>${esc(t('policy.confirm_bypass_risk'))}</span></label>`);
         }
         checksHtml = `<div class="pr-checks">${items.join('')}</div>`;
       }
@@ -386,16 +393,14 @@ async function showPolicyReview(
 
     const handleApply = async (btn: HTMLButtonElement) => {
       if (!current.ok || inFlight) return;
-      const gBox = modal!.querySelector<HTMLInputElement>('#pr-confirm-global');
-      const wBox = modal!.querySelector<HTMLInputElement>('#pr-confirm-wildcard');
-      if (current.requires_confirm_global && (!gBox || !gBox.checked)) return;
-      if (current.requires_confirm_wildcard && (!wBox || !wBox.checked)) return;
+      if (!confirmed()) return;
 
       if (!applyOpId) applyOpId = newOperationId();
       const payload = {
         ...(rollbackOf ? { mode: 'rollback', rollback_of: rollbackOf } : { ...req, mode: 'apply' }),
         operation_id: applyOpId,
         expected_revision: current.revision,
+        confirm_bypass_risk: current.requires_confirm_bypass_risk ? true : undefined,
         confirm_global: current.requires_confirm_global ? true : undefined,
         confirm_wildcard: current.requires_confirm_wildcard ? true : undefined,
       };
@@ -501,7 +506,7 @@ async function showPolicyReview(
 
     const onModalChange = (e: Event) => {
       const target = e.target as HTMLElement;
-      if (target.id === 'pr-confirm-global' || target.id === 'pr-confirm-wildcard') {
+      if (target.id === 'pr-confirm-risk' || target.id === 'pr-confirm-global' || target.id === 'pr-confirm-wildcard') {
         syncApplyDisabled();
       }
     };

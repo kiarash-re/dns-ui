@@ -1,4 +1,5 @@
-import { domainDetailButton } from '../domain-detail';
+import { directQualityView } from '../direct-quality';
+import { domainDetailButton, probeLabel } from '../domain-detail';
 import { $, busy, bytes, clock, country, dateTime, downloadPost, esc, fail, fmt, get, icon, pager, post, short, start, toast, download } from '../common';
 import { filters, Cond } from '../filters';
 import { t } from '../i18n';
@@ -263,17 +264,6 @@ start(async () => {
     const hit = DIAG_STATUSES.find(x => x[0] === k);
     return hit ? [hit[1], hit[2]] : [st || 'Unknown', 'pill--off'];
   }
-  function diagProbeStatusLabel(st?: string): string {
-    const k = (st || '').toLowerCase();
-    const labels: Record<string, string> = {
-      open: 'Open',
-      filtered: 'Filtered',
-      sanctioned: 'Sanctioned',
-      non_http: 'Uncertain (legacy non-HTTP)',
-      inconclusive: 'Inconclusive',
-    };
-    return labels[k] || st || '';
-  }
   function formatDiagProbe(r: DiagProbeResponse): string {
     const parts: string[] = [];
     parts.push('443: ' + (r.tcp_443_ok ? 'OK' : 'fail'));
@@ -327,7 +317,7 @@ start(async () => {
       const probeText = diagProbes.get(r.domain);
       const probeHtml = probeText ? '<div class="diag-probe">' + esc(probeText) + '</div>' : '';
       let actHtml = '<button type="button" class="btn" data-diag-probe="' + esc(r.domain) + '">Probe 443/80</button>';
-      if (st === 'l7_no_conn' && r.group_id) {
+      if (st === 'l7_no_conn' && r.group_id && !directQualityView(probeStatus).hideDirect) {
         actHtml += '<button type="button" class="btn" data-diag-exclude="' + idx + '" data-dom="' + esc(r.domain) + '" data-gid="' + r.group_id + '" title="Exclude exact domain ' + esc(r.domain) + ' from ' + esc(grp) + ' (other matching groups may still apply)">Exclude from Group</button>';
       }
       if (r.group_id && (isL7Group(r.group_id) || st.startsWith('l7_')) && l4Groups().length > 0) {
@@ -339,7 +329,7 @@ start(async () => {
       return '<tr>'
         + '<td class="m wrap"><b>' + domainDetailButton(r.domain, r.group_id, r.node_id) + '</b>'
         + (r.folded_pattern && r.folded_pattern !== r.domain ? '<div class="diag-sub">suggested pattern: ' + esc(r.folded_pattern) + '</div>' : '')
-        + (probeStatus ? '<div class="diag-sub">probe: ' + esc(diagProbeStatusLabel(probeStatus)) + '</div>' : '')
+        + (probeStatus ? '<div class="diag-sub">probe: ' + esc(probeLabel(probeStatus)) + '</div>' : '')
         + (note ? '<div class="diag-sub">' + esc(note) + '</div>' : '')
         + (gaps ? '<div class="diag-sub">Coverage gaps: ' + esc(gaps) + '</div>' : '')
         + (r.last_dns_ts ? '<div class="diag-sub">Last DNS: ' + esc(new Date(r.last_dns_ts).toLocaleString()) + '</div>' : '')

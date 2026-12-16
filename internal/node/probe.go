@@ -34,13 +34,16 @@ type EdgeProbeRequest struct {
 }
 
 type EdgeProbeResult struct {
-	Sent            int    `json:"sent"`
-	Received        int    `json:"received"`
-	TCPMS           int64  `json:"tcp_ms"`
-	TLSMS           int64  `json:"tls_ms"`
-	ReplyMS         int64  `json:"reply_ms,omitempty"`
-	Unsupported     bool   `json:"unsupported,omitempty"`
-	EnrollmentError string `json:"enrollment_error,omitempty"`
+	// Individual TCP + TLS + first reply timings. A failed attempt is -1.
+	// Older nodes only return averages, which cannot establish link jitter.
+	SamplesMS       []int64 `json:"samples_ms,omitempty"`
+	Sent            int     `json:"sent"`
+	Received        int     `json:"received"`
+	TCPMS           int64   `json:"tcp_ms"`
+	TLSMS           int64   `json:"tls_ms"`
+	ReplyMS         int64   `json:"reply_ms,omitempty"`
+	Unsupported     bool    `json:"unsupported,omitempty"`
+	EnrollmentError string  `json:"enrollment_error,omitempty"`
 }
 
 var errPeerCertificate = errors.New("unexpected enrolled peer certificate")
@@ -168,6 +171,11 @@ func runEdgeProbe(ctx context.Context, addr string, cfg *tls.Config, sampleFn fu
 		}
 		if sample.attempted {
 			result.Sent++
+			ms := int64(-1)
+			if sample.err == nil {
+				ms = sample.tcpMS + sample.tlsMS + sample.replyMS
+			}
+			result.SamplesMS = append(result.SamplesMS, ms)
 		}
 		if sample.enrollmentErr != "" {
 			result.EnrollmentError = sample.enrollmentErr

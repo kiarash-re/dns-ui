@@ -12,6 +12,7 @@ func (w *webServer) packetwayRoutes() []route {
 		handler     http.HandlerFunc
 	}{
 		{"routing", "Service routing", w.p.packetwayRouting},
+		{"edge-quality", "Resolver edge quality", w.p.packetwayEdgeQuality},
 		{"costs", "Provider costs", w.p.packetwayCosts},
 		{"reports", "Public status and private reports", w.p.packetwayReports},
 	} {

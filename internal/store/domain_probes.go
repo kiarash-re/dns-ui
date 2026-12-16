@@ -15,9 +15,10 @@ import (
 const discoveryAnalyticsMinBytes int64 = 50 * 1024 * 1024 // 50 MiB
 
 type DomainProbe struct {
+	QualityStatus string          `json:"quality_status,omitempty"` // current assessment if stricter than the saved status
 	Domain        string          `json:"domain"`
 	RootDomain    string          `json:"root_domain"`
-	Status        string          `json:"status"` // open | filtered | sanctioned | non_http | inconclusive
+	Status        string          `json:"status"` // open | degraded_direct | filtered | sanctioned | non_http | inconclusive
 	IRResult      json.RawMessage `json:"ir_result"`
 	ForeignResult json.RawMessage `json:"foreign_result"`
 	Hits24h       int64           `json:"hits_24h"`

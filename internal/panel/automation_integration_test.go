@@ -1,6 +1,7 @@
 package panel
 
 import (
+	"encoding/json"
 	"errors"
 	"strconv"
 	"testing"
@@ -12,7 +13,7 @@ import (
 )
 
 func TestAutomationControlledLifecycle(t *testing.T) {
-	for _, scenario := range []string{"manual_rollback", "expiry", "interrupted_expiry", "partial_expiry", "recent_success", "cached_dns_success", "manual_edit", "stale_config", "notify_failure"} {
+	for _, scenario := range []string{"manual_rollback", "expiry", "interrupted_expiry", "partial_expiry", "recent_success", "cached_dns_success", "degraded_direct", "manual_edit", "stale_config", "notify_failure"} {
 		t.Run(scenario, func(t *testing.T) { exerciseAutomation(t, scenario) })
 	}
 }
@@ -71,13 +72,24 @@ func exerciseAutomation(t *testing.T, scenario string) {
 			return PolicyReconcileReport{}, errors.New("injected rebuild failure")
 		}
 	}
-	if scenario == "recent_success" || scenario == "cached_dns_success" || scenario == "stale_config" {
+	if scenario == "recent_success" || scenario == "cached_dns_success" || scenario == "degraded_direct" || scenario == "stale_config" {
 		pending, e := p.Automation(ctx, "admin:test", req)
 		if e != nil || len(pending.Items) != 1 {
 			t.Fatal(e)
 		}
 		r := pending.Items[0]
-		if scenario == "stale_config" {
+		if scenario == "degraded_direct" {
+			// A pending exclusion must be revalidated against old observations
+			// when DIRECT quality checks are enabled after evaluation.
+			ir, foreign := directHTTPResult(736), directHTTPResult(348)
+			ir.Domain, foreign.Domain = domain, domain
+			rawIR, _ := json.Marshal(ir)
+			rawForeign, _ := json.Marshal(foreign)
+			if err = p.DB.UpsertDomainProbe(ctx, store.DomainProbe{Domain: domain, Status: "open", IRResult: rawIR, ForeignResult: rawForeign}); err != nil {
+				t.Fatal(err)
+			}
+			err = p.DB.PutJSON(discoverySettingsKey, DiscoverySettings{DirectQualityEnabled: true})
+		} else if scenario == "stale_config" {
 			cfg.Default.Mode = "observe"
 			_, err = p.DB.SaveAutomationConfig(ctx, cfg, "admin:test")
 		} else {

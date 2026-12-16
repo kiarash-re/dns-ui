@@ -1,3 +1,4 @@
+import { canOfferDirect } from '../bypass-guard';
 import { domainDetailButton, probeLabel } from '../domain-detail';
 import { $, busy, bytes, download, esc, fail, fmt, get, post, start, toast } from '../common';
 import { AnalyticsChart, ChartSeries, chartColors } from '../analytics-chart';
@@ -418,6 +419,7 @@ start(() => {
     if (!s) return '';
     const clsMap: Record<string, string> = {
       open: 'dom-b--open',
+      degraded_direct: 'dom-b--sanctioned',
       sanctioned: 'dom-b--sanctioned',
       filtered: 'dom-b--filtered',
       non_http: 'dom-b--inconclusive',
@@ -459,12 +461,11 @@ start(() => {
         const dest = domName(row);
         const isRule = domainRule(dest);
         const status = (row.probe_status || '').toLowerCase();
-        const highBwOpen = status === 'open' && !row.bypassed && row.total >= 50 * 1000 * 1000;
-        const cdnTip = (row.cdn_reasons && row.cdn_reasons.length ? row.cdn_reasons.join('; ') : row.cdn_reason) || 'High average bytes per connection or download CDN pattern — bypassing saves proxy bandwidth.';
+        const offerDirect = canOfferDirect(status);
+        const cdnTip = (row.cdn_reasons && row.cdn_reasons.length ? row.cdn_reasons.join('; ') : row.cdn_reason) || 'High average bytes per connection or download CDN pattern. Check download evidence before bypassing.';
         const cdnBadge = row.cdn_suspect ? `<span class="dom-b dom-b--cdn" title="${esc(cdnTip)}">CDN</span>` : '';
         const pBadge = probeBadge(row.probe_status);
         const badges = (cdnBadge || pBadge) ? `<span class="dom-badges">${cdnBadge}${pBadge}</span>` : '';
-        const openHint = highBwOpen ? '<span class="dom-hint">Open from Iran — safe to bypass</span>' : '';
         const layerLabel = row.layer ? row.layer.toUpperCase() : (row.via_xray ? 'XRAY' : 'DIRECT');
         const routeBadge = `<span class="analytics-badge">${esc(layerLabel)}</span>` + (row.via_xray && row.layer && row.layer.toLowerCase() !== 'xray' ? ` <span class="analytics-badge">${esc(L('via_xray'))}</span>` : '');
         const l7Conns = row.l7_conns ?? row.conns ?? 0;
@@ -474,12 +475,12 @@ start(() => {
         const actions = isRule
           ? `<div class="dom-acts">`
             + `<button type="button" class="btn" data-recheck="${idx}" data-domain="${esc(dest)}">Re-check</button>`
-            + `<button type="button" class="btn" data-bypass="${esc(dest)}"${row.bypassed ? ' disabled' : ''}>${esc(L(row.bypassed ? 'bypassed' : 'bypass'))}</button>`
-            + (row.group_id > 0 ? `<button type="button" class="btn" data-exclude="${esc(dest)}" data-gid="${row.group_id}">Exclude</button>` : '')
+            + (offerDirect ? `<button type="button" class="btn" data-bypass="${esc(dest)}"${row.bypassed ? ' disabled' : ''}>${esc(L(row.bypassed ? 'bypassed' : 'bypass'))}</button>` : '')
+            + (offerDirect && row.group_id > 0 ? `<button type="button" class="btn" data-exclude="${esc(dest)}" data-gid="${row.group_id}">Exclude</button>` : '')
             + `</div>`
           : '—';
-        return `<tr class="${highBwOpen ? 'dom-open-hi' : ''}">`
-          + `<td class="mono" dir="ltr">${domainDetailButton(dest, row.group_id, row.node_id)}${badges}${openHint}</td>`
+        return `<tr>`
+          + `<td class="mono" dir="ltr">${domainDetailButton(dest, row.group_id, row.node_id)}${badges}</td>`
           + `<td>${esc(groupName(row.group_id, row.group_name))}</td>`
           + `<td><div>${nodeBtn(row.node_id, row.node_name)}</div><div>${routeBadge}</div></td>`
           + `<td class="mono money"><bdi>${esc(bytes(row.down))}</bdi></td>`
@@ -745,8 +746,8 @@ start(() => {
               <th>${esc(L('action'))}</th>
             </tr></thead>
             <tbody>${cands.slice(0, 10).map(c => {
-              const isSuppressed = c.eligible !== true;
-              const eligBadge = c.eligible !== true
+              const isSuppressed = c.eligible !== true || !canOfferDirect(c.probe_status);
+              const eligBadge = isSuppressed
                 ? `<span class="pill pill--off" title="${esc(pwT('packetway_c.c1.suppressed_tip'))}">${esc(pwT('packetway_c.c1.suppressed'))}</span>`
                 : c.eligible === true
                   ? `<span class="pill pill--ok">${esc(pwT('packetway_c.c1.eligible'))}</span>`

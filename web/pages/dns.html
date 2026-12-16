@@ -60,7 +60,7 @@
 .disc-sub{ font-family:var(--font-mono); font-size:calc(11px*var(--fs)); color:var(--text-3); margin-top:2px; }
 .disc-pager{ display:flex; flex-wrap:wrap; gap:10px; align-items:center; justify-content:space-between; padding:10px 14px; border-top:1px solid var(--border); font-size:calc(12.5px*var(--fs)); color:var(--text-2); }
 .pill--filtered{ background:var(--error-weak); color:var(--error); }
-.pill--sanctioned{ background:var(--warn-weak); color:var(--warn); }
+.pill--degraded_direct,.pill--sanctioned{ background:var(--warn-weak); color:var(--warn); }
 .pill--non_http{ background:var(--off-weak); color:var(--text-2); }
 .pill--open{ background:var(--ok-weak); color:var(--ok, #16a34a); }
 .pill--inconclusive{ background:var(--off-weak); color:var(--text-3); }
@@ -290,6 +290,7 @@
           <summary>Discovery Settings</summary>
           <div class="disc-checks">
             <label class="disc-check"><input type="checkbox" id="ds-enabled"><span>Enable scheduled dual-vantage discovery</span></label>
+            <label class="disc-check"><input type="checkbox" id="ds-quality"><span data-i18n="detail.direct_quality">Flag slow DIRECT routes on manual and scheduled probes</span></label>
             <label class="disc-check"><input type="checkbox" id="ds-tg"><span>Notify Telegram on newly flagged domains</span></label>
           </div>
           <div class="disc-sgrid">
@@ -297,6 +298,8 @@
             <label><span>Min 24h hits</span><input type="number" class="input mono" id="ds-min-hits" min="1" max="1000" value="5"></label>
             <label><span>Max probes / hour</span><input type="number" class="input mono" id="ds-max-hour" min="1" max="100" value="100"></label>
             <label><span>Concurrency</span><input type="number" class="input mono" id="ds-concurrency" min="1" max="4" value="4"></label>
+            <label><span data-i18n="detail.direct_latency">Iran latency limit (ms)</span><input type="number" class="input mono" id="ds-latency" min="1" max="5000" value="400"></label>
+            <label><span data-i18n="detail.direct_ratio">Iran / Foreign latency limit (×)</span><input type="number" class="input mono" id="ds-ratio" min="1" max="100" step="any" value="2"></label>
             <label><span>Iran vantage node</span><select class="select" id="ds-ir-node"></select></label>
             <label><span>Foreign vantage node</span><select class="select" id="ds-foreign-node"></select></label>
           </div>
@@ -309,6 +312,7 @@
           <div class="disc-bar">
             <select class="select" id="disc-status" aria-label="Filter by status">
               <option value="">All statuses</option>
+              <option value="degraded_direct" data-i18n="detail.probe_degraded_direct">Slow DIRECT</option>
               <option value="filtered">Filtered</option>
               <option value="sanctioned">Sanctioned</option>
               <option value="non_http">Uncertain (legacy non-HTTP)</option>
@@ -345,7 +349,10 @@
       </div>
 
       <div class="pane" data-p="monitoring" role="tabpanel">
-        <div id="packetway-monitoring"></div>
+        <div class="pw-stack">
+          <div id="edge-quality" hidden></div>
+          <div id="packetway-monitoring"></div>
+        </div>
       </div>
           </main>
   </div>

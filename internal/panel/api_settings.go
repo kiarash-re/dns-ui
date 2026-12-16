@@ -10,6 +10,7 @@ import (
 	"net/http"
 	"net/netip"
 	"os"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -187,6 +188,9 @@ func (w *webServer) applyDNSSettings(old, v config.DNS, restartListeners bool) (
 		return config.DNS{}, "", err
 	}
 	v.GlobalBypassDomains = bypass
+	if (old.BypassGuardEnabled || v.BypassGuardEnabled) && bypassAdded(old.GlobalBypassDomains, bypass) {
+		return config.DNS{}, "", errors.New("bypass guard: add one rule via discovery/review (MCP preview_domain_policy then review_discovered_domain)")
+	}
 	if v.AutoLearnTTLH < 1 || v.AutoLearnTTLH > 168 {
 		v.AutoLearnTTLH = 6
 	}
@@ -194,7 +198,16 @@ func (w *webServer) applyDNSSettings(old, v config.DNS, restartListeners bool) (
 	if err := w.preflightEncrypted(old, v); err != nil {
 		return config.DNS{}, "", err
 	}
-	save := func() error { return w.p.DB.PutJSON(config.KeyDNS, v) }
+	// Do not overwrite a concurrent reviewed change or a newly enabled guard.
+	current := config.DefaultDNS()
+	revision, err := w.p.DB.GetVersionedJSON(config.KeyDNS, &current)
+	if err != nil {
+		return config.DNS{}, "", err
+	}
+	if current.BypassGuardEnabled != old.BypassGuardEnabled || !slices.Equal(current.GlobalBypassDomains, old.GlobalBypassDomains) {
+		return config.DNS{}, "", store.ErrSettingConflict
+	}
+	save := func() error { _, err := w.p.DB.PutVersionedJSON(config.KeyDNS, v, revision); return err }
 	restart := w.p.DNS != nil && (restartListeners || old.PanelDNS != v.PanelDNS)
 	commit := func() error {
 		if restart && v.PanelDNS && !v.Stopped {
@@ -409,11 +422,17 @@ func (w *webServer) putSettings(rw http.ResponseWriter, r *http.Request) {
 		}
 		v := old
 		v.Listeners = append([]config.Listener(nil), old.Listeners...)
+		// JSON arrays reuse slice storage. Keep the validation baseline independent.
+		v.GlobalBypassDomains = slices.Clone(old.GlobalBypassDomains)
 		if err := json.Unmarshal(body, &v); err != nil {
 			fail(err.Error())
 			return
 		}
-		_, warn, err := w.applyDNSSettings(old, v, true)
+		saved, warn, err := w.applyDNSSettings(old, v, true)
+		if errors.Is(err, store.ErrSettingConflict) {
+			writeErr(rw, http.StatusConflict, err.Error())
+			return
+		}
 		if err != nil {
 			fail(err.Error())
 			return
@@ -421,7 +440,8 @@ func (w *webServer) putSettings(rw http.ResponseWriter, r *http.Request) {
 		if warn != "" {
 			out["warning"] = warn
 		}
-		w.audit(r, "change", "Settings changed", "DNS server", "saved")
+		out["dns"] = saved
+		w.audit(r, "change", "Settings changed", fmt.Sprintf("DNS server, bypass guard enabled=%t, global rules=%d", saved.BypassGuardEnabled, len(saved.GlobalBypassDomains)), "saved")
 	case config.KeyGeo:
 		v := config.LoadGeo(w.p.DB)
 		if err := json.Unmarshal(body, &v); err != nil {
@@ -533,29 +553,37 @@ func (w *webServer) dnsStatus(rw http.ResponseWriter, r *http.Request) {
 }
 
 func (w *webServer) dnsAction(rw http.ResponseWriter, r *http.Request) {
-	cfg, err := config.ReadDNS(w.p.DB)
+	cfg, revision, err := config.ReadDNSRevision(w.p.DB)
 	if err != nil {
 		writeErr(rw, 500, "could not read DNS settings")
 		return
 	}
-	switch r.PathValue("action") {
+	action := r.PathValue("action")
+	if action != "stop" && action != "start" && action != "restart" {
+		writeErr(rw, 404, "unknown action")
+		return
+	}
+	cfg.Stopped = action == "stop"
+	if _, err := w.p.DB.PutVersionedJSON(config.KeyDNS, cfg, revision); err != nil {
+		if errors.Is(err, store.ErrSettingConflict) {
+			writeErr(rw, 409, err.Error())
+		} else {
+			writeErr(rw, 500, "could not save DNS settings")
+		}
+		return
+	}
+	switch action {
 	case "stop":
 		w.p.DNS.Stop()
-		cfg.Stopped = true
 		w.audit(r, "change", "DNS server stopped", "", "ok")
 		w.p.Log.Warn("dns server stopped from the panel", "comp", "dns")
 	case "start", "restart":
 		if cfg.PanelDNS {
 			err = w.p.DNS.Start(cfg)
 		}
-		cfg.Stopped = false
 		w.audit(r, "change", "DNS server "+r.PathValue("action")+"ed", "", "ok")
 		w.p.Log.Info("dns server "+r.PathValue("action")+"ed from the panel", "comp", "dns")
-	default:
-		writeErr(rw, 404, "unknown action")
-		return
 	}
-	w.p.DB.PutJSON(config.KeyDNS, cfg)
 	w.p.Rebuild()
 	if err != nil {
 		writeErr(rw, 500, err.Error())

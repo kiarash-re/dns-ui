@@ -1,3 +1,4 @@
+import { directQualityView } from '../direct-quality';
 import { domainDetailButton, probeLabel } from '../domain-detail';
 import { $, busy, bytes, closeModals, confirmBox, del, esc, fail, flag, fmt, get, icon, openModal, patch, post, put, short, start, toast } from '../common';
 import { t } from '../i18n';
@@ -7,6 +8,7 @@ import { renderPresetGroups, togglePresetDomains } from '../presets';
 import { mountProbes } from '../probes';
 import { mountPacketWayDNS } from '../packetway-dns';
 import { applyPacketWayI18n } from '../i18n/packetway';
+import { mountEdgeQuality } from '../edge-quality';
 import { mountPacketWayMonitoring } from '../packetway-monitoring';
 
 interface Port { proto: string; from: number | ''; to?: number | '' }
@@ -43,6 +45,7 @@ interface DiscoveryItem {
   domain: string;
   root_domain?: string;
   status: string;
+  quality_status?: string;
   ir_result?: DomainProbeResult | string | null;
   foreign_result?: DomainProbeResult | string | null;
   hits_24h?: number;
@@ -52,6 +55,9 @@ interface DiscoveryItem {
   state?: string;
 }
 interface DiscoverySettings {
+  direct_quality_enabled: boolean;
+  direct_max_latency_ms: number;
+  direct_max_ratio: number;
   enabled: boolean;
   interval_hours: number;
   min_hits: number;
@@ -180,7 +186,7 @@ start(async () => {
     });
     document.querySelectorAll('.content > .pane').forEach(p => p.classList.toggle('on', p.getAttribute('data-p') === tab));
     if (tab === 'discovery' && !discLoaded) { discLoaded = true; void loadDiscovery(true); }
-    if (tab === 'monitoring' && !monLoaded) { monLoaded = true; void pwMon.reload(); }
+    if (tab === 'monitoring' && !monLoaded) { monLoaded = true; void pwMon.reload(); mountEdgeQuality(); }
     history.replaceState(null, '', tab === 'groups' ? location.pathname + location.search : '#' + tab);
   }
   dnsTabs.addEventListener('click', e => {
@@ -234,7 +240,7 @@ start(async () => {
     const title = k === 'non_http'
       ? ' title="Historical non-HTTP probe result — failed 80/443 probes are uncertain and do not identify protocol"'
       : '';
-    return '<span class="pill pill--' + (['filtered', 'sanctioned', 'non_http', 'open'].includes(k) ? k : 'inconclusive') + '"' + title + '>' + esc(discStatusLabel(status)) + '</span>';
+    return '<span class="pill pill--' + (['filtered', 'sanctioned', 'degraded_direct', 'non_http', 'open'].includes(k) ? k : 'inconclusive') + '"' + title + '>' + esc(discStatusLabel(status)) + '</span>';
   }
   function discSourceBadge(source?: string): string {
     const k = (source || '').toLowerCase();
@@ -264,6 +270,9 @@ start(async () => {
   function fillDiscSettings(s?: DiscoverySettings) {
     if (!s) return;
     populateDiscNodeSelects();
+    $<HTMLInputElement>('ds-quality').checked = !!s.direct_quality_enabled;
+    $<HTMLInputElement>('ds-latency').value = String(s.direct_max_latency_ms ?? 400);
+    $<HTMLInputElement>('ds-ratio').value = String(s.direct_max_ratio ?? 2);
     $<HTMLInputElement>('ds-enabled').checked = !!s.enabled;
     $<HTMLInputElement>('ds-tg').checked = !!s.notify_telegram;
     $<HTMLInputElement>('ds-interval').value = String(s.interval_hours ?? 6);
@@ -281,6 +290,7 @@ start(async () => {
       tbody.innerHTML = '<tr><td colspan="6" class="empty">No discovered domains match these filters. Click <b>Run Discovery Now</b> or enter a domain to probe.</td></tr>';
     } else {
       tbody.innerHTML = discItems.map(item => {
+        const quality = directQualityView(item.status, item.quality_status);
         const hitsText = fmt(item.hits_24h || 0) + ' hits' + (item.bytes_24h && item.bytes_24h > 0 ? '<div class="disc-sub">' + bytes(item.bytes_24h) + '</div>' : '');
         const stateTag = item.state && item.state !== 'pending' ? ' <span class="dtag sm">' + esc(item.state) + '</span>' : '';
         const isIgnored = (item.state || '').toLowerCase() === 'ignored';
@@ -289,14 +299,14 @@ start(async () => {
           + '<td class="mono wrap"><b>' + domainDetailButton(item.domain) + '</b>' + stateTag
           + (item.root_domain && item.root_domain !== item.domain ? '<div class="disc-sub">root: ' + esc(item.root_domain) + '</div>' : '')
           + '</td>'
-          + '<td>' + discStatusBadge(item.status) + '</td>'
+          + '<td>' + discStatusBadge(quality.status) + '</td>'
           + '<td>' + discSourceBadge(item.source) + '</td>'
           + '<td class="mono r">' + hitsText + '</td>'
           + '<td><div class="disc-cmp">' + renderVantage('Iran', item.ir_result) + renderVantage('Foreign', item.foreign_result) + '</div></td>'
           + '<td><div class="disc-acts">'
           + '<button type="button" class="btn btn--primary" data-disc-add="' + esc(item.domain) + '" data-disc-root="' + esc(item.root_domain || item.domain) + '">Add to Group</button>'
           + (showMoveL4 ? '<button type="button" class="btn" data-disc-l4="' + esc(item.domain) + '">' + esc(t('policy.btn_move_l4')) + '</button>' : '')
-          + '<button type="button" class="btn" data-disc-bypass="' + esc(item.domain) + '">Bypass</button>'
+          + (quality.hideDirect ? '' : '<button type="button" class="btn" data-disc-bypass="' + esc(item.domain) + '">Bypass</button>')
           + (isIgnored
             ? '<button type="button" class="btn" data-disc-restore="' + esc(item.domain) + '">' + esc(t('policy.btn_restore')) + '</button>'
             : '<button type="button" class="btn" data-disc-ignore="' + esc(item.domain) + '">' + esc(t('policy.btn_ignore')) + '</button>')
@@ -378,6 +388,9 @@ start(async () => {
   });
   $('ds-save').addEventListener('click', e => busy(e.currentTarget as HTMLElement, async () => {
     const body = {
+      direct_quality_enabled: $<HTMLInputElement>('ds-quality').checked,
+      direct_max_latency_ms: +$<HTMLInputElement>('ds-latency').value || 400,
+      direct_max_ratio: +$<HTMLInputElement>('ds-ratio').value || 2,
       enabled: $<HTMLInputElement>('ds-enabled').checked,
       interval_hours: +$<HTMLInputElement>('ds-interval').value || 6,
       min_hits: +$<HTMLInputElement>('ds-min-hits').value || 5,
@@ -390,6 +403,7 @@ start(async () => {
     const saved = await put<DiscoverySettings>('discovery/settings', body);
     fillDiscSettings(saved);
     toast('Discovery settings saved');
+    await loadDiscovery(false);
   }).catch(fail));
 
   let discModalAction: 'add_to_group' | 'move_to_l4' = 'add_to_group';

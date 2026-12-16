@@ -661,6 +661,9 @@ func (p *Panel) reviewDiscoveredDomain(ctx context.Context, actor string, req Di
 		}
 	}
 	res.Warnings = warnings
+	if err := p.guardBypassReview(ctx, snap, afterPatch, req, &res); err != nil {
+		return DiscoveryReviewResult{}, err
+	}
 
 	// Preview / validate never persist or rebuild.
 	if mode == "preview" || mode == "validate" {
@@ -674,6 +677,9 @@ func (p *Panel) reviewDiscoveredDomain(ctx context.Context, actor string, req Di
 // repeated operation must use the original plan, even when the new snapshot
 // would produce different routing or a rollback conflict.
 func (p *Panel) commitReview(ctx context.Context, actor string, req DiscoveryReviewRequest, res DiscoveryReviewResult, before, after store.ReviewPatch) (DiscoveryReviewResult, error) {
+	if res.RequiresConfirmBypassRisk && (!req.ConfirmBypassRisk || req.automationID != "") {
+		return DiscoveryReviewResult{}, errors.New("confirm_bypass_risk=true is required to override bypass warnings")
+	}
 	if res.RequiresConfirmGlobal && !req.ConfirmGlobal {
 		return DiscoveryReviewResult{}, errors.New("confirm_global=true is required to change global bypass")
 	}
@@ -715,8 +721,9 @@ func (p *Panel) commitReview(ctx context.Context, actor string, req DiscoveryRev
 		return DiscoveryReviewResult{}, err
 	}
 	op, err := p.DB.CommitReview(ctx, store.ReviewOperation{
-		AutomationID: req.automationID,
-		ID:           id, Actor: actor, Domain: res.Domain, Action: res.Action, Pattern: res.Pattern,
+		BypassRiskOverride: res.RequiresConfirmBypassRisk && req.ConfirmBypassRisk,
+		AutomationID:       req.automationID,
+		ID:                 id, Actor: actor, Domain: res.Domain, Action: res.Action, Pattern: res.Pattern,
 		Fingerprint: fingerprint, BeforeRevision: beforeRevision, Before: before, After: after, Result: plan,
 	})
 	if err != nil {
@@ -961,6 +968,9 @@ func (p *Panel) rollbackPolicyReview(ctx context.Context, actor, mode string, re
 		if g := curGroupByID[tid]; g != nil {
 			res.TargetGroupName = g.Name
 		}
+	}
+	if err := p.guardBypassReview(ctx, snap, rollbackAfter, req, &res); err != nil {
+		return DiscoveryReviewResult{}, err
 	}
 	for _, c := range conflicts {
 		res.Warnings = append(res.Warnings, "rollback conflict: "+c)

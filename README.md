@@ -27,6 +27,7 @@ Gemini and Spotify.
 - Remote nodes over mutual TLS, added with one command
 - Client whitelist with data limits, speed caps and expiry dates
 - Live stats and searchable logs
+- [Optional direct-path checks, download bypass safeguards and edge failover](docs/packetway/reliability.md)
 - Let's Encrypt for a domain or a plain IP, two-factor sign-in, Telegram alerts and backups
 - One-click updates and a full REST API
 - Install script, or a Docker image for amd64 and arm64

@@ -1,3 +1,4 @@
+import { runPolicyReviewFlow } from '../policy-review';
 import { $, ago, busy, bytes, closeModals, confirmBox, copyText, currentUser, dateOnly, del, esc, fail, get, icon, openModal, post, put, refreshStatus, start, toast } from '../common';
 import { mountEncryptedDns } from '../encrypted-dns';
 import { t } from '../i18n';
@@ -12,7 +13,7 @@ interface Settings {
   general: { listen_ip: string; port: number; path: string; domain: string; whitelist: boolean; public_limit_gb: number; public_speed_mbps: number; retention: boolean; client_portal: boolean; portal_path: string };
   ssl: { method: string; email: string; http_port: number; cf_token: string; cert_path: string; key_path: string; auto_renew: boolean };
   cert: { domain: string; issuer: string; expires: number; days: number; valid: boolean; short: boolean };
-  dns: { panel_dns?: boolean; listeners: Listener[]; upstreams: string[]; cache: boolean; ttl: number; global_bypass_domains?: string[]; auto_learn_ttl_h?: number };
+  dns: { panel_dns?: boolean; listeners: Listener[]; upstreams: string[]; cache: boolean; ttl: number; global_bypass_domains?: string[]; bypass_guard_enabled?: boolean; auto_learn_ttl_h?: number };
   geo: { interval_h: number };
   telegram: { enabled: boolean; token: string; chat_id: string; via: number; notify: { login: boolean; failed_login: boolean; node_down: boolean; cert_expiry: boolean }; backup: boolean; backup_interval_h: number; backup_password: string; digest_mode?: string };
   api: { enabled: boolean; mcp_enabled: boolean; mcp_read_only: boolean; metrics_enabled?: boolean };
@@ -280,10 +281,29 @@ start(async () => {
   }
   function syncBypassChips() {
     const box = $('d-bypass-presets');
+    const guarded = !!S.dns.bypass_guard_enabled;
+    $('d-guard-review').hidden = !guarded;
+    box.style.display = guarded ? 'none' : 'flex';
     box.style.flexDirection = 'column';
     box.style.gap = '10px';
     box.innerHTML = renderPresetGroups('bypass-preset', bypassLines());
   }
+  $('d-guard-preview').addEventListener('click', async () => {
+    if (bypassLines().join('\n') !== (S.dns.global_bypass_domains || []).join('\n')) {
+      toast(t('dns.save_bypass_first'), 'err');
+      return;
+    }
+    const domain = inp('d-guard-host').value.trim();
+    const pattern = inp('d-guard-pattern').value.trim() || domain;
+    try {
+      const result = await runPolicyReviewFlow({ action: 'global_bypass', domain, pattern });
+      if (!result?.persisted) return;
+      const dns = (await get<Settings>('settings')).dns;
+      S.dns.global_bypass_domains = dns.global_bypass_domains;
+      $<HTMLTextAreaElement>('d-bypass').value = (dns.global_bypass_domains || []).join('\n');
+      syncBypassChips();
+    } catch (e) { fail(e); }
+  });
   $('d-bypass').addEventListener('input', syncBypassChips);
   $('d-bypass-presets').addEventListener('click', e => {
     const btn = (e.target as HTMLElement).closest<HTMLElement>('[data-bypass-preset]');
@@ -300,6 +320,7 @@ start(async () => {
       + '<td>' + (l.proto === 'doh' ? '<input class="input mono" data-l="' + i + '" data-k="path" value="' + esc(l.path || '/dns-query') + '" aria-label="DoH path">' : '') + '</td>'
       + '<td class="r"><label class="switch"><input type="checkbox" data-l="' + i + '" data-k="enabled"' + (l.enabled ? ' checked' : '') + (l.proto === 'doq' ? ' disabled title="Not available in this version"' : '') + ' aria-label="' + NAMES[l.proto][0] + '"><i></i></label></td></tr>').join('');
     $<HTMLTextAreaElement>('d-ups').value = S.dns.upstreams.join('\n');
+    inp('d-bypass-guard').checked = !!S.dns.bypass_guard_enabled;
     inp('d-cache').checked = S.dns.cache; inp('d-ttl').value = String(S.dns.ttl);
     $<HTMLTextAreaElement>('d-bypass').value = (S.dns.global_bypass_domains || []).join('\n');
     inp('d-learn-ttl').value = String(S.dns.auto_learn_ttl_h ?? 6);
@@ -464,11 +485,16 @@ start(async () => {
           upstreams: $<HTMLTextAreaElement>('d-ups').value.split('\n').map(x => x.trim()).filter(Boolean),
           cache: inp('d-cache').checked,
           ttl: +inp('d-ttl').value || 60,
-          global_bypass_domains: bypassLines(),
+          // Leave untouched rules out of the request so an old form cannot undo a policy review.
+          ...(bypassLines().join('\n') !== (S.dns.global_bypass_domains || []).join('\n') ? { global_bypass_domains: bypassLines() } : {}),
+          ...(inp('d-bypass-guard').checked !== !!S.dns.bypass_guard_enabled ? { bypass_guard_enabled: inp('d-bypass-guard').checked } : {}),
           auto_learn_ttl_h: Math.max(1, +inp('d-learn-ttl').value || 6),
         };
-        const r = await put<{ warning?: string }>('settings/dns', body);
-        S.dns = Object.assign(S.dns, body);
+        const r = await put<{ warning?: string; dns?: Settings['dns'] }>('settings/dns', body);
+        S.dns = r.dns || Object.assign(S.dns, body);
+        inp('d-bypass-guard').checked = !!S.dns.bypass_guard_enabled;
+        $<HTMLTextAreaElement>('d-bypass').value = (S.dns.global_bypass_domains || []).join('\n');
+        syncBypassChips();
         if (r.warning) toast(r.warning, 'err'); else toast('Saved, listeners restarted');
         setTimeout(() => { refreshDns(); void encryptedDns.refresh(); }, 800);
       } else if (sec === 'geo') { await put('settings/geo', { interval_h: +sel('geo-int').value }); toast('Saved'); }

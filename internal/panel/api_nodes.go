@@ -582,11 +582,22 @@ func (w *webServer) saveNode(rw http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if n.Local {
-		dcfg := config.LoadDNS(w.p.DB)
+		dcfg, revision, err := config.ReadDNSRevision(w.p.DB)
+		if err != nil {
+			writeErr(rw, 500, "node saved but could not read DNS settings")
+			return
+		}
 		if in.DNS != dcfg.PanelDNS {
 			oldDoH := dohListener(dcfg)
 			dcfg.PanelDNS = in.DNS
-			w.p.DB.PutJSON(config.KeyDNS, dcfg)
+			if _, err := w.p.DB.PutVersionedJSON(config.KeyDNS, dcfg, revision); err != nil {
+				if err == store.ErrSettingConflict {
+					writeErr(rw, 409, "node saved but "+err.Error())
+				} else {
+					writeErr(rw, 500, "node saved but could not update DNS settings")
+				}
+				return
+			}
 			if w.p.DNS != nil {
 				if !dcfg.PanelDNS || dcfg.Stopped {
 					w.p.DNS.Stop()

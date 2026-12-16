@@ -30,6 +30,8 @@ type DownloadTransferStat struct {
 	Domain          string  `json:"domain"`
 	ActiveBuckets   int64   `json:"active_buckets"`
 	LargeBuckets    int64   `json:"large_buckets"`
+	ClosedDown      int64   `json:"closed_down"`
+	ClosedUp        int64   `json:"closed_up"`
 	ClosedConns     int64   `json:"closed_conns"`
 	LargeConns      int64   `json:"large_conns"`
 	FailedConns     int64   `json:"failed_conns"`
@@ -179,6 +181,8 @@ func (d *DB) DownloadTransferStats(ctx context.Context, f AnalyticsFilter, domai
 	batch.Queue(`SELECT
 			lower(rtrim(trim(dest), '.')) AS domain,
 			COUNT(*) FILTER (WHERE result = 'closed')::bigint AS closed_conns,
+            COALESCE(SUM(down) FILTER (WHERE result = 'closed'), 0)::bigint,
+            COALESCE(SUM(up) FILTER (WHERE result = 'closed'), 0)::bigint,
 			COUNT(*) FILTER (WHERE result = 'closed' AND down >= $5)::bigint AS large_conns,
 			COUNT(*) FILTER (WHERE result IN ('failed','refused') OR result ILIKE '%reset%' OR result ILIKE '%timeout%' OR result ILIKE '%tls%')::bigint AS failed_conns,
 			COUNT(DISTINCT CASE WHEN client_id > 0 THEN 'id:' || client_id::text WHEN client <> '' THEN 'ip:' || client END)::bigint AS distinct_clients,
@@ -223,20 +227,20 @@ func (d *DB) DownloadTransferStats(ctx context.Context, f AnalyticsFilter, domai
 	}
 	for connRows.Next() {
 		var (
-			domain          string
-			closedConns     int64
-			largeConns      int64
-			failedConns     int64
-			distinctClients int64
-			groupIDs        []int64
+			domain                            string
+			closedConns, closedDown, closedUp int64
+			largeConns                        int64
+			failedConns                       int64
+			distinctClients                   int64
+			groupIDs                          []int64
 		)
-		if err := connRows.Scan(&domain, &closedConns, &largeConns, &failedConns, &distinctClients, &groupIDs); err != nil {
+		if err := connRows.Scan(&domain, &closedConns, &closedDown, &closedUp, &largeConns, &failedConns, &distinctClients, &groupIDs); err != nil {
 			connRows.Close()
 			return nil, fmt.Errorf("scan download transfer conns: %w", err)
 		}
 		s := out[domain]
 		s.Domain = domain
-		s.ClosedConns = closedConns
+		s.ClosedConns, s.ClosedDown, s.ClosedUp = closedConns, closedDown, closedUp
 		s.LargeConns = largeConns
 		s.FailedConns = failedConns
 		s.DistinctClients = distinctClients

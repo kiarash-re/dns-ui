@@ -80,12 +80,13 @@ func (p *Panel) automationEvidence(ctx context.Context, domain string, start, en
 			delete(active.UnscopedByDomainNode, k)
 		}
 	}
+	policy := p.diagnosticPolicy()
 	pe := map[string]ProbeEvidence{}
 	for _, v := range probes {
-		x := probeEvidenceFromStore(v, now, defaultProbeFreshTTL)
+		x := policy.probeEvidenceFromStore(v, now, defaultProbeFreshTTL)
 		pe[x.Domain] = x
 	}
-	classified, _, coverage, _ := classifyScopedEvidence(scopedEvidenceInput{Now: now, WindowStart: start, SettlingGrace: defaultEvidenceSettlingGrace, IncludeConnOnlyScopes: true, KeepUnattributed: true, DNSRows: dns, ConnRows: conns, UnscopedConnByDomNode: unscoped, ActiveL7: active, LogCoverage: p.collectLogCoverage(now), NodeMeta: p.collectNodeEvidenceMeta(nodes, now), Probes: pe})
+	classified, _, coverage, _ := classifyScopedEvidence(scopedEvidenceInput{Policy: policy, Now: now, WindowStart: start, SettlingGrace: defaultEvidenceSettlingGrace, IncludeConnOnlyScopes: true, KeepUnattributed: true, DNSRows: dns, ConnRows: conns, UnscopedConnByDomNode: unscoped, ActiveL7: active, LogCoverage: p.collectLogCoverage(now), NodeMeta: p.collectNodeEvidenceMeta(nodes, now), Probes: pe})
 	if !coverage.Complete {
 		return nil, errAutomationIncomplete
 	}

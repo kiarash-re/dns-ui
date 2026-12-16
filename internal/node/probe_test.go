@@ -7,6 +7,7 @@ import (
 	"errors"
 	"net/http"
 	"net/http/httptest"
+	"slices"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -114,7 +115,7 @@ func TestEdgeProbeAttemptCountsAndEnrollmentErrors(t *testing.T) {
 			}
 			return peerSampleResult{tcpMS: 10, tlsMS: 20, replyMS: 30, attempted: true}
 		})
-		if calls != 3 || got.Sent != 3 || got.Received != 2 || got.TCPMS != 10 || got.TLSMS != 20 || got.ReplyMS != 30 {
+		if !slices.Equal(got.SamplesMS, []int64{60, -1, 60}) || calls != 3 || got.Sent != 3 || got.Received != 2 || got.TCPMS != 10 || got.TLSMS != 20 || got.ReplyMS != 30 {
 			t.Fatalf("unexpected retry accounting: calls=%d result=%+v", calls, got)
 		}
 	})

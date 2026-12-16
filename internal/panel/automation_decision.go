@@ -60,6 +60,19 @@ func automationEvidenceQualified(history []store.AutomationObservation, current 
 	return count, true
 }
 
+const degradedDirectReason = "degraded_direct: Iran latency exceeds the configured limit"
+
+// The probe is domain-wide. A slow Iran path vetoes exclusions to DIRECT
+// but does not veto adding the host to a proxy group or moving it to L4.
+func automationDirectDegraded(items []ClassifiedEvidence) bool {
+	for _, e := range items {
+		if e.ProbeStatus == "degraded_direct" {
+			return true
+		}
+	}
+	return false
+}
+
 // The full affected scope is authoritative: a healthy or incomplete sibling
 // client/node vetoes an exclusion even when one client has repeated failures.
 func automationScopeVeto(items []ClassifiedEvidence, groupID int64) string {

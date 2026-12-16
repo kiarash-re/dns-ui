@@ -747,7 +747,11 @@ func (p *Panel) buildCostROI(ctx context.Context, f store.AnalyticsFilter, repor
 		groupNames[g.ID] = g.Name
 	}
 
-	cfg := config.LoadDNS(p.DB)
+	cfg, err := config.ReadDNS(p.DB)
+	if err != nil {
+		return roi, err
+	}
+	discovery := p.loadDiscoverySettings()
 	var bypassMatcher *match.Matcher
 	if len(cfg.GlobalBypassDomains) > 0 {
 		bypassMatcher = match.Build([]match.Group{{ID: 1, Domains: cfg.GlobalBypassDomains}}, p.geoSite())
@@ -861,7 +865,7 @@ func (p *Panel) buildCostROI(ctx context.Context, f store.AnalyticsFilter, repor
 		dp, hasProbe := probeMap[host]
 		probeStatus := ""
 		if hasProbe {
-			probeStatus = dp.Status
+			probeStatus = effectiveProbeStatus(dp, discovery)
 		}
 
 		costInfo, hasCost := costByHost[host]
@@ -908,6 +912,9 @@ func (p *Panel) buildCostROI(ctx context.Context, f store.AnalyticsFilter, repor
 			EvidenceStatus:     "unavailable",
 		}
 
+		if st.ClosedConns > 0 {
+			cand.AvgBytesPerConn = st.ClosedDown / st.ClosedConns
+		}
 		if rc, hasRC := recheckMap[host]; hasRC {
 			cand.RecheckStatus = rc.Status
 			cand.RollbackRecommended = rc.RollbackRecommended
@@ -928,6 +935,13 @@ func (p *Panel) buildCostROI(ctx context.Context, f store.AnalyticsFilter, repor
 		}
 
 		switch {
+		case probeStatus == "degraded_direct" || (cfg.BypassGuardEnabled && (probeStatus == "filtered" || probeStatus == "sanctioned")):
+			cand.SuppressionReason = probeStatus
+			cand.EvidenceStatus = probeStatus
+			cand.Evidence = "suppressed: Iran probe reports " + probeStatus
+		case cfg.BypassGuardEnabled && !mixedAuth && protectedBypassHost(host):
+			cand.SuppressionReason = "protected_host"
+			cand.Evidence = "suppressed: protected storefront, API, community or authentication host"
 		case mixedAuth:
 			cand.Eligible = false
 			cand.Confidence = "low"
@@ -1010,6 +1024,10 @@ func (p *Panel) buildCostROI(ctx context.Context, f store.AnalyticsFilter, repor
 		case evRec.EdgeNodeID != a.primaryNodeID:
 			cand.SuppressionReason = "edge_changed"
 			cand.Evidence = "observed edge differs from checked edge"
+		case cfg.BypassGuardEnabled && !bypassDownloadProfile(st.ClosedUp, st.ClosedDown, st.ClosedConns):
+			cand.SuppressionReason = "insufficient_download_profile"
+			cand.EvidenceStatus = "verified_direct"
+			cand.Evidence = fmt.Sprintf("suppressed: need ≥2 closed connections, ≥20 MiB downloaded, ≥5 MiB average and ≥80%% downstream (%d bytes/connection)", cand.AvgBytesPerConn)
 		case !repeatedLarge:
 			cand.Eligible = false
 			cand.Confidence = "low"

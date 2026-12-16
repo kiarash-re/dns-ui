@@ -196,6 +196,12 @@ func (w *webServer) registerMCPTools(s *mcp.Server, admin *store.Admin) {
 	})
 
 	regSuper(mcp.Tool{
+		Name: "get_edge_quality", Description: "Get per-resolver edge quality, p95 TLS reply latency, jitter, error rate, degraded windows, failover decisions and cooldown. Reads the last completed probe batch without launching probes.",
+		ReadOnly: true, Annotations: ro,
+		Handler: func(ctx context.Context, _ json.RawMessage) (any, error) { return w.p.edgeQualityView() },
+	})
+
+	regSuper(mcp.Tool{
 		Name: "list_nodes", Description: "List all forwarding servers (including the local panel server) with live status, roles (L7/L4/DNS/Xray), pool IPs, 24h traffic and observed management availability over 24h/7d/30d. Check samples vs expected for coverage. Zero samples means unknown.",
 		ReadOnly: true, Annotations: ro,
 		Handler: func(ctx context.Context, _ json.RawMessage) (any, error) { return w.mcpNodes() },
@@ -586,7 +592,7 @@ func (w *webServer) registerMCPTools(s *mcp.Server, admin *store.Admin) {
 				}
 				f.From = now.Add(-d)
 			}
-			page, err := w.p.DB.DomainTraffic(ctx, f)
+			page, err := w.p.domainTraffic(ctx, f)
 			if err != nil {
 				return nil, err
 			}
@@ -606,7 +612,7 @@ func (w *webServer) registerMCPTools(s *mcp.Server, admin *store.Admin) {
 		Description: "List domains evaluated by dual-vantage discovery, filtered by classification status, review state, source, or search substring.",
 		ReadOnly:    true, Annotations: ro,
 		InputSchema: schema(map[string]any{
-			"status": map[string]any{"type": "string", "description": "Classification status: open, filtered, sanctioned, non_http, or inconclusive"},
+			"status": map[string]any{"type": "string", "description": "Classification status: open, degraded_direct, filtered, sanctioned, non_http, or inconclusive"},
 			"state":  map[string]any{"type": "string", "description": "Review state: pending, approved, or ignored"},
 			"source": map[string]any{"type": "string", "description": "Discovery source: direct_dns, l7_no_conn, analytics, or manual"},
 			"q":      map[string]any{"type": "string", "description": "Domain substring filter"},
@@ -644,14 +650,14 @@ func (w *webServer) registerMCPTools(s *mcp.Server, admin *store.Admin) {
 			return map[string]any{
 				"items":    items,
 				"total":    total,
-				"settings": w.p.loadDiscoverySettings(),
+				"settings": w.p.assessDiscoveryList(items),
 			}, nil
 		},
 	})
 
 	regSuper(mcp.Tool{
 		Name:        "probe_domain",
-		Description: "Run a live dual-vantage (Iran vs Foreign) DNS/TCP/TLS/HTTP probe for a domain and report reachability, confidence and coverage. Persisting results requires write access.",
+		Description: "Run a live dual-vantage (Iran vs Foreign) DNS/TCP/TLS/HTTP probe for a domain and report reachability, confidence, coverage and optional degraded_direct latency. Never infer DIRECT safety from HTTP success alone. Persisting results requires write access.",
 		ReadOnly:    true, Annotations: wr,
 		Writes: func(raw json.RawMessage) bool {
 			var in struct {
@@ -1328,11 +1334,27 @@ func (w *webServer) registerMCPTools(s *mcp.Server, admin *store.Admin) {
 			if in.Action == "" && in.PanelDNS == nil {
 				return nil, errors.New("action (start, stop, restart) or panel_dns is required")
 			}
-			dcfg := config.LoadDNS(w.p.DB)
+			dcfg, revision, err := config.ReadDNSRevision(w.p.DB)
+			if err != nil {
+				return nil, err
+			}
 			oldPanelDNS := dcfg.PanelDNS
 			if in.PanelDNS != nil {
 				dcfg.PanelDNS = *in.PanelDNS
-				w.p.DB.PutJSON(config.KeyDNS, dcfg)
+			}
+			switch in.Action {
+			case "start", "restart":
+				dcfg.Stopped = false
+			case "stop":
+				dcfg.Stopped = true
+			case "":
+			default:
+				return nil, errors.New("action must be start, stop or restart")
+			}
+			if _, err := w.p.DB.PutVersionedJSON(config.KeyDNS, dcfg, revision); err != nil {
+				return nil, err
+			}
+			if in.PanelDNS != nil {
 				if w.p.DNS != nil {
 					if !dcfg.PanelDNS {
 						w.p.DNS.Stop()
@@ -1354,22 +1376,16 @@ func (w *webServer) registerMCPTools(s *mcp.Server, admin *store.Admin) {
 			if in.Action != "" {
 				switch in.Action {
 				case "start":
-					dcfg.Stopped = false
-					w.p.DB.PutJSON(config.KeyDNS, dcfg)
 					if w.p.DNS != nil && dcfg.PanelDNS {
 						if err := w.p.DNS.Start(dcfg); err != nil {
 							return nil, err
 						}
 					}
 				case "stop":
-					dcfg.Stopped = true
-					w.p.DB.PutJSON(config.KeyDNS, dcfg)
 					if w.p.DNS != nil {
 						w.p.DNS.Stop()
 					}
 				case "restart":
-					dcfg.Stopped = false
-					w.p.DB.PutJSON(config.KeyDNS, dcfg)
 					if w.p.DNS != nil {
 						w.p.DNS.Stop()
 						if dcfg.PanelDNS {
@@ -1378,8 +1394,6 @@ func (w *webServer) registerMCPTools(s *mcp.Server, admin *store.Admin) {
 							}
 						}
 					}
-				default:
-					return nil, errors.New("action must be start, stop or restart")
 				}
 			}
 			w.p.Rebuild()
@@ -1398,6 +1412,7 @@ func (w *webServer) registerMCPTools(s *mcp.Server, admin *store.Admin) {
 		ReadOnly:    false,
 		Annotations: wr,
 		InputSchema: schema(map[string]any{
+			"bypass_guard_enabled":  map[string]any{"type": "boolean", "description": "Require policy review for new global bypass rules and high download traffic for recommendations."},
 			"global_bypass_domains": map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "description": "Replace the full global bypass domain list (cannot be combined with add/remove_bypass_domains)"},
 			"add_bypass_domains":    map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "description": "Append domain rules to global_bypass_domains"},
 			"remove_bypass_domains": map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "description": "Remove domain rules from global_bypass_domains"},
@@ -1410,6 +1425,7 @@ func (w *webServer) registerMCPTools(s *mcp.Server, admin *store.Admin) {
 		}),
 		Handler: func(ctx context.Context, raw json.RawMessage) (any, error) {
 			var in struct {
+				BypassGuardEnabled  *bool     `json:"bypass_guard_enabled"`
 				GlobalBypassDomains *[]string `json:"global_bypass_domains"`
 				AddBypassDomains    []string  `json:"add_bypass_domains"`
 				RemoveBypassDomains []string  `json:"remove_bypass_domains"`
@@ -1432,8 +1448,14 @@ func (w *webServer) registerMCPTools(s *mcp.Server, admin *store.Admin) {
 			if in.AutoLearnTTLH != nil && (*in.AutoLearnTTLH < 1 || *in.AutoLearnTTLH > 168) {
 				return nil, errors.New("auto_learn_ttl_h must be between 1 and 168")
 			}
-			old := config.LoadDNS(w.p.DB)
+			old, err := config.ReadDNS(w.p.DB)
+			if err != nil {
+				return nil, err
+			}
 			v := old
+			if in.BypassGuardEnabled != nil {
+				v.BypassGuardEnabled = *in.BypassGuardEnabled
+			}
 			v.Listeners = append([]config.Listener(nil), old.Listeners...)
 			v.Upstreams = append([]string(nil), old.Upstreams...)
 			v.GlobalBypassDomains = append([]string(nil), old.GlobalBypassDomains...)
@@ -1530,6 +1552,7 @@ func (w *webServer) registerMCPTools(s *mcp.Server, admin *store.Admin) {
 			props["mode"] = map[string]any{"type": "string", "enum": []string{"preview", "validate", "apply", "retry", "rollback"}, "default": "apply"}
 			props["operation_id"] = map[string]any{"type": "string", "description": "Unique ID per decision. Reuse it for duplicate submission or retry"}
 			props["expected_revision"] = map[string]any{"type": "string", "description": "Revision from preview for guarded apply or rollback"}
+			props["confirm_bypass_risk"] = map[string]any{"type": "boolean", "description": "Set only with explicit approval of the previewed bypass risks."}
 			props["confirm_global"] = map[string]any{"type": "boolean", "description": "Set only after explicit approval of global scope"}
 			props["confirm_wildcard"] = map[string]any{"type": "boolean", "description": "Set only after explicit approval of expanded scope"}
 		}
@@ -1577,7 +1600,7 @@ func (w *webServer) registerMCPPrompts(s *mcp.Server) {
 				Role: "user",
 				Content: mcp.PromptContent{
 					Type: "text",
-					Text: fmt.Sprintf("Use search_dns_logs (client=%s, mode=DIRECT) and get_live_dns_logs to inspect domains recently queried while using %s. Separate likely sanctioned auth/API/matchmaking domains from heavy static download CDNs that should stay direct. Check existing groups with list_groups and propose a clean DNS group (L7 or L4).", ip, app),
+					Text: fmt.Sprintf("Use search_dns_logs (client=%s, mode=DIRECT) and get_live_dns_logs to inspect domains recently queried while using %s. Separate likely sanctioned auth/API/matchmaking domains from heavy static download CDNs. Check download evidence and Iran latency before suggesting DIRECT. Never suggest DIRECT for degraded_direct domains. Check existing groups with list_groups and propose a clean DNS group (L7 or L4).", ip, app),
 				},
 			}}, nil
 		},

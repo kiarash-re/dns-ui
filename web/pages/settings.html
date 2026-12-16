@@ -133,6 +133,20 @@
               <div class="set-row" style="align-items:flex-start"><div><b>Upstream servers</b><small>Used for everything not in a DNS group. One per line: 9.9.9.9, tls://8.8.8.8, https://1.1.1.1/dns-query</small></div><div class="ctl"><textarea class="textarea mono" rows="3" id="d-ups"></textarea></div></div>
               <div class="set-row"><div><b>Cache</b></div><div class="ctl"><label class="switch"><input type="checkbox" id="d-cache" aria-label="Cache"><i></i></label></div></div>
               <div class="set-row"><div><b>Answer TTL</b><small>For names in DNS groups, in seconds.</small></div><div class="ctl"><input class="input mono" id="d-ttl"></div></div>
+              <div class="set-row">
+                <div><b data-i18n="dns.bypass_guard">Guard global bypass additions</b><small data-i18n="dns.bypass_guard_hint">Save to enable. Review each new rule below. Remove existing rules in the list.</small></div>
+                <div class="ctl"><label class="switch"><input type="checkbox" id="d-bypass-guard" aria-label="Guard global bypass additions"><i></i></label></div>
+              </div>
+              <div id="d-guard-review" hidden>
+                <div class="set-row">
+                  <div><b data-i18n="dns.review_bypass">Review a new bypass</b><small data-i18n="dns.review_bypass_hint">Enter a real download hostname and an optional matching wildcard pattern.</small></div>
+                  <div class="ctl">
+                    <input class="input mono" id="d-guard-host" dir="ltr" aria-label="Download hostname" placeholder="cdn01.steamcontent.com">
+                    <input class="input mono" id="d-guard-pattern" dir="ltr" aria-label="Optional pattern" placeholder="*.steamcontent.com">
+                    <button class="btn" type="button" id="d-guard-preview" data-i18n="dns.review_bypass">Review a new bypass</button>
+                  </div>
+                </div>
+              </div>
               <div class="set-row" style="align-items:flex-start">
                 <div>
                   <b data-i18n="dns.global_bypass">Global download CDN bypass</b>

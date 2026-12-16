@@ -82,6 +82,7 @@ type analyticsBypassCandidate struct {
 	Eligible            bool    `json:"eligible"`
 	TransferCount       int64   `json:"transfer_count"`
 	LargeTransfers      int64   `json:"large_transfers"`
+	AvgBytesPerConn     int64   `json:"avg_bytes_per_conn,omitempty"`
 	DownstreamSharePct  float64 `json:"downstream_share_pct"`
 	CostStatus          string  `json:"cost_status"`
 	EvidenceStatus      string  `json:"evidence_status"`
@@ -382,10 +383,11 @@ func (w *webServer) analytics(rw http.ResponseWriter, r *http.Request) {
 
 func (w *webServer) analyticsBypass(rw http.ResponseWriter, r *http.Request) {
 	var req struct {
-		Domain           string `json:"domain"`
-		ConfirmGlobal    bool   `json:"confirm_global"`
-		ExpectedRevision string `json:"expected_revision"`
-		OperationID      string `json:"operation_id"`
+		Domain            string `json:"domain"`
+		ConfirmBypassRisk bool   `json:"confirm_bypass_risk"`
+		ConfirmGlobal     bool   `json:"confirm_global"`
+		ExpectedRevision  string `json:"expected_revision"`
+		OperationID       string `json:"operation_id"`
 	}
 	if err := readJSON(r, &req); err != nil {
 		writeErr(rw, http.StatusBadRequest, err.Error())
@@ -405,7 +407,7 @@ func (w *webServer) analyticsBypass(rw http.ResponseWriter, r *http.Request) {
 		return
 	}
 	w.respondPolicyReview(rw, r, DiscoveryReviewRequest{
-		Domain: name, Action: "global_bypass", ConfirmGlobal: req.ConfirmGlobal,
+		Domain: name, Action: "global_bypass", ConfirmGlobal: req.ConfirmGlobal, ConfirmBypassRisk: req.ConfirmBypassRisk,
 		ExpectedRevision: req.ExpectedRevision, OperationID: req.OperationID,
 	})
 }
@@ -526,7 +528,7 @@ func (w *webServer) analyticsDomains(rw http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	page, err := w.p.DB.DomainTraffic(ctx, f)
+	page, err := w.p.domainTraffic(ctx, f)
 	if err != nil {
 		w.p.Log.Warn("read domain analytics", "comp", "analytics", "err", err)
 		writeErr(rw, http.StatusInternalServerError, "could not load domain analytics")

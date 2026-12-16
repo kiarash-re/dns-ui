@@ -17,11 +17,12 @@ import (
 const policyReviewDNSKey = "dns"
 
 type ReviewSnapshot struct {
-	Groups   []*Group
-	Nodes    []*Node
-	Bypass   []string
-	State    string
-	Revision string
+	BypassGuardEnabled bool
+	Groups             []*Group
+	Nodes              []*Node
+	Bypass             []string
+	State              string
+	Revision           string
 }
 
 type ReviewRules struct {
@@ -37,19 +38,20 @@ type ReviewPatch struct {
 }
 
 type ReviewOperation struct {
-	AutomationID   string          `json:"-"`
-	ID             string          `json:"id"`
-	Actor          string          `json:"actor"`
-	Domain         string          `json:"domain"`
-	Action         string          `json:"action"`
-	Pattern        string          `json:"pattern,omitempty"`
-	Fingerprint    string          `json:"fingerprint"`
-	BeforeRevision string          `json:"before_revision"`
-	AfterRevision  string          `json:"after_revision,omitempty"`
-	Before         ReviewPatch     `json:"before"`
-	After          ReviewPatch     `json:"after"`
-	Result         json.RawMessage `json:"result,omitempty"`
-	CreatedAt      int64           `json:"created_at"`
+	BypassRiskOverride bool            `json:"-"` // carried into the transactional audit entry only
+	AutomationID       string          `json:"-"`
+	ID                 string          `json:"id"`
+	Actor              string          `json:"actor"`
+	Domain             string          `json:"domain"`
+	Action             string          `json:"action"`
+	Pattern            string          `json:"pattern,omitempty"`
+	Fingerprint        string          `json:"fingerprint"`
+	BeforeRevision     string          `json:"before_revision"`
+	AfterRevision      string          `json:"after_revision,omitempty"`
+	Before             ReviewPatch     `json:"before"`
+	After              ReviewPatch     `json:"after"`
+	Result             json.RawMessage `json:"result,omitempty"`
+	CreatedAt          int64           `json:"created_at"`
 }
 
 type reviewRevisionGroup struct {
@@ -89,15 +91,16 @@ type reviewRevisionNode struct {
 }
 
 type reviewRevisionPayload struct {
-	Groups    []reviewRevisionGroup `json:"groups"`
-	Nodes     []reviewRevisionNode  `json:"nodes"`
-	Bypass    []string              `json:"bypass"`
-	Domain    string                `json:"domain"`
-	State     string                `json:"state"`
-	LatestSeq int64                 `json:"latest_seq"`
+	BypassGuardEnabled bool                  `json:"bypass_guard_enabled,omitempty"`
+	Groups             []reviewRevisionGroup `json:"groups"`
+	Nodes              []reviewRevisionNode  `json:"nodes"`
+	Bypass             []string              `json:"bypass"`
+	Domain             string                `json:"domain"`
+	State              string                `json:"state"`
+	LatestSeq          int64                 `json:"latest_seq"`
 }
 
-func computeReviewRevision(groups []*Group, nodes []*Node, bypass []string, normDomain, state string, latestSeq int64) (string, error) {
+func computeReviewRevision(groups []*Group, nodes []*Node, bypass []string, normDomain, state string, latestSeq int64, guard bool) (string, error) {
 	rg := make([]reviewRevisionGroup, 0, len(groups))
 	for _, g := range groups {
 		nodeIDs := g.NodeIDs
@@ -146,12 +149,13 @@ func computeReviewRevision(groups []*Group, nodes []*Node, bypass []string, norm
 	}
 
 	payload := reviewRevisionPayload{
-		Groups:    rg,
-		Nodes:     rn,
-		Bypass:    nonNilStrings(bypass),
-		Domain:    normDomain,
-		State:     state,
-		LatestSeq: latestSeq,
+		BypassGuardEnabled: guard,
+		Groups:             rg,
+		Nodes:              rn,
+		Bypass:             nonNilStrings(bypass),
+		Domain:             normDomain,
+		State:              state,
+		LatestSeq:          latestSeq,
 	}
 	b, err := json.Marshal(payload)
 	if err != nil {
@@ -161,22 +165,23 @@ func computeReviewRevision(groups []*Group, nodes []*Node, bypass []string, norm
 	return hex.EncodeToString(sum[:]), nil
 }
 
-func readDNSBypassTx(ctx context.Context, tx pgx.Tx) ([]string, error) {
+func readDNSBypassTx(ctx context.Context, tx pgx.Tx) ([]string, bool, error) {
 	var raw []byte
 	err := tx.QueryRow(ctx, `SELECT value FROM settings WHERE key = $1`, policyReviewDNSKey).Scan(&raw)
 	if errors.Is(err, pgx.ErrNoRows) {
-		return []string{}, nil
+		return []string{}, false, nil
 	}
 	if err != nil {
-		return nil, err
+		return nil, false, err
 	}
 	var partial struct {
+		BypassGuardEnabled  bool     `json:"bypass_guard_enabled"`
 		GlobalBypassDomains []string `json:"global_bypass_domains"`
 	}
 	if err := decodeSection(policyReviewDNSKey, raw, &partial); err != nil {
-		return nil, err
+		return nil, false, err
 	}
-	return nonNilStrings(partial.GlobalBypassDomains), nil
+	return nonNilStrings(partial.GlobalBypassDomains), partial.BypassGuardEnabled, nil
 }
 
 func readReviewSnapshotTx(ctx context.Context, tx pgx.Tx, domain string, reconcile bool) (ReviewSnapshot, error) {
@@ -198,7 +203,7 @@ func readReviewSnapshotTx(ctx context.Context, tx pgx.Tx, domain string, reconci
 		nodes = []*Node{}
 	}
 
-	bypass, err := readDNSBypassTx(ctx, tx)
+	bypass, guard, err := readDNSBypassTx(ctx, tx)
 	if err != nil {
 		return ReviewSnapshot{}, err
 	}
@@ -229,17 +234,18 @@ func readReviewSnapshotTx(ctx context.Context, tx pgx.Tx, domain string, reconci
 		return ReviewSnapshot{}, err
 	}
 
-	rev, err := computeReviewRevision(groups, nodes, bypass, normDomain, state, latestSeq)
+	rev, err := computeReviewRevision(groups, nodes, bypass, normDomain, state, latestSeq, guard)
 	if err != nil {
 		return ReviewSnapshot{}, err
 	}
 
 	return ReviewSnapshot{
-		Groups:   groups,
-		Nodes:    nodes,
-		Bypass:   bypass,
-		State:    state,
-		Revision: rev,
+		BypassGuardEnabled: guard,
+		Groups:             groups,
+		Nodes:              nodes,
+		Bypass:             bypass,
+		State:              state,
+		Revision:           rev,
 	}, nil
 }
 
@@ -571,21 +577,23 @@ func (d *DB) CommitReview(ctx context.Context, op ReviewOperation) (ReviewOperat
 
 		// 6. Persist audit log entry in the same transaction.
 		auditDetail, err := json.Marshal(struct {
-			OpID           string `json:"op_id"`
-			Actor          string `json:"actor"`
-			Domain         string `json:"domain"`
-			Action         string `json:"action"`
-			Pattern        string `json:"pattern,omitempty"`
-			BeforeRevision string `json:"before_revision"`
-			AfterRevision  string `json:"after_revision"`
+			BypassRiskOverride bool   `json:"bypass_risk_override,omitempty"`
+			OpID               string `json:"op_id"`
+			Actor              string `json:"actor"`
+			Domain             string `json:"domain"`
+			Action             string `json:"action"`
+			Pattern            string `json:"pattern,omitempty"`
+			BeforeRevision     string `json:"before_revision"`
+			AfterRevision      string `json:"after_revision"`
 		}{
-			OpID:           op.ID,
-			Actor:          op.Actor,
-			Domain:         op.Domain,
-			Action:         op.Action,
-			Pattern:        op.Pattern,
-			BeforeRevision: beforeRev,
-			AfterRevision:  afterSnap.Revision,
+			BypassRiskOverride: op.BypassRiskOverride,
+			OpID:               op.ID,
+			Actor:              op.Actor,
+			Domain:             op.Domain,
+			Action:             op.Action,
+			Pattern:            op.Pattern,
+			BeforeRevision:     beforeRev,
+			AfterRevision:      afterSnap.Revision,
 		})
 		if err != nil {
 			return fmt.Errorf("marshal policy review audit detail: %w", err)

@@ -52,6 +52,7 @@ type DNS struct {
 	Stopped             bool       `json:"stopped"`   // stopped from the panel, stays stopped across restarts
 	PanelDNS            bool       `json:"panel_dns"` // run DNS listeners on the panel server itself (false = Panel-Only Mode)
 	TTL                 int        `json:"ttl"`       // TTL of proxied answers, seconds
+	BypassGuardEnabled  bool       `json:"bypass_guard_enabled,omitempty"`
 	GlobalBypassDomains []string   `json:"global_bypass_domains"`
 	AutoLearnTTLH       int        `json:"auto_learn_ttl_h"`
 }
@@ -215,12 +216,20 @@ func (v *DNS) Normalize() {
 }
 
 func ReadDNS(db *store.DB) (DNS, error) {
+	v, _, err := ReadDNSRevision(db)
+	return v, err
+}
+
+// ReadDNSRevision binds listener changes to the snapshot they were based on.
+// A concurrent policy review can change the bypass list in the same row.
+func ReadDNSRevision(db *store.DB) (DNS, string, error) {
 	v := DefaultDNS()
-	if _, err := db.GetVersionedJSON(KeyDNS, &v); err != nil {
-		return DNS{}, err
+	rev, err := db.GetVersionedJSON(KeyDNS, &v)
+	if err != nil {
+		return DNS{}, "", err
 	}
 	v.Normalize()
-	return v, nil
+	return v, rev, nil
 }
 
 func LoadDNS(db *store.DB) DNS {
