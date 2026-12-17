@@ -5,12 +5,12 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"io"
 	"net"
 	"net/netip"
 	"slices"
 	"strconv"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"time"
 
@@ -309,17 +309,18 @@ func (e *Engine) handle(c net.Conn, tlsPort bool) {
 		client = netip.Addr{}
 	}
 	ev.Up = int64(len(head))
+	act := newIdleClock(l7IdleTimeout)
 	var wg sync.WaitGroup
 	wg.Add(1)
 	go func() {
 		defer wg.Done()
-		n := e.pipe(up, c, b, client, true)
+		n := e.pipeShared(up, c, b, client, true, act)
 		ev.Up += n
 		if t, ok := up.(*net.TCPConn); ok {
 			t.CloseWrite()
 		}
 	}()
-	ev.Down = e.pipe(c, up, b, client, false)
+	ev.Down = e.pipeShared(c, up, b, client, false, act)
 	if t, ok := c.(*net.TCPConn); ok {
 		t.CloseWrite()
 	}
@@ -339,8 +340,45 @@ func (e *Engine) handle(c net.Conn, tlsPort bool) {
 	finish("closed")
 }
 
-// pipe copies src to dst, counting bytes (and slowing down when the client is throttled).
+// l7IdleTimeout is how long a proxied connection may carry no data in EITHER direction
+// before it is closed. Long-lived push channels (Xbox RTA/presence WebSockets, Steam CM,
+// chat) can be silent at the application layer for many minutes while still healthy; the
+// old per-direction 10 minute read deadline half-closed them (exactly ~600 s after the last
+// byte), which made consoles and launchers drop their sessions. Dead peers are still
+// reaped by TCP keepalive, which Go enables by default on accepted and dialed sockets.
+var l7IdleTimeout = 2 * time.Hour
+
+// l7WriteTimeout bounds a single blocked write to a peer that stopped reading.
+const l7WriteTimeout = 10 * time.Minute
+
+// idleClock tracks the last time either direction of one proxied connection moved data.
+type idleClock struct {
+	timeout time.Duration
+	last    atomic.Int64 // unix nanoseconds
+}
+
+func newIdleClock(timeout time.Duration) *idleClock {
+	c := &idleClock{timeout: timeout}
+	c.touch()
+	return c
+}
+
+func (c *idleClock) touch() { c.last.Store(time.Now().UnixNano()) }
+
+// deadline is when the connection becomes idle if no direction moves data before then.
+func (c *idleClock) deadline() time.Time {
+	return time.Unix(0, c.last.Load()).Add(c.timeout)
+}
+
+// pipe copies src to dst with its own idle clock (used where only one direction exists).
 func (e *Engine) pipe(dst, src net.Conn, b *bucket, client netip.Addr, upstream bool) int64 {
+	return e.pipeShared(dst, src, b, client, upstream, newIdleClock(l7IdleTimeout))
+}
+
+// pipeShared copies src to dst, counting bytes (and slowing down when the client is
+// throttled). A read timeout only ends the copy when the shared clock says the whole
+// connection, not just this direction, has been idle for the full timeout.
+func (e *Engine) pipeShared(dst, src net.Conn, b *bucket, client netip.Addr, upstream bool, act *idleClock) int64 {
 	bp := copyBufPool.Get().(*[]byte)
 	buf := *bp
 	defer copyBufPool.Put(bp)
@@ -352,13 +390,14 @@ func (e *Engine) pipe(dst, src net.Conn, b *bucket, client netip.Addr, upstream 
 		}
 	}()
 	for {
-		src.SetReadDeadline(time.Now().Add(10 * time.Minute))
+		src.SetReadDeadline(act.deadline())
 		n, err := src.Read(buf)
 		if n > 0 {
+			act.touch()
 			if b != nil {
 				b.wait(n)
 			}
-			dst.SetWriteDeadline(time.Now().Add(10 * time.Minute))
+			dst.SetWriteDeadline(time.Now().Add(l7WriteTimeout))
 			if _, werr := dst.Write(buf[:n]); werr != nil {
 				return total + int64(n)
 			}
@@ -377,8 +416,10 @@ func (e *Engine) pipe(dst, src net.Conn, b *bucket, client netip.Addr, upstream 
 			}
 		}
 		if err != nil {
-			if !errors.Is(err, io.EOF) {
-				return total
+			var ne net.Error
+			if errors.As(err, &ne) && ne.Timeout() && time.Now().Before(act.deadline()) {
+				// only this direction was quiet; the other one is still moving data
+				continue
 			}
 			return total
 		}
