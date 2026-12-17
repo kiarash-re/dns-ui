@@ -3,7 +3,7 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>DNS-UI · Overview</title>
+<title>DNS-UI · Dashboard</title>
 <link rel="stylesheet" href="assets/base.css">
 <link rel="stylesheet" href="assets/console.css">
 <link rel="stylesheet" href="assets/app.css">
@@ -96,6 +96,9 @@
 .rb-tip small{ display:block; color:var(--warn); margin-top:4px; }
 .ribbon{ overflow:visible; }
 </style>
+<link rel="stylesheet" href="assets/workspace.css">
+<link rel="stylesheet" href="assets/dashboard.css">
+<link rel="stylesheet" href="assets/domain-detail.css">
 </head>
 <body>
 <div class="app">
@@ -103,6 +106,19 @@
   <div class="main">
     <header data-topbar></header>
     <main class="content">
+      <section id="workspace-dashboard" hidden>
+        <div class="wd-head">
+          <h1 data-i18n="nav.overview">Dashboard</h1>
+          <span id="wd-time"></span><span id="wd-received"></span>
+          <button type="button" class="btn" id="wd-refresh" data-i18n="workspace.refresh">Refresh</button>
+        </div>
+        <div id="wd-alerts"></div>
+        <div class="wd-grid">
+          <section class="c-card"><div class="wd-head"><h2 data-i18n="workspace.services">Service checks</h2><a href="settings#packetway" data-i18n="workspace.manage">Manage</a></div><div id="wd-services"></div></section>
+          <section class="c-card"><div class="wd-head"><h2 data-i18n="workspace.paths">Resolver paths</h2><a href="dns#monitoring" data-i18n="workspace.inspect">Inspect</a></div><div id="wd-health"></div></section>
+        </div>
+        <details class="wd-changes"><summary data-i18n="workspace.changes">Recent changes</summary><ul id="wd-audit"></ul><a href="logs#audit" data-i18n="nav.logs">Logs</a></details>
+      </section>
       <div class="scope" id="scope" role="group" aria-label="Servers in the stats"></div>
       <div class="ribbon" id="ribbon"></div>
 
@@ -122,11 +138,12 @@
           <div class="c-card" id="dns-card">
             <div class="c-title"><span data-i18n="overview.dns_server">DNS server</span> <a class="go" href="settings#dns"><span data-i18n="nav.settings">Settings</span><svg class="icon icon-14"><use href="#i-chev"></use></svg></a></div>
             <div id="lsn"></div>
+            <details class="wd-controls"><summary data-i18n="workspace.controls">DNS controls</summary>
             <div class="svc-ctl" data-svc>
               <span class="svc-st"><span class="dot"></span><span data-svc-text>…</span></span>
               <button type="button" class="btn" data-svc-restart><svg class="icon icon-14"><use href="#i-refresh"></use></svg><span data-i18n="common.restart">Restart</span></button>
               <button type="button" class="btn btn--danger" data-svc-stop><svg class="icon icon-14"><use href="#i-stop"></use></svg><span data-i18n="common.stop">Stop</span></button>
-            </div>
+            </div></details>
           </div>
           <div class="c-card">
             <div class="c-title" id="host-t"><span data-i18n="overview.host">Host</span> <span></span></div>

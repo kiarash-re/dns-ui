@@ -126,7 +126,8 @@ export interface Me {
 }
 export let me: Me | null = null;
 export function currentUser(): Me | null { return me; }
-export function isSuperadmin(): boolean { return !me || !me.role || me.role === 'superadmin'; }
+// The server accepts an explicitly empty role on legacy administrator profiles.
+export function isSuperadmin(): boolean { return me?.role === '' || me?.role === 'superadmin'; }
 
 export interface Status {
   version: string; latest: string; update: boolean; whitelist: boolean; general_revision: string; host: string; arch: string;
@@ -135,18 +136,31 @@ export interface Status {
 }
 export let status: Status | null = null;
 
-const NAV: [string, string, string, string][] = [
-  ['overview', 'Overview', 'i-grid', './'],
-  ['analytics', 'Analytics', 'i-activity', 'analytics'],
-  ['automation', 'Automation', 'i-activity', 'automation'],
-  ['dns', 'DNS', 'i-globe', 'dns'],
-  ['nodes', 'Nodes', 'i-server', 'nodes'],
-  ['xray', 'Xray', 'i-zap', 'xray'],
-  ['clients', 'Clients', 'i-users', 'clients'],
-  ['settings', 'Settings', 'i-sliders', 'settings'],
-  ['logs', 'Logs', 'i-file', 'logs'],
-  ['api', 'API', 'i-terminal', 'api-docs'],
-];
+const NAV = [
+  ['work', [
+    ['overview', 'i-grid', './'],
+    ['services', 'i-grid', './?view=services'],
+    ['domains', 'i-globe', './?view=domains'],
+    ['clients', 'i-users', 'clients'],
+  ]],
+  ['network', [
+    ['resolvers', 'i-globe', 'nodes?role=dns'],
+    ['edges', 'i-server', 'nodes?role=edge'],
+    ['routing', 'i-globe', 'dns'],
+    ['xray', 'i-zap', 'xray'],
+  ]],
+  ['monitor', [
+    ['live', 'i-activity', 'dns#monitoring'],
+    ['analytics', 'i-activity', 'analytics'],
+    ['logs', 'i-file', 'logs'],
+  ]],
+  ['operations', [
+    ['automation', 'i-activity', 'automation'],
+    ['alerts', 'i-send', 'settings#alerts'],
+    ['settings', 'i-sliders', 'settings'],
+    ['api', 'i-terminal', 'api-docs'],
+  ]],
+] as const;
 
 function injectSprite() {
   const d = document.createElement('div');
@@ -157,19 +171,38 @@ function injectSprite() {
 export function renderRail() {
   const el = document.querySelector<HTMLElement>('[data-rail]');
   if (!el) return;
-  const active = el.getAttribute('data-rail');
+  const view = new URLSearchParams(location.search).get("view");
+  const currentPage = el.getAttribute('data-rail');
+  const nodeRole = new URLSearchParams(location.search).get("role");
+  const active = currentPage === 'settings' && location.hash === '#alerts' ? 'alerts'
+    : currentPage === 'nodes' ? (nodeRole === 'dns' ? 'resolvers' : nodeRole === 'edge' ? 'edges' : 'nodes')
+    : currentPage === 'dns' ? (['#monitoring','#packetway-monitoring'].includes(location.hash) ? 'live' : 'routing')
+    : currentPage === 'overview' && isSuperadmin() && (view === 'services' || view === 'domains') ? view : currentPage;
   let h = '<div class="brand"><svg class="logo" viewBox="0 0 48 48" aria-hidden="true"><use href="#logo"></use></svg><span>DNS-UI</span></div><nav class="rail-nav" aria-label="Primary">';
   const superAdmin = isSuperadmin();
-  for (const n of NAV) {
-    if (!superAdmin && (n[0] === 'analytics' || n[0] === 'automation' || n[0] === 'dns' || n[0] === 'nodes' || n[0] === 'xray' || n[0] === 'logs')) continue;
-    h += '<a href="' + n[3] + '" class="rail-item' + (n[0] === active ? ' is-active" aria-current="page' : '') + '">' + icon(n[2], 'icon-20') + '<span>' + esc(t('nav.' + n[0])) + '</span></a>';
+  for (const [section, entries] of NAV) {
+    const visible = entries.filter(([key]) => superAdmin || ['overview', 'clients', 'settings', 'api'].includes(key));
+    if (!visible.length) continue;
+    h += '<span class="workspace-group">' + esc(t('workspace.' + section)) + '</span>';
+    for (const [key, symbol, href] of visible) {
+      const current = key === active ? ' is-active" aria-current="page' : '';
+      h += '<a href="' + href + '" class="rail-item' + current + '">' + icon(symbol, 'icon-20') + '<span>' + esc(t('nav.' + key)) + '</span></a>';
+    }
   }
   h += '</nav><div class="rail-spacer"></div>'
     + '<button type="button" class="rail-theme" data-theme-toggle aria-label="' + esc(t('nav.theme_aria')) + '"><span class="tsw"><i>' + icon('i-sun', 'icon-14 i-sun') + icon('i-moon', 'icon-14 i-moon') + '</i></span><span>' + esc(t('nav.theme')) + '</span></button>'
     + '<button type="button" class="rail-item rail-style" data-style-open aria-label="' + esc(t('nav.style_aria')) + '">' + icon('i-palette', 'icon-20') + '<span>' + esc(t('nav.style')) + '</span></button>'
     + '<a href="#" class="rail-item" data-logout title="' + esc(t('nav.logout_title')) + '">' + icon('i-lock', 'icon-20') + '<span>' + esc(t('nav.logout')) + '</span></a>';
   el.classList.add('rail');
+  const previous = el.querySelector<HTMLElement>(':focus');
+  const index = previous ? Array.from(el.querySelectorAll('a,button')).indexOf(previous) : -1;
+  const nav = el.querySelector('nav');
+  const horizontal = nav?.scrollLeft || 0;
+  const scroll = el.scrollTop;
   el.innerHTML = h;
+  el.scrollTop = scroll;
+  el.querySelector('nav')!.scrollLeft = horizontal;
+  if (index >= 0) el.querySelectorAll<HTMLElement>('a,button')[index]?.focus({ preventScroll: true });
 }
 
 export function renderTopbar() {
@@ -186,6 +219,7 @@ export function renderTopbar() {
   }
   const superAdmin = isSuperadmin();
   const langLabel = getLang() === 'fa' ? 'EN' : 'فارسی';
+  const focused = el.querySelector(':focus')?.getAttributeNames().find(name => name.startsWith('data-'));
   el.innerHTML = '<div class="topbar-inner">'
     + '<span class="chip">' + icon('i-server', 'icon-16') + esc(s ? s.host : '') + '</span>'
     + (superAdmin ? nodes : '')
@@ -195,10 +229,12 @@ export function renderTopbar() {
       ? '<a class="pill pill--update" href="settings#update" title="' + esc(t('top.update_to', { version: s.latest })) + '"><span class="dot dot--live"></span>' + esc(t('top.update_to', { version: s.latest })) + '</a>'
       : '<a class="pill pill--off" href="settings#update" style="text-decoration:none" title="' + esc(t('top.up_to_date')) + '">' + esc(s.version) + '</a>') : '')
     + '<span class="topbar-spacer"></span>'
+    + (me ? '<button type="button" class="pill pill-btn" data-workspace-search aria-label="' + esc(t('common.search')) + '" aria-keyshortcuts="Control+k Meta+k">' + icon('i-search', 'icon-16') + '<span>' + esc(t('common.search')) + '</span><kbd dir="ltr">⌘ K</kbd></button>' : '')
     + '<button type="button" class="pill pill-btn pill--off" data-lang-toggle title="' + esc(t('top.lang_title')) + '">' + langLabel + '</button>'
     + '<button type="button" class="round-btn m-only" data-style-open aria-label="' + esc(t('nav.style_aria')) + '">' + icon('i-palette', 'icon-16') + '</button>'
     + '<button type="button" class="round-btn m-only" data-theme-toggle aria-label="' + esc(t('nav.theme_aria')) + '">' + icon('i-sun', 'icon-16 i-sun') + icon('i-moon', 'icon-16 i-moon') + '</button>'
     + '</div>';
+  if (focused) el.querySelector<HTMLElement>('[' + focused + ']')?.focus({ preventScroll: true });
 }
 
 const STATUS_KEY = 'dns-ui-status';
@@ -390,7 +426,7 @@ function bindModals() {
     const o = t.closest('[data-modal]'); if (o) { e.preventDefault(); openModal(o.getAttribute('data-modal')!); return; }
     if (t.closest('[data-close]') || t.classList.contains('modal')) closeModals();
   });
-  document.addEventListener('keydown', e => { if (e.key === 'Escape') closeModals(); });
+  document.addEventListener('keydown', e => { if (e.key === 'Escape' && !document.querySelector('dialog[open]')) closeModals(); });
   document.addEventListener('click', e => { if ((e.target as HTMLElement).closest('[data-mode-toggle]')) toggleMode(); });
   document.addEventListener('click', e => {
     if (!(e.target as HTMLElement).closest('[data-lang-toggle]')) return;
@@ -604,6 +640,10 @@ export function start(page: (s: Status | null) => void | Promise<void>, opts: { 
       const themeReady = loadTheme();
       const fresh = refreshStatus();
       await Promise.all([themeReady, status ? Promise.resolve() : fresh]);
+      if (me) {
+        const superadmin = isSuperadmin();
+        void import('./workspace-search').then(({ bindWorkspaceSearch }) => bindWorkspaceSearch(superadmin)).catch(fail);
+      }
       setInterval(refreshStatus, 15000);
     }
     applyI18n();

@@ -1,7 +1,8 @@
 import { runPolicyReviewFlow } from '../policy-review';
-import { $, ago, busy, bytes, closeModals, confirmBox, copyText, currentUser, dateOnly, del, esc, fail, get, icon, openModal, post, put, refreshStatus, start, toast } from '../common';
+import { alertSummary } from '../alert-summary';
+import { renderRail, $, ago, busy, bytes, closeModals, confirmBox, copyText, currentUser, dateOnly, del, esc, fail, get, icon, openModal, post, put, refreshStatus, start, toast } from '../common';
 import { mountEncryptedDns } from '../encrypted-dns';
-import { t } from '../i18n';
+import { getLang, t } from '../i18n';
 import { renderPresetGroups, togglePresetDomains } from '../presets';
 import { bindSvc, refresh as refreshDns } from '../svc';
 import { applyPacketWayI18n } from '../i18n/packetway';
@@ -32,7 +33,7 @@ start(async () => {
   if (!meObj) {
     try { meObj = await get('me'); } catch { /* ignore */ }
   }
-  const superAdmin = !meObj || !meObj.role || meObj.role === 'superadmin';
+  const superAdmin = meObj?.role === '' || meObj?.role === 'superadmin';
   const tabs = document.querySelectorAll<HTMLElement>('.vtab'), panes = document.querySelectorAll<HTMLElement>('.spane');
   if (!superAdmin) {
     tabs.forEach(b => {
@@ -43,10 +44,11 @@ start(async () => {
   }
   function go(tab: string) {
     if (!superAdmin && tab !== 'api' && tab !== 'account') tab = 'api';
-    if (!document.querySelector('.spane[data-pane="' + tab + '"]')) tab = superAdmin ? 'general' : 'api';
+    if (!Array.from(panes).some(p => p.dataset.pane === tab)) tab = superAdmin ? 'general' : 'api';
     tabs.forEach(b => b.classList.toggle('on', b.getAttribute('data-tab') === tab));
     panes.forEach(p => p.classList.toggle('on', p.getAttribute('data-pane') === tab));
     if (location.hash !== '#' + tab) history.replaceState(null, '', '#' + tab);
+    renderRail();
   }
   tabs.forEach(b => b.addEventListener('click', () => go(b.getAttribute('data-tab')!)));
   window.addEventListener('hashchange', () => go(location.hash.slice(1)));
@@ -386,7 +388,7 @@ start(async () => {
   });
   $('tg-test').addEventListener('click', async () => {
     const b = $('tg-test'); b.classList.add('busy');
-    try { await put('settings/telegram', tgBody()); await post('telegram/test'); toast('Sent. Check the admin chat.'); }
+    try { await saveTelegram(); await post('telegram/test'); toast('Sent. Check the admin chat.'); }
     catch (e) { fail(e); } finally { b.classList.remove('busy'); }
   });
 
@@ -498,7 +500,7 @@ start(async () => {
         if (r.warning) toast(r.warning, 'err'); else toast('Saved, listeners restarted');
         setTimeout(() => { refreshDns(); void encryptedDns.refresh(); }, 800);
       } else if (sec === 'geo') { await put('settings/geo', { interval_h: +sel('geo-int').value }); toast('Saved'); }
-      else if (sec === 'telegram') { await put('settings/telegram', tgBody()); toast('Saved'); }
+      else if (sec === 'telegram') { await saveTelegram(); toast('Saved'); }
     } catch (er) {
       if (sec === 'dns') void encryptedDns.refresh();
       fail(er);
@@ -508,8 +510,35 @@ start(async () => {
   // ---- Webhooks (superadmin) ----
   interface WebhookRow { id: number; name: string; url: string; has_secret: boolean; enabled: boolean; events: string[] }
   let webhooks: WebhookRow[] = [], editWh: WebhookRow | null = null;
+  let hooksKnown = false;
+  function showAlerts() {
+    const summary = alertSummary(S.telegram, hooksKnown ? webhooks : null);
+    const tr = (en: string, fa: string) => getLang() === 'fa' ? fa : en;
+    const channel = (tab: string, label: string, state: string, events: string[]) =>
+      `<div class="set-row"><div><b>${label} · ${esc(state)}</b><small><bdi dir="ltr">${esc(events.join(' · ') || '—')}</bdi></small></div>
+        <a href="#${tab}">${t('workspace.manage')}</a></div>`;
+    $('alert-summary').innerHTML = channel('telegram', 'Telegram', summary.telegramEnabled == null ? t('detail.unknown') : t(summary.telegramEnabled ? 'common.enabled' : 'common.disabled'), summary.telegramEvents)
+      + channel('webhooks', 'Webhooks', summary.enabledHooks == null ? t('detail.unknown') : tr('Enabled','فعال') + ' ' + summary.enabledHooks + ' / ' + summary.totalHooks, summary.webhookEvents)
+      + `<p>${tr('Saved settings only. Last successful delivery is unavailable.','فقط تنظیمات ذخیره‌شده نمایش داده می‌شود. زمان آخرین ارسال موفق در دسترس نیست.')}</p>
+         <p><a href="automation#history">${tr('Automation history','تاریخچهٔ خودکارسازی')}</a> · <a href="logs#audit">${tr('Audit log','گزارش تغییرات')}</a></p>`;
+  }
+  showAlerts();
+  window.addEventListener('dns-ui:lang', showAlerts);
+  async function saveTelegram() {
+    const submitted = tgBody();
+    await put('settings/telegram', submitted);
+    S.telegram = submitted;
+    showAlerts();
+  }
   async function loadWebhooks() {
-    webhooks = await get<WebhookRow[]>('webhooks');
+    try {
+      webhooks = await get<WebhookRow[]>('webhooks');
+      hooksKnown = true;
+    } catch (error) {
+      hooksKnown = false;
+      fail(error);
+      return;
+    } finally { showAlerts(); }
     $('wh-rows').innerHTML = webhooks.length ? webhooks.map(h =>
       '<tr><td><b>' + esc(h.name) + '</b>' + (h.has_secret ? ' <span class="badge">HMAC</span>' : '') + '</td>'
       + '<td class="mono muted" dir="ltr" style="max-width:240px;overflow:hidden;text-overflow:ellipsis">' + esc(h.url) + '</td>'

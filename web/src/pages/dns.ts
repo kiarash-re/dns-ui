@@ -1,6 +1,6 @@
 import { directQualityView } from '../direct-quality';
 import { domainDetailButton, probeLabel } from '../domain-detail';
-import { $, busy, bytes, closeModals, confirmBox, del, esc, fail, flag, fmt, get, icon, openModal, patch, post, put, short, start, toast } from '../common';
+import { renderRail, $, busy, bytes, closeModals, confirmBox, del, esc, fail, flag, fmt, get, icon, openModal, patch, post, put, short, start, toast } from '../common';
 import { t } from '../i18n';
 import { ensurePacketWayCStyles, L4StandbyFields, pwT } from '../packetway-c';
 import { PolicyReviewResponse, runPolicyReviewFlow } from '../policy-review';
@@ -166,8 +166,18 @@ start(async () => {
     draw();
     populateDiscNodeSelects();
   }
+  const requestedHost = new URLSearchParams(location.search).get("q");
+  if (requestedHost) {
+    $<HTMLInputElement>('q').value = requestedHost;
+    $<HTMLInputElement>('lk-name').value = requestedHost;
+  }
   await load();
   mountProbes(load);
+  if (location.hash === '#probe-settings') {
+    const probes = $<HTMLDetailsElement>('probe-settings');
+    probes.open = true;
+    probes.scrollIntoView({ block: 'start' });
+  }
   mountPacketWayDNS();
   applyPacketWayI18n();
   window.addEventListener('dns-ui:lang', () => applyPacketWayI18n());
@@ -188,10 +198,15 @@ start(async () => {
     if (tab === 'discovery' && !discLoaded) { discLoaded = true; void loadDiscovery(true); }
     if (tab === 'monitoring' && !monLoaded) { monLoaded = true; void pwMon.reload(); mountEdgeQuality(); }
     history.replaceState(null, '', tab === 'groups' ? location.pathname + location.search : '#' + tab);
+    renderRail();
   }
   dnsTabs.addEventListener('click', e => {
     const b = (e.target as HTMLElement).closest('.tab');
     if (b) showDnsTab(b.getAttribute('data-t')!);
+  });
+  window.addEventListener('hashchange', () => {
+    const hash = location.hash.slice(1);
+    if (['', 'monitoring', 'packetway-monitoring', 'discovery'].includes(hash)) showDnsTab(hash || 'groups');
   });
   const initHash = location.hash.slice(1);
   if (initHash === 'monitoring' || initHash === 'packetway-monitoring') {

@@ -13,7 +13,8 @@ const config = { version:3, emergency:false, global_hourly_limit:10, scan_minute
 const status = { healthy:true, last_evaluation:0, pending:1, active:0, failed:0, rollbacks:0 };
 const record = { id:'item/1', version:7, domain:'example.com', state:'pending_approval', action:'exclude_from_group', group_id:1, node_id:2, reason:'evidence', confidence:'high', observations:3, first_seen:1, last_seen:2, owned:false, auto_eligible:false, actor:'admin', updated_at:2, evidence:{sample:1}, preview:null, result:null };
 const preview = { ok:true, revision:'rev1', before:{group_id:1,group_name:'A',layer:'L7',rules:['example.com']}, after:{group_id:0,group_name:'',layer:'DIRECT',rules:[]}, warnings:[] };
-let active = false;
+let active = false, releaseConfigure = null, markConfigureStarted = null;
+const configureStarted = new Promise(resolve => { markConfigureStarted = resolve; });
 await page.route('http://test/**', async route => {
  const req = route.request(), url = new URL(req.url()), path = url.pathname;
  if (path.startsWith('/api/v1/')) {
@@ -28,7 +29,13 @@ await page.route('http://test/**', async route => {
   else if (name === 'automation/preview') response = {record, preview};
   else if (name === 'automation/approve') { record.state='applied'; record.owned=true; record.version++; active = true; response = {record}; }
   else if (name === 'automation/rollback') response = {record};
-  else if (name === 'automation/configure') response = {config:body.config};
+  else if (name === 'automation/configure') {
+    if (body.config.default.mode === 'auto') return route.fulfill({ status:409, json:{error:'conflict'} });
+    if (body.config.global_hourly_limit === 9) {
+      await new Promise(resolve => { releaseConfigure = resolve; markConfigureStarted(); });
+    }
+    response = {config:{...body.config, version:(body.config.version || 0) + 1}};
+  }
   await route.fulfill({json:response}); return;
  }
  const file = path === '/automation' ? 'automation.html' : path.slice(1);
@@ -52,9 +59,35 @@ try {
  await page.locator('#a-c-global_hourly_limit').fill('8'); await page.locator('#a-config button[type=submit], #a-config > .a-actions button').click();
  await page.waitForFunction(() => document.querySelector('#a-status')?.textContent.includes('Configuration saved'));
  assert.equal(calls.find(c => c.name === 'automation/configure').body.config.version,3); assert.equal(calls.find(c => c.name === 'automation/configure').body.config.global_hourly_limit,8);
+ await page.locator('#a-c-global_hourly_limit').fill('9');
+ await page.locator('#a-config > .a-actions button').first().click();
+ await configureStarted;
+ await page.locator('#a-c-global_hourly_limit').fill('11');
+ releaseConfigure();
+ await page.waitForFunction(() => document.querySelector('#a-config > .a-actions button')?.disabled === false);
+ assert.equal(await page.inputValue('#a-c-global_hourly_limit'),'11');
+ assert.equal(await page.getAttribute('#a-config','data-dirty'),'true');
+ assert.match(await page.innerText('#a-overview'),/\b9\b/);
+ await page.locator('#a-config > .a-actions button').first().click();
+ await page.waitForFunction(() => document.querySelector('#a-config')?.getAttribute('data-dirty') === 'false');
+ const followUp = calls.filter(c => c.name === 'automation/configure').at(-1);
+ assert.equal(followUp.body.config.global_hourly_limit,11);
+ assert.equal(followUp.body.config.version,5);
+ assert.match(await page.innerText('#a-overview'),/\b11\b/);
  await page.locator('#a-evaluate').click(); await page.waitForFunction(() => document.querySelector('#a-status')?.textContent.includes('Evaluation completed'));
  assert.equal(calls.find(c => c.name === 'automation/evaluate').body.query.domain,'example.com');
- await page.locator('[data-lang-toggle]').click(); assert.equal(await page.locator('html').getAttribute('dir'),'rtl');
+ const saved = await page.innerText('#a-overview');
+ await page.selectOption('#a-c-mode','auto');
+ await page.locator('#a-config > .a-actions button').first().click();
+ await page.waitForFunction(() => document.querySelector('#a-status').textContent && !document.querySelector('#a-status').textContent.includes('Evaluation completed'));
+ assert.equal(await page.innerText('#a-overview'),saved);
+ assert.equal(await page.getAttribute('#a-config','data-dirty'),'true');
+ await page.locator('[data-lang-toggle]').click();
+ assert.equal(await page.inputValue('#a-c-mode'),'auto'); assert.equal(await page.locator('html').getAttribute('dir'),'rtl');
  assert.equal(await page.locator('#a-domain').inputValue(),'example.com');
+ await page.goto('http://test/automation#history');
+ await page.locator('.a-record').first().waitFor();
+ assert.equal(await page.inputValue('#a-kind'),'history');
+ assert.equal(await page.locator('.a-record [data-action]').count(),0);
  console.log('automation interaction: filters, detail, approval, rollback, evaluation, Persian RTL passed');
 } finally { await browser.close(); }

@@ -1,4 +1,4 @@
-import { $, busy, bytes, closeModals, confirmBox, copyText, dateOnly, dateTime, del, duration, esc, fail, flag, fmt, get, icon, openModal, patch, post, put, spark, start, status, toast } from '../common';
+import { renderRail, $, busy, bytes, closeModals, confirmBox, copyText, dateOnly, dateTime, del, duration, esc, fail, flag, fmt, get, icon, openModal, patch, post, put, spark, start, status, toast } from '../common';
 import { t } from '../i18n';
 
 interface Port { proto: string; from: number; to?: number }
@@ -262,7 +262,8 @@ function meterClass(pct: number): string {
 
 start(async () => {
   let nodes: Node[] = [];
-  let roleFilter: 'all' | 'dns' | 'edge' = 'all';
+  const role = new URLSearchParams(location.search).get("role");
+  let roleFilter: 'all' | 'dns' | 'edge' = role === 'dns' || role === 'edge' ? role : 'all';
   let statusFilter: '' | 'online' | 'down' | 'drain' | 'outdated' = '';
   let drawnOnce = false;
   const restartingIds = new Set<number>();
@@ -618,6 +619,12 @@ start(async () => {
     draw();
   }
   await load();
+  const requested = new URLSearchParams(location.search).get("node");
+  if (requested && /^\d+$/.test(requested)) {
+    const card = document.querySelector<HTMLElement>(`[data-node-card="${requested}"]`);
+    card?.scrollIntoView({ block: 'center' });
+    card?.querySelector<HTMLElement>('[data-stats]')?.focus({ preventScroll: true });
+  }
   setInterval(() => {
     if (document.querySelector('.modal:not([hidden])')) return;
     load().catch(() => { /* retry next time */ });
@@ -630,6 +637,11 @@ start(async () => {
     const b = (e.target as HTMLElement).closest<HTMLButtonElement>('[data-role]');
     if (!b) return;
     roleFilter = b.getAttribute('data-role') as 'all' | 'dns' | 'edge';
+    const url = new URL(location.href);
+    if (roleFilter === 'all') url.searchParams.delete('role');
+    else url.searchParams.set('role', roleFilter);
+    history.replaceState(null, '', url);
+    renderRail();
     draw();
   });
   $('n-status-chips').addEventListener('click', e => {

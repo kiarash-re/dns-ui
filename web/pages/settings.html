@@ -37,6 +37,8 @@
 .ro .input{ color:var(--text-2); }
 [data-when]{ }
 </style>
+<link rel="stylesheet" href="assets/workspace.css">
+<link rel="stylesheet" href="assets/domain-detail.css">
 </head>
 <body>
 <div class="app">
@@ -52,6 +54,7 @@
           <button class="vtab" data-tab="dns"><svg class="icon icon-16"><use href="#i-globe"></use></svg><span data-i18n="settings.tab_dns">DNS Server</span></button>
           <button class="vtab" data-tab="geo"><svg class="icon icon-16"><use href="#i-map"></use></svg><span data-i18n="settings.tab_geo">Geo files</span></button>
           <button class="vtab" data-tab="backup"><svg class="icon icon-16"><use href="#i-archive"></use></svg><span data-i18n="settings.tab_backup">Backup</span></button>
+          <button class="vtab" data-tab="alerts"><svg class="icon icon-16"><use href="#i-send"></use></svg><span data-i18n="nav.alerts">Alerts</span></button>
           <button class="vtab" data-tab="telegram"><svg class="icon icon-16"><use href="#i-send"></use></svg><span data-i18n="settings.tab_telegram">Telegram</span></button>
           <button class="vtab" data-tab="webhooks"><svg class="icon icon-16"><use href="#i-zap"></use></svg><span data-i18n="settings.tab_webhooks">Webhooks</span></button>
           <button class="vtab" data-tab="packetway"><svg class="icon icon-16"><use href="#i-activity"></use></svg><span data-pw-i18n="pw.tab_settings">PacketWay</span></button>
@@ -184,6 +187,10 @@
           </section>
 
           <!-- TELEGRAM -->
+          <section class="spane" data-pane="alerts" data-super-only>
+            <h2 class="set-title" data-i18n="nav.alerts">Alerts</h2>
+            <div id="alert-summary" role="status" class="set-card"></div>
+          </section>
           <section class="spane" data-pane="telegram">
             <div class="set-card">
               <div class="set-title">Bot</div>

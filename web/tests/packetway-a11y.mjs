@@ -209,6 +209,17 @@ const server = http.createServer(async (req, res) => {
   if (p.startsWith('/api/v1/packetway/')) {
     const ep = p.slice('/api/v1/packetway/'.length);
     apiCalls.push({ method: req.method, path: p, body });
+    if (ep === 'edge-quality' && req.method === 'GET') {
+      const config = { mode:'observe', p95_ms:250, jitter_ms:100, error_percent:5, min_samples:2, bad_windows:3, good_windows:5, cooldown_seconds:300, failback_seconds:600 };
+      return sendJson(res,200,{ config, revision:'test', observed_at:Math.floor(Date.now()/1000), resolvers:[1,2].map(id => ({
+        resolver_id:id, resolver_name:'DNS-0'+id, preferred_edge_id:1, proposed_edge_id:id===1?2:0,
+        reason:id===1?'failover':'healthy', edges:[1,2].map(edge_id=>{
+          const bad=id===1 && edge_id===1;
+          return {edge_id, edge_name:edge_id===1?'FRA':'AMS', eligible:true, samples:3, p95_ms:bad?412:83, jitter_ms:15,
+            error_percent:bad?6:0, state:bad?'degraded':'healthy',bad_windows:bad?3:0,good_windows:bad?0:4};
+        })
+      }))});
+    }
     if (ep === 'routing') {
       if (req.method === 'GET') return sendJson(res, 200, mockState.routing);
       if (req.method === 'PUT') {
@@ -537,7 +548,13 @@ const { cdp } = chrome;
 try {
   // ---- 1. Settings > PacketWay (Desktop LTR + strict backend contracts + 503 handling) ----
   await cdp.setViewport(1280, 800);
-  await cdp.navigate(`${baseUrl}/settings#packetway`);
+  await cdp.navigate(`${baseUrl}/settings#alerts`);
+  await cdp.waitFor(() => document.querySelector('#alert-summary')?.innerText.includes('0 / 0'));
+  assert.match(await cdp.eval("document.querySelector('#alert-summary').innerText"),/Telegram · Disabled/);
+  await cdp.eval("document.querySelector('#tg-on').checked = true");
+  assert.match(await cdp.eval("document.querySelector('#alert-summary').innerText"),/Telegram · Disabled/);
+  await cdp.eval("document.querySelector('[data-tab=packetway]').click()");
+  await cdp.waitFor(() => document.querySelector('#packetway-settings.on'));
   await cdp.waitFor(() => document.querySelector('#pws-routing-save') && document.querySelector('#pws-costs-save') && document.querySelector('#pws-reports-save'));
   await runA11yAudit(cdp, '#packetway-settings', 'settings-desktop-ltr');
 
@@ -606,6 +623,15 @@ try {
   // ---- 3. DNS > PacketWay Monitoring (B1/B2 choices + B5 queue + incidents + XSS + M6 + M5) ----
   await cdp.navigate(`${baseUrl}/dns#monitoring`);
   await cdp.waitFor(() => document.querySelector('#packetway-monitoring .pw-report-card') && document.querySelector('#packetway-monitoring table'));
+  await cdp.waitFor(() => document.querySelectorAll('#edge-quality [data-resolver-key]').length === 2);
+  assert.match(await cdp.eval("document.querySelector('#edge-quality table').innerText"),/412/);
+  await cdp.eval("(() => { const input=document.querySelector('#edge-quality [name=p95_ms]'); input.value='377'; input.dispatchEvent(new Event('input',{bubbles:true})); })()");
+  await cdp.eval("document.querySelectorAll('#edge-quality [data-resolver-key]')[1].click()");
+  assert.equal(await cdp.eval("document.querySelector('#edge-quality [name=p95_ms]').value"),'377');
+  assert.doesNotMatch(await cdp.eval("document.querySelector('#edge-quality table').innerText"),/412/);
+  await cdp.eval("document.querySelector('#edge-quality [data-toggle-tables]').click()");
+  assert.equal(await cdp.eval("document.querySelectorAll('#edge-quality table').length"),2);
+  await runA11yAudit(cdp, '#edge-quality', 'resolver-map-desktop');
   await runA11yAudit(cdp, '#packetway-monitoring', 'dns-monitoring-desktop-ltr');
 
   const monChecks = await cdp.eval(`(() => {
@@ -701,6 +727,7 @@ try {
   await cdp.waitFor(() => document.documentElement.dir === 'rtl' && document.documentElement.lang === 'fa');
   assert.match(await cdp.eval(`document.querySelector('#packetway-monitoring').innerText`), /مسیریابی مبتنی بر کیفیت سرویس/);
   assert.match(await cdp.eval(`document.querySelector('#packetway-monitoring').innerText`), /قطعی بازی/);
+  await runA11yAudit(cdp, '#edge-quality', 'resolver-map-mobile-rtl');
   await runA11yAudit(cdp, '#packetway-monitoring', 'dns-monitoring-mobile-rtl');
 
   await cdp.navigate(`${baseUrl}/analytics`);

@@ -1,3 +1,4 @@
+import { maySuggestDirect } from '../domain-workspace-data';
 import { canOfferDirect } from '../bypass-guard';
 import { domainDetailButton, probeLabel } from '../domain-detail';
 import { $, busy, bytes, download, esc, fail, fmt, get, post, start, toast } from '../common';
@@ -468,24 +469,25 @@ start(() => {
         const badges = (cdnBadge || pBadge) ? `<span class="dom-badges">${cdnBadge}${pBadge}</span>` : '';
         const layerLabel = row.layer ? row.layer.toUpperCase() : (row.via_xray ? 'XRAY' : 'DIRECT');
         const routeBadge = `<span class="analytics-badge">${esc(layerLabel)}</span>` + (row.via_xray && row.layer && row.layer.toLowerCase() !== 'xray' ? ` <span class="analytics-badge">${esc(L('via_xray'))}</span>` : '');
-        const l7Conns = row.l7_conns ?? row.conns ?? 0;
-        const l4Samples = row.l4_samples ?? 0;
-        const connsCell = fmt(l7Conns) + (l4Samples > 0 ? `<span class="dom-sub">L4: ${fmt(l4Samples)}</span>` : '');
-        const avgCell = row.avg_bytes_per_conn != null ? bytes(row.avg_bytes_per_conn) : '—';
+        const l7Conns = row.l7_conns ?? row.conns;
+        const l4Samples = row.l4_samples;
+        const connsCell = (l7Conns == null ? '—' : fmt(l7Conns)) + (l4Samples != null && l4Samples > 0 ? `<span class="dom-sub">L4: ${fmt(l4Samples)}</span>` : '');
+        const avgCell = l4Samples === 0 && l7Conns && row.avg_bytes_per_conn != null ? bytes(row.avg_bytes_per_conn) : '—';
         const actions = isRule
           ? `<div class="dom-acts">`
             + `<button type="button" class="btn" data-recheck="${idx}" data-domain="${esc(dest)}">Re-check</button>`
+            + (offerDirect ? '<details><summary>' + (getLang() === 'fa' ? 'بررسی دستی قانون' : 'Manual rule review') + '</summary>' : '')
             + (offerDirect ? `<button type="button" class="btn" data-bypass="${esc(dest)}"${row.bypassed ? ' disabled' : ''}>${esc(L(row.bypassed ? 'bypassed' : 'bypass'))}</button>` : '')
             + (offerDirect && row.group_id > 0 ? `<button type="button" class="btn" data-exclude="${esc(dest)}" data-gid="${row.group_id}">Exclude</button>` : '')
-            + `</div>`
+            + (offerDirect ? '</details>' : '') + `</div>`
           : '—';
         return `<tr>`
           + `<td class="mono" dir="ltr">${domainDetailButton(dest, row.group_id, row.node_id)}${badges}</td>`
           + `<td>${esc(groupName(row.group_id, row.group_name))}</td>`
           + `<td><div>${nodeBtn(row.node_id, row.node_name)}</div><div>${routeBadge}</div></td>`
-          + `<td class="mono money"><bdi>${esc(bytes(row.down))}</bdi></td>`
-          + `<td class="mono money"><bdi>${esc(bytes(row.up))}</bdi></td>`
-          + `<td class="mono money"><bdi>${esc(bytes(row.total))}</bdi></td>`
+          + `<td class="mono money"><bdi>${row.down == null ? '—' : esc(bytes(row.down))}</bdi></td>`
+          + `<td class="mono money"><bdi>${row.up == null ? '—' : esc(bytes(row.up))}</bdi></td>`
+          + `<td class="mono money"><bdi>${row.total == null ? '—' : esc(bytes(row.total))}</bdi></td>`
           + `<td class="mono money">${connsCell}</td>`
           + `<td class="mono money"><bdi>${esc(avgCell)}</bdi></td>`
           + `<td>${actions}</td>`
@@ -746,7 +748,7 @@ start(() => {
               <th>${esc(L('action'))}</th>
             </tr></thead>
             <tbody>${cands.slice(0, 10).map(c => {
-              const isSuppressed = c.eligible !== true || !canOfferDirect(c.probe_status);
+              const isSuppressed = !maySuggestDirect(c.dest, c.probe_status || '', c.eligible === true && c.cdn_suspect, c.down);
               const eligBadge = isSuppressed
                 ? `<span class="pill pill--off" title="${esc(pwT('packetway_c.c1.suppressed_tip'))}">${esc(pwT('packetway_c.c1.suppressed'))}</span>`
                 : c.eligible === true
@@ -1304,6 +1306,8 @@ start(() => {
   select('outbound-mode').addEventListener('change', drawOutboundSeries);
   select('history-mode').addEventListener('change', drawResources);
   elem('reset').addEventListener('click', () => { unzoom(); void load(); });
+  const requestedDomain = new URLSearchParams(location.search).get("q");
+  if (requestedDomain) input('dom-q').value = requestedDomain;
   let domSearchTimer = 0;
   input('dom-q').addEventListener('input', () => {
     clearTimeout(domSearchTimer);

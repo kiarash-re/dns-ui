@@ -2,7 +2,8 @@ import { directQualityView } from '../direct-quality';
 import { domainDetailButton, probeLabel } from '../domain-detail';
 import { $, busy, bytes, clock, country, dateTime, downloadPost, esc, fail, fmt, get, icon, pager, post, short, start, toast, download } from '../common';
 import { filters, Cond } from '../filters';
-import { t } from '../i18n';
+import { probeStages } from '../diagnostic-evidence';
+import { getLang, t } from '../i18n';
 import { runPolicyReviewFlow } from '../policy-review';
 
 interface Q { id: number; ts: number; client: string; cc: string; name: string; type_name: string; group_id: number; node_id: number; layer_name: string; rcode_name: string; cache: boolean; answer: string; ms: number; proto: string }
@@ -265,9 +266,12 @@ start(async () => {
     return hit ? [hit[1], hit[2]] : [st || 'Unknown', 'pill--off'];
   }
   function formatDiagProbe(r: DiagProbeResponse): string {
-    const parts: string[] = [];
-    parts.push('443: ' + (r.tcp_443_ok ? 'OK' : 'fail'));
-    parts.push('80: ' + (r.tcp_80_ok ? 'OK' : 'fail'));
+    const stages = probeStages(r);
+    const fa = getLang() === 'fa';
+    const result = (v: string) => v === 'unknown' ? t('detail.unknown') : v === 'pass' ? (fa ? 'موفق' : 'OK') : v === 'fail' ? (fa ? 'خطا' : 'Failed') : v;
+    const parts = [fa ? 'آزمون از پنل' : 'Panel probe', 'DNS ' + result(stages.dns),
+      'TCP 443 ' + result(stages.tcp443), 'TCP 80 ' + result(stages.tcp80),
+      'TLS ' + result(stages.tls), 'HTTP ' + result(stages.http)];
     if (r.dns_poisoned) parts.push('DNS POISONED');
     else if (r.dns_err) parts.push('DNS: ' + r.dns_err);
     else if (r.dns_ips && r.dns_ips.length) parts.push('IP: ' + r.dns_ips[0]);
@@ -594,7 +598,7 @@ start(async () => {
       chipNames: [['login', 'Logins'], ['change', 'Changes'], ['backup', 'Backups'], ['node', 'Nodes'], ['system', 'System']],
       empty: '<tr><td colspan="6" class="log-empty">No events</td></tr>',
       render: (e: any) => '<tr><td class="m dim">' + dateTime(e.ts * 1000) + '</td><td><b>' + esc(e.event) + '</b></td><td class="wrap dim">' + esc(e.details) + '</td>'
-        + '<td>' + (e.ip ? country(e.cc) : '<span class="dim">-</span>') + '</td><td>' + (e.ip ? '<span class="m">' + esc(e.ip) + '</span>' : '<span class="dim">scheduler</span>') + '</td>'
+        + '<td>' + (e.ip ? country(e.cc) : '<span class="dim">-</span>') + '</td><td>' + (e.ip ? '<span class="m">' + esc(e.ip) + '</span>' : '<span class="dim">' + esc(t('detail.unknown')) + '</span>') + '</td>'
         + '<td><span class="pill ' + (RESULT[e.result] || 'pill--off') + '">' + esc(e.result) + '</span></td></tr>',
     });
   };
@@ -658,6 +662,10 @@ start(async () => {
     } catch (er) { fail(er); }
   });
 
-  const h0 = location.hash.slice(1);
-  show(h0 && tabs.querySelector('[data-t="' + h0 + '"]') ? h0 : 'dns');
+  function openTabFromHash() {
+    const key = location.hash.slice(1);
+    show(Array.from(tabs.querySelectorAll('[data-t]')).some(el => el.getAttribute('data-t') === key) ? key : 'dns');
+  }
+  window.addEventListener('hashchange', openTabFromHash);
+  openTabFromHash();
 });
