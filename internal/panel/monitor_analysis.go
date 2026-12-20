@@ -144,8 +144,10 @@ func (p *Panel) errorAnomalies(ctx context.Context, now time.Time, edges []int64
 	rows, err := p.DB.Pool.Query(ctx, `
 SELECT node_id, count(*) FILTER (WHERE result IN ('failed', 'refused'))::float8 / count(*) AS ratio
 FROM conn_logs WHERE ts >= $1::timestamptz - INTERVAL '15 minutes' AND ts < $1::timestamptz
-  AND node_id = ANY($2::bigint[]) AND result IN ('failed','refused','closed')
-GROUP BY node_id HAVING count(*) FILTER (WHERE result IN ('failed', 'refused'))::float8 / count(*) > 0.1`, now, edges)
+  AND node_id = ANY($2::bigint[]) AND group_id > 0 AND result IN ('failed','refused','closed')
+GROUP BY node_id
+HAVING count(*) >= 10
+  AND count(*) FILTER (WHERE result IN ('failed', 'refused'))::float8 / count(*) > 0.1`, now, edges)
 	if err != nil {
 		return nil, err
 	}
@@ -272,6 +274,12 @@ func (p *Panel) analyzeMonitoring(ctx context.Context, s monitorSettings) {
 				if f.Category != DiagCatL7NoConn || !f.TCPUnreachable {
 					continue
 				}
+				if isKnownNonHTTPServiceDomain(f.Domain) {
+					continue
+				}
+				if f.Clients < 2 && f.Queries < 10 {
+					continue
+				}
 				dedupKey := fmt.Sprintf("%d/%d/%s", f.GroupID, f.NodeID, f.Domain)
 				if seen[dedupKey] {
 					continue
@@ -281,7 +289,18 @@ func (p *Panel) analyzeMonitoring(ctx context.Context, s monitorSettings) {
 				if groupLabel == "" {
 					groupLabel = fmt.Sprintf("group %d", f.GroupID)
 				}
-				p.monitorAlert(ctx, "l7-blackhole/"+dedupKey, fmt.Sprintf("No L7 connection observed in %s on node %d for %s (%d usable DNS answers from one client). TCP probes to 80 and 443 failed. Protocol remains unknown.", groupLabel, f.NodeID, f.Domain, f.Queries))
+				nodeLabel := f.NodeName
+				if nodeLabel == "" {
+					nodeLabel = names[f.NodeID]
+				}
+				if nodeLabel == "" {
+					nodeLabel = fmt.Sprintf("node %d", f.NodeID)
+				}
+				clientLabel := "from one client"
+				if f.Clients > 1 {
+					clientLabel = fmt.Sprintf("from %d clients", f.Clients)
+				}
+				p.monitorAlert(ctx, "l7-blackhole/"+dedupKey, fmt.Sprintf("No L7 connection observed in %s on %s for %s (%d usable DNS answers %s). TCP probes to 80 and 443 failed. Protocol remains unknown.", groupLabel, nodeLabel, f.Domain, f.Queries, clientLabel))
 			}
 			return nil
 		},
@@ -294,6 +313,20 @@ func (p *Panel) analyzeMonitoring(ctx context.Context, s monitorSettings) {
 			p.Log.Warn("monitor analysis failed", "comp", "probe", "err", err)
 		}
 	}
+}
+
+func isKnownNonHTTPServiceDomain(domain string) bool {
+	d := strings.TrimSuffix(strings.ToLower(strings.TrimSpace(domain)), ".")
+	if d == "" {
+		return false
+	}
+	for _, label := range strings.Split(d, ".") {
+		switch label {
+		case "stun", "turn", "ntp":
+			return true
+		}
+	}
+	return false
 }
 
 func (p *Panel) monitorAlert(ctx context.Context, key, message string) {

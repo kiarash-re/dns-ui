@@ -24,6 +24,21 @@ func TestFormatAnalyticsDigestQoE(t *testing.T) {
 			t.Errorf("digest missing %q: %s", want, text)
 		}
 	}
+
+	dup := store.AnalyticsReport{
+		Domains: []store.AnalyticsDomain{
+			{Dest: "shared.fastly.steamstatic.com", NodeID: 5, AnalyticsBytes: store.AnalyticsBytes{Total: 25 << 20}},
+			{Dest: "shared.fastly.steamstatic.com", NodeID: 6, AnalyticsBytes: store.AnalyticsBytes{Total: 21 << 20}},
+			{Dest: "cdn.steamusercontent.com", NodeID: 5, AnalyticsBytes: store.AnalyticsBytes{Total: 40 << 20}},
+		},
+	}
+	dupText := FormatAnalyticsDigest(dup, analyticsCostROI{}, nil, "daily")
+	if strings.Count(dupText, "shared.fastly.steamstatic.com") != 1 {
+		t.Errorf("expected deduplicated domain in digest, got:\n%s", dupText)
+	}
+	if !strings.Contains(dupText, "1. shared.fastly.steamstatic.com (46.0 MB)") {
+		t.Errorf("expected aggregated total (46.0 MB) ranked #1, got:\n%s", dupText)
+	}
 }
 
 func TestAnalyticsQoEAccessAndExport(t *testing.T) {

@@ -116,3 +116,26 @@ func TestParseXrayVersionOutput(t *testing.T) {
 		t.Fatalf("got %q, want v25.3.6", got)
 	}
 }
+
+func TestPrepareConfigForTest(t *testing.T) {
+	ob, err := ParseURI("wireguard://PRIVKEY=@engage.cloudflareclient.com:2408?publickey=PUBKEY=&address=172.16.0.2/32&mtu=1280#WARP")
+	if err != nil {
+		t.Fatalf("ParseURI: %v", err)
+	}
+	cfg := DefaultSettings()
+	cfg.Enabled = true
+	cfg.TUNName = "xray0"
+	cfg.Outbounds = []Outbound{*ob}
+
+	data, _, err := BuildConfig(cfg, "testpass")
+	if err != nil {
+		t.Fatalf("BuildConfig: %v", err)
+	}
+	testData := string(prepareConfigForTest(data))
+	if strings.Contains(testData, `"name":"xray0"`) || strings.Contains(testData, `"name": "xray0"`) {
+		t.Fatalf("expected TUN name to be renamed for config test:\n%s", testData)
+	}
+	if !strings.Contains(testData, `"kernelMode":false`) {
+		t.Fatalf("expected wireguard kernelMode=false for config test:\n%s", testData)
+	}
+}

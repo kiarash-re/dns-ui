@@ -276,7 +276,7 @@ func (m *Manager) validateConfigBytes(data []byte) error {
 		_ = tf.Close()
 		return err
 	}
-	if _, err := tf.Write(data); err != nil {
+	if _, err := tf.Write(prepareConfigForTest(data)); err != nil {
 		_ = tf.Close()
 		return err
 	}
@@ -294,6 +294,52 @@ func (m *Manager) validateConfigBytes(data []byte) error {
 		return fmt.Errorf("xray config test failed: %s", msg)
 	}
 	return nil
+}
+
+// prepareConfigForTest neutralizes kernel TUN interface collisions when running
+// `xray run -test` alongside a live Xray instance (e.g. during failover checks or reloads).
+func prepareConfigForTest(data []byte) []byte {
+	var doc map[string]any
+	if err := json.Unmarshal(data, &doc); err != nil {
+		return data
+	}
+	changed := false
+	if inbounds, ok := doc["inbounds"].([]any); ok {
+		for i, raw := range inbounds {
+			inb, ok := raw.(map[string]any)
+			if !ok {
+				continue
+			}
+			if proto, _ := inb["protocol"].(string); strings.EqualFold(proto, "tun") {
+				if settings, ok := inb["settings"].(map[string]any); ok {
+					settings["name"] = fmt.Sprintf("xrt%d_%d", os.Getpid()%10000, i)
+					changed = true
+				}
+			}
+		}
+	}
+	if outbounds, ok := doc["outbounds"].([]any); ok {
+		for _, raw := range outbounds {
+			outb, ok := raw.(map[string]any)
+			if !ok {
+				continue
+			}
+			if proto, _ := outb["protocol"].(string); strings.EqualFold(proto, "wireguard") {
+				if settings, ok := outb["settings"].(map[string]any); ok {
+					settings["kernelMode"] = false
+					changed = true
+				}
+			}
+		}
+	}
+	if !changed {
+		return data
+	}
+	out, err := json.Marshal(doc)
+	if err != nil {
+		return data
+	}
+	return out
 }
 
 func (m *Manager) buildAndValidateCandidate(cfg Settings, failoverTag string) ([]byte, string, error) {

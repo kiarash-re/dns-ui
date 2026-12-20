@@ -18,6 +18,7 @@ import (
 	"github.com/Sir-MmD/dns-ui/internal/match"
 	"net/url"
 	"os"
+	"slices"
 	"strings"
 	"time"
 
@@ -260,11 +261,36 @@ func FormatAnalyticsDigest(report store.AnalyticsReport, roi analyticsCostROI, n
 	fmt.Fprintf(&b, "L7 failure rate: %.2f%% · Active clients: %d\n", report.Comparison.L7FailurePct, report.Comparison.ActiveClients)
 	fmt.Fprintf(&b, "Abuse alerts: %d IP-hopping · %d spikes", len(report.Abuse.IPHopping), len(report.Abuse.Spikes))
 	if len(report.Domains) > 0 {
-		limit := min(5, len(report.Domains))
-		b.WriteString("\nTop domains:")
-		for i := 0; i < limit; i++ {
-			d := report.Domains[i]
-			fmt.Fprintf(&b, "\n  %d. %s (%s)", i+1, d.Dest, humanBytes(d.Total))
+		type domainAgg struct {
+			dest  string
+			total int64
+		}
+		totals := make(map[string]int64, len(report.Domains))
+		for _, d := range report.Domains {
+			if d.Dest == "" {
+				continue
+			}
+			totals[d.Dest] += d.Total
+		}
+		top := make([]domainAgg, 0, len(totals))
+		for dest, total := range totals {
+			top = append(top, domainAgg{dest: dest, total: total})
+		}
+		slices.SortFunc(top, func(a, b domainAgg) int {
+			if a.total != b.total {
+				if a.total > b.total {
+					return -1
+				}
+				return 1
+			}
+			return strings.Compare(a.dest, b.dest)
+		})
+		if len(top) > 0 {
+			limit := min(5, len(top))
+			b.WriteString("\nTop domains:")
+			for i := 0; i < limit; i++ {
+				fmt.Fprintf(&b, "\n  %d. %s (%s)", i+1, top[i].dest, humanBytes(top[i].total))
+			}
 		}
 	}
 	return b.String()

@@ -596,9 +596,13 @@ func (p *Panel) applyProbeResults(ctx context.Context, s monitorSettings, jobs [
 			}
 		}
 		r.Stale = false
-		if serviceConfirmedBanned(r.Service) {
+		if serviceConfirmedBanned(r.Service) && (!hasHistory || !serviceConfirmedBanned(old.Service)) {
 			key := fmt.Sprintf("service/%d/%d", r.GroupID, r.Target)
-			notifications[key] = fmt.Sprintf("HTTPS probe %s (%d) for %s on %s", r.Status, r.Service.Code, groupNames[r.GroupID], monitorNodeName(nodes, r.Target))
+			targetLabel := groupNames[r.GroupID]
+			if host := strings.TrimSuffix(strings.TrimPrefix(j.url, "https://"), "/"); host != "" {
+				targetLabel = fmt.Sprintf("%s (%s)", targetLabel, host)
+			}
+			notifications[key] = fmt.Sprintf("HTTPS probe %s (%d) for %s on %s", r.Status, r.Service.Code, targetLabel, monitorNodeName(nodes, r.Target))
 		}
 		if r.Path != nil && r.Status == "degraded" {
 			key := fmt.Sprintf("path/%d/%d", r.Source, r.Target)

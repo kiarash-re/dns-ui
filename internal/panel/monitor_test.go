@@ -167,14 +167,20 @@ func TestMonitorDriftCDNAndSubscriptionDatabase(t *testing.T) {
 		t.Fatalf("CDN leaks %v: %v", leaks, err)
 	}
 	_, err = p.DB.Pool.Exec(ctx, `
-        INSERT INTO conn_logs(id,ts,client,node_id,result)
-        SELECT edge*100+i,$1::timestamptz-interval '4 minutes','fixture',edge,
+        INSERT INTO conn_logs(id,ts,client,node_id,group_id,result)
+        SELECT edge*100+i,$1::timestamptz-interval '4 minutes','fixture',edge,1,
             CASE WHEN i=1 THEN 'failed' WHEN i=2 AND edge=1 THEN 'refused' ELSE 'closed' END
-        FROM generate_series(1,10) i CROSS JOIN generate_series(1,2) edge`, now)
+        FROM generate_series(1,10) i CROSS JOIN generate_series(1,2) edge
+        UNION ALL
+        SELECT 900+i,$1::timestamptz-interval '3 minutes','scanner',3,0,'refused'
+        FROM generate_series(1,15) i
+        UNION ALL
+        SELECT 950+i,$1::timestamptz-interval '3 minutes','quiet',4,1,'failed'
+        FROM generate_series(1,3) i`, now)
 	if err != nil {
 		t.Fatal(err)
 	}
-	errorsByNode, err := p.errorAnomalies(ctx, now, []int64{1, 2})
+	errorsByNode, err := p.errorAnomalies(ctx, now, []int64{1, 2, 3, 4})
 	if err != nil || len(errorsByNode) != 1 || errorsByNode[1] != .2 {
 		t.Fatalf("connection anomalies %v: %v", errorsByNode, err)
 	}
@@ -436,5 +442,28 @@ func TestMonitorCycleTimeoutPublishesPartialResults(t *testing.T) {
 
 	if storedCov != cov || storedCount != fastJobs {
 		t.Fatalf("stored state mismatch: storedCov=%+v storedCount=%d", storedCov, storedCount)
+	}
+}
+
+func TestIsKnownNonHTTPServiceDomain(t *testing.T) {
+	for _, d := range []string{
+		"pesam.stun.service.konami.net",
+		"us.np.stun.playstation.net",
+		"turn.example.com",
+		"0.pool.ntp.org",
+	} {
+		if !isKnownNonHTTPServiceDomain(d) {
+			t.Errorf("expected %q to be treated as non-HTTP service domain", d)
+		}
+	}
+	for _, d := range []string{
+		"open.spotify.com",
+		"catalog.gamepass.com",
+		"developer.android.com",
+		"stunning.example.com",
+	} {
+		if isKnownNonHTTPServiceDomain(d) {
+			t.Errorf("expected %q NOT to be treated as non-HTTP service domain", d)
+		}
 	}
 }
