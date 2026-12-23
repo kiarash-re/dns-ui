@@ -355,6 +355,13 @@ var schemaMigrations = []migration{
 	packetWayA,
 	packetwayBMigration,
 	packetWayC,
+	{
+		version: 20,
+		stmts: []string{
+			`ALTER TABLE nodes ADD COLUMN IF NOT EXISTS dns_upstreams JSONB NOT NULL DEFAULT '{}'::jsonb`,
+			`ALTER TABLE nodes ADD COLUMN IF NOT EXISTS dns_upstreams_health JSONB NOT NULL DEFAULT '{}'::jsonb`,
+		},
+	},
 }
 
 // Non-blocking indexes on standard relational tables (executed outside any transaction).

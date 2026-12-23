@@ -54,6 +54,53 @@ func syncDirectory(path string) error {
 	return d.Sync()
 }
 
+// Legacy snapshots omit the upstream fields. Use the migration 20 defaults
+// for absent or null data, validating typed structure before commit.
+func restoreDNSUpstreamConfigJSON(raw json.RawMessage) (string, error) {
+	s := strings.TrimSpace(string(raw))
+	if s == "" || s == "null" || s == `""` || s == "{}" {
+		return "{}", nil
+	}
+	var obj map[string]json.RawMessage
+	if err := json.Unmarshal([]byte(s), &obj); err != nil || obj == nil {
+		return "", fmt.Errorf("invalid dns_upstreams JSON object")
+	}
+	var cfg store.NodeDNSUpstreamsConfig
+	if err := json.Unmarshal([]byte(s), &cfg); err != nil {
+		return "", fmt.Errorf("invalid dns_upstreams structure: %w", err)
+	}
+	if !cfg.IsZero() {
+		if _, err := store.ValidateNodeDNSUpstreams(cfg); err != nil {
+			return "", fmt.Errorf("invalid dns_upstreams: %w", err)
+		}
+	}
+	return s, nil
+}
+
+func restoreDNSUpstreamHealthJSON(raw json.RawMessage) (string, error) {
+	s := strings.TrimSpace(string(raw))
+	if s == "" || s == "null" || s == `""` || s == "{}" {
+		return "{}", nil
+	}
+	var obj map[string]json.RawMessage
+	if err := json.Unmarshal([]byte(s), &obj); err != nil || obj == nil {
+		return "", fmt.Errorf("invalid dns_upstreams_health JSON object")
+	}
+	var h store.NodeDNSUpstreamHealth
+	if err := json.Unmarshal([]byte(s), &h); err != nil {
+		return "", fmt.Errorf("invalid dns_upstreams_health structure: %w", err)
+	}
+	return s, nil
+}
+
+func restoreDNSUpstreamJSON(raw json.RawMessage) string {
+	s := strings.TrimSpace(string(raw))
+	if s == "" || s == "null" || s == `""` {
+		return "{}"
+	}
+	return s
+}
+
 func readSnapshot(path string) (*backupSnapshot, error) {
 	b, err := os.ReadFile(path)
 	if err != nil {

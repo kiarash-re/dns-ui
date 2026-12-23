@@ -1,5 +1,6 @@
 import { renderRail, $, busy, bytes, closeModals, confirmBox, copyText, dateOnly, dateTime, del, duration, esc, fail, flag, fmt, get, icon, openModal, patch, post, put, spark, start, status, toast } from '../common';
 import { t } from '../i18n';
+import { type NodeDNSFields, openNodeDNS, renderNodeDNSCard } from '../node-dns-upstreams';
 
 interface Port { proto: string; from: number; to?: number }
 interface SysStats { cpu_pct: number; mem_used: number; mem_total: number; disk_used: number; disk_total: number; load1: number }
@@ -136,7 +137,7 @@ interface GREApplyResponse {
   hint?: string;
 }
 const availabilityWindows = ['24h', '7d', '30d'] as const;
-interface Node {
+interface Node extends NodeDNSFields {
   availability?: Record<typeof availabilityWindows[number], { percent: number; samples: number; expected: number }>;
   id: number; name: string; local: boolean; enabled: boolean; drain?: boolean; addr: string; addr6: string; api_port: number;
   mgmt_settings?: { protocol?: string; [key: string]: string | number | undefined };
@@ -466,7 +467,7 @@ start(async () => {
       + stateHtml(n)
       + '</div>'
       + '<div class="n-addr">'
-      + '<span>' + esc(n.addr) + '</span>'
+      + '<span class="mono" dir="ltr">' + esc(n.addr) + '</span>'
       + (n.l7 ? '<span class="tag tag--l7">L7</span>' : '')
       + (n.l4 ? '<span class="tag tag--l4">L4</span>' : '')
       + (n.dns ? '<span class="tag tag--dns">DNS</span>' : '')
@@ -502,6 +503,7 @@ start(async () => {
       + sysHtml(l.sys)
       + '<svg data-sp="' + n.id + '"></svg>'
       + poolHtml(n)
+      + renderNodeDNSCard(n)
       + '<div class="n-actions">'
       + '<button type="button" class="icon-btn" data-stats="' + n.id + '" data-id="' + n.id + '" aria-label="Stats" title="' + esc(tr('nodes.stats', 'Stats')) + '">' + icon('i-gauge', 'icon-16') + '</button>'
       + (!n.local && n.joined ? '<button type="button" class="icon-btn" data-diag="' + n.id + '" aria-label="' + esc(t('nodes.diag')) + '" title="' + esc(t('nodes.diag')) + '">' + icon('i-activity', 'icon-16') + '</button>' : '')
@@ -598,10 +600,14 @@ start(async () => {
     const addInDns = !hasFilters && !addInEdge && dnsList.length > 0;
     const addInCp = !hasFilters && !addInEdge && !addInDns && cpList.length > 0;
 
+    const focusedDNS = wrap.querySelector<HTMLElement>('[data-ndns]:focus')?.dataset;
     wrap.innerHTML = sectionHtml(tr('nodes.dns_nodes', 'DNS Nodes'), 'i-globe', dnsList, addInDns)
       + sectionHtml(tr('nodes.edge_nodes', 'Edge Nodes'), 'i-server', edgeList, addInEdge)
       + sectionHtml(tr('nodes.control_plane', 'Control Plane'), 'i-cpu', cpList, addInCp);
     drawnOnce = true;
+    if (focusedDNS) {
+      wrap.querySelector<HTMLElement>(`[data-ndns="${focusedDNS.ndns}"][data-action="${focusedDNS.action}"]`)?.focus({ preventScroll: true });
+    }
 
     wrap.querySelectorAll<SVGElement>('[data-sp]').forEach(el => {
       const n = nodeById(+el.getAttribute('data-sp')!);
@@ -1752,6 +1758,11 @@ start(async () => {
     if (el.closest('[data-new]')) { fill(null); openModal('m-node'); return; }
     const rp = el.closest('[data-rmp]'); if (rp) { pool.splice(pool.indexOf(rp.getAttribute('data-rmp')!), 1); drawPool(); return; }
 
+    const dnsButton = el.closest<HTMLElement>('[data-ndns]');
+    if (dnsButton) {
+      await openNodeDNS(Number(dnsButton.dataset.ndns), dnsButton.dataset.action === 'test_dns', load);
+      return;
+    }
     const diagBtn = el.closest<HTMLElement>('[data-diag]');
     if (diagBtn) {
       const n = nodeById(Number(diagBtn.dataset.diag));

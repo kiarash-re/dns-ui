@@ -8,6 +8,7 @@ import (
 	"math/rand/v2"
 	"net"
 	"net/netip"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -60,6 +61,10 @@ type Live struct {
 	DurableConfig   *node.ConfigRevision `json:"durable_config,omitempty"`
 	ConfigDegraded  bool                 `json:"config_degraded,omitempty"`
 	ConfigSaveErr   string               `json:"config_save_error,omitempty"`
+
+	DNSDiagnosticsSupported bool     `json:"dns_diagnostics_supported,omitempty"`
+	AppliedDNSUpstreams     []string `json:"applied_dns_upstreams,omitempty"`
+	AppliedEngineUpstreams  []string `json:"applied_engine_upstreams,omitempty"`
 }
 
 type remoteNode struct {
@@ -840,12 +845,17 @@ func (m *nodeManager) live(n *store.Node) Live {
 		}
 		var dnsRunning bool
 		var dnsTotal int64
+		var dnsUpstreams, engineUpstreams []string
 		if m.p.DNS != nil {
 			dnsRunning, _, _ = m.p.DNS.Running()
 			dnsTotal = m.p.DNS.Total()
+			if r := m.p.DNS.Resolver(); dnsRunning && r != nil {
+				dnsUpstreams = r.Upstreams()
+			}
 		}
 		var localRev *node.ConfigRevision
 		if m.p.Engine != nil {
+			engineUpstreams = m.p.Engine.Upstreams()
 			if cfg := m.p.Engine.Config(); cfg.Version > 0 {
 				localRev = &node.ConfigRevision{Version: cfg.Version, ClientRevision: cfg.ClientRevision}
 			}
@@ -853,6 +863,7 @@ func (m *nodeManager) live(n *store.Node) Live {
 		return Live{Status: "ok", HealthState: "online", Reachable: true, APIResponsive: true, AuthOK: true, TrafficEligible: n.Enabled && !n.Drain, LastSeen: time.Now().Unix(), Version: versionString(), Started: m.p.Started.Unix(), Addrs: addrs,
 			Open: m.local.open, L4Maps: m.local.maps, Spark: m.local.spark.get(), Synced: true, Docker: dockerImage(),
 			Xray: xst, Sys: node.ReadSysStats(), GeoVersion: geoVer, DNSRunning: dnsRunning, DNSTotal: dnsTotal,
+			DNSDiagnosticsSupported: true, AppliedDNSUpstreams: dnsUpstreams, AppliedEngineUpstreams: engineUpstreams,
 			DesiredConfig: localRev, AppliedConfig: localRev, DurableConfig: localRev}
 	}
 	if !n.Enabled {
@@ -871,7 +882,10 @@ func (m *nodeManager) live(n *store.Node) Live {
 		Spark: r.spark.get(), Synced: r.synced(), Latency: float64(r.latency.Microseconds()) / 1000,
 		Updating: r.updating, UpdErr: r.updErr, Docker: r.hello.Docker || (r.hello.Version == "" && n.Info.Docker),
 		Xray: r.hello.Xray, Sys: r.hello.Sys,
-		GeoVersion: r.hello.GeoVersion, DNSRunning: r.hello.DNSRunning, DNSTotal: r.hello.DNSTotal}
+		GeoVersion: r.hello.GeoVersion, DNSRunning: r.hello.DNSRunning, DNSTotal: r.hello.DNSTotal,
+		DNSDiagnosticsSupported: r.hello.DNSDiagnosticsSupported,
+		AppliedDNSUpstreams:     slices.Clone(r.hello.AppliedDNSUpstreams),
+		AppliedEngineUpstreams:  slices.Clone(r.hello.AppliedEngineUpstreams)}
 	if l.Version == "" {
 		l.Version, l.Addrs = n.Info.Version, n.Info.Addrs
 	}
@@ -993,6 +1007,21 @@ func (m *nodeManager) dnsLookup(ctx context.Context, nodeID int64, req node.DNSL
 		return node.DNSLookupResult{}, err
 	}
 	return c.DNSLookup(ctx, req)
+}
+
+func (m *nodeManager) testDNSUpstreams(ctx context.Context, nodeID int64, req node.DNSDiagnosticsRequest) (*node.DNSDiagnosticsResponse, error) {
+	var c *node.Client
+	if r := m.get(nodeID); r != nil {
+		r.mu.Lock()
+		if r.reachable {
+			c = r.client
+		}
+		r.mu.Unlock()
+	}
+	if c == nil {
+		return nil, fmt.Errorf("node %d is offline or not joined", nodeID)
+	}
+	return c.TestDNSUpstreams(ctx, req)
 }
 
 func (m *nodeManager) dnsFlushAll(ctx context.Context) {

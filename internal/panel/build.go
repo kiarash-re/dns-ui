@@ -10,6 +10,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/Sir-MmD/dns-ui/internal/abuse"
 	"github.com/Sir-MmD/dns-ui/internal/config"
 	"github.com/Sir-MmD/dns-ui/internal/dnssrv"
 	"github.com/Sir-MmD/dns-ui/internal/engine"
@@ -168,22 +169,19 @@ func (p *Panel) rebuildWithReport() (PolicyReconcileReport, error) {
 			return PolicyReconcileReport{Error: err.Error()}, err
 		}
 	}
-	if p.DNS != nil {
-		dnsKey := fmt.Sprintf("%t|%s", s.dns.Cache, strings.Join(s.dns.Upstreams, ","))
-		if dnsKey != p.lastDNSKey {
-			cache := 0
-			if s.dns.Cache {
-				cache = 50000
-			}
-			r, err := resolver.New(s.dns.Upstreams, cache)
-			if err != nil {
-				return PolicyReconcileReport{Error: fmt.Sprintf("bad upstream: %v", err)}, fmt.Errorf("bad upstream: %w", err)
-			}
-			p.DNS.SetResolver(r)
-			p.lastDNSKey = dnsKey
-		}
+	pw, err := p.packetSettings()
+	if err != nil {
+		return PolicyReconcileReport{}, err
 	}
-	ver := time.Now().UnixNano()
+	actions, err := p.activeActions()
+	if err != nil {
+		return PolicyReconcileReport{}, err
+	}
+	return p.applySnapshot(s, throttle, pw, actions, time.Now().UnixNano())
+}
+
+// applySnapshot runs under buildMu after the rebuild inputs have been read.
+func (p *Panel) applySnapshot(s *snapshot, throttle []engine.Throttle, pw packetSettings, actions []abuse.Action, ver int64) (PolicyReconcileReport, error) {
 	verStr := strconv.FormatInt(ver, 10)
 	// Keep the observed revision active until standby decisions consume it.
 
@@ -193,9 +191,6 @@ func (p *Panel) rebuildWithReport() (PolicyReconcileReport, error) {
 	pol.Domain = strings.ToLower(strings.TrimSpace(s.gen.Domain))
 	if s.dns.TTL > 0 {
 		pol.TTL = uint32(s.dns.TTL)
-	}
-	if p.DNS != nil {
-		p.DNS.SetLearnTTL(time.Duration(s.dns.AutoLearnTTLH) * time.Hour)
 	}
 	nodeByID := map[int64]*store.Node{}
 	var allL7 []int64
@@ -219,6 +214,28 @@ func (p *Panel) rebuildWithReport() (PolicyReconcileReport, error) {
 		t.Addr4, _ = netip.ParseAddr(n.Addr)
 		t.Addr6, _ = netip.ParseAddr(n.Addr6)
 		pol.Targets[n.ID] = t
+	}
+	if p.DNS != nil {
+		var localDNSUpstreams []string
+		if localNode != nil {
+			localDNSUpstreams = store.ResolveEffectiveUpstreams(s.dns.Upstreams, localNode.DNSUpstreams).EffectiveDNSUpstreams
+		} else {
+			localDNSUpstreams = slices.Clone(s.dns.Upstreams)
+		}
+		dnsKey := fmt.Sprintf("%t|%q", s.dns.Cache, localDNSUpstreams)
+		if dnsKey != p.lastDNSKey {
+			cache := 0
+			if s.dns.Cache {
+				cache = 50000
+			}
+			r, err := resolver.New(localDNSUpstreams, cache)
+			if err != nil {
+				return PolicyReconcileReport{Error: fmt.Sprintf("bad upstream: %v", err)}, fmt.Errorf("bad upstream: %w", err)
+			}
+			p.DNS.SetResolver(r)
+			p.lastDNSKey = dnsKey
+		}
+		p.DNS.SetLearnTTL(time.Duration(s.dns.AutoLearnTTLH) * time.Hour)
 	}
 	monitoring := s.monitoring
 	var resolverID int64
@@ -310,14 +327,6 @@ func (p *Panel) rebuildWithReport() (PolicyReconcileReport, error) {
 			}
 		}
 	}
-	pw, err := p.packetSettings()
-	if err != nil {
-		return PolicyReconcileReport{}, err
-	}
-	actions, err := p.activeActions()
-	if err != nil {
-		return PolicyReconcileReport{}, err
-	}
 	p.updatePathRevision(s, pw, tlsCertPEM, ver)
 	p.cfgVer.Store(ver)
 	synthetic := p.SyntheticConfigForNode(0)
@@ -337,7 +346,6 @@ func (p *Panel) rebuildWithReport() (PolicyReconcileReport, error) {
 		Enabled:             !s.dns.Stopped,
 		TTL:                 s.dns.TTL,
 		Cache:               s.dns.Cache,
-		Upstreams:           s.dns.Upstreams,
 		Targets:             dnsTargets,
 		Groups:              dnsGroups,
 		GlobalBypassDomains: s.dns.GlobalBypassDomains,
@@ -373,9 +381,11 @@ func (p *Panel) rebuildWithReport() (PolicyReconcileReport, error) {
 		remoteNodes []remoteRequest
 	)
 	for _, n := range s.nodes {
+		eff := store.ResolveEffectiveUpstreams(s.dns.Upstreams, n.DNSUpstreams)
 		cfg := engine.Config{Version: ver, NodeID: n.ID, L7: n.Enabled && n.L7, L4: n.Enabled && n.L4, Pool: n.Pool,
 			GlobalBypassDomains: s.dns.GlobalBypassDomains,
-			Whitelist:           s.gen.Whitelist, Clients: ccs, Throttle: throttle, Upstreams: s.dns.Upstreams, Geo: geoVer,
+			Upstreams:           eff.EffectiveEngineUpstreams,
+			Whitelist:           s.gen.Whitelist, Clients: ccs, Throttle: throttle, Geo: geoVer,
 			XrayEnabled: n.Enabled && n.Xray && xcfg.Enabled, XrayKillSwitch: xcfg.KillSwitch, XrayTUN: xcfg.TUNName}
 		if cfg.L7 && synthetic.Enabled {
 			cfg.ProbeAccounting = synthetic
@@ -387,6 +397,7 @@ func (p *Panel) rebuildWithReport() (PolicyReconcileReport, error) {
 			cfg.Trusted = trusted
 			if n.Enabled && n.DNS {
 				nodeDNS := *edgeDNS
+				nodeDNS.Upstreams = eff.EffectiveDNSUpstreams
 				if monitoring.Enabled || n.HasEdgeAffinity() || s.routing.Enabled {
 					nodeDNS.Groups = append([]engine.DNSGroup(nil), edgeDNS.Groups...)
 					for i, group := range nodeDNS.Groups {

@@ -125,9 +125,11 @@ func (w *webServer) validateNodeAffinity(n *store.Node) error {
 }
 
 type nodeOut struct {
-	Availability store.NodeAvailability  `json:"availability,omitempty"`
-	EdgeAffinity *NodeEdgeAffinityStatus `json:"edge_affinity,omitempty"`
-	PoolSummary  *NodePoolSummary        `json:"pool_summary,omitempty"`
+	EffectiveDNSUpstreams  *store.EffectiveDNSUpstreams `json:"effective_dns_upstreams,omitempty"`
+	DNSUpstreamsSyncStatus string                       `json:"dns_upstreams_sync_status,omitempty"`
+	Availability           store.NodeAvailability       `json:"availability,omitempty"`
+	EdgeAffinity           *NodeEdgeAffinityStatus      `json:"edge_affinity,omitempty"`
+	PoolSummary            *NodePoolSummary             `json:"pool_summary,omitempty"`
 	*store.Node
 	CC            string               `json:"cc"`
 	Live          Live                 `json:"live"`
@@ -139,9 +141,17 @@ type nodeOut struct {
 }
 
 func (w *webServer) nodeView(n *store.Node, groups []*store.Group, traffic map[int64]int64, allNodes []*store.Node) nodeOut {
+	var cfg config.DNS
+	if w.p.DB != nil {
+		cfg = config.LoadDNS(w.p.DB)
+	}
+	return w.nodeViewWithDNS(n, groups, traffic, allNodes, cfg)
+}
+
+func (w *webServer) nodeViewWithDNS(n *store.Node, groups []*store.Group, traffic map[int64]int64, allNodes []*store.Node, cfg config.DNS) nodeOut {
 	if n.Local {
 		cp := *n
-		cp.DNS = config.LoadDNS(w.p.DB).PanelDNS
+		cp.DNS = cfg.PanelDNS
 		n = &cp
 	}
 	o := nodeOut{Node: n, Traffic: traffic[n.ID], PoolUse: map[string][]poolUse{}}
@@ -151,6 +161,8 @@ func (w *webServer) nodeView(n *store.Node, groups []*store.Group, traffic map[i
 	if w.p.nodes != nil {
 		o.Live = w.p.nodes.live(n)
 	}
+	dns := w.nodeDNSView(n, cfg, o.Live)
+	o.EffectiveDNSUpstreams, o.DNSUpstreamsSyncStatus = &dns.Effective, dns.SyncStatus
 	if n.DNS || n.HasEdgeAffinity() {
 		a := &NodeEdgeAffinityStatus{PreferredEdgeID: n.PreferredEdgeID, PreferredEdgeStatus: "none", OverrideCount: len(n.EdgeOverrides)}
 		if n.PreferredEdgeID > 0 {
@@ -338,22 +350,30 @@ func (w *webServer) traffic24h() map[int64]int64 {
 }
 
 func (w *webServer) listNodes(rw http.ResponseWriter, r *http.Request) {
-	nodes, err := w.p.DB.Nodes()
+	out, err := w.nodeViews()
 	if err != nil {
 		writeErr(rw, 500, err.Error())
 		return
+	}
+	writeJSON(rw, out)
+}
+
+func (w *webServer) nodeViews() ([]nodeOut, error) {
+	nodes, err := w.p.DB.Nodes()
+	if err != nil {
+		return nil, err
+	}
+	cfg, err := config.ReadDNS(w.p.DB)
+	if err != nil {
+		return nil, fmt.Errorf("DNS settings unavailable")
 	}
 	groups, _ := w.p.DB.Groups()
 	tr := w.traffic24h()
 	out := make([]nodeOut, 0, len(nodes))
 	for _, n := range nodes {
-		o := w.nodeView(n, groups, tr, nodes)
-		if !n.Joined && !n.Local && n.JoinExpires > time.Now().Unix() {
-			o.Install = "" // shown only right after creating a token
-		}
-		out = append(out, o)
+		out = append(out, w.nodeViewWithDNS(n, groups, tr, nodes, cfg))
 	}
-	writeJSON(rw, out)
+	return out, nil
 }
 
 // dockerRepo is the image a node in Docker runs, in the panel's version.
@@ -577,7 +597,7 @@ func (w *webServer) saveNode(rw http.ResponseWriter, r *http.Request) {
 	}
 	n.Pool = pool
 	isNew := n.ID == 0
-	if err := w.p.DB.SaveNode(n); err != nil {
+	if err := w.saveNodeWithDNS(n, in.DNSUpstreams); err != nil {
 		writeErr(rw, 400, err.Error())
 		return
 	}

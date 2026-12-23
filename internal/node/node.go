@@ -154,6 +154,10 @@ type Hello struct {
 	ListenerTelemetry bool                   `json:"listener_telemetry,omitempty"`
 	DNSBound          []string               `json:"dns_bound,omitempty"`
 
+	DNSDiagnosticsSupported bool     `json:"dns_diagnostics_supported,omitempty"`
+	AppliedDNSUpstreams     []string `json:"applied_dns_upstreams,omitempty"`
+	AppliedEngineUpstreams  []string `json:"applied_engine_upstreams,omitempty"`
+
 	Version        string        `json:"version"`
 	Arch           string        `json:"arch"`
 	Addrs          []string      `json:"addrs"`
@@ -292,6 +296,8 @@ type Server struct {
 	gre            *greController
 	started        time.Time
 
+	dnsDiagnosticsInFlight atomic.Int32
+
 	relayMu   sync.RWMutex
 	relayURL  string
 	relayKey  string
@@ -425,6 +431,7 @@ func Run(ctx context.Context, dir string, log *slog.Logger) error {
 	mux.HandleFunc("POST /v1/probe/edge", s.edgeProbe)
 	mux.HandleFunc("POST /v1/probe/country", s.packetwayCountry)
 	mux.HandleFunc("POST /v1/probe/domain", s.domainProbe)
+	mux.HandleFunc("POST /v1/diagnostics/dns-upstreams", s.dnsDiagnostics)
 	mux.HandleFunc("POST /v1/probe/download", s.downloadArtifact)
 	mux.HandleFunc("POST /v1/dns/preflight", s.preflightDNS)
 	mux.HandleFunc("POST /v1/geo/update", s.geoUpdate)
@@ -600,19 +607,11 @@ func (s *Server) hello() Hello {
 			geoVer = f.Version
 		}
 	}
-	var dnsRunning bool
-	var bound []string
+	resolvers := s.resolverStatus()
 	var dnsTotal int64
 	var incidents []abuse.Decision
 	var admission []dnssrv.AdmissionStat
 	if s.dns != nil {
-		var status []dnssrv.ListenerStatus
-		dnsRunning, _, status = s.dns.Running()
-		for _, st := range status {
-			if st.Up && st.Proto == "dot" {
-				bound = append(bound, "dot "+st.Addr)
-			}
-		}
 		dnsTotal = s.dns.Total()
 		incidents = s.dns.Incidents(time.Now())
 		admission = s.dns.AdmissionStats()
@@ -624,10 +623,6 @@ func (s *Server) hello() Hello {
 		engRev = ConfigRevision{Version: ec.Version, ClientRevision: ec.ClientRevision}
 	}
 	s.mu.Lock()
-	if s.dohSrv != nil {
-		bound = append(bound, "doh "+s.dohSrv.Addr)
-		dnsRunning = true
-	}
 	applied := s.appliedRev
 	if applied.Version == 0 && !s.degraded && engRev.Version > 0 {
 		applied = engRev
@@ -651,7 +646,11 @@ func (s *Server) hello() Hello {
 		SaveErr:  saveErr,
 	}
 	return Hello{
-		L4Standby: true, ListenerTelemetry: true, DNSBound: bound,
+		L4Standby: true, ListenerTelemetry: true, DNSBound: resolvers.bound,
+		DNSDiagnosticsSupported: true,
+		AppliedDNSUpstreams:     resolvers.dns,
+		AppliedEngineUpstreams:  resolvers.engine,
+
 		Version:        version.Version,
 		Arch:           runtime.GOARCH,
 		Addrs:          addrStrings(),
@@ -665,7 +664,7 @@ func (s *Server) hello() Hello {
 		Xray:           xr,
 		Sys:            sys,
 		GeoVersion:     geoVer,
-		DNSRunning:     dnsRunning,
+		DNSRunning:     resolvers.dnsRunning,
 		DNSTotal:       dnsTotal,
 		Incidents:      incidents, Admission: admission,
 	}
@@ -1500,17 +1499,19 @@ func (s *Server) applyDNS(cfg engine.Config) error {
 	if dc.Cache {
 		cache = 50000
 	}
-	resKey := fmt.Sprintf("%d|%s", cache, strings.Join(dc.Upstreams, ","))
+	resKey := fmt.Sprintf("%d|%s", cache, strings.Join(dc.Upstreams, "\x00"))
 	s.mu.Lock()
 	resChanged := s.dnsResKey != resKey
 	s.mu.Unlock()
 	if resChanged {
-		if r, err := resolver.New(dc.Upstreams, cache); err == nil {
-			s.dns.SetResolver(r)
-			s.mu.Lock()
-			s.dnsResKey = resKey
-			s.mu.Unlock()
+		r, err := resolver.New(dc.Upstreams, cache)
+		if err != nil {
+			return fmt.Errorf("dns resolver: %w", err)
 		}
+		s.dns.SetResolver(r)
+		s.mu.Lock()
+		s.dnsResKey = resKey
+		s.mu.Unlock()
 	}
 
 	return nil
@@ -2397,6 +2398,19 @@ func (c *Client) DNSLookup(ctx context.Context, req DNSLookupRequest) (DNSLookup
 	var out DNSLookupResult
 	err := c.do(ctx, "POST", "/v1/dns/lookup", req, &out)
 	return out, err
+}
+
+// TestDNSUpstreams runs uncached DNS diagnostics on the remote node.
+func (c *Client) TestDNSUpstreams(ctx context.Context, req DNSDiagnosticsRequest) (*DNSDiagnosticsResponse, error) {
+	var out DNSDiagnosticsResponse
+	err := c.do(ctx, http.MethodPost, "/v1/diagnostics/dns-upstreams", req, &out)
+	if errors.Is(err, ErrUnsupported) {
+		return nil, ErrDNSDiagnosticsUnsupported
+	}
+	if err != nil {
+		return nil, err
+	}
+	return &out, nil
 }
 
 // DNSFlush flushes the remote node's Edge DNS upstream resolver cache.

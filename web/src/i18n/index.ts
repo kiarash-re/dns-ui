@@ -2,6 +2,7 @@
 import { packetway } from './admission';
 import { en } from './en';
 import { automationEn, automationFa } from './automation';
+import { dnsUpstreamsEn, dnsUpstreamsFa } from './dns-upstreams';
 import { probesEn, probesFa } from './probes';
 import { fa } from './fa';
 import { analyticsEn, analyticsFa } from './analytics';
@@ -11,8 +12,8 @@ export type Lang = 'en' | 'fa';
 
 const STORE_KEY = 'dns-ui-lang';
 const dict: Record<Lang, Record<string, string>> = {
-  en: { ...en, ...packetway.en, ...analyticsEn, ...probesEn, ...commercialEn, ...automationEn },
-  fa: { ...fa, ...packetway.fa, ...analyticsFa, ...probesFa, ...commercialFa, ...automationFa },
+  en: { ...en, ...packetway.en, ...analyticsEn, ...probesEn, ...commercialEn, ...automationEn, ...dnsUpstreamsEn },
+  fa: { ...fa, ...packetway.fa, ...analyticsFa, ...probesFa, ...commercialFa, ...automationFa, ...dnsUpstreamsFa },
 };
 
 function readSavedLang(): Lang {

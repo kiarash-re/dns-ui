@@ -128,6 +128,7 @@ func (w *webServer) registerMCPTools(s *mcp.Server, admin *store.Admin) {
 
 	w.registerAutomationMCP(s, admin)
 	w.registerGREMCP(s, admin)
+	w.registerNodeDNSMCP(s, admin)
 
 	// ---- Read-only tools ----
 
@@ -657,7 +658,7 @@ func (w *webServer) registerMCPTools(s *mcp.Server, admin *store.Admin) {
 
 	regSuper(mcp.Tool{
 		Name:        "probe_domain",
-		Description: "Run a live dual-vantage (Iran vs Foreign) DNS/TCP/TLS/HTTP probe for a domain and report reachability, confidence, coverage and optional degraded_direct latency. Never infer DIRECT safety from HTTP success alone. Persisting results requires write access.",
+		Description: "Compare reachability from Iran and abroad, or probe a single node with node_id. TCP-only probes default to the panel. Never infer DIRECT safety from HTTP success alone. Saving a dual-vantage result requires write access.",
 		ReadOnly:    true, Annotations: wr,
 		Writes: func(raw json.RawMessage) bool {
 			var in struct {
@@ -666,18 +667,40 @@ func (w *webServer) registerMCPTools(s *mcp.Server, admin *store.Admin) {
 			return json.Unmarshal(raw, &in) == nil && in.Save
 		},
 		InputSchema: schema(map[string]any{
-			"domain": map[string]any{"type": "string", "description": "Domain name to probe"},
-			"save":   map[string]any{"type": "boolean", "description": "Optionally save the probe result to domain_probes"},
+			"domain":     map[string]any{"type": "string", "description": "Domain name to probe"},
+			"node_id":    map[string]any{"type": "integer", "minimum": 0, "description": "Single probe origin, 0 for the local panel"},
+			"timeout_ms": map[string]any{"type": "integer", "minimum": 100, "maximum": 30000, "default": 5000},
+			"tcp_only":   map[string]any{"type": "boolean", "description": "Skip TLS and HTTP checks"},
+			"save":       map[string]any{"type": "boolean", "description": "Save a full dual-vantage probe without node_id or tcp_only"},
 		}, "domain"),
 		Handler: func(ctx context.Context, raw json.RawMessage) (any, error) {
 			var in struct {
-				Domain string `json:"domain"`
-				Save   bool   `json:"save"`
+				Domain    string `json:"domain"`
+				Save      bool   `json:"save"`
+				NodeID    *int64 `json:"node_id"`
+				TimeoutMS int    `json:"timeout_ms"`
+				TCPOnly   bool   `json:"tcp_only"`
 			}
 			if err := json.Unmarshal(raw, &in); err != nil {
 				return nil, err
 			}
-			return w.p.ProbeDomainDualVantage(ctx, in.Domain, in.Save)
+			if !in.Save {
+				return callMCPJSONHandler(ctx, http.MethodPost, "/diagnostics/probe", 0, raw, w.diagnosticsProbe)
+			}
+			// Discovery stores paired observations only. Never substitute a
+			// dual-vantage probe when the caller requested a specific origin.
+			if in.NodeID != nil || in.TCPOnly {
+				return nil, errors.New("save requires a full dual-vantage probe")
+			}
+			if in.TimeoutMS != 0 {
+				if in.TimeoutMS < 100 || in.TimeoutMS > 30000 {
+					return nil, errors.New("timeout_ms must be between 100 and 30000")
+				}
+				var cancel context.CancelFunc
+				ctx, cancel = context.WithTimeout(ctx, time.Duration(in.TimeoutMS)*time.Millisecond)
+				defer cancel()
+			}
+			return w.p.ProbeDomainDualVantage(ctx, in.Domain, true)
 		},
 	})
 
@@ -1678,17 +1701,7 @@ func (w *webServer) mcpStatus() map[string]any {
 }
 
 func (w *webServer) mcpNodes() ([]nodeOut, error) {
-	ns, err := w.p.DB.Nodes()
-	if err != nil {
-		return nil, err
-	}
-	gs, _ := w.p.DB.Groups()
-	tr := w.traffic24h()
-	out := make([]nodeOut, 0, len(ns))
-	for _, n := range ns {
-		out = append(out, w.nodeView(n, gs, tr, ns))
-	}
-	return out, nil
+	return w.nodeViews()
 }
 
 func (w *webServer) mcpGroups() ([]groupOut, error) {

@@ -64,11 +64,16 @@ type DomainProbeResult struct {
 	LatencyMS   int64    `json:"latency_ms"`
 	Err         string   `json:"err,omitempty"`
 	ProbedAt    int64    `json:"probed_at"`
+
+	ExecutionOrigin string `json:"execution_origin,omitempty"`
+	NodeID          *int64 `json:"node_id,omitempty"`
+	NodeName        string `json:"node_name,omitempty"`
+	ResolverType    string `json:"resolver_type,omitempty"`
 }
 
 // DomainProbeOptions controls timeout and depth of ProbeDomain.
 type DomainProbeOptions struct {
-	Timeout time.Duration // default 4s, clamped to [1s, 5s]
+	Timeout time.Duration // default 4s, clamped to [100ms, 30s]
 	TCPOnly bool          // if true, only run DNS + TCP 443/80 checks
 }
 
@@ -103,13 +108,7 @@ func normalizeDomainProbeTimeout(d time.Duration) time.Duration {
 	if d <= 0 {
 		return 4 * time.Second
 	}
-	if d < time.Second {
-		return time.Second
-	}
-	if d > 5*time.Second {
-		return 5 * time.Second
-	}
-	return d
+	return min(max(d, 100*time.Millisecond), 30*time.Second)
 }
 
 func isRejectedProbeDomain(host string) bool {
@@ -129,8 +128,9 @@ func ProbeDomain(ctx context.Context, rawDomain string, opts DomainProbeOptions)
 func probeDomainWithDeps(ctx context.Context, rawDomain string, opts DomainProbeOptions, deps domainProbeDeps) (res DomainProbeResult) {
 	start := time.Now()
 	res = DomainProbeResult{
-		Domain:   strings.TrimSpace(rawDomain),
-		ProbedAt: start.UnixMilli(),
+		Domain:       strings.TrimSpace(rawDomain),
+		ProbedAt:     start.UnixMilli(),
+		ResolverType: "system",
 	}
 	defer func() {
 		res.LatencyMS = time.Since(start).Milliseconds()

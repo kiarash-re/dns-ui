@@ -3,6 +3,8 @@ package panel
 import (
 	"crypto/sha256"
 	"encoding/json"
+
+	"github.com/Sir-MmD/dns-ui/internal/store"
 )
 
 // Under buildMu. A delivery version changes when a lease or decision is
@@ -15,7 +17,8 @@ func (p *Panel) updatePathRevision(s *snapshot, pw packetSettings, cert string, 
 		if err != nil {
 			break
 		}
-		err = enc.Encode([]any{n.ID, n.Enabled, n.Joined, n.Local, n.L4, n.L7, n.DNS, n.Xray, n.Addr, n.Addr6, n.Drain, n.Pool, n.PreferredEdgeID, n.EdgeOverrides})
+		eff := store.ResolveEffectiveUpstreams(s.dns.Upstreams, n.DNSUpstreams)
+		err = enc.Encode([]any{n.ID, n.Enabled, n.Joined, n.Local, n.L4, n.L7, n.DNS, n.Xray, n.Addr, n.Addr6, n.Drain, n.Pool, n.PreferredEdgeID, n.EdgeOverrides, eff.EffectiveDNSUpstreams, eff.EffectiveEngineUpstreams})
 	}
 	digest := [32]byte(h.Sum(nil))
 	if err != nil || p.pathDigest != digest || p.pathVersion.Load() == 0 {

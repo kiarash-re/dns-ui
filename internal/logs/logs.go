@@ -74,7 +74,8 @@ type Conn struct {
 	Pool        string `json:"pool"`
 	Up          int64  `json:"up"`
 	Down        int64  `json:"down"`
-	Result      string `json:"result"` // open, closed, refused, failed
+	Result      string `json:"result"`               // open, closed, refused, failed
+	FailStage   string `json:"fail_stage,omitempty"` // live events only
 	OutboundTag string `json:"outbound_tag,omitempty"`
 	ViaXray     bool   `json:"via_xray,omitempty"`
 	ClientID    int64  `json:"client_id,omitempty"`

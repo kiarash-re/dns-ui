@@ -54,6 +54,10 @@ Copy the snippet from **Settings > API > Client config**:
 - `search_geosite` — Search `geosite.dat` categories
 - `list_clients` — Whitelisted clients, IP ranges, allowed groups, limits, usage, expiry
 - `get_dns_status` — DNS listeners, `panel_dns` mode, upstreams, cache, TTL
+- `list_node_dns_upstreams` — Global upstreams, inheritance counts and settings for every node
+- `get_node_dns_upstreams` — Configured, effective and reported upstreams, sync status, diagnostics support and latest health for one `node_id`
+- `test_node_dns_upstreams` — Run uncached DNS diagnostics on the requested node
+- `get_node_dns_health` — Read the last saved diagnostic, its `stale` flag and current sync status
 - `search_dns_logs` — Search DNS query logs by text, client IP, mode (`L7`/`L4`/`DIRECT`), group, or time window
 - `get_live_dns_logs` — Newest in-memory DNS queries
 - `search_conn_logs` — Search L7/L4 connection logs by destination, client IP, or result
@@ -62,16 +66,52 @@ Copy the snippet from **Settings > API > Client config**:
 - `diagnose_client_domains` — Correlate a client's recent DNS queries and L7/L4 connections to diagnose routing misses and download CDNs (available to superadmins and resellers for their own clients)
 - `list_domain_traffic` — Per-domain traffic analytics filtered by time range, node, group, layer, or search query
 - `list_discovered_domains` — List domains discovered by dual-vantage probing filtered by status, review state, source, or search query
-- `probe_domain` — Compare reachability from Iran and abroad. Saving a result with `save: true` requires write access.
+- `probe_domain` — Compare reachability from Iran and abroad or run a single probe from a specific node
 - `preview_domain_policy` — Preview a proposed decision or rollback without changing policy (superadmins only).
 
 ### Write Tools (when Read-Only mode is off)
 - `save_group`, `toggle_group`, `delete_group`
 - `save_client`, `apply_template`, `delete_client`, `reset_client_usage`
 - `save_node` (supports `preferred_edge_id`, per-group `edge_overrides`, and compact IPv4 CIDR pool inputs such as `/28`), `toggle_node`
+- `save_node_dns_upstreams`, `reset_node_dns_upstreams` — Replace or clear node and engine overrides
 - `dns_action` (`start`, `stop`, `restart`, `panel_dns`)
 - `save_dns_settings` (`global_bypass_domains`, `add_bypass_domains`, `remove_bypass_domains`, `upstreams`, `cache`, `ttl`, `auto_learn_ttl_h`, `panel_dns`, `flush_cache`)
 - `review_discovered_domain` — Validate, apply, retry or roll back a policy decision (superadmins only).
+
+### Per-node DNS upstreams
+
+All six upstream tools require a superadmin token. Use the positive `node_id` from `list_nodes`, including for the local panel. Only `list_node_dns_upstreams` takes no arguments.
+
+To try a candidate before saving it, call `test_node_dns_upstreams` with an ordered list of up to eight endpoints.
+
+```json
+{"node_id":2,"target":"candidate","upstreams":["1.1.1.1","tls://dns.example.com"],"mode":"effective","domain":"example.com","qtype":"A","timeout_ms":3000}
+```
+
+- `mode` defaults to `individual` to check each endpoint. Use `effective` to follow the configured failover order and see the selected upstream.
+- Omit `upstreams` and use `target` set to `dns` (default) or `engine` to check the local panel's effective list or a remote node's active list. An explicit list always tests candidates.
+- `domain` defaults to `example.com`. Choose `A` (default) or `AAAA` for `qtype`. The per-upstream timeout defaults to 3000 ms and is bounded to 500–10000 ms.
+- A test can update the latest health snapshot even in read-only mode. `save_health` defaults to false for candidates and true for other tests. Set it to false to leave the snapshot unchanged. Health becomes stale after 24 hours.
+
+Only one test can run on a node at a time. Check `execution_origin`, `resolver_source`, `status` and the individual `results`. An offline node produces an error and an older node may return `status` equal to `unsupported`. Remote requests never fall back to the panel.
+
+To replace a node's settings, call `save_node_dns_upstreams` with arguments like these.
+
+```json
+{"node_id":2,"mode":"custom","upstreams":["1.1.1.1","9.9.9.9"],"engine":{"mode":"inherit"}}
+```
+
+Node mode `inherit` uses global DNS. The engine inherits the node list unless given its own `custom` mode and nonempty `upstreams`. Use `reset_node_dns_upstreams` with just `node_id` to restore both inheritance settings. Check `sync_status` after saving. Only `applied` confirms matching runtime lists for all enabled roles. Other possible states are `pending`, `failed`, `unknown` and `offline`.
+
+### Domain reachability
+
+The superadmin tool `probe_domain` requires only `domain`. By default it compares Iran and foreign vantage points. Set `node_id` to a positive node ID for a single probe, or to `0` for the panel. Set `tcp_only` to true to skip TLS and HTTP checks. A TCP-only request without a node ID runs locally. The optional `timeout_ms` accepts 100–30000 ms and defaults to 5000 ms.
+
+```json
+{"domain":"example.com","node_id":2,"timeout_ms":5000,"tcp_only":true}
+```
+
+Saving with `save` set to true requires write access and a full dual-vantage probe. Omit `node_id` and `tcp_only` when saving.
 
 ### Reviewing a domain
 

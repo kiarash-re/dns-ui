@@ -9,15 +9,63 @@ import (
 	"net/netip"
 	"slices"
 	"strconv"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"syscall"
 	"time"
 
+	"github.com/miekg/dns"
 	"golang.org/x/sys/unix"
 
 	"github.com/Sir-MmD/dns-ui/internal/logs"
 )
+
+// Failure stages describe the terminal L7 failure without logging raw errors.
+const (
+	FailStageDNSTimeout         = "dns_timeout"
+	FailStageDNSLookupFailed    = "dns_lookup_failed"
+	FailStageDNSRcodeFailed     = "dns_rcode_failed"
+	FailStageNoUsableIP         = "no_usable_ip"
+	FailStageDestRejected       = "dest_rejected"
+	FailStageTCPDialTimeout     = "tcp_dial_timeout"
+	FailStageTCPDialFailed      = "tcp_dial_failed"
+	FailStageInitialWriteFailed = "initial_write_failed"
+	FailStageXrayDialFailed     = "xray_dial_failed"
+)
+
+func isL7Timeout(err error) bool {
+	var ne net.Error
+	return errors.Is(err, context.DeadlineExceeded) || (errors.As(err, &ne) && ne.Timeout())
+}
+
+func classifyDNSFailStage(err error) string {
+	if err == nil {
+		return FailStageNoUsableIP
+	}
+	if isL7Timeout(err) {
+		return FailStageDNSTimeout
+	}
+	// Resolver.LookupIP reports untyped "<name>: <rcode>" or "<name>: no address".
+	reason := err.Error()
+	if i := strings.LastIndex(reason, ": "); i >= 0 {
+		reason = reason[i+2:]
+	}
+	if reason == "no address" {
+		return FailStageNoUsableIP
+	}
+	if code, ok := dns.StringToRcode[reason]; ok && code != dns.RcodeSuccess {
+		return FailStageDNSRcodeFailed
+	}
+	return FailStageDNSLookupFailed
+}
+
+func classifyDialFailStage(err error) string {
+	if isL7Timeout(err) {
+		return FailStageTCPDialTimeout
+	}
+	return FailStageTCPDialFailed
+}
 
 // ActiveL7Conn summarizes currently open Layer 7 connections for one client/host/port/group tuple.
 type ActiveL7Conn struct {
@@ -261,6 +309,7 @@ func (e *Engine) handle(c net.Conn, tlsPort bool) {
 		dcancel()
 		if err != nil {
 			if cfg.cfg.XrayKillSwitch {
+				ev.FailStage = FailStageXrayDialFailed
 				finish("failed")
 				return
 			}
@@ -282,17 +331,24 @@ func (e *Engine) handle(c net.Conn, tlsPort bool) {
 			}
 		}
 		if !dest.IsValid() {
+			if len(ips) == 0 {
+				ev.FailStage = classifyDNSFailStage(err)
+			} else {
+				ev.FailStage = FailStageDestRejected
+			}
 			finish("failed")
 			return
 		}
 		up, err = net.DialTimeout("tcp", netip.AddrPortFrom(dest, uint16(port)).String(), 8*time.Second)
 		if err != nil {
+			ev.FailStage = classifyDialFailStage(err)
 			finish("failed")
 			return
 		}
 	}
 	defer up.Close()
 	if _, err := up.Write(head); err != nil {
+		ev.FailStage = FailStageInitialWriteFailed
 		finish("failed")
 		return
 	}

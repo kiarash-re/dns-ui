@@ -166,6 +166,9 @@ type snapNode struct {
 	Joined          bool            `json:"joined"`
 	Info            json.RawMessage `json:"info"`
 	Created         time.Time       `json:"created"`
+
+	DNSUpstreams       json.RawMessage `json:"dns_upstreams,omitempty"`
+	DNSUpstreamsHealth json.RawMessage `json:"dns_upstreams_health,omitempty"`
 }
 
 type snapGroup struct {
@@ -365,14 +368,17 @@ func (p *Panel) exportSnapshot(ctx context.Context) (*backupSnapshot, error) {
 	rows.Close()
 
 	// nodes
-	rows, err = tx.Query(ctx, `SELECT id, name, local, enabled, addr, addr6, api_port, mgmt_addr, mgmt_port, mgmt_mode, mgmt_xray_tag, l7, l4, dns, xray, drain, pool::text, cert_serial, cert_expires, join_hash, join_expires, joined, info::text, created, mgmt_settings::text, preferred_edge_id, edge_overrides::text, mgmt_gre::text, mgmt_gre_state::text FROM nodes ORDER BY id`)
+	rows, err = tx.Query(ctx, `SELECT id, name, local, enabled, addr, addr6, api_port, mgmt_addr, mgmt_port, mgmt_mode, mgmt_xray_tag, l7, l4, dns, xray, drain, pool::text, cert_serial, cert_expires, join_hash, join_expires, joined, info::text, created, mgmt_settings::text, preferred_edge_id, edge_overrides::text, mgmt_gre::text, mgmt_gre_state::text,
+		dns_upstreams::text, dns_upstreams_health::text FROM nodes ORDER BY id`)
 	if err != nil {
 		return nil, fmt.Errorf("nodes: %w", err)
 	}
 	for rows.Next() {
 		var r snapNode
 		var pool, info, mgmtSettings, overrides, mgmtGRE, mgmtGREState string
-		if err := rows.Scan(&r.ID, &r.Name, &r.Local, &r.Enabled, &r.Addr, &r.Addr6, &r.APIPort, &r.MgmtAddr, &r.MgmtPort, &r.MgmtMode, &r.MgmtXrayTag, &r.L7, &r.L4, &r.DNS, &r.Xray, &r.Drain, &pool, &r.CertSerial, &r.CertExpires, &r.JoinHash, &r.JoinExpires, &r.Joined, &info, &r.Created, &mgmtSettings, &r.PreferredEdgeID, &overrides, &mgmtGRE, &mgmtGREState); err != nil {
+		var dnsUpstreams, dnsHealth string
+		if err := rows.Scan(&r.ID, &r.Name, &r.Local, &r.Enabled, &r.Addr, &r.Addr6, &r.APIPort, &r.MgmtAddr, &r.MgmtPort, &r.MgmtMode, &r.MgmtXrayTag, &r.L7, &r.L4, &r.DNS, &r.Xray, &r.Drain, &pool, &r.CertSerial, &r.CertExpires, &r.JoinHash, &r.JoinExpires, &r.Joined, &info, &r.Created, &mgmtSettings, &r.PreferredEdgeID, &overrides, &mgmtGRE, &mgmtGREState,
+			&dnsUpstreams, &dnsHealth); err != nil {
 			rows.Close()
 			return nil, err
 		}
@@ -380,6 +386,8 @@ func (p *Panel) exportSnapshot(ctx context.Context) (*backupSnapshot, error) {
 		r.EdgeOverrides = json.RawMessage(overrides)
 		r.MgmtGRE = json.RawMessage(mgmtGRE)
 		r.MgmtGREState = json.RawMessage(mgmtGREState)
+		r.DNSUpstreams = json.RawMessage(dnsUpstreams)
+		r.DNSUpstreamsHealth = json.RawMessage(dnsHealth)
 		r.Pool = json.RawMessage(pool)
 		r.Info = json.RawMessage(info)
 		snap.Nodes = append(snap.Nodes, r)
@@ -713,6 +721,18 @@ func importSnapshotTx(ctx context.Context, tx pgx.Tx, snap *backupSnapshot) erro
 			}
 		}
 	}
+	var hasDNSUpstreams bool
+	if err := tx.QueryRow(ctx, `SELECT count(*) = 2 FROM pg_attribute WHERE attrelid = 'nodes'::regclass
+		AND attname IN ('dns_upstreams', 'dns_upstreams_health') AND NOT attisdropped`).Scan(&hasDNSUpstreams); err != nil {
+		return err
+	}
+	if !hasDNSUpstreams {
+		for _, node := range snap.Nodes {
+			if restoreDNSUpstreamJSON(node.DNSUpstreams) != "{}" || restoreDNSUpstreamJSON(node.DNSUpstreamsHealth) != "{}" {
+				return errors.New("restoring node DNS upstreams requires migration 20")
+			}
+		}
+	}
 	tables := `TRUNCATE abuse_actions, settings, admins, sessions, api_tokens, nodes, groups, templates, webhooks, clients, public_usage, audit, roll_dns, roll_traffic, roll_outbound_traffic, roll_domain_traffic, node_sys_stats, domain_probes`
 	if hasClientStatus {
 		tables += ", client_status_stats"
@@ -787,6 +807,19 @@ func importSnapshotTx(ctx context.Context, tx pgx.Tx, snap *backupSnapshot) erro
 			query += ", mgmt_gre, mgmt_gre_state"
 			values += fmt.Sprintf(",$%d::jsonb,$%d::jsonb", p1, p2)
 			args = append(args, jsonOrDefault(r.MgmtGRE, "{}"), jsonOrDefault(r.MgmtGREState, "{}"))
+		}
+		if hasDNSUpstreams {
+			upCfg, err := restoreDNSUpstreamConfigJSON(r.DNSUpstreams)
+			if err != nil {
+				return fmt.Errorf("nodes %d: %w", r.ID, err)
+			}
+			upHealth, err := restoreDNSUpstreamHealthJSON(r.DNSUpstreamsHealth)
+			if err != nil {
+				return fmt.Errorf("nodes %d: %w", r.ID, err)
+			}
+			query += ", dns_upstreams, dns_upstreams_health"
+			values += fmt.Sprintf(",$%d::jsonb,$%d::jsonb", len(args)+1, len(args)+2)
+			args = append(args, upCfg, upHealth)
 		}
 		if _, err := tx.Exec(ctx, query+")"+values+")", args...); err != nil {
 			return fmt.Errorf("nodes %d: %w", r.ID, err)

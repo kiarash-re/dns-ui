@@ -2,6 +2,7 @@ import { runPolicyReviewFlow } from '../policy-review';
 import { alertSummary } from '../alert-summary';
 import { renderRail, $, ago, busy, bytes, closeModals, confirmBox, copyText, currentUser, dateOnly, del, esc, fail, get, icon, openModal, post, put, refreshStatus, start, toast } from '../common';
 import { mountEncryptedDns } from '../encrypted-dns';
+import { mountDNSOverview } from '../node-dns-upstreams';
 import { getLang, t } from '../i18n';
 import { renderPresetGroups, togglePresetDomains } from '../presets';
 import { bindSvc, refresh as refreshDns } from '../svc';
@@ -317,7 +318,7 @@ start(async () => {
   function fillDNS() {
     inp('d-panel-dns').checked = S.dns.panel_dns !== false;
     $('lsn').innerHTML = S.dns.listeners.map((l, i) => '<tr><td><b>' + NAMES[l.proto][0] + '</b><small>' + NAMES[l.proto][1] + '</small></td>'
-      + '<td><input class="input mono" data-l="' + i + '" data-k="ip" value="' + esc(l.ip) + '"></td>'
+      + '<td><input class="input mono" dir="ltr" data-l="' + i + '" data-k="ip" value="' + esc(l.ip) + '"></td>'
       + '<td><input class="input mono" data-l="' + i + '" data-k="port" value="' + l.port + '"></td>'
       + '<td>' + (l.proto === 'doh' ? '<input class="input mono" data-l="' + i + '" data-k="path" value="' + esc(l.path || '/dns-query') + '" aria-label="DoH path">' : '') + '</td>'
       + '<td class="r"><label class="switch"><input type="checkbox" data-l="' + i + '" data-k="enabled"' + (l.enabled ? ' checked' : '') + (l.proto === 'doq' ? ' disabled title="Not available in this version"' : '') + ' aria-label="' + NAMES[l.proto][0] + '"><i></i></label></td></tr>').join('');
@@ -329,6 +330,7 @@ start(async () => {
     syncBypassChips();
   }
   fillDNS();
+  const refreshDNSOverview = mountDNSOverview($<HTMLTextAreaElement>('d-ups'));
   refreshDns();
   const encryptedDns = mountEncryptedDns({ isRemoteOnly: () => S.dns.panel_dns === false });
 
@@ -494,6 +496,7 @@ start(async () => {
         };
         const r = await put<{ warning?: string; dns?: Settings['dns'] }>('settings/dns', body);
         S.dns = r.dns || Object.assign(S.dns, body);
+        void refreshDNSOverview();
         inp('d-bypass-guard').checked = !!S.dns.bypass_guard_enabled;
         $<HTMLTextAreaElement>('d-bypass').value = (S.dns.global_bypass_domains || []).join('\n');
         syncBypassChips();

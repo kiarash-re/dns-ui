@@ -7,12 +7,11 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"github.com/Sir-MmD/dns-ui/internal/probe"
 	"log/slog"
 	"net"
 	"net/netip"
 	"path/filepath"
-	"strings"
+	"slices"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -24,6 +23,7 @@ import (
 	"github.com/Sir-MmD/dns-ui/internal/logs"
 	"github.com/Sir-MmD/dns-ui/internal/match"
 	"github.com/Sir-MmD/dns-ui/internal/packetway"
+	"github.com/Sir-MmD/dns-ui/internal/probe"
 	"github.com/Sir-MmD/dns-ui/internal/resolver"
 	"github.com/Sir-MmD/dns-ui/internal/store"
 	"github.com/Sir-MmD/dns-ui/internal/xray"
@@ -171,7 +171,7 @@ type Engine struct {
 	applyMu     sync.Mutex // one Apply at a time, so an older config never lands after a newer one
 	cfg         atomic.Pointer[compiled]
 	res         atomic.Pointer[resolver.Resolver]
-	resKey      string
+	resKey      []string // ordered upstreams, owned by applyMu
 	l4          *nftL4
 	mu          sync.Mutex
 	l7ln        []net.Listener
@@ -253,6 +253,14 @@ func New(o Options) *Engine {
 // Config returns the config in use.
 func (e *Engine) Config() Config { return e.cfg.Load().cfg }
 
+// Upstreams returns an independent copy of the active resolver's failover order.
+func (e *Engine) Upstreams() []string {
+	if r := e.res.Load(); r != nil {
+		return r.Upstreams()
+	}
+	return nil
+}
+
 // Apply switches to a new config: rebuilds the name matcher, starts or stops the Layer 7
 // listeners and rewrites the Layer 4 rules.
 func (e *Engine) Apply(cfg Config) error {
@@ -282,12 +290,13 @@ func (e *Engine) apply(cfg Config) error {
 	}
 	c.matcher = match.BuildWithGlobalBypass(mg, cfg.GlobalBypassDomains, site)
 	c.buildClientAccess(cfg)
-	resKey := strings.Join(cfg.Upstreams, ",")
-	if e.res.Load() == nil || e.resKey != resKey {
-		if r, err := resolver.New(cfg.Upstreams, 20000); err == nil {
-			e.res.Store(r)
-			e.resKey = resKey
+	if e.res.Load() == nil || !slices.Equal(e.resKey, cfg.Upstreams) {
+		r, err := resolver.New(cfg.Upstreams, 20000)
+		if err != nil {
+			return fmt.Errorf("engine upstreams: %w", err)
 		}
+		e.res.Store(r)
+		e.resKey = slices.Clone(cfg.Upstreams)
 	}
 	e.cfg.Store(c)
 	e.syncLimiters(c)

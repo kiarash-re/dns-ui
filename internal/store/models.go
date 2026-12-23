@@ -2,6 +2,7 @@ package store
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"net/netip"
@@ -133,6 +134,9 @@ type Node struct {
 	Joined          bool             `json:"joined"`
 	Info            NodeInfo         `json:"info"`
 	Created         int64            `json:"created"`
+
+	DNSUpstreams       NodeDNSUpstreamsConfig `json:"dns_upstreams,omitempty"`
+	DNSUpstreamsHealth *NodeDNSUpstreamHealth `json:"dns_upstreams_health,omitempty"`
 }
 
 func (n *Node) HasEdgeAffinity() bool { return n.PreferredEdgeID > 0 || len(n.EdgeOverrides) > 0 }
@@ -262,11 +266,12 @@ func nonNilStrings(s []string) []string {
 
 // ---- nodes ----
 
-const nodeCols = `id,name,local,enabled,addr,addr6,api_port,mgmt_addr,mgmt_port,mgmt_mode,mgmt_xray_tag,l7,l4,dns,xray,drain,pool,cert_serial,cert_expires,join_hash,join_expires,joined,info,created,mgmt_settings,preferred_edge_id,edge_overrides,mgmt_gre,mgmt_gre_state`
+const nodeCols = `id,name,local,enabled,addr,addr6,api_port,mgmt_addr,mgmt_port,mgmt_mode,mgmt_xray_tag,l7,l4,dns,xray,drain,pool,cert_serial,cert_expires,join_hash,join_expires,joined,info,created,mgmt_settings,preferred_edge_id,edge_overrides,mgmt_gre,mgmt_gre_state,dns_upstreams,dns_upstreams_health`
 
 func scanNode(sc interface{ Scan(...any) error }) (*Node, error) {
 	var n Node
 	var pool, info, overrides, mgmtGRE, mgmtGREState []byte
+	var dnsHealth []byte
 	var certExp, joinExp *time.Time
 	var created time.Time
 	if err := sc.Scan(
@@ -274,6 +279,7 @@ func scanNode(sc interface{ Scan(...any) error }) (*Node, error) {
 		&n.MgmtAddr, &n.MgmtPort, &n.MgmtMode, &n.MgmtXrayTag,
 		&n.L7, &n.L4, &n.DNS, &n.Xray, &n.Drain,
 		&pool, &n.CertSerial, &certExp, &n.JoinHash, &joinExp, &n.Joined, &info, &created, &n.MgmtSettings, &n.PreferredEdgeID, &overrides, &mgmtGRE, &mgmtGREState,
+		&n.DNSUpstreams, &dnsHealth,
 	); err != nil {
 		return nil, err
 	}
@@ -288,6 +294,11 @@ func scanNode(sc interface{ Scan(...any) error }) (*Node, error) {
 	unmarshalJSON(overrides, &n.EdgeOverrides)
 	unmarshalJSON(mgmtGRE, &n.MgmtGRE)
 	unmarshalJSON(mgmtGREState, &n.MgmtGREState)
+	if len(dnsHealth) > 0 && string(dnsHealth) != "{}" {
+		if err := json.Unmarshal(dnsHealth, &n.DNSUpstreamsHealth); err != nil {
+			return nil, fmt.Errorf("decode node DNS upstream health: %w", err)
+		}
+	}
 	if n.Pool == nil {
 		n.Pool = []string{}
 	}
@@ -340,6 +351,17 @@ func (d *DB) SaveNode(n *Node) error {
 	if err := n.ValidateMgmtSettings(); err != nil {
 		return err
 	}
+	if !n.DNSUpstreams.IsZero() {
+		cfg, err := ValidateNodeDNSUpstreams(n.DNSUpstreams)
+		if err != nil {
+			return err
+		}
+		n.DNSUpstreams = cfg
+	}
+	health, err := marshalNodeDNSHealth(n.DNSUpstreamsHealth)
+	if err != nil {
+		return err
+	}
 	if n.Pool == nil {
 		n.Pool = []string{}
 	}
@@ -360,19 +382,21 @@ func (d *DB) SaveNode(n *Node) error {
 		n.Created = now()
 		err := d.Pool.QueryRow(ctx, `INSERT INTO nodes(
 			name,local,enabled,addr,addr6,api_port,mgmt_addr,mgmt_port,mgmt_mode,mgmt_xray_tag,l7,l4,dns,xray,drain,
-			pool,cert_serial,cert_expires,join_hash,join_expires,joined,info,created,mgmt_settings,preferred_edge_id,edge_overrides,mgmt_gre,mgmt_gre_state
-		) VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16::jsonb,$17,$18,$19,$20,$21,$22::jsonb,$23,$24::jsonb,$25,$26::jsonb,$27::jsonb,$28::jsonb)
+			pool,cert_serial,cert_expires,join_hash,join_expires,joined,info,created,mgmt_settings,preferred_edge_id,edge_overrides,mgmt_gre,mgmt_gre_state,
+			dns_upstreams,dns_upstreams_health
+		) VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16::jsonb,$17,$18,$19,$20,$21,$22::jsonb,$23,$24::jsonb,$25,$26::jsonb,$27::jsonb,$28::jsonb,$29::jsonb,$30::jsonb)
 		RETURNING id`,
 			n.Name, n.Local, n.Enabled, n.Addr, n.Addr6, n.APIPort,
 			n.MgmtAddr, n.MgmtPort, n.MgmtMode, n.MgmtXrayTag,
 			n.L7, n.L4, n.DNS, n.Xray, n.Drain,
 			marshalJSON(n.Pool), n.CertSerial, unixToNullTime(n.CertExpires),
 			n.JoinHash, unixToNullTime(n.JoinExpires), n.Joined, marshalJSON(n.Info), unixToTime(n.Created), marshalJSON(n.MgmtSettings), n.PreferredEdgeID, marshalJSON(overrides), marshalJSON(n.MgmtGRE), marshalJSON(n.MgmtGREState),
+			marshalJSON(n.DNSUpstreams), health,
 		).Scan(&n.ID)
 		return uniq(err, "a node with this name exists")
 	}
 
-	_, err := d.Pool.Exec(ctx, `UPDATE nodes SET
+	_, err = d.Pool.Exec(ctx, `UPDATE nodes SET
 		name=$1,enabled=$2,addr=$3,addr6=$4,api_port=$5,mgmt_addr=$6,mgmt_port=$7,mgmt_mode=$8,mgmt_xray_tag=$9,l7=$10,l4=$11,dns=$12,xray=$13,drain=$14,
 		pool=$15::jsonb,join_hash=$16,join_expires=$17,joined=$18,info=$19::jsonb,mgmt_settings=$21::jsonb,preferred_edge_id=$22,edge_overrides=$23::jsonb,mgmt_gre=$24::jsonb,mgmt_gre_state=$25::jsonb
 		WHERE id=$20`,
@@ -383,6 +407,44 @@ func (d *DB) SaveNode(n *Node) error {
 		n.Joined, marshalJSON(n.Info), n.ID, marshalJSON(n.MgmtSettings), n.PreferredEdgeID, marshalJSON(overrides), marshalJSON(n.MgmtGRE), marshalJSON(n.MgmtGREState),
 	)
 	return uniq(err, "a node with this name exists")
+}
+
+// UpdateNodeDNSUpstreams changes only the node and engine upstream configuration.
+func (d *DB) UpdateNodeDNSUpstreams(id int64, cfg NodeDNSUpstreamsConfig) error {
+	cfg, err := ValidateNodeDNSUpstreams(cfg)
+	if err != nil {
+		return err
+	}
+	ctx, cancel := d.queryCtx()
+	defer cancel()
+	tag, err := d.Pool.Exec(ctx, `UPDATE nodes SET dns_upstreams = $1::jsonb WHERE id = $2`, marshalJSON(cfg), id)
+	if err == nil && tag.RowsAffected() == 0 {
+		return ErrNotFound
+	}
+	return err
+}
+
+func marshalNodeDNSHealth(health *NodeDNSUpstreamHealth) (string, error) {
+	if health == nil {
+		return "{}", nil
+	}
+	b, err := json.Marshal(health)
+	return string(b), err
+}
+
+// UpdateNodeDNSUpstreamsHealth records the last probe, or clears it when health is nil.
+func (d *DB) UpdateNodeDNSUpstreamsHealth(id int64, health *NodeDNSUpstreamHealth) error {
+	raw, err := marshalNodeDNSHealth(health)
+	if err != nil {
+		return err
+	}
+	ctx, cancel := d.queryCtx()
+	defer cancel()
+	tag, err := d.Pool.Exec(ctx, `UPDATE nodes SET dns_upstreams_health = $1::jsonb WHERE id = $2`, raw, id)
+	if err == nil && tag.RowsAffected() == 0 {
+		return ErrNotFound
+	}
+	return err
 }
 
 // SetNodeCert records a node's new certificate. SaveNode leaves these columns alone, so a

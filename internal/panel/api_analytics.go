@@ -19,6 +19,7 @@ import (
 
 	"github.com/Sir-MmD/dns-ui/internal/config"
 	"github.com/Sir-MmD/dns-ui/internal/match"
+	"github.com/Sir-MmD/dns-ui/internal/node"
 	"github.com/Sir-MmD/dns-ui/internal/probe"
 	"github.com/Sir-MmD/dns-ui/internal/store"
 )
@@ -627,8 +628,10 @@ func (w *webServer) clientDiagnostics(rw http.ResponseWriter, r *http.Request) {
 
 func (w *webServer) diagnosticsProbe(rw http.ResponseWriter, r *http.Request) {
 	var req struct {
-		Domain  string `json:"domain"`
-		TCPOnly bool   `json:"tcp_only"`
+		Domain    string `json:"domain"`
+		NodeID    *int64 `json:"node_id"`
+		TimeoutMS int    `json:"timeout_ms"`
+		TCPOnly   bool   `json:"tcp_only"`
 	}
 	if err := readJSON(r, &req); err != nil {
 		writeErr(rw, http.StatusBadRequest, err.Error())
@@ -640,23 +643,84 @@ func (w *webServer) diagnosticsProbe(rw http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	ctx, cancel := context.WithTimeout(r.Context(), 15*time.Second)
-	defer cancel()
+	if req.TimeoutMS == 0 {
+		req.TimeoutMS = 5000
+	}
+	if req.TimeoutMS < 100 || req.TimeoutMS > 30000 {
+		writeErr(rw, http.StatusBadRequest, "timeout_ms must be between 100 and 30000")
+		return
+	}
+	if req.NodeID != nil && *req.NodeID < 0 {
+		writeErr(rw, http.StatusBadRequest, "invalid node_id")
+		return
+	}
+	timeout := time.Duration(req.TimeoutMS) * time.Millisecond
 
-	if req.TCPOnly {
-		res := probe.ProbeDomain(ctx, domain, probe.DomainProbeOptions{
-			Timeout: 4 * time.Second,
-			TCPOnly: true,
-		})
+	// Only an untargeted full probe uses Discovery's two vantage points.
+	if req.NodeID == nil && !req.TCPOnly {
+		ctx, cancel := context.WithTimeout(r.Context(), timeout)
+		defer cancel()
+		res, err := w.p.ProbeDomainDualVantage(ctx, domain, false)
+		if err != nil {
+			writeErr(rw, http.StatusBadRequest, err.Error())
+			return
+		}
 		writeJSON(rw, res)
 		return
 	}
 
-	res, err := w.p.ProbeDomainDualVantage(ctx, domain, false)
-	if err != nil {
-		writeErr(rw, http.StatusBadRequest, err.Error())
-		return
+	// Keep the panel's public ID of zero even if it has a different database ID.
+	target := &store.Node{Local: true}
+	if req.NodeID != nil && *req.NodeID > 0 {
+		n, err := w.p.DB.Node(*req.NodeID)
+		if errors.Is(err, store.ErrNotFound) {
+			writeErr(rw, http.StatusNotFound, "node not found")
+			return
+		}
+		if err != nil {
+			writeErr(rw, http.StatusInternalServerError, "could not load node")
+			return
+		}
+		target = n
+	} else if w.p != nil && w.p.DB != nil {
+		if local, err := w.p.DB.LocalNode(); err == nil {
+			target.Name = local.Name
+		}
 	}
+
+	var res probe.DomainProbeResult
+	if target.Local {
+		res = probe.ProbeDomain(r.Context(), domain, probe.DomainProbeOptions{Timeout: timeout, TCPOnly: req.TCPOnly})
+		res.ExecutionOrigin = "local_panel"
+	} else {
+		var client *node.Client
+		if w.p.isNodeOnline(target) {
+			client, _ = w.p.nodes.clientFor(target.ID)
+		}
+		offline := fmt.Sprintf("node %q (id=%d) is offline or unreachable", target.Name, target.ID)
+		if client == nil {
+			writeErr(rw, http.StatusServiceUnavailable, offline)
+			return
+		}
+		ctx, cancel := context.WithTimeout(r.Context(), timeout+5*time.Second)
+		defer cancel()
+		var err error
+		res, err = client.ProbeDomain(ctx, node.DomainProbeRequest{
+			Domain: domain, TimeoutMS: req.TimeoutMS, TCPOnly: req.TCPOnly,
+		})
+		if node.IsConnErr(err) {
+			writeErr(rw, http.StatusBadGateway, offline)
+			return
+		}
+		if err != nil {
+			writeErr(rw, http.StatusBadGateway, fmt.Sprintf("probe failed on node %q (id=%d)", target.Name, target.ID))
+			return
+		}
+		res.ExecutionOrigin = "remote_node"
+		res.ResolverType = "system" // Older nodes omit this field.
+	}
+	res.NodeID = &target.ID
+	res.NodeName = target.Name
 	writeJSON(rw, res)
 }
 

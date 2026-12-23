@@ -515,3 +515,36 @@ img.flag{ object-fit:cover; display:inline-block; }
   [dir="rtl"] .lt td:last-child{ margin-left:0; margin-right:auto; }
   [dir="rtl"] .fpop{ left:8px; right:8px; }
 }
+
+/* Per-node DNS upstreams */
+.ndns-strip,.ndns-panel,.ndns-stack{ display:grid; grid-template-columns:minmax(0,1fr); gap:8px; min-width:0; font-size:calc(12px*var(--fs)); overflow-wrap:anywhere; }
+.ndns-strip{ border-top:1px solid var(--border); padding-top:9px; gap:6px; }
+.ndns-line{ display:flex; flex-wrap:wrap; align-items:center; gap:6px; min-width:0; }
+.ndns-line .pill{ padding:3px 8px; font-size:calc(11px*var(--fs)); white-space:normal; }
+.ndns-strip .btn,.ndns-item .btn{ font-size:calc(11.5px*var(--fs)); padding:5px 9px; }
+.ndns-clip{ overflow:hidden; text-overflow:ellipsis; white-space:nowrap; color:var(--text-2); }
+.ndns-panel{ background:var(--surface-2); border:1px solid var(--border); border-radius:10px; padding:12px; }
+.ndns-selected{ border-color:var(--accent); background:var(--accent-weak); }
+.ndns-overview{ margin-block:4px 14px; }
+.ndns-nodes{ max-height:15rem; overflow:auto; }
+.ndns-nodes > div,.ndns-item{ padding-block:5px; border-bottom:1px solid var(--border); }
+.ndns-hint,.ndns-error{ padding:8px 10px; border-radius:8px; background:var(--info-weak); color:var(--text); line-height:1.55; }
+.ndns-error{ background:var(--error-weak); color:var(--error); }
+.ndns-modal .dialog{ max-width:720px; min-width:0; }
+.ndns-modal .dialog-head,.ndns-modal .dialog-foot{ flex-wrap:wrap; overflow-wrap:anywhere; }
+.ndns-modal .dialog-body{ gap:16px; padding-bottom:16px; }
+.ndns-modal .radios{ justify-self:start; max-width:100%; }
+.ndns-modal .radios button:focus-visible{ outline:2px solid var(--accent); outline-offset:-3px; }
+.ndns-modal summary{ cursor:pointer; font-weight:600; color:var(--accent); }
+.ndns-modal details p{ margin-block:8px; }
+.ndns-modal .field{ max-width:100%; }
+.ndns-modal .icon-btn:disabled{ opacity:.4; cursor:default; }
+.ndns-grow{ flex:1 1 11rem; min-width:0; }
+.ndns-item > div{ margin-inline-start:auto; }
+.ndns-modal [data-reset]{ margin-inline-end:auto; }
+@media (max-width:560px){
+  .ndns-modal .dialog-body,.ndns-modal .dialog-foot{ padding:12px; }
+  .ndns-modal .btn,.ndns-modal .radios button{ white-space:normal; padding:7px 9px; }
+  .ndns-modal .icon-btn{ width:34px; height:34px; }
+  .ndns-modal .field,.ndns-item .ndns-grow{ flex:1 1 60%; }
+}
