@@ -196,7 +196,8 @@ func (p *Panel) validMonitorPath(source, target *store.Node) (engine.ProbePeer, 
 		return engine.ProbePeer{}, false
 	}
 	peer, ok := monitorPeer(target)
-	if !ok || source.ID == target.ID || strings.EqualFold(p.monitorCountry(target), "IR") || (p.monitorCountry(target) == "") {
+	targetCC := p.monitorCountry(target)
+	if !ok || source.ID == target.ID || targetCC == "" || (strings.EqualFold(targetCC, "IR") && !target.Xray) {
 		return engine.ProbePeer{}, false
 	}
 	return peer, true

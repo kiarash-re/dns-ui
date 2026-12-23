@@ -71,7 +71,7 @@ func (w *webServer) probesGet(rw http.ResponseWriter, _ *http.Request) {
 		_, peer := monitorPeer(n)
 		nodes = append(nodes, monitorNodeOption{ID: n.ID, Name: n.Name, Country: cc, DNS: n.DNS,
 			Source: cc == "IR" && !n.Local && n.Enabled && n.Joined && (n.DNS || n.L4 || n.L7),
-			Target: cc != "" && cc != "IR" && peer})
+			Target: cc != "" && (cc != "IR" || n.Xray) && peer})
 	}
 	results := []monitorResult{}
 	suggestions := []monitorSuggestion{}
