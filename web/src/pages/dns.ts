@@ -843,28 +843,44 @@ start(async () => {
         outboundValid = saved;
       }
     } else if (mode === 'wattunnel') {
-      const targets = layer === 'L4' ? [+sel('f-fwd').value, ...(standbyNodeId ? [standbyNodeId] : [])]
-        : allNodes ? nodes.filter(n => n.enabled && n.l7).map(n => n.id) : selectedNodes;
+      const targets = layer === 'L4'
+        ? [+sel('f-fwd').value, ...(standbyNodeId ? [standbyNodeId] : [])].filter(id => id > 0)
+        : allNodes ? nodes.filter(n => n.enabled && n.l7).map(n => n.id) : selectedNodes.slice();
       const entry = targets[0];
+      const isL4 = layer === 'L4';
       const singleEntry = !!entry && targets.every(id => id === entry);
-      const compatible = singleEntry ? tunnels?.filter(t => t.entry_node_id === entry && (t.enabled || t.id === self?.wt_tunnel_id)) || [] : [];
+      const targetSet = new Set(targets);
+      // L4 stays strict (primary + standby must match the tunnel's Entry node).
+      // L7 allows mixed targets whenever at least one selected target matches t.entry_node_id.
+      const eligibleTarget = isL4 ? singleEntry : targets.length > 0;
+      const compatible = eligibleTarget
+        ? (tunnels?.filter(t => (isL4 ? t.entry_node_id === entry : targetSet.has(t.entry_node_id)) && (t.enabled || t.id === self?.wt_tunnel_id)) || [])
+        : [];
       tunnel.replaceChildren(new Option(outboundText('Choose a tunnel', 'انتخاب تونل'), ''));
-      for (const t of compatible) tunnel.add(new Option(t.name + (t.enabled ? '' : outboundText(' (disabled)', ' (غیرفعال)')), String(t.id)));
+      for (const t of compatible) {
+        const entryNode = !isL4 && targets.length > 1 ? nodeOf(t.entry_node_id) : undefined;
+        const entrySuffix = entryNode ? ' · ' + nodeName(entryNode) : '';
+        tunnel.add(new Option(t.name + entrySuffix + (t.enabled ? '' : outboundText(' (disabled)', ' (غیرفعال)')), String(t.id)));
+      }
       const selected = compatible.find(t => t.id === tunnelId);
       tunnel.value = selected ? String(selected.id) : '';
       tunnel.disabled = !compatible.length;
       outboundValid = !!selected;
-      if (!singleEntry) {
+      if (isL4 && !singleEntry) {
         warning = outboundText('WatTunnel needs one Entry node for all targets, including standby.', 'همه مقصدها از جمله نود آماده‌به‌کار باید روی یک ورودی WatTunnel باشند.');
+      } else if (!isL4 && targets.length === 0) {
+        warning = outboundText('Select at least one Layer 7 node.', 'حداقل یک نود لایه ۷ انتخاب کنید.');
       } else if (!tunnels) {
         // The API validates the saved ID again. Never infer Direct from a failed catalog request.
-        outboundValid = !!tunnelId && tunnelId === self?.wt_tunnel_id && entry === self.node_id;
+        outboundValid = !!tunnelId && tunnelId === self?.wt_tunnel_id && (isL4 ? entry === self.node_id : targets.length > 0);
         warning = outboundValid ? outboundText('Could not load tunnels. Keeping saved tunnel #', 'بارگیری تونل‌ها ناموفق بود. تونل ذخیره‌شده حفظ می‌شود #') + tunnelId
           : outboundText('Could not load tunnels. Reload and try again.', 'بارگیری تونل‌ها ناموفق بود. صفحه را دوباره بارگیری کنید.');
       } else if (!compatible.length) {
-        warning = outboundText('No enabled traffic tunnel starts on this Edge. Configure an Entry here first.', 'تونل ترافیک فعالی روی این نود وجود ندارد. ابتدا ورودی را روی همین نود تنظیم کنید.');
+        warning = isL4
+          ? outboundText('No enabled traffic tunnel starts on this Edge. Configure an Entry here first.', 'تونل ترافیک فعالی روی این نود وجود ندارد. ابتدا ورودی را روی همین نود تنظیم کنید.')
+          : outboundText('No enabled traffic tunnel starts on any selected L7 Edge. Configure an Entry on one of them first.', 'تونل ترافیک فعالی روی هیچ‌یک از نودهای لبه انتخاب‌شده وجود ندارد. ابتدا روی یکی از آن‌ها ورودی تنظیم کنید.');
       } else if (!selected && tunnelId) {
-        warning = outboundText('The previous tunnel is unavailable on this Edge. Choose a compatible tunnel.', 'تونل قبلی روی این نود موجود نیست. یک تونل سازگار انتخاب کنید.');
+        warning = outboundText('The previous tunnel is unavailable on the selected Edge target(s). Choose a compatible tunnel.', 'تونل قبلی روی نودهای هدف انتخاب‌شده موجود نیست. یک تونل سازگار انتخاب کنید.');
       } else if (selected && !selected.enabled) {
         warning = outboundText('The saved tunnel is disabled. Its failure policy applies.', 'تونل ذخیره‌شده غیرفعال است. سیاست خرابی آن اعمال می‌شود.');
       }

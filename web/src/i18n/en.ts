@@ -149,6 +149,7 @@ export const en: Record<string, string> = {
 
   // Nodes
   'nodes.title': 'Nodes',
+  'nodes.search_placeholder': 'Search nodes by name or IP...',
   'nodes.add_node': 'Add node',
   'nodes.update_all': 'Update all',
   'nodes.dns_nodes': 'DNS nodes',

@@ -506,6 +506,14 @@ func validateWTGroup(g *store.Group, t *store.WatTunnel, targets []*store.Node) 
 	if g.XrayOutbound != "" {
 		return errors.New("choose either Xray or WatTunnel for the outbound")
 	}
+	if g.Layer == "L7" {
+		for _, n := range targets {
+			if n.ID == t.EntryNodeID {
+				return nil
+			}
+		}
+		return fmt.Errorf("WatTunnel %s requires Entry node %d among the Layer 7 targets", t.Name, t.EntryNodeID)
+	}
 	if len(targets) == 0 || g.StandbyNodeID != 0 && g.StandbyNodeID != t.EntryNodeID {
 		return errors.New("WatTunnel requires all targets including standby to be on its Entry node")
 	}

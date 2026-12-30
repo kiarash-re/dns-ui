@@ -133,48 +133,98 @@ func TestWatTunnelGroupAndOlderNode(t *testing.T) {
 	if e := validateWTGroup(g, &v, []*store.Node{n}); e != nil {
 		t.Fatal(e)
 	}
-	if validateWTGroup(g, &v, []*store.Node{n, {ID: 77}}) == nil {
-		t.Fatal("incompatible Edge accepted")
+	if validateWTGroup(g, &v, []*store.Node{{ID: 77}}) == nil || validateWTGroup(g, &v, nil) == nil {
+		t.Fatal("L7 group without Entry accepted")
 	}
 	g.XrayOutbound = "x"
 	if validateWTGroup(g, &v, []*store.Node{n}) == nil {
 		t.Fatal("ambiguous outbound")
 	}
 	g.XrayOutbound = ""
+	g.Layer = "L4"
+	if validateWTGroup(g, &v, []*store.Node{n, {ID: 77}}) == nil {
+		t.Fatal("L4 group with non-Entry target accepted")
+	}
 	g.StandbyNodeID = 42
 	if validateWTGroup(g, &v, []*store.Node{n}) == nil {
 		t.Fatal("incompatible standby accepted")
 	}
 	g.StandbyNodeID = 0
+	g.Layer = "L7"
 	p := &Panel{}
 	p.nodes = newNodeManager(p)
 	r := newRemoteNode(n.ID)
 	p.nodes.remote[n.ID] = r
 	for _, status := range []*node.WatTunnelHelloStatus{nil, {}, {Supported: true}} {
 		r.hello.WatTunnel = status
-		if got := p.wtTarget(n, v); got != (status != nil && status.Supported) {
+		if got := p.wtTarget(g, n, v); got != (status != nil && status.Supported) {
 			t.Fatalf("bad capability guard for %+v", status)
 		}
 	}
-	cfg := wtGroupConf(g, v)
+	cfg := wtGroupConf(g, v, n.ID)
 	if cfg.WTTunnelID != v.ID || cfg.WTTunnelSlot != v.RouteSlot || cfg.WTTunnelLocalIP != v.WGEntryIP || cfg.WTTunnelIface != v.WGIface || cfg.WTTunnelName != v.Name || cfg.WTFailOpen {
 		t.Fatal("bad group config")
 	}
 	v.Enabled = false
-	cfg = wtGroupConf(g, v)
+	cfg = wtGroupConf(g, v, n.ID)
 	if cfg.WTTunnelID == 0 || cfg.WTTunnelIface != "" || cfg.WTFailOpen {
 		t.Fatal("disabled tunnel failed open")
 	}
 	v.Purpose = wattunnel.PurposeMgmt
-	if validateWTGroup(g, &v, []*store.Node{n}) == nil || p.wtTarget(n, v) {
+	if validateWTGroup(g, &v, []*store.Node{n}) == nil || p.wtTarget(g, n, v) {
 		t.Fatal("management tunnel used for edge traffic")
+	}
+}
+
+func TestWatTunnelMixedL7(t *testing.T) {
+	v := wtFixture(t, 3)
+	entry := &store.Node{ID: v.EntryNodeID, Enabled: true, Joined: true, L7: true}
+	foreign := &store.Node{ID: v.ExitNodeID, Enabled: true, Joined: true, L7: true}
+	g := &store.Group{ID: 1, Layer: "L7", Enabled: true, NodeID: foreign.ID, NodeIDs: []int64{foreign.ID, entry.ID}, WTTunnelID: v.ID, WTFailOpen: true}
+	if err := validateWTGroup(g, &v, []*store.Node{foreign, entry}); err != nil {
+		t.Fatal(err)
+	}
+	p := dnsBuildPanel(t)
+	s := &snapshot{nodes: []*store.Node{foreign, entry}, groups: []*store.Group{g}, tunnels: map[int64]store.WatTunnel{v.ID: v}}
+	s.dns.Upstreams = []string{"1.1.1.1"}
+	applyDNSBuild(t, p, s, 1)
+	r := p.nodes.get(entry.ID)
+	if len(r.cfg.Groups) != 0 || len(p.nodes.get(foreign.ID).cfg.Groups) != 1 || p.wtTarget(g, foreign, store.WatTunnel{}) {
+		t.Fatal("only the foreign member of a known tunnel can serve directly")
+	}
+	r.hello.WatTunnel = &node.WatTunnelHelloStatus{Supported: true}
+	applyDNSBuild(t, p, s, 2)
+	if len(r.cfg.Groups) != 1 || len(p.nodes.get(foreign.ID).cfg.Groups) != 1 {
+		t.Fatal("mixed group missing from node configs")
+	}
+	direct := p.nodes.get(foreign.ID).cfg.Groups[0]
+	if direct.ID != g.ID || direct.WTTunnelID != 0 || direct.WTTunnelSlot != 0 || direct.WTTunnelIface != "" || direct.WTTunnelName != "" || direct.WTTunnelLocalIP != "" || direct.WTFailOpen {
+		t.Fatal("foreign member did not receive a direct config")
+	}
+	tunneled := r.cfg.Groups[0]
+	if tunneled.WTTunnelID != v.ID || tunneled.WTTunnelSlot != v.RouteSlot || tunneled.WTTunnelIface != v.WGIface || tunneled.WTTunnelName != v.Name || tunneled.WTTunnelLocalIP != v.WGEntryIP || !tunneled.WTFailOpen {
+		t.Fatal("Entry did not receive its tunnel config")
+	}
+	g.Layer = "L4"
+	if p.wtTarget(g, foreign, v) {
+		t.Fatal("L4 target outside the Entry accepted")
+	}
+}
+
+func TestWatTunnelInspectConfigRedaction(t *testing.T) {
+	v := wtFixture(t, 3)
+	for _, entry := range []bool{true, false} {
+		config, err := wtRedactedConfig(&v, entry, "203.0.113.1", v.WGListenPort)
+		if err != nil || !strings.Contains(config, "key: [redacted]") || strings.Contains(config, v.PSK) {
+			t.Fatalf("unsafe or missing config for entry=%t: %v", entry, err)
+		}
 	}
 }
 
 func TestWatTunnelRoutes(t *testing.T) {
 	w := &webServer{}
 	routes := w.wtRoutes()
-	if len(routes) != 26 {
+	if len(routes) != 28 {
 		t.Fatalf("%d routes", len(routes))
 	}
 	m := http.NewServeMux()
@@ -337,7 +387,8 @@ func wtIntegrationNode(t *testing.T, p *Panel, name string, exit bool) *wtFakeNo
 			writeJSON(w, node.WatTunnelExitIPResponse{Firewall: &wattunnel.ExitNetVerification{OK: true}, Error: "run the exit IP probe on the entry node"})
 			return
 		}
-		writeJSON(w, node.WatTunnelExitIPResponse{Routing: &wattunnel.RoutingVerification{OK: true}, EdgeFirewallOK: &ok, ExitIP: "203.0.113.9", WGStatus: &wg})
+		ms := int64(21)
+		writeJSON(w, node.WatTunnelExitIPResponse{Routing: &wattunnel.RoutingVerification{OK: true}, EdgeFirewallOK: &ok, ExitIP: "203.0.113.9", LatencyMS: &ms, WGStatus: &wg})
 	})
 	wtTestServer(t, p, n, mux)
 	if e := p.DB.SaveNode(n); e != nil {
@@ -349,6 +400,95 @@ func wtIntegrationNode(t *testing.T, p *Panel, name string, exit bool) *wtFakeNo
 	}
 	p.nodes.sync(all)
 	return f
+}
+
+func TestWatTunnelInspectAndFullCheck(t *testing.T) {
+	p := wtIntegrationPanel(t)
+	a := wtIntegrationNode(t, p, "entry", false)
+	b := wtIntegrationNode(t, p, "exit", true)
+	body := fmt.Sprintf(`{"name":"test","entry_node_id":%d,"exit_node_id":%d}`, a.n.ID, b.n.ID)
+	v, err := p.mutateWT(httptest.NewRequest("POST", "/", strings.NewReader(body)), 0, "create")
+	if err != nil {
+		t.Fatal(err)
+	}
+	g := store.Group{Name: "edge", Layer: "L7", NodeID: a.n.ID, WTTunnelID: v.ID, Domains: []string{"example.org"}}
+	if err = p.DB.SaveGroup(&g); err != nil {
+		t.Fatal(err)
+	}
+	w := &webServer{p: p}
+	mux := http.NewServeMux()
+	for _, route := range w.wtRoutes() {
+		mux.HandleFunc(route.Method+" "+route.Path, route.h)
+	}
+	request := func(method, path string, result any) {
+		t.Helper()
+		rr := httptest.NewRecorder()
+		mux.ServeHTTP(rr, httptest.NewRequest(method, "/wattunnel/"+path, nil))
+		if rr.Code != 200 || strings.Contains(rr.Body.String(), v.PSK) {
+			t.Fatalf("%s: failed or leaked secret (status %d)", path, rr.Code)
+		}
+		if err := json.Unmarshal(rr.Body.Bytes(), result); err != nil {
+			t.Fatal(err)
+		}
+	}
+	base := fmt.Sprintf("tunnels/%d/", v.ID)
+	var inspect struct {
+		EntryRuntime *wattunnel.TunnelRuntimeStatus `json:"entry_runtime"`
+		ExitRuntime  *wattunnel.TunnelRuntimeStatus `json:"exit_runtime"`
+		EntryWG      *wattunnel.WGStatus            `json:"entry_wg"`
+		ExitWG       *wattunnel.WGStatus            `json:"exit_wg"`
+		EntryConfig  string                         `json:"entry_config_redacted"`
+		ExitConfig   string                         `json:"exit_config_redacted"`
+		Groups       []store.Group                  `json:"groups"`
+	}
+	request("GET", base+"inspect", &inspect)
+	if inspect.EntryRuntime == nil || inspect.ExitRuntime == nil || inspect.EntryWG == nil || inspect.ExitWG == nil ||
+		!strings.Contains(inspect.EntryConfig, "key: [redacted]") || !strings.Contains(inspect.ExitConfig, "key: [redacted]") ||
+		len(inspect.Groups) != 1 || inspect.Groups[0].ID != g.ID || inspect.Groups[0].Enabled {
+		t.Fatal("incomplete inspect response")
+	}
+	var overview struct {
+		Groups map[int64][]store.Group `json:"groups_by_tunnel"`
+	}
+	request("GET", "overview", &overview)
+	if groups := overview.Groups[v.ID]; len(groups) != 1 || groups[0].ID != g.ID {
+		t.Fatal("missing group in overview")
+	}
+	var report wtCheckReport
+	request("POST", base+"full-check", &report)
+	checkWTReport(t, report, "core_entry", "core_exit", "connectivity", "wg_handshake", "routing_killswitch", "exit_firewall", "exit_ip")
+	detail := report.Checks[6].Detail.(map[string]any)
+	if detail["exit_ip"] != "203.0.113.9" || detail["latency_ms"] != float64(21) {
+		t.Fatal("missing exit observation")
+	}
+	p.nodes.sync([]*store.Node{a.n})
+	var offline struct {
+		ExitRuntime *wattunnel.TunnelRuntimeStatus `json:"exit_runtime"`
+		ExitConfig  string                         `json:"exit_config_redacted"`
+		ExitError   string                         `json:"exit_error"`
+	}
+	request("GET", base+"inspect", &offline)
+	if offline.ExitRuntime != nil || offline.ExitError == "" || !strings.Contains(offline.ExitConfig, "key: [redacted]") {
+		t.Fatal("offline Exit should retain its redacted config and report the connection failure")
+	}
+	var partial wtCheckReport
+	request("POST", base+"full-check", &partial)
+	if partial.OK || len(partial.Checks) != 7 || !partial.Checks[0].OK || partial.Checks[1].OK || partial.Checks[5].OK || !partial.Checks[6].OK {
+		t.Fatal("unavailable Exit should fail its own checks without suppressing Entry observations")
+	}
+}
+
+func checkWTReport(t *testing.T, report wtCheckReport, names ...string) {
+	t.Helper()
+	if !report.OK || len(report.Checks) != len(names) {
+		t.Fatalf("unexpected report: %+v", report)
+	}
+	for i, name := range names {
+		c := report.Checks[i]
+		if !c.OK || c.Name != name || c.Summary == "" || c.DurationMS < 0 {
+			t.Fatalf("unexpected %s check: %+v", name, c)
+		}
+	}
 }
 
 func TestWatTunnelProvisionSharedExitAndRollback(t *testing.T) {
@@ -430,7 +570,8 @@ func TestWatTunnelManagementRollbackAndCutover(t *testing.T) {
 		writeJSON(w, node.Hello{WatTunnel: &node.WatTunnelHelloStatus{Supported: true}})
 	})
 	mux.HandleFunc("GET /v1/wattunnel/status", func(w http.ResponseWriter, r *http.Request) {
-		writeJSON(w, node.WatTunnelStatusResponse{Core: wattunnel.CoreStatus{Installed: true}})
+		writeJSON(w, node.WatTunnelStatusResponse{Core: wattunnel.CoreStatus{Installed: true},
+			Tunnels: []wattunnel.TunnelRuntimeStatus{{Name: fmt.Sprintf("mgmt-%d", n.ID), Running: true}}})
 	})
 	mux.HandleFunc("PUT /v1/mgmt/wattunnel", func(w http.ResponseWriter, r *http.Request) {
 		var req node.MgmtWatTunnelApplyRequest
@@ -507,6 +648,7 @@ func TestWatTunnelManagementRollbackAndCutover(t *testing.T) {
 	if e != nil || client.Addr != forwarded.Listener.Addr().String() {
 		t.Fatal("live client did not cut over")
 	}
+	checkWTReport(t, p.wtFullCheck(t.Context(), active), "core_entry", "core_exit", "connectivity", "mtls_echo")
 	if err = p.DisconnectNodeMgmtWatTunnel(context.Background(), n.ID, greFallbackRequest{FallbackMode: "direct"}); err != nil {
 		t.Fatal(err)
 	}

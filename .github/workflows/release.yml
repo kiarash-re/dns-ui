@@ -1,0 +1,116 @@
+name: Release
+
+'on':
+  push:
+    tags: ['v*']
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Existing release tag (e.g. v1.11.1)
+        type: string
+        required: true
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release-${{ inputs.tag || github.ref_name }}
+  cancel-in-progress: false
+
+jobs:
+  release:
+    if: github.event_name == 'workflow_dispatch' || !github.event.deleted
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        shell: bash
+    env:
+      TAG: ${{ inputs.tag || github.ref_name }}
+
+    steps:
+      - name: Validate version as in build.sh
+        run: |
+          if [[ ! "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.]+)?$ ]]; then
+            echo "::error::Expected a version like v1.11.1 or v1.11.1-beta1"
+            exit 1
+          fi
+
+      - uses: actions/checkout@v4
+        with:
+          ref: refs/tags/${{ env.TAG }}
+          fetch-depth: 0
+          persist-credentials: false
+
+      - uses: actions/setup-go@v6
+        with:
+          go-version-file: go.mod
+
+      - uses: actions/setup-node@v6
+        with:
+          node-version: '22'
+          cache: npm
+          cache-dependency-path: web/package-lock.json
+
+      - name: Download and verify latest geo data
+        run: |
+          set -euo pipefail
+          mkdir -p internal/geo/data
+          cd internal/geo/data
+          releases=https://github.com/Loyalsoldier/v2ray-rules-dat/releases
+          # Resolve latest once so both files and version.txt refer to the same release.
+          url=$(curl -fsSLI --retry 3 -o /dev/null -w '%{url_effective}' "$releases/latest")
+          [[ "$url" == "$releases/tag/"?* ]]
+          geo_tag=${url##*/}
+          for file in geosite.dat geoip.dat; do
+            asset="$releases/download/$geo_tag/$file"
+            hash=$(curl -fsSL --retry 3 "$asset.sha256sum" | cut -d' ' -f1)
+            [[ "$hash" =~ ^[[:xdigit:]]{64}$ ]]
+            curl -fsSL --retry 3 "$asset" -o "$file"
+            printf '%s  %s\n' "$hash" "$file" | sha256sum -c -
+          done
+          echo "$geo_tag" > version.txt
+
+      - name: Check and build web panel
+        working-directory: web
+        run: |
+          npm ci
+          npm run check
+          npm run build
+
+      - name: Build Linux binaries
+        env:
+          CGO_ENABLED: '0'
+          GOOS: linux
+        run: |
+          pkg=github.com/Sir-MmD/dns-ui/internal/version
+          commit=$(git rev-parse --short HEAD)
+          built=$(date -u +%Y-%m-%dT%H:%M:%SZ)
+          ldflags="-s -w -X $pkg.Version=$TAG -X $pkg.Commit=$commit -X $pkg.Built=$built"
+          mkdir -p dist
+          for arch in amd64 arm64; do
+            GOARCH="$arch" go build -trimpath -ldflags "$ldflags" \
+              -o "dist/dns-ui-linux-$arch" ./cmd/dns-ui
+          done
+
+      - name: Generate and verify checksums
+        working-directory: dist
+        run: |
+          sha256sum dns-ui-linux-amd64 dns-ui-linux-arm64 > sha256sums.txt
+          sha256sum -c sha256sums.txt
+
+      - name: Publish GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          assets=(dist/dns-ui-linux-amd64 dist/dns-ui-linux-arm64 dist/sha256sums.txt)
+          if draft=$(gh release view "$TAG" --json isDraft --jq .isDraft); then
+            gh release upload "$TAG" "${assets[@]}" --clobber
+            if [[ "$draft" == true ]]; then
+              gh release edit "$TAG" --draft=false
+            fi
+          else
+            gh release create "$TAG" "${assets[@]}" --verify-tag --generate-notes
+          fi
+
+          # GITHUB_TOKEN does not trigger docker.yml via release.published.
+          echo "To publish the Docker image, run \`gh workflow run docker.yml -f tag=$TAG -f latest=true\`." >> "$GITHUB_STEP_SUMMARY"

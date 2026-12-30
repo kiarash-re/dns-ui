@@ -149,6 +149,7 @@ export const fa: Record<string, string> = {
 
   // Nodes
   'nodes.title': 'نودها',
+  'nodes.search_placeholder': 'جستجوی نود بر اساس نام یا IP...',
   'nodes.add_node': 'افزودن نود',
   'nodes.update_all': 'به‌روزرسانی همه',
   'nodes.dns_nodes': 'نودهای DNS',

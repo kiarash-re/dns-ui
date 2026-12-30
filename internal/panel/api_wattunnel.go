@@ -76,6 +76,8 @@ func (w *webServer) wtRoutes() []route {
 	add("GET", "/wattunnel/tunnels", "List managed tunnels", "list")
 	add("POST", "/wattunnel/tunnels", "Create and provision WatTunnel", "create")
 	add("GET", "/wattunnel/tunnels/{id}", "Read WatTunnel", "get")
+	add("GET", "/wattunnel/tunnels/{id}/inspect", "Inspect WatTunnel runtime and configuration", "inspect")
+	add("POST", "/wattunnel/tunnels/{id}/full-check", "Run all WatTunnel health checks", "full-check")
 	add("PUT", "/wattunnel/tunnels/{id}", "Update and provision WatTunnel", "edit")
 	add("DELETE", "/wattunnel/tunnels/{id}", "Remove WatTunnel", "delete")
 	add("POST", "/wattunnel/tunnels/{id}/toggle", "Enable or disable WatTunnel", "toggle")
@@ -134,6 +136,15 @@ func (w *webServer) wtAPI(rw http.ResponseWriter, r *http.Request, action string
 		return p.DB.ListWatTunnels(ctx)
 	case "get":
 		return p.DB.GetWatTunnel(ctx, id)
+	case "inspect", "full-check":
+		t, err := p.DB.GetWatTunnel(ctx, id)
+		if err != nil {
+			return nil, err
+		}
+		if action == "inspect" {
+			return p.wtInspect(ctx, t)
+		}
+		return p.wtFullCheck(ctx, t), nil
 	case "delete":
 		return nil, p.DeleteTunnel(ctx, id, r.URL.Query().Get("force") == "1")
 	case "logs":

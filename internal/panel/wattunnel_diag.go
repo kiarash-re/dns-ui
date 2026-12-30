@@ -9,6 +9,7 @@ import (
 	"net"
 	"net/http"
 	"net/netip"
+	"slices"
 	"strings"
 	"time"
 
@@ -159,23 +160,31 @@ func (p *Panel) localWTProbe(ctx context.Context, t *store.WatTunnel) (out node.
 	return out, errors.New("exit IP echo unavailable")
 }
 
+func (h wtHost) entryProbe(ctx context.Context, t *store.WatTunnel) (node.WatTunnelExitIPResponse, error) {
+	if h.n.Local {
+		return h.p.localWTProbe(ctx, t)
+	}
+	return h.client.DiagWatTunnelExitIP(ctx, node.WatTunnelExitIPRequest{Interface: t.WGIface, Slot: t.RouteSlot})
+}
+
+func (h wtHost) exitFirewall(ctx context.Context, t *store.WatTunnel) (*wattunnel.ExitNetVerification, error) {
+	if h.n.Local {
+		return h.p.WG.VerifyExitNetworking(ctx, []string{t.WGIface})
+	}
+	// The Exit RPC also instructs the caller to probe on Entry. Its
+	// structured firewall result is authoritative.
+	exit, err := h.client.DiagWatTunnelExitIP(ctx, node.WatTunnelExitIPRequest{Interface: t.WGIface})
+	if exit.Firewall != nil && exit.Firewall.OK {
+		return exit.Firewall, nil
+	}
+	return exit.Firewall, err
+}
+
 func wtProbe(ctx context.Context, t *store.WatTunnel, a, b wtHost) (wtHealth, error) {
-	var entry, exit node.WatTunnelExitIPResponse
-	var err, e error
-	if a.n.Local {
-		entry, err = a.p.localWTProbe(ctx, t)
-	} else {
-		entry, err = a.client.DiagWatTunnelExitIP(ctx, node.WatTunnelExitIPRequest{Interface: t.WGIface, Slot: t.RouteSlot})
-	}
-	if b.n.Local {
-		exit.Firewall, e = b.p.WG.VerifyExitNetworking(ctx, []string{t.WGIface})
-	} else {
-		// Exit returns the firewall result plus an instruction to run the IP
-		// probe on Entry. Only the structured firewall result is authoritative.
-		exit, e = b.client.DiagWatTunnelExitIP(ctx, node.WatTunnelExitIPRequest{Interface: t.WGIface})
-	}
+	entry, err := a.entryProbe(ctx, t)
+	firewall, e := b.exitFirewall(ctx, t)
 	health := wtHealth{LatencyMS: entry.LatencyMS, RoutingOK: entry.Routing != nil && entry.Routing.OK,
-		FirewallOK: entry.EdgeFirewallOK != nil && *entry.EdgeFirewallOK && exit.Firewall != nil && exit.Firewall.OK}
+		FirewallOK: entry.EdgeFirewallOK != nil && *entry.EdgeFirewallOK && firewall != nil && firewall.OK}
 	if entry.WGStatus != nil {
 		health.Handshake = wtHandshake(node.WatTunnelStatusResponse{WGInterfaces: []wattunnel.WGStatus{*entry.WGStatus}}, t)
 	}
@@ -415,12 +424,32 @@ func (p *Panel) wtCoreStatuses(ctx context.Context) (map[string]any, error) {
 	return map[string]any{"panel": p.WatTunnel.CoreStatus(), "nodes": rows}, nil
 }
 
+func (p *Panel) wtGroupsByTunnel() (map[int64][]map[string]any, error) {
+	groups, err := p.DB.Groups()
+	if err != nil {
+		return nil, err
+	}
+	byTunnel := make(map[int64][]map[string]any)
+	for _, g := range groups {
+		if g.WTTunnelID > 0 {
+			byTunnel[g.WTTunnelID] = append(byTunnel[g.WTTunnelID], map[string]any{
+				"id": g.ID, "name": g.Name, "layer": g.Layer, "enabled": g.Enabled,
+			})
+		}
+	}
+	return byTunnel, nil
+}
+
 func (p *Panel) wtOverview(ctx context.Context) (map[string]any, error) {
 	ts, err := p.DB.ListWatTunnels(ctx)
 	if err != nil {
 		return nil, err
 	}
 	events, err := p.DB.ListWatTunnelEvents(ctx, 0, 30)
+	if err != nil {
+		return nil, err
+	}
+	groups, err := p.wtGroupsByTunnel()
 	if err != nil {
 		return nil, err
 	}
@@ -456,7 +485,7 @@ func (p *Panel) wtOverview(ctx context.Context) (map[string]any, error) {
 		stats.LossPct /= float64(count)
 	}
 	stats.Alive = active > 0
-	return map[string]any{"core": p.WatTunnel.CoreStatus(), "total": len(ts), "active": active, "disabled": disabled, "disconnected": len(ts) - disabled - active, "stats": stats, "events": events, "capability_matrix": wattunnel.CapabilityMatrix()}, nil
+	return map[string]any{"core": p.WatTunnel.CoreStatus(), "total": len(ts), "active": active, "disabled": disabled, "disconnected": len(ts) - disabled - active, "stats": stats, "events": events, "groups_by_tunnel": groups, "capability_matrix": wattunnel.CapabilityMatrix()}, nil
 }
 
 func (p *Panel) wtExits(ctx context.Context) ([]map[string]any, error) {
@@ -514,4 +543,219 @@ func (p *Panel) wtExits(ctx context.Context) ([]map[string]any, error) {
 		rows = append(rows, row)
 	}
 	return rows, nil
+}
+
+func wtDiagnosticText(msg string, t *store.WatTunnel) string {
+	return wtMCPKey.ReplaceAllString(wtRedact(msg, t.PSK), "[redacted]")
+}
+
+func wtRedactedConfig(t *store.WatTunnel, entry bool, peer string, target int) (string, error) {
+	// Render a copy so the actual key never enters the generated text.
+	redacted := *t
+	redacted.PSK = "[redacted]"
+	cfg, err := wtConfig(&redacted, entry, peer, target)
+	if err != nil {
+		return "", err
+	}
+	return wattunnel.RenderConfig(cfg)
+}
+
+func (p *Panel) wtInspect(ctx context.Context, t *store.WatTunnel) (map[string]any, error) {
+	byTunnel, err := p.wtGroupsByTunnel()
+	if err != nil {
+		return nil, err
+	}
+	groups := byTunnel[t.ID]
+	if groups == nil {
+		groups = []map[string]any{}
+	}
+	public := *t
+	public.PSK = ""
+	public.LastError = wtDiagnosticText(t.LastError, t)
+	if len(t.HealthState) > 0 {
+		public.HealthState = json.RawMessage(wtDiagnosticText(string(t.HealthState), t))
+	}
+	public.DeployStages = slices.Clone(t.DeployStages)
+	for i, stage := range public.DeployStages {
+		public.DeployStages[i].Message = wtDiagnosticText(stage.Message, t)
+	}
+	out := map[string]any{"tunnel": &public, "groups": groups}
+	// Keep the stored endpoint and configuration visible even when the
+	// management connection is down. Never serialize a whole node or host.
+	inspect := func(role string, id int64) *store.Node {
+		var n *store.Node
+		var err error
+		if id == 0 {
+			n, err = p.DB.LocalNode()
+		} else {
+			n, err = p.DB.Node(id)
+		}
+		out[role+"_runtime"], out[role+"_wg"] = nil, nil
+		if err != nil {
+			out[role+"_error"] = wtDiagnosticText(err.Error(), t)
+			n = &store.Node{ID: id, Local: id == 0}
+		}
+		name := n.Name
+		if id == 0 {
+			name = "Panel"
+		}
+		out[role+"_node"] = map[string]any{"id": id, "name": name, "addr": n.Addr, "cc": n.Info.CC}
+		if err != nil && !n.Local {
+			return n
+		}
+		h := wtHost{p: p, n: n}
+		if !n.Local {
+			h.client, err = p.nodes.clientFor(id)
+			if err != nil {
+				out[role+"_error"] = wtDiagnosticText(err.Error(), t)
+				return n
+			}
+		}
+		st, err := h.status(ctx)
+		if err != nil {
+			out[role+"_error"] = wtDiagnosticText(err.Error(), t)
+			return n
+		}
+		if runtime, _ := wtRuntime(st, t); runtime.Name != "" {
+			runtime.LastError = wtDiagnosticText(runtime.LastError, t)
+			out[role+"_runtime"] = &runtime
+		}
+		for _, wg := range st.WGInterfaces {
+			if t.Purpose == wattunnel.PurposeEdgeTraffic && wg.Interface == t.WGIface {
+				out[role+"_wg"] = &wg
+				break
+			}
+		}
+		return n
+	}
+	entry := inspect("entry", t.EntryNodeID)
+	exit := inspect("exit", t.ExitNodeID)
+	target := t.WGListenPort
+	if t.Purpose == wattunnel.PurposeMgmt {
+		target = exit.APIPort
+	}
+	for role, peer := range map[string]string{"entry": exit.Addr, "exit": entry.Addr} {
+		config, err := wtRedactedConfig(t, role == "entry", peer, target)
+		out[role+"_config_redacted"] = config
+		if err != nil {
+			out[role+"_config_error"] = wtDiagnosticText(err.Error(), t)
+		}
+	}
+	return out, nil
+}
+
+type wtCheck struct {
+	Name       string `json:"name"`
+	OK         bool   `json:"ok"`
+	DurationMS int64  `json:"duration_ms"`
+	Summary    string `json:"summary"`
+	Detail     any    `json:"detail"`
+}
+
+type wtCheckReport struct {
+	OK      bool      `json:"ok"`
+	TotalMS int64     `json:"total_ms"`
+	Checks  []wtCheck `json:"checks"`
+}
+
+func (p *Panel) wtFullCheck(ctx context.Context, t *store.WatTunnel) wtCheckReport {
+	start := time.Now()
+	report := wtCheckReport{OK: true}
+	check := func(name, summary string, run func() (any, error)) {
+		begin := time.Now()
+		detail, err := run()
+		if err != nil {
+			report.OK = false
+			summary = wtDiagnosticText(err.Error(), t)
+		}
+		report.Checks = append(report.Checks, wtCheck{name, err == nil, time.Since(begin).Milliseconds(), summary, detail})
+	}
+
+	// Scrape each host once. A failed side must not hide the other side's results.
+	core := func(role string, id int64) (host wtHost, status node.WatTunnelStatusResponse) {
+		check("core_"+role, "WatTunnel core installed", func() (any, error) {
+			var err error
+			host, err = p.wtHost(id)
+			if err != nil {
+				return nil, err
+			}
+			status, err = host.status(ctx)
+			if err != nil {
+				return nil, err
+			}
+			detail := map[string]any{"installed": status.Core.Installed, "version": status.Core.Version}
+			if !status.Core.Installed {
+				return detail, errors.New("WatTunnel core not installed")
+			}
+			return detail, nil
+		})
+		return host, status
+	}
+	a, entry := core("entry", t.EntryNodeID)
+	b, exit := core("exit", t.ExitNodeID)
+	check("connectivity", "Both tunnel processes are running", func() (any, error) {
+		if !t.Enabled {
+			return nil, errors.New("WatTunnel is disabled")
+		}
+		_, e1 := wtRuntime(entry, t)
+		_, e2 := wtRuntime(exit, t)
+		return map[string]any{"entry": e1 == nil, "exit": e2 == nil, "carrier": t.Carrier}, errors.Join(e1, e2)
+	})
+	if t.Purpose == wattunnel.PurposeMgmt {
+		check("mtls_echo", "Authenticated 4 KB echo succeeded", func() (any, error) {
+			if !t.Enabled || b.n == nil || b.n.MgmtWT.TunnelID != t.ID {
+				return nil, errors.New("management tunnel unavailable")
+			}
+			client := p.managementClient(b.n, store.MgmtModeWatTunnel)
+			defer client.Close()
+			ms, err := verifyMgmtWT(ctx, client)
+			return map[string]any{"latency_ms": ms, "echo_bytes": 4096}, err
+		})
+	} else {
+		check("wg_handshake", "Recent WireGuard handshake with Exit", func() (any, error) {
+			if !t.Enabled || !wtHandshake(entry, t) {
+				return nil, errors.New("no recent WireGuard handshake with the configured Exit")
+			}
+			return map[string]any{"interface": t.WGIface}, nil
+		})
+		// The Entry RPC verifies routing and the kill switch before its marked
+		// HTTPS request. Reuse that observation for exit_ip, even if Exit is down.
+		var probe node.WatTunnelExitIPResponse
+		var probeErr error
+		check("routing_killswitch", "Entry policy routing and kill switch verified", func() (any, error) {
+			if !t.Enabled || a.n == nil {
+				probeErr = errors.New("Entry tunnel unavailable")
+				return nil, probeErr
+			}
+			probe, probeErr = a.entryProbe(ctx, t)
+			detail := map[string]any{"routing": probe.Routing, "edge_firewall_ok": probe.EdgeFirewallOK}
+			if probe.Routing == nil || !probe.Routing.OK || probe.EdgeFirewallOK == nil || !*probe.EdgeFirewallOK {
+				return detail, errors.Join(errors.New("Entry routing or kill switch verification failed"), probeErr)
+			}
+			return detail, nil
+		})
+		check("exit_firewall", "Exit forwarding and firewall verified", func() (any, error) {
+			if !t.Enabled || b.n == nil {
+				return nil, errors.New("Exit tunnel unavailable")
+			}
+			fw, err := b.exitFirewall(ctx, t)
+			if fw == nil || !fw.OK {
+				return fw, errors.Join(errors.New("Exit firewall verification failed"), err)
+			}
+			return fw, err
+		})
+		check("exit_ip", "Public exit IP observed", func() (any, error) {
+			detail := map[string]any{"exit_ip": probe.ExitIP, "latency_ms": probe.LatencyMS}
+			if probeErr != nil {
+				return detail, probeErr
+			}
+			ip, err := netip.ParseAddr(probe.ExitIP)
+			if err != nil || !ip.IsGlobalUnicast() || ip.IsPrivate() {
+				return detail, errors.New("no public exit IP")
+			}
+			return detail, nil
+		})
+	}
+	report.TotalMS = time.Since(start).Milliseconds()
+	return report
 }

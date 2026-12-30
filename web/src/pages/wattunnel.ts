@@ -1,5 +1,5 @@
 import {
-  $, ApiError, busy, bytes, clock, confirmBox, copyText, dateTime, del, esc, fail,
+  $, ApiError, busy, bytes, clock, confirmBox, copyText, dateTime, del, duration, esc, fail,
   flag, get, icon, openModal, post, put, start, toast,
 } from '../common';
 import { t } from '../i18n';
@@ -37,6 +37,42 @@ export interface LiveStats {
   version?: string;
 }
 
+export interface TunnelRuntimeStatus {
+  name?: string;
+  running?: boolean;
+  pid?: number;
+  state?: string;
+  started_at?: number;
+  uptime_sec?: number;
+  restarts?: number;
+  last_error?: string;
+  metrics_addr?: string;
+  config_hash?: string;
+  rss_bytes?: number;
+  cpu_percent?: number;
+  stats?: LiveStats | null;
+}
+
+export interface WGPeerStatus {
+  public_key: string;
+  endpoint?: string;
+  allowed_ips?: string[];
+  latest_handshake_unix?: number;
+  handshake_age_sec?: number;
+  rx_bytes?: number;
+  tx_bytes?: number;
+  persistent_keepalive?: number;
+}
+
+export interface WGStatus {
+  interface: string;
+  up: boolean;
+  public_key?: string;
+  listen_port?: number;
+  mtu?: number;
+  peers?: WGPeerStatus[];
+}
+
 export interface WtHealth {
   connected?: boolean;
   wg_handshake?: boolean;
@@ -61,6 +97,13 @@ export interface WatTunnelEvent {
   level: string;
   action: string;
   message: string;
+}
+
+export interface LinkedGroupRef {
+  id: number;
+  name: string;
+  layer: string;
+  enabled: boolean;
 }
 
 export interface CarrierInfo {
@@ -99,6 +142,7 @@ export interface OverviewResponse {
   disconnected: number;
   stats: LiveStats;
   events: WatTunnelEvent[];
+  groups_by_tunnel?: Record<string, LinkedGroupRef[]>;
   capability_matrix?: CapabilityEntry[];
 }
 
@@ -153,6 +197,37 @@ export interface NodeSummary {
   wt_exit?: boolean;
 }
 
+export interface TunnelInspectResponse {
+  tunnel: WatTunnel;
+  entry_node?: NodeSummary | null;
+  exit_node?: NodeSummary | null;
+  entry_runtime?: TunnelRuntimeStatus | null;
+  exit_runtime?: TunnelRuntimeStatus | null;
+  entry_wg?: WGStatus | null;
+  exit_wg?: WGStatus | null;
+  entry_config_redacted?: string;
+  exit_config_redacted?: string;
+  entry_error?: string;
+  exit_error?: string;
+  entry_config_error?: string;
+  exit_config_error?: string;
+  groups?: LinkedGroupRef[];
+}
+
+export interface FullCheckItem {
+  name: string;
+  ok: boolean;
+  duration_ms: number;
+  summary?: string;
+  detail?: unknown;
+}
+
+export interface FullCheckResponse {
+  ok: boolean;
+  total_ms: number;
+  checks: FullCheckItem[];
+}
+
 export interface ExitEntryConn {
   node_id: number;
   name: string;
@@ -190,6 +265,7 @@ export interface WGPreflightResult {
   has_ip?: boolean;
   has_wg?: boolean;
   has_nft?: boolean;
+  has_ethtool?: boolean;
   kernel_wireguard?: boolean;
   has_net_admin?: boolean;
   errors?: string[];
@@ -264,7 +340,11 @@ export interface TunnelFormInput {
   auto_enable_roles?: boolean;
 }
 
-// ---------- Pure Formatting & Contract Helpers (Exported for Unit Tests) ----------
+// ---------- Constants & Pure Helpers (Exported for Unit Tests) ----------
+
+export const QUICK_SWITCH_PRESETS = ['mci', 'irancell', 'blackout', 'cf', 'rst-fast', 'stealth', 'plain'] as const;
+export const QUICK_SWITCH_CARRIERS = ['tls', 'tcp', 'udp', 'wss', 'grpc', 'icmp'] as const;
+export const WG_PREFLIGHT_FIX_CMD = 'apt-get update && apt-get install -y wireguard-tools iproute2 nftables ethtool';
 
 export function unavailableText(): string {
   return t('wt.unavailable');
@@ -303,6 +383,66 @@ export function formatCpuRam(sys: SysStats | null | undefined): string {
   const cpu = typeof sys.cpu_pct === 'number' && Number.isFinite(sys.cpu_pct) ? `${sys.cpu_pct.toFixed(0)}%` : '—';
   const memPct = Math.min(100, Math.max(0, ((sys.mem_used || 0) / sys.mem_total) * 100));
   return `${cpu} / ${memPct.toFixed(0)}%`;
+}
+
+export function formatHandshakeAge(ageSec: number | null | undefined, latestUnix?: number | null): string {
+  if (latestUnix !== undefined && latestUnix !== null && latestUnix <= 0) {
+    return t('wt.inspect.wg_handshake_never');
+  }
+  if (typeof ageSec !== 'number' || !Number.isFinite(ageSec) || ageSec < 0) {
+    return t('wt.inspect.wg_handshake_never');
+  }
+  return t('wt.inspect.wg_handshake_ago', { age: duration(ageSec) });
+}
+
+export function needsPreflightFix(pf: WGPreflightResult | null | undefined): boolean {
+  if (!pf) return false;
+  if (pf.has_wg === false || pf.has_ip === false || pf.has_nft === false) return true;
+  if (!pf.ok && Array.isArray(pf.errors) && pf.errors.some(e => /\b(wg|wireguard|ip|nft|ethtool|unavailable|missing)\b/i.test(e))) {
+    return true;
+  }
+  return false;
+}
+
+/**
+ * Renders an inline SVG sparkline ONLY from real live samples (>= 2 finite positive points).
+ * Never fabricates data points when insufficient or unavailable.
+ */
+export function renderSparklineSVG(
+  samples: number[] | null | undefined,
+  opts: { color?: string; emptyLabel?: string } = {},
+): string {
+  const valid = (samples || []).filter(v => typeof v === 'number' && Number.isFinite(v) && v > 0);
+  const w = 180;
+  const h = 26;
+  const col = opts.color || 'var(--accent)';
+  if (valid.length < 2) {
+    const lbl = opts.emptyLabel || t('wt.card.spark_inactive');
+    return `<svg class="wt-spark-svg" viewBox="0 0 ${w} ${h}" preserveAspectRatio="none" aria-label="${esc(lbl)}" data-spark-empty="1">`
+      + `<line x1="0" y1="${h - 4}" x2="${w}" y2="${h - 4}" stroke="var(--border-strong)" stroke-width="1.2" stroke-dasharray="3 3" opacity=".75"/>`
+      + `</svg>`;
+  }
+  const min = Math.min(...valid);
+  const max = Math.max(...valid);
+  const span = max - min;
+  const padTop = 3;
+  const padBot = 3;
+  const usableH = h - padTop - padBot;
+  const step = w / (valid.length - 1);
+  const pts = valid.map((v, i) => {
+    const x = +(i * step).toFixed(1);
+    const norm = span > 0.001 ? (v - min) / span : 0.5;
+    const y = +(padTop + (1 - norm) * usableH).toFixed(1);
+    return [x, y] as const;
+  });
+  const lineD = pts.map(([x, y], i) => `${i === 0 ? 'M' : 'L'}${x} ${y}`).join(' ');
+  const areaD = `${lineD} L${w} ${h} L0 ${h} Z`;
+  const [lastX, lastY] = pts[pts.length - 1];
+  return `<svg class="wt-spark-svg" viewBox="0 0 ${w} ${h}" preserveAspectRatio="none" data-spark-points="${valid.length}">`
+    + `<path d="${areaD}" fill="${col}" opacity=".14"/>`
+    + `<path d="${lineD}" fill="none" stroke="${col}" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/>`
+    + `<circle cx="${lastX}" cy="${lastY}" r="2.3" fill="${col}"/>`
+    + `</svg>`;
 }
 
 export function buildTunnelPayload(input: TunnelFormInput, existingAdvanced?: Record<string, any>): Record<string, any> {
@@ -344,11 +484,117 @@ export function buildTunnelPayload(input: TunnelFormInput, existingAdvanced?: Re
   return payload;
 }
 
+/**
+ * Builds a PUT /api/v1/wattunnel/tunnels/{id} payload for instant Preset or Carrier switching,
+ * strictly preserving all existing tunnel fields and advanced options.
+ */
+export function buildQuickSwitchPayload(
+  tun: WatTunnel,
+  patch: { carrier?: string; preset?: string },
+): Record<string, any> {
+  const advanced: Record<string, any> = {};
+  if (tun.advanced && typeof tun.advanced === 'object') {
+    for (const [k, v] of Object.entries(tun.advanced)) {
+      if (v !== undefined && v !== null && v !== '') advanced[k] = v;
+    }
+  }
+  if (patch.preset !== undefined) {
+    const p = patch.preset.trim();
+    if (p) advanced.preset = p;
+    else delete advanced.preset;
+  }
+  const isMgmt = tun.purpose === 'mgmt';
+  const payload: Record<string, any> = {
+    name: tun.name,
+    enabled: tun.enabled,
+    purpose: tun.purpose,
+    entry_node_id: isMgmt ? 0 : tun.entry_node_id,
+    exit_node_id: tun.exit_node_id,
+    carrier: patch.carrier !== undefined ? (patch.carrier.trim() || 'auto') : (tun.carrier || 'auto'),
+    reverse_mode: !!tun.reverse_mode,
+    bond_mode: isMgmt ? '' : (tun.bond_mode || ''),
+    transport_port: tun.transport_port || 0,
+    local_bind_port: tun.local_bind_port || 0,
+    metrics_port: tun.metrics_port || 0,
+    advanced,
+  };
+  if (!isMgmt) {
+    payload.wg_mtu = tun.wg_mtu || 1360;
+    if (tun.wg_listen_port) payload.wg_listen_port = tun.wg_listen_port;
+  }
+  return payload;
+}
+
+export interface ParsedSpeedtest {
+  ok: boolean;
+  mbps: number | null;
+  durationMs: number | null;
+  bytesTotal: number | null;
+  dir: string;
+  error: string;
+}
+
+export function parseSpeedtestResult(data: Record<string, any> | null | undefined, fallbackDir = 'down'): ParsedSpeedtest {
+  if (!data || typeof data !== 'object') {
+    return { ok: false, mbps: null, durationMs: null, bytesTotal: null, dir: fallbackDir, error: unavailableText() };
+  }
+  const err = typeof data.error === 'string' ? data.error.trim() : '';
+  const num = (...keys: string[]): number | null => {
+    for (const k of keys) {
+      const v = data[k];
+      if (typeof v === 'number' && Number.isFinite(v) && v >= 0) return v;
+    }
+    return null;
+  };
+  const bytesTotal = num('bytes', 'bytes_transferred', 'total_bytes', 'transferred_bytes');
+  let durationMs = num('duration_ms', 'elapsed_ms');
+  if (durationMs === null) {
+    const sec = num('duration_s', 'elapsed_s', 'seconds', 'duration_sec');
+    if (sec !== null) durationMs = Math.round(sec * 1000);
+  }
+  let mbps = num('mbps', 'throughput_mbps', 'speed_mbps');
+  if (mbps === null) {
+    const bps = num('bps', 'rate_bps', 'bytes_per_sec');
+    if (bps !== null && bps > 0) mbps = (bps * 8) / 1e6;
+    else if (bytesTotal !== null && bytesTotal > 0 && durationMs !== null && durationMs > 0) {
+      mbps = (bytesTotal * 8) / (durationMs * 1000);
+    }
+  }
+  const dir = String(data.dir || data.direction || fallbackDir);
+  const ok = !err && (data.ok !== false) && (mbps !== null || bytesTotal !== null);
+  return { ok, mbps, durationMs, bytesTotal, dir, error: err };
+}
+
+export function formatCheckDetail(detail: unknown): string {
+  if (detail === null || detail === undefined || detail === '') return '';
+  if (typeof detail === 'string') return detail.trim();
+  if (typeof detail === 'number' || typeof detail === 'boolean') return String(detail);
+  if (typeof detail === 'object') {
+    const entries = Object.entries(detail as Record<string, unknown>).filter(([, v]) => v !== null && v !== undefined && v !== '');
+    if (!entries.length) return '';
+    const simple = entries.every(([, v]) => typeof v !== 'object');
+    if (simple) {
+      return entries.map(([k, v]) => `${k}=${v}`).join(' · ');
+    }
+    try { return JSON.stringify(detail); } catch { return ''; }
+  }
+  return '';
+}
+
+export function filterLogLines(lines: LogLine[] | null | undefined, query: string): LogLine[] {
+  if (!lines || !lines.length) return [];
+  const q = (query || '').trim().toLowerCase();
+  if (!q) return lines;
+  return lines.filter(l =>
+    (l.line || '').toLowerCase().includes(q) || (l.tunnel || '').toLowerCase().includes(q),
+  );
+}
+
 export function recoveryHintForStages(stages: WTStageResult[] | undefined, fallbackErr = ''): string {
   const failed = (stages || []).find(s => s.status === 'failed' && s.stage !== 'rollback') || (stages || []).find(s => s.status === 'failed');
   const stage = failed?.stage || '';
   const msg = ((failed?.message || '') + ' ' + fallbackErr).toLowerCase();
-  if (stage === 'preflight' || msg.includes('wireguard') && msg.includes('net_admin')) return t('wt.hint.preflight');
+  if (stage === 'preflight' || (msg.includes('wireguard') && msg.includes('net_admin'))) return t('wt.hint.preflight');
   if (stage === 'entry_core' || stage === 'exit_core' || msg.includes('core') || msg.includes('download')) return t('wt.hint.core');
   if (stage === 'connectivity' || msg.includes('sessions') || msg.includes('refused')) return t('wt.hint.connectivity');
   if (stage === 'wg_handshake' || msg.includes('handshake')) return t('wt.hint.handshake');
@@ -420,8 +666,10 @@ export function diagnosticHintForType(type: string, errMsg = ''): string[] {
 
 function runPage() {
   type TabKey = 'overview' | 'tunnels' | 'exits' | 'diagnostics' | 'core';
+  type InspectTab = 'summary' | 'wireguard' | 'configs' | 'logs';
 
   let activeTab: TabKey = 'overview';
+  let overviewFilter: 'all' | 'edge_traffic' | 'mgmt' = 'all';
   let tunnelFilter: 'all' | 'edge_traffic' | 'mgmt' = 'all';
   let overview: OverviewResponse | null = null;
   let capabilities: CapabilitiesResponse | null = null;
@@ -433,11 +681,35 @@ function runPage() {
   let settings: CoreSettings | null = null;
   let settingsDirty = false;
   let editingTunnel: WatTunnel | null = null;
+
+  // In-session live telemetry ring buffer (never fabricated!)
+  const MAX_SPARK_SAMPLES = 24;
+  const rttHistory = new Map<number, number[]>();
+  const cardFullChecks = new Map<number, FullCheckResponse>();
+  const cardBusyStage = new Map<number, string>();
+
+  // Quick Switch Popover state
+  let qsTunnelId = 0;
+
+  // Inspect Modal state
+  let inspectTunnelId = 0;
+  let inspectTab: InspectTab = 'summary';
+  let inspectData: TunnelInspectResponse | null = null;
+  let inspectFallback = false;
+  let inspectLogs: TunnelLogsResponse | null = null;
+  let inspectLogFilter = '';
+
+  // Logs Modal state
   let logsTunnelId = 0;
   let logsTunnelName = '';
   let logsData: TunnelLogsResponse | null = null;
   let activeLogsTab: 'entry' | 'exit' | 'events' = 'entry';
+
+  // Diagnostics tab state
+  let lastFullCheck: { tunnelId: number; result?: FullCheckResponse; error?: string } | null = null;
+  let lastSpeedtest: { tunnelId: number; dir: string; mb: number; data?: Record<string, any>; error?: string } | null = null;
   let lastDiagResult: { tunnelId: number; type: string; data?: any; error?: string } | null = null;
+
   let refreshTimer = 0;
   let refreshing = false;
 
@@ -448,10 +720,38 @@ function runPage() {
     if (!n) return `#${id}`;
     return n.local ? `${n.name} (${t('wt.panel_host')})` : n.name;
   };
+  const nodeShortName = (id: number): string => {
+    if (id === 0) return 'Panel';
+    const n = nodeMap().get(id);
+    if (!n) return `#${id}`;
+    return n.name;
+  };
   const tunnelNameById = (id: number): string => {
     const found = tunnels.find(x => x.id === id);
     return found ? found.name : (id > 0 ? `#${id}` : '—');
   };
+  const linkedGroupsFor = (tunnelId: number): LinkedGroupRef[] => {
+    const map = overview?.groups_by_tunnel;
+    if (!map) return [];
+    return map[String(tunnelId)] || (map as any)[tunnelId] || [];
+  };
+
+  function recordLiveSamples(list: WatTunnel[]) {
+    for (const tun of list) {
+      const h = tun.health_state || {};
+      const st = tun.stats_snapshot || {};
+      if (!tun.enabled || !h.connected) continue;
+      const rtt = (typeof st.srtt_ms === 'number' && Number.isFinite(st.srtt_ms) && st.srtt_ms > 0)
+        ? st.srtt_ms
+        : (typeof h.latency_ms === 'number' && Number.isFinite(h.latency_ms) && h.latency_ms > 0 ? h.latency_ms : null);
+      if (rtt !== null) {
+        const arr = rttHistory.get(tun.id) || [];
+        arr.push(rtt);
+        if (arr.length > MAX_SPARK_SAMPLES) arr.splice(0, arr.length - MAX_SPARK_SAMPLES);
+        rttHistory.set(tun.id, arr);
+      }
+    }
+  }
 
   function selectedCoreTarget(): { target: 'panel' | 'node'; node_id: number; label: string; core?: CoreStatus } {
     const val = $<HTMLSelectElement>('c-target').value || 'panel';
@@ -471,7 +771,13 @@ function runPage() {
     lbl.textContent = t(paused ? 'wt.auto_refresh_paused' : 'wt.auto_refresh_on');
   }
 
+  function closeQuickSwitch() {
+    qsTunnelId = 0;
+    $('wt-qs-pop').hidden = true;
+  }
+
   function setTab(tab: TabKey) {
+    closeQuickSwitch();
     activeTab = tab;
     $('wt-tabs').querySelectorAll<HTMLButtonElement>('[data-tab]').forEach(btn => {
       const on = btn.getAttribute('data-tab') === tab;
@@ -486,78 +792,6 @@ function runPage() {
   }
 
   // ---------- Renderers ----------
-
-  function renderOverview() {
-    if (!overview) return;
-    const c = overview.core;
-    const corePill = $('ov-core-pill');
-    if (c.installed) {
-      corePill.innerHTML = `<span class="pill pill--ok"><span class="dot dot--ok"></span>${esc(t('wt.overview.installed'))}</span>`;
-    } else {
-      corePill.innerHTML = `<span class="pill pill--warn"><span class="dot dot--warn"></span>${esc(t('wt.overview.not_installed'))}</span>`;
-    }
-    $('ov-core-ver').textContent = c.installed ? (c.version || t('wt.overview.installed')) : t('wt.overview.not_installed');
-    $('ov-core-arch').textContent = c.arch || '—';
-    $('ov-core-procs').textContent = `${c.running_tunnels} / ${c.total_tunnels}`;
-
-    if (coreStatus) {
-      const fleetNodes = coreStatus.nodes || [];
-      if (fleetNodes.length === 0) {
-        $('ov-fleet-ready').textContent = t('wt.overview.fleet_panel_only');
-      } else {
-        const ready = fleetNodes.filter(n => n.core?.installed && !n.error).length;
-        $('ov-fleet-ready').textContent = t('wt.overview.fleet_ready_val', { ready, total: fleetNodes.length });
-      }
-    } else {
-      $('ov-fleet-ready').textContent = '—';
-    }
-
-    const coreErr = $('ov-core-err');
-    if (c.last_error) {
-      coreErr.innerHTML = icon('i-alert', 'icon-16') + `<div class="mono" dir="ltr">${esc(c.last_error)}</div>`;
-      coreErr.hidden = false;
-    } else {
-      coreErr.hidden = true;
-    }
-
-    $('ov-active').textContent = String(overview.active);
-    $('ov-active-sub').textContent = t('wt.overview.total_sub', { count: overview.total });
-    $('ov-disconnected').textContent = String(overview.disconnected);
-    $('ov-disabled-sub').textContent = t('wt.overview.disabled_sub', { count: overview.disabled });
-
-    const s = overview.stats || {};
-    const hasActive = overview.active > 0 && !!s.alive;
-    const hasTraffic = overview.total > 0 && ((s.bytes_in_total || 0) > 0 || (s.bytes_out_total || 0) > 0);
-    const measuredRtt = hasActive && typeof s.srtt_ms === 'number' && s.srtt_ms > 0;
-
-    $('ov-traffic').innerHTML = hasTraffic
-      ? esc(formatTrafficPair(s.bytes_out_total, s.bytes_in_total, true))
-      : `<span class="wt-unavail">— (${esc(t('wt.unavailable'))})</span>`;
-    $('ov-throughput').innerHTML = hasActive
-      ? esc(formatThroughputBps(s.rate_bps, true))
-      : `<span class="wt-unavail">— (${esc(t('wt.unavailable'))})</span>`;
-    $('ov-latency').innerHTML = measuredRtt
-      ? esc(formatLatencyMs(s.srtt_ms, true))
-      : `<span class="wt-unavail">— (${esc(t('wt.unavailable'))})</span>`;
-    $('ov-loss').innerHTML = measuredRtt
-      ? esc(formatPacketLoss(s.loss_pct, true))
-      : `<span class="wt-unavail">— (${esc(t('wt.unavailable'))})</span>`;
-
-    const events = overview.events || [];
-    $('ov-events').innerHTML = events.length ? events.map(ev => {
-      const lvl = (ev.level || 'info').toLowerCase();
-      const pillCls = lvl === 'error' ? 'pill--error' : lvl === 'warn' ? 'pill--warn' : 'pill--info';
-      const lvlText = t('wt.level.' + (lvl === 'error' || lvl === 'warn' ? lvl : 'info'));
-      const ts = ev.ts ? dateTime(Date.parse(ev.ts)) : '—';
-      return `<tr>`
-        + `<td class="mono muted" dir="ltr" data-label="${esc(t('wt.overview.col_time'))}">${esc(ts)}</td>`
-        + `<td data-label="${esc(t('wt.overview.col_level'))}"><span class="pill ${pillCls}">${esc(lvlText)}</span></td>`
-        + `<td data-label="${esc(t('wt.overview.col_tunnel'))}"><b>${esc(tunnelNameById(ev.tunnel_id))}</b></td>`
-        + `<td class="mono" dir="ltr" data-label="${esc(t('wt.overview.col_action'))}">${esc(ev.action || '—')}</td>`
-        + `<td data-label="${esc(t('wt.overview.col_message'))}"><span class="mono" dir="ltr" style="font-size:calc(12px*var(--fs))">${esc(ev.message || '—')}</span></td>`
-        + `</tr>`;
-    }).join('') : `<tr><td colspan="5" class="empty">${esc(t('wt.overview.events_empty'))}</td></tr>`;
-  }
 
   function tunnelStatusPill(tun: WatTunnel): string {
     const h = tun.health_state || {};
@@ -574,6 +808,285 @@ function runPage() {
       return `<span class="pill pill--ok"><span class="dot dot--ok dot--live"></span>${esc(t('wt.status.connected'))}</span>`;
     }
     return `<span class="pill pill--warn"><span class="dot dot--warn"></span>${esc(t('wt.status.disconnected'))}</span>`;
+  }
+
+  function renderTunnelCards() {
+    const edgeCount = tunnels.filter(x => x.purpose === 'edge_traffic').length;
+    const mgmtCount = tunnels.filter(x => x.purpose === 'mgmt').length;
+    $('ovf-all').textContent = String(tunnels.length);
+    $('ovf-edge').textContent = String(edgeCount);
+    $('ovf-mgmt').textContent = String(mgmtCount);
+
+    const list = overviewFilter === 'all' ? tunnels : tunnels.filter(x => x.purpose === overviewFilter);
+    const grid = $('ov-tunnels-grid');
+    if (!list.length) {
+      const msg = tunnels.length ? t('wt.tunnels.empty_filtered') : t('wt.tunnels.empty');
+      grid.innerHTML = `<div class="c-card" style="grid-column:1/-1;padding:24px;text-align:center"><div class="empty">${esc(msg)}</div></div>`;
+      return;
+    }
+
+    const nm = nodeMap();
+    grid.innerHTML = list.map(tun => {
+      const h = tun.health_state || {};
+      const st = tun.stats_snapshot || {};
+      const connected = tun.enabled && !!h.connected;
+      const isMgmt = tun.purpose === 'mgmt';
+      const cardCls = !tun.enabled
+        ? 'is-off'
+        : tun.deploy_status === 'failed'
+          ? 'is-err'
+          : !connected
+            ? 'is-warn'
+            : '';
+
+      const purposeTag = isMgmt
+        ? `<span class="tag tag--dns">${esc(t('wt.purpose.mgmt'))}</span>`
+        : `<span class="tag tag--l7">${esc(t('wt.purpose.edge_traffic'))}</span>`;
+
+      const entryNode = nm.get(tun.entry_node_id);
+      const exitNode = nm.get(tun.exit_node_id);
+      const entryFlag = entryNode && !entryNode.local && entryNode.cc ? flag(entryNode.cc) : '';
+      const exitFlag = exitNode && !exitNode.local && exitNode.cc ? flag(exitNode.cc) : '';
+
+      const rawRtt = (st.srtt_ms && st.srtt_ms > 0) ? st.srtt_ms : h.latency_ms;
+      const rttStr = connected ? formatLatencyMs(rawRtt, true) : '—';
+      const lossMeasured = connected && typeof st.srtt_ms === 'number' && st.srtt_ms > 0;
+      const lossStr = formatPacketLoss(st.loss_pct, lossMeasured);
+
+      const carrierLabel = (tun.carrier || 'auto').toUpperCase();
+      const presetVal = tun.advanced?.preset ? String(tun.advanced.preset) : '';
+      const midParts = [
+        `<span class="wt-path-carrier">${esc(carrierLabel)}</span>`,
+        presetVal ? `<span class="muted">${esc(presetVal)}</span>` : '',
+        tun.reverse_mode ? `<span class="muted">rev</span>` : '',
+        rttStr !== '—' ? `<span>${esc(rttStr)}</span>` : '',
+        lossStr !== '—' ? `<span>${esc(lossStr)}</span>` : '',
+      ].filter(Boolean).join('<span class="muted">·</span>');
+
+      const exitIP = formatExitIP(h.exit_ip);
+      const exitIPHtml = !isMgmt
+        ? (exitIP.available
+          ? `<button type="button" class="wt-path-ip ok" data-copy-ip="${esc(exitIP.value)}" title="${esc(t('wt.card.exit_ip'))}">${esc(exitIP.value)}</button>`
+          : `<span class="wt-path-ip" title="${esc(t('wt.card.exit_ip'))}"><span class="wt-unavail">${esc(exitIP.value)}</span></span>`)
+        : '';
+
+      const pathStateCls = !tun.enabled ? '' : connected ? 'is-up' : tun.deploy_status === 'failed' ? 'is-err' : '';
+
+      // Layer Health Strip
+      let layerStripHtml = '';
+      if (isMgmt) {
+        const localBind = tun.local_bind_port > 0
+          ? t('wt.card.mgmt_local', { port: tun.local_bind_port })
+          : '127.0.0.1:—';
+        layerStripHtml = `<span class="wt-lchip info">${esc(t('wt.card.mgmt_mtls'))}</span>`
+          + `<span class="wt-lchip" dir="ltr">${esc(localBind)}</span>`
+          + `<span class="wt-lchip">${esc(t('wt.card.mgmt_no_wg'))}</span>`;
+      } else {
+        const hsOk = connected && !!h.wg_handshake;
+        const routeOk = connected && h.routing_ok !== false;
+        const fwOk = connected && h.firewall_ok !== false;
+        layerStripHtml = `<span class="wt-lchip ${tun.enabled ? (hsOk ? 'ok' : 'warn') : ''}" dir="ltr">`
+          + `${esc(t('wt.card.wg_iface'))}: ${esc(tun.wg_iface || '—')} · ${esc(t(hsOk ? 'wt.card.handshake_ok' : 'wt.card.handshake_wait'))}`
+          + `</span>`
+          + (tun.route_table ? `<span class="wt-lchip ${tun.enabled ? (routeOk ? 'ok' : 'warn') : ''}">${esc(t('wt.card.kill_switch', { table: tun.route_table }))}</span>` : '')
+          + `<span class="wt-lchip ${tun.enabled ? (fwOk ? 'ok' : 'warn') : ''}">${esc(t(fwOk ? 'wt.card.firewall_isolated' : 'wt.card.firewall_warn'))}</span>`
+          + `<span class="wt-lchip" dir="ltr">${esc(t('wt.card.mtu', { mtu: tun.wg_mtu || 1360 }))}</span>`;
+      }
+
+      // Sparkline & Telemetry Strip
+      const samples = rttHistory.get(tun.id) || [];
+      const sparkEmptyLbl = connected ? t('wt.card.spark_collecting') : t('wt.card.spark_inactive');
+      const sparkSvg = renderSparklineSVG(samples, {
+        color: connected ? 'var(--ok)' : 'var(--accent)',
+        emptyLabel: sparkEmptyLbl,
+      });
+      const sparkMeta = samples.length >= 2
+        ? `${formatLatencyMs(Math.min(...samples), true)}–${formatLatencyMs(Math.max(...samples), true)}`
+        : sparkEmptyLbl;
+
+      const tpStr = connected && st.alive ? formatThroughputBps(st.rate_bps, true) : '—';
+      const hasTraffic = ((st.bytes_in_total || st.bytes_in || 0) > 0 || (st.bytes_out_total || st.bytes_out || 0) > 0);
+      const trafficStr = hasTraffic
+        ? formatTrafficPair(st.bytes_out_total ?? st.bytes_out, st.bytes_in_total ?? st.bytes_in, true)
+        : '—';
+
+      // Connected DNS Groups
+      const linked = linkedGroupsFor(tun.id);
+      let groupsHtml = '';
+      if (!isMgmt) {
+        if (linked.length) {
+          groupsHtml = `<div class="wt-groups-row">`
+            + `<span class="wt-groups-lbl">${esc(t('wt.card.groups_label'))}:</span>`
+            + linked.map(g => `<span class="wt-gchip${g.enabled ? '' : ' off'}">${esc(g.name)}<small>${esc(g.layer)}</small></span>`).join('')
+            + `</div>`;
+        } else {
+          groupsHtml = `<div class="wt-groups-row"><span class="wt-groups-lbl">${esc(t('wt.card.groups_none'))}</span></div>`;
+        }
+      }
+
+      // Inline Full Check or Quick Switch stage banner
+      const busyMsg = cardBusyStage.get(tun.id);
+      const busyHtml = busyMsg
+        ? `<div class="callout" style="padding:7px 9px;font-size:calc(12px*var(--fs))">${icon('i-refresh', 'icon-14')}<div>${esc(busyMsg)}</div></div>`
+        : '';
+
+      const chk = cardFullChecks.get(tun.id);
+      let checkHtml = '';
+      if (chk) {
+        const passed = chk.checks.filter(c => c.ok).length;
+        const total = chk.checks.length;
+        const headText = t(chk.ok ? 'wt.card.check_passed' : 'wt.card.check_failed', {
+          passed,
+          total,
+          ms: Math.round(chk.total_ms || 0),
+        });
+        const dots = chk.checks.map(c => {
+          const det = formatCheckDetail(c.detail);
+          return `<span class="wt-chk-dot ${c.ok ? 'ok' : 'err'}" title="${esc(det || c.summary || '')}">`
+            + `${c.ok ? '✓' : '✕'} ${esc(stageLabel(c.name))}`
+            + `</span>`;
+        }).join('');
+        checkHtml = `<div class="wt-card-check ${chk.ok ? 'ok' : 'err'}">`
+          + `<div class="wt-card-check-head"><span>${esc(headText)}</span>`
+          + `<button type="button" class="icon-btn" data-dismiss-check="${tun.id}" style="width:22px;height:22px" aria-label="Dismiss">${icon('i-x', 'icon-14')}</button></div>`
+          + `<div class="wt-card-check-pills">${dots}</div>`
+          + `</div>`;
+      }
+
+      const errLine = tun.last_error || h.error;
+      const errHtml = errLine
+        ? `<div class="wt-err-line" dir="ltr" title="${esc(errLine)}">${esc(errLine)}</div>`
+        : '';
+      const toggleTitle = tun.enabled ? t('wt.tunnels.act_disable') : t('wt.tunnels.act_enable');
+
+      return `<article class="wt-card ${cardCls}" data-tunnel-card="${tun.id}">`
+        + `<div class="wt-c-head">`
+        + `<span class="wt-c-name" title="${esc(tun.name)}">${esc(tun.name)}</span>`
+        + purposeTag
+        + `<div class="wt-c-head-right">`
+        + tunnelStatusPill(tun)
+        + `<label class="switch" title="${esc(toggleTitle)}"><input type="checkbox" data-wt-toggle="${tun.id}" ${tun.enabled ? 'checked' : ''} aria-label="${esc(toggleTitle)}"><i></i></label>`
+        + `</div>`
+        + `</div>`
+        + errHtml
+        + `<div class="wt-path ${pathStateCls}">`
+        + `<span class="wt-path-node" title="${esc(nodeName(tun.entry_node_id))}">${entryFlag}<span>${esc(nodeShortName(tun.entry_node_id))}</span></span>`
+        + `<span class="wt-path-track"><span class="wt-path-line"></span><span class="wt-path-mid">${midParts}</span><span class="wt-path-line"></span><span class="wt-path-arrow">▶</span></span>`
+        + `<span class="wt-path-node" title="${esc(nodeName(tun.exit_node_id))}">${exitFlag}<span>${esc(nodeShortName(tun.exit_node_id))}</span></span>`
+        + exitIPHtml
+        + `</div>`
+        + `<div class="wt-layers">${layerStripHtml}</div>`
+        + `<div class="wt-telemetry">`
+        + `<div class="wt-spark-wrap">`
+        + `<div class="wt-spark-head"><span>${esc(t('wt.card.spark_rtt'))}</span><span class="mono" dir="ltr">${esc(sparkMeta)}</span></div>`
+        + sparkSvg
+        + `</div>`
+        + `<div class="wt-tel-nums" dir="ltr">`
+        + `<b>${esc(tpStr)}</b>`
+        + `<span>${esc(trafficStr)}</span>`
+        + `</div>`
+        + `</div>`
+        + groupsHtml
+        + busyHtml
+        + checkHtml
+        + `<div class="wt-card-acts">`
+        + `<button type="button" class="btn wt-btn-xs" data-wt-qswitch="${tun.id}">${icon('i-zap', 'icon-14')}<span>${esc(t('wt.card.quick_switch'))}</span></button>`
+        + `<button type="button" class="btn wt-btn-xs" data-wt-fullcheck="${tun.id}"${tun.enabled ? '' : ' disabled'}>${icon('i-shield', 'icon-14')}<span>${esc(t('wt.card.full_check'))}</span></button>`
+        + `<button type="button" class="btn wt-btn-xs" data-wt-inspect="${tun.id}">${icon('i-eye', 'icon-14')}<span>${esc(t('wt.card.inspect'))}</span></button>`
+        + `<span class="act-sp"></span>`
+        + `<button type="button" class="icon-btn" data-wt-logs="${tun.id}" title="${esc(t('wt.tunnels.act_logs'))}">${icon('i-terminal', 'icon-14')}</button>`
+        + `<button type="button" class="icon-btn" data-wt-restart="${tun.id}" title="${esc(t('wt.tunnels.act_restart'))}"${tun.enabled ? '' : ' disabled'}>${icon('i-refresh', 'icon-14')}</button>`
+        + `<button type="button" class="icon-btn" data-wt-edit="${tun.id}" title="${esc(t('wt.tunnels.act_edit'))}">${icon('i-edit', 'icon-14')}</button>`
+        + `<button type="button" class="icon-btn danger" data-wt-del="${tun.id}" title="${esc(t('wt.tunnels.act_delete'))}">${icon('i-trash', 'icon-14')}</button>`
+        + `</div>`
+        + `</article>`;
+    }).join('');
+  }
+
+  function renderOverview() {
+    if (!overview) return;
+    const c = overview.core;
+    const corePill = $('ov-core-pill');
+    if (c.installed) {
+      corePill.innerHTML = `<span class="pill pill--ok"><span class="dot dot--ok"></span>${esc(t('wt.overview.installed'))}</span>`;
+    } else {
+      corePill.innerHTML = `<span class="pill pill--warn"><span class="dot dot--warn"></span>${esc(t('wt.overview.not_installed'))}</span>`;
+    }
+    $('ov-core-ver').textContent = c.installed ? (c.version || t('wt.overview.installed')) : t('wt.overview.not_installed');
+    $('ov-core-meta').textContent = `${c.arch || '—'} · ${c.running_tunnels}/${c.total_tunnels} proc`;
+
+    $('ov-active').textContent = `${overview.active} / ${overview.total}`;
+    $('ov-active-sub').textContent = t('wt.overview.disconnected_sub', {
+      disconnected: overview.disconnected,
+      disabled: overview.disabled,
+    });
+
+    const s = overview.stats || {};
+    const hasActive = overview.active > 0 && !!s.alive;
+    const hasTraffic = overview.total > 0 && ((s.bytes_in_total || 0) > 0 || (s.bytes_out_total || 0) > 0);
+    const measuredRtt = hasActive && typeof s.srtt_ms === 'number' && s.srtt_ms > 0;
+
+    $('ov-throughput').innerHTML = hasActive
+      ? esc(formatThroughputBps(s.rate_bps, true))
+      : `<span class="wt-unavail">—</span>`;
+    $('ov-traffic').textContent = hasTraffic
+      ? formatTrafficPair(s.bytes_out_total, s.bytes_in_total, true)
+      : t('wt.unavailable');
+    $('ov-latency').innerHTML = measuredRtt
+      ? esc(formatLatencyMs(s.srtt_ms, true))
+      : `<span class="wt-unavail">—</span>`;
+    $('ov-procs-sub').textContent = hasActive && typeof s.sessions_up === 'number'
+      ? `${s.sessions_up}/${s.sessions || s.sessions_up} sess`
+      : t('wt.overview.total_sub', { count: overview.total });
+    $('ov-loss').innerHTML = measuredRtt
+      ? esc(formatPacketLoss(s.loss_pct, true))
+      : `<span class="wt-unavail">—</span>`;
+    $('ov-loss-sub').textContent = hasActive && typeof s.retrans === 'number'
+      ? `${s.retrans} retrans`
+      : '—';
+
+    if (coreStatus) {
+      const fleetNodes = coreStatus.nodes || [];
+      if (fleetNodes.length === 0) {
+        $('ov-fleet-ready').textContent = t('wt.overview.fleet_panel_only');
+        $('ov-fleet-pill').innerHTML = c.installed
+          ? `<span class="dot dot--ok"></span>`
+          : `<span class="dot dot--warn"></span>`;
+      } else {
+        const ready = fleetNodes.filter(n => n.core?.installed && !n.error).length;
+        $('ov-fleet-ready').textContent = t('wt.overview.fleet_ready_val', { ready, total: fleetNodes.length });
+        const allOk = ready === fleetNodes.length && c.installed;
+        $('ov-fleet-pill').innerHTML = `<span class="dot ${allOk ? 'dot--ok' : 'dot--warn'}"></span>`;
+      }
+    } else {
+      $('ov-fleet-ready').textContent = '—';
+      $('ov-fleet-pill').innerHTML = '';
+    }
+
+    const coreErr = $('ov-core-err');
+    if (c.last_error) {
+      coreErr.innerHTML = icon('i-alert', 'icon-16') + `<div class="mono" dir="ltr">${esc(c.last_error)}</div>`;
+      coreErr.hidden = false;
+    } else {
+      coreErr.hidden = true;
+    }
+
+    renderTunnelCards();
+
+    const events = overview.events || [];
+    $('ov-events').innerHTML = events.length ? events.map(ev => {
+      const lvl = (ev.level || 'info').toLowerCase();
+      const pillCls = lvl === 'error' ? 'pill--error' : lvl === 'warn' ? 'pill--warn' : 'pill--info';
+      const lvlText = t('wt.level.' + (lvl === 'error' || lvl === 'warn' ? lvl : 'info'));
+      const ts = ev.ts ? dateTime(Date.parse(ev.ts)) : '—';
+      return `<tr>`
+        + `<td class="mono muted" dir="ltr" data-label="${esc(t('wt.overview.col_time'))}">${esc(ts)}</td>`
+        + `<td data-label="${esc(t('wt.overview.col_level'))}"><span class="pill ${pillCls}">${esc(lvlText)}</span></td>`
+        + `<td data-label="${esc(t('wt.overview.col_tunnel'))}"><b>${esc(tunnelNameById(ev.tunnel_id))}</b></td>`
+        + `<td class="mono" dir="ltr" data-label="${esc(t('wt.overview.col_action'))}">${esc(ev.action || '—')}</td>`
+        + `<td data-label="${esc(t('wt.overview.col_message'))}"><span class="mono" dir="ltr" style="font-size:calc(12px*var(--fs))">${esc(ev.message || '—')}</span></td>`
+        + `</tr>`;
+    }).join('') : `<tr><td colspan="5" class="empty">${esc(t('wt.overview.events_empty'))}</td></tr>`;
   }
 
   function renderTunnels() {
@@ -630,8 +1143,9 @@ function runPage() {
         + `<td class="mono muted" dir="ltr" data-label="${esc(t('wt.tunnels.col_rev'))}">${esc(revText)}</td>`
         + `<td class="r" data-label="${esc(t('wt.tunnels.col_actions'))}"><div class="wt-actions">`
         + `<label class="switch" title="${esc(toggleTitle)}" style="margin-inline-end:4px"><input type="checkbox" data-wt-toggle="${tun.id}" ${tun.enabled ? 'checked' : ''} aria-label="${esc(toggleTitle)}"><i></i></label>`
+        + `<button type="button" class="icon-btn" data-wt-inspect="${tun.id}" title="${esc(t('wt.tunnels.act_inspect'))}">${icon('i-eye', 'icon-15')}</button>`
         + `<button type="button" class="icon-btn" data-wt-restart="${tun.id}" title="${esc(t('wt.tunnels.act_restart'))}"${tun.enabled ? '' : ' disabled'}>${icon('i-refresh', 'icon-15')}</button>`
-        + `<button type="button" class="icon-btn" data-wt-test="${tun.id}" title="${esc(t('wt.tunnels.act_test'))}"${tun.enabled ? '' : ' disabled'}>${icon('i-activity', 'icon-15')}</button>`
+        + `<button type="button" class="icon-btn" data-wt-fullcheck="${tun.id}" title="${esc(t('wt.card.full_check'))}"${tun.enabled ? '' : ' disabled'}>${icon('i-shield', 'icon-15')}</button>`
         + `<button type="button" class="icon-btn" data-wt-edit="${tun.id}" title="${esc(t('wt.tunnels.act_edit'))}">${icon('i-edit', 'icon-15')}</button>`
         + `<button type="button" class="icon-btn" data-wt-logs="${tun.id}" title="${esc(t('wt.tunnels.act_logs'))}">${icon('i-terminal', 'icon-15')}</button>`
         + `<button type="button" class="icon-btn danger" data-wt-del="${tun.id}" title="${esc(t('wt.tunnels.act_delete'))}">${icon('i-trash', 'icon-15')}</button>`
@@ -697,20 +1211,97 @@ function runPage() {
     }).join('') : `<tr><td colspan="7" class="empty">${esc(t('wt.exits.empty'))}</td></tr>`;
   }
 
+  // ---------- Diagnostics Renderers ----------
+
   function populateDiagnosticTunnels() {
     const sel = $<HTMLSelectElement>('d-tunnel');
     const prev = sel.value;
     const enabled = tunnels.filter(x => x.enabled);
-    if (!enabled.length) {
+    const dis = !enabled.length;
+    $<HTMLButtonElement>('d-run').disabled = dis;
+    $<HTMLButtonElement>('d-full-run').disabled = dis;
+    $<HTMLButtonElement>('d-speed-run').disabled = dis;
+    if (dis) {
       sel.innerHTML = `<option value="">${esc(t('wt.diag.no_tunnels'))}</option>`;
-      $<HTMLButtonElement>('d-run').disabled = true;
       return;
     }
-    $<HTMLButtonElement>('d-run').disabled = false;
     sel.innerHTML = enabled.map(tun =>
       `<option value="${tun.id}">${esc(tun.name)} (${esc(t('wt.purpose.' + tun.purpose))} · ${esc(tun.carrier || 'auto')})</option>`,
     ).join('');
     if (prev && Array.from(sel.options).some(o => o.value === prev)) sel.value = prev;
+  }
+
+  function renderFullCheckResult() {
+    const pill = $('d-full-pill');
+    const body = $('d-full-body');
+    if (!lastFullCheck) {
+      pill.innerHTML = '';
+      body.innerHTML = `<div class="empty">${esc(t('wt.diag.full_empty'))}</div>`;
+      return;
+    }
+    if (lastFullCheck.error) {
+      pill.innerHTML = `<span class="pill pill--error"><span class="dot dot--error"></span>${esc(t('wt.diag.fail'))}</span>`;
+      body.innerHTML = `<div class="callout err">${icon('i-alert', 'icon-16')}<div class="mono" dir="ltr">${esc(lastFullCheck.error)}</div></div>`;
+      return;
+    }
+    const r = lastFullCheck.result!;
+    pill.innerHTML = `<span class="pill ${r.ok ? 'pill--ok' : 'pill--error'}"><span class="dot ${r.ok ? 'dot--ok' : 'dot--error'}"></span>${esc(t(r.ok ? 'wt.diag.pass' : 'wt.diag.fail'))} · ${esc(t('wt.diag.full_total_ms', { ms: Math.round(r.total_ms || 0) }))}</span>`;
+    const rows = (r.checks || []).map(c => {
+      const det = formatCheckDetail(c.detail);
+      return `<div class="wt-check-row ${c.ok ? 'ok' : 'err'}">`
+        + `<span class="wt-check-ic">${icon(c.ok ? 'i-check' : 'i-alert', 'icon-16')}</span>`
+        + `<div>`
+        + `<div><b>${esc(stageLabel(c.name))}</b></div>`
+        + (c.summary ? `<div class="wt-check-sum">${esc(c.summary)}</div>` : '')
+        + (det ? `<div class="wt-check-det" dir="ltr">${esc(det)}</div>` : '')
+        + `</div>`
+        + `<span class="mono muted" dir="ltr" style="font-size:calc(11.5px*var(--fs));white-space:nowrap">${typeof c.duration_ms === 'number' ? `${Math.round(c.duration_ms)} ms` : '—'}</span>`
+        + `</div>`;
+    }).join('');
+    body.innerHTML = `<div class="wt-check-list">${rows || `<div class="empty">${esc(t('wt.diag.full_empty'))}</div>`}</div>`;
+  }
+
+  function renderSpeedtestResult() {
+    const pill = $('d-speed-pill');
+    const body = $('d-speed-body');
+    if (!lastSpeedtest) {
+      pill.innerHTML = '';
+      body.innerHTML = `<div class="empty">${esc(t('wt.diag.speed_empty'))}</div>`;
+      return;
+    }
+    if (lastSpeedtest.error) {
+      pill.innerHTML = `<span class="pill pill--error"><span class="dot dot--error"></span>${esc(t('wt.diag.fail'))}</span>`;
+      body.innerHTML = `<div class="callout err">${icon('i-alert', 'icon-16')}<div class="mono" dir="ltr">${esc(lastSpeedtest.error)}</div></div>`;
+      return;
+    }
+    const parsed = parseSpeedtestResult(lastSpeedtest.data, lastSpeedtest.dir);
+    pill.innerHTML = parsed.ok
+      ? `<span class="pill pill--ok"><span class="dot dot--ok"></span>${esc(t('wt.diag.pass'))}</span>`
+      : `<span class="pill pill--error"><span class="dot dot--error"></span>${esc(t('wt.diag.fail'))}</span>`;
+    if (!parsed.ok) {
+      body.innerHTML = `<div class="callout err">${icon('i-alert', 'icon-16')}<div class="mono" dir="ltr">${esc(parsed.error || t('wt.unavailable'))}</div></div>`;
+      return;
+    }
+    const mbpsText = parsed.mbps !== null ? `${parsed.mbps >= 100 ? parsed.mbps.toFixed(0) : parsed.mbps.toFixed(1)} Mbps` : '—';
+    const gaugePct = parsed.mbps !== null ? Math.min(100, Math.max(4, Math.round((Math.log10(parsed.mbps + 1) / Math.log10(1001)) * 100))) : 0;
+    const durText = parsed.durationMs !== null
+      ? (parsed.durationMs >= 1000 ? `${(parsed.durationMs / 1000).toFixed(2)} s` : `${Math.round(parsed.durationMs)} ms`)
+      : '—';
+    const bytesText = parsed.bytesTotal !== null ? bytes(parsed.bytesTotal) : '—';
+    const dirLabel = parsed.dir === 'up' ? t('wt.diag.speed_up') : t('wt.diag.speed_down');
+
+    body.innerHTML = `<div class="wt-speed-box">`
+      + `<div class="wt-speed-hero">`
+      + `<span class="wt-speed-mbps" dir="ltr">${esc(mbpsText)}</span>`
+      + `<span class="tag">${esc(dirLabel)}</span>`
+      + `</div>`
+      + `<div class="wt-gauge"><i style="width:${gaugePct}%"></i></div>`
+      + `<div class="wt-diag-grid" style="margin-top:4px">`
+      + `<div class="wt-diag-item"><small>${esc(t('wt.diag.speed_mbps'))}</small><b class="mono" dir="ltr">${esc(mbpsText)}</b></div>`
+      + `<div class="wt-diag-item"><small>${esc(t('wt.diag.speed_duration'))}</small><b class="mono" dir="ltr">${esc(durText)}</b></div>`
+      + `<div class="wt-diag-item"><small>${esc(t('wt.diag.speed_bytes'))}</small><b class="mono" dir="ltr">${esc(bytesText)}</b></div>`
+      + `</div>`
+      + `</div>`;
   }
 
   function renderDiagnosticResult() {
@@ -768,13 +1359,6 @@ function runPage() {
       }
       if ('wg_mtu' in data) addItem(t('wt.diag.field.wg_mtu'), `<span class="mono" dir="ltr">${esc(data.wg_mtu)}</span>`);
       if ('echo_bytes' in data) addItem(t('wt.diag.field.echo_bytes'), `<span class="mono" dir="ltr">${esc(data.echo_bytes)} B</span>`);
-
-      if (type === 'speedtest') {
-        for (const [k, v] of Object.entries(data)) {
-          if (v === null || v === undefined || typeof v === 'object') continue;
-          addItem(k.replace(/_/g, ' '), `<span class="mono" dir="ltr">${esc(String(v))}</span>`);
-        }
-      }
     }
 
     let extraHtml = '';
@@ -803,6 +1387,8 @@ function runPage() {
 
     body.innerHTML = `<div class="wt-diag-grid">${items.join('')}</div>${extraHtml}${errHtml}${hintsHtml}`;
   }
+
+  // ---------- Core Management Renderers ----------
 
   function renderCoreTargets() {
     if (!coreStatus) return;
@@ -841,11 +1427,22 @@ function runPage() {
       const rb = c?.has_rollback
         ? `<span class="pill pill--info">${esc(t('wt.core.rollback_ready', { version: c.rollback_version || '?' }))}</span>`
         : `<span class="wt-unavail">${esc(t('wt.core.rollback_none'))}</span>`;
+
       let pfHtml = `<span class="wt-unavail">—</span>`;
       if (r.preflight) {
-        pfHtml = r.preflight.ok
+        const pf = r.preflight;
+        const missing: string[] = [];
+        if (pf.has_wg === false) missing.push('wg');
+        if (pf.has_ip === false) missing.push('ip');
+        if (pf.has_nft === false) missing.push('nft');
+        const detailTitle = (pf.errors && pf.errors.length ? pf.errors : missing).join(', ');
+        const badge = pf.ok
           ? `<span class="pill pill--ok">${esc(t('wt.diag.pass'))}</span>`
-          : `<span class="pill pill--error" title="${esc((r.preflight.errors || []).join(', '))}">${esc(t('wt.diag.fail'))}</span>`;
+          : `<span class="pill pill--error" title="${esc(detailTitle)}">${esc(t('wt.diag.fail'))}${missing.length ? ` (${esc(missing.join(', '))})` : ''}</span>`;
+        const fixBtn = needsPreflightFix(pf)
+          ? `<button type="button" class="btn wt-btn-xs" data-copy-fix title="${esc(WG_PREFLIGHT_FIX_CMD)}">${icon('i-copy', 'icon-14')}<span>${esc(t('wt.core.copy_fix_btn'))}</span></button>`
+          : '';
+        pfHtml = `<div class="wt-pf-cell">${badge}${fixBtn}</div>`;
       }
 
       return `<tr>`
@@ -897,7 +1494,346 @@ function runPage() {
     $<HTMLInputElement>('cs-autoheal').checked = !!settings.auto_heal;
   }
 
-  // ---------- Modal Helpers ----------
+  // ---------- Linux Admin Inspect Drawer / Modal ----------
+
+  function renderRuntimePanel(title: string, rt: TunnelRuntimeStatus | null | undefined, nodeErr?: string): string {
+    if (!rt) {
+      return `<div class="wt-ins-panel"><div class="wt-ins-panel-h"><span>${esc(title)}</span><span class="wt-unavail">${esc(t('wt.unavailable'))}</span></div>`
+        + (nodeErr ? `<div class="wt-err-line" dir="ltr" title="${esc(nodeErr)}">${esc(nodeErr)}</div>` : '')
+        + `</div>`;
+    }
+    const st = rt.stats || {};
+    const pill = rt.running
+      ? `<span class="pill pill--ok"><span class="dot dot--ok"></span>${esc(rt.state || t('wt.status.active'))}</span>`
+      : `<span class="pill pill--error"><span class="dot dot--error"></span>${esc(rt.state || t('wt.status.disconnected'))}</span>`;
+    const cpuRam = (typeof rt.cpu_percent === 'number' || typeof rt.rss_bytes === 'number')
+      ? `${typeof rt.cpu_percent === 'number' ? rt.cpu_percent.toFixed(1) + '%' : '—'} / ${typeof rt.rss_bytes === 'number' && rt.rss_bytes > 0 ? bytes(rt.rss_bytes) : '—'}`
+      : '—';
+    const sess = typeof st.sessions === 'number' ? `${st.sessions_up ?? 0} / ${st.sessions}` : '—';
+    const retrans = (typeof st.retrans === 'number' || typeof st.send_errors === 'number')
+      ? `${st.retrans ?? 0} / ${st.send_errors ?? 0}`
+      : '—';
+    return `<div class="wt-ins-panel">`
+      + `<div class="wt-ins-panel-h"><span>${esc(title)}</span>${pill}</div>`
+      + `<dl class="wt-ins-dl">`
+      + `<dt>${esc(t('wt.inspect.pid'))}</dt><dd dir="ltr">${rt.pid ? esc(rt.pid) : '—'}</dd>`
+      + `<dt>${esc(t('wt.inspect.uptime'))}</dt><dd dir="ltr">${rt.uptime_sec ? esc(duration(rt.uptime_sec)) : '—'}</dd>`
+      + `<dt>${esc(t('wt.inspect.cpu_ram'))}</dt><dd dir="ltr">${esc(cpuRam)}</dd>`
+      + `<dt>${esc(t('wt.inspect.sessions'))}</dt><dd dir="ltr">${esc(sess)}</dd>`
+      + `<dt>${esc(t('wt.inspect.retrans'))}</dt><dd dir="ltr">${esc(retrans)}</dd>`
+      + `<dt>${esc(t('wt.inspect.restarts'))}</dt><dd dir="ltr">${esc(rt.restarts ?? 0)}</dd>`
+      + `</dl>`
+      + (rt.last_error ? `<div class="wt-err-line" dir="ltr" title="${esc(rt.last_error)}">${esc(rt.last_error)}</div>` : '')
+      + `</div>`;
+  }
+
+  function renderWGPanel(title: string, wg: WGStatus | null | undefined, fallbackPub: string, fallbackIface: string, fallbackMtu: number): string {
+    const pub = wg?.public_key || fallbackPub || '';
+    const iface = wg?.interface || fallbackIface || '—';
+    const mtu = wg?.mtu || fallbackMtu || 0;
+    const upPill = wg
+      ? (wg.up
+        ? `<span class="pill pill--ok"><span class="dot dot--ok"></span>UP</span>`
+        : `<span class="pill pill--error"><span class="dot dot--error"></span>DOWN</span>`)
+      : `<span class="wt-unavail">${esc(t('wt.unavailable'))}</span>`;
+    const keyRow = pub
+      ? `<div class="wt-key-row"><code title="${esc(pub)}">${esc(pub)}</code><button type="button" class="icon-btn" data-copy-val="${esc(pub)}" style="width:24px;height:24px" aria-label="Copy">${icon('i-copy', 'icon-14')}</button></div>`
+      : `<span class="wt-unavail">—</span>`;
+    const peers = wg?.peers || [];
+    const peersHtml = peers.length ? peers.map(p =>
+      `<div style="border-top:1px solid var(--border);padding-top:8px;margin-top:4px;display:flex;flex-direction:column;gap:5px">`
+      + `<div class="wt-key-row"><code title="${esc(p.public_key)}">${esc(p.public_key)}</code><button type="button" class="icon-btn" data-copy-val="${esc(p.public_key)}" style="width:24px;height:24px" aria-label="Copy">${icon('i-copy', 'icon-14')}</button></div>`
+      + `<dl class="wt-ins-dl">`
+      + `<dt>${esc(t('wt.inspect.wg_peer_endpoint'))}</dt><dd dir="ltr">${esc(p.endpoint || '—')}</dd>`
+      + `<dt>${esc(t('wt.inspect.wg_allowed_ips'))}</dt><dd dir="ltr">${esc((p.allowed_ips || []).join(', ') || '—')}</dd>`
+      + `<dt>${esc(t('wt.inspect.wg_handshake'))}</dt><dd dir="ltr">${esc(formatHandshakeAge(p.handshake_age_sec, p.latest_handshake_unix))}</dd>`
+      + `<dt>${esc(t('wt.inspect.wg_rx_tx'))}</dt><dd dir="ltr">${esc(`${bytes(p.rx_bytes || 0)} / ${bytes(p.tx_bytes || 0)}`)}</dd>`
+      + `</dl></div>`,
+    ).join('') : `<div class="help" style="margin-top:4px">${esc(t('wt.inspect.wg_no_peers'))}</div>`;
+
+    return `<div class="wt-ins-panel">`
+      + `<div class="wt-ins-panel-h"><span>${esc(title)}</span>${upPill}</div>`
+      + `<dl class="wt-ins-dl">`
+      + `<dt>${esc(t('wt.inspect.wg_iface'))}</dt><dd dir="ltr">${esc(iface)}</dd>`
+      + `<dt>${esc(t('wt.inspect.wg_mtu'))}</dt><dd dir="ltr">${mtu ? esc(mtu) : '—'}</dd>`
+      + `<dt>${esc(t('wt.inspect.wg_listen_port'))}</dt><dd dir="ltr">${wg?.listen_port ? esc(wg.listen_port) : '—'}</dd>`
+      + `</dl>`
+      + `<div><div style="font-size:calc(11px*var(--fs));color:var(--text-3);margin-bottom:3px">${esc(t('wt.inspect.wg_pubkey'))}</div>${keyRow}</div>`
+      + peersHtml
+      + `</div>`;
+  }
+
+  function renderInspectBody() {
+    const body = $('ins-body');
+    const fb = $('ins-fallback');
+    if (inspectFallback) {
+      fb.innerHTML = icon('i-alert', 'icon-16') + `<div>${esc(t('wt.inspect.fallback_notice'))}</div>`;
+      fb.hidden = false;
+    } else {
+      fb.hidden = true;
+    }
+
+    const tun = inspectData?.tunnel || tunnels.find(x => x.id === inspectTunnelId);
+    if (!tun) {
+      body.innerHTML = `<div class="empty">${esc(t('common.loading'))}</div>`;
+      return;
+    }
+    $('ins-title').textContent = t('wt.inspect.title', { name: tun.name });
+    $('ins-status-pill').innerHTML = tunnelStatusPill(tun);
+
+    if (inspectTab === 'summary') {
+      const entryNode = inspectData?.entry_node || nodeMap().get(tun.entry_node_id);
+      const exitNode = inspectData?.exit_node || nodeMap().get(tun.exit_node_id);
+      const groups = inspectData?.groups || linkedGroupsFor(tun.id);
+      const kv = (lbl: string, val: string) =>
+        `<div class="wt-ins-kv"><small>${esc(lbl)}</small><b dir="ltr">${esc(val)}</b></div>`;
+
+      const allocGrid = `<div class="wt-ins-grid">`
+        + kv(t('wt.inspect.entry_node'), entryNode ? `${entryNode.name} (${entryNode.addr || 'local'})` : nodeName(tun.entry_node_id))
+        + kv(t('wt.inspect.exit_node'), exitNode ? `${exitNode.name} (${exitNode.addr || 'local'})` : nodeName(tun.exit_node_id))
+        + kv(t('wt.inspect.transport_port'), tun.transport_port ? String(tun.transport_port) : 'auto')
+        + kv(t('wt.inspect.local_bind_port'), tun.local_bind_port ? String(tun.local_bind_port) : '—')
+        + kv(t('wt.inspect.wg_listen_port'), tun.wg_listen_port ? String(tun.wg_listen_port) : '—')
+        + kv(t('wt.inspect.metrics_port'), tun.metrics_port ? String(tun.metrics_port) : '—')
+        + kv(t('wt.inspect.wg_subnet'), tun.wg_subnet || '—')
+        + kv(t('wt.inspect.route_table'), tun.route_table ? String(tun.route_table) : '—')
+        + kv(t('wt.inspect.fwmark'), tun.fwmark ? `0x${tun.fwmark.toString(16)} (${tun.fwmark})` : '—')
+        + kv(t('wt.inspect.route_slot'), tun.route_slot ? String(tun.route_slot) : '—')
+        + `</div>`;
+
+      const runtimeSplit = `<div class="wt-ins-split" style="margin-bottom:12px">`
+        + renderRuntimePanel(t('wt.inspect.runtime_entry'), inspectData?.entry_runtime, inspectData?.entry_error)
+        + renderRuntimePanel(t('wt.inspect.runtime_exit'), inspectData?.exit_runtime, inspectData?.exit_error)
+        + `</div>`;
+
+      const groupsBlock = `<div class="wt-ins-panel">`
+        + `<div class="wt-ins-panel-h"><span>${esc(t('wt.inspect.linked_groups'))}</span><span class="mono muted">${groups.length}</span></div>`
+        + (groups.length
+          ? `<div class="wt-groups-row">${groups.map(g => `<span class="wt-gchip${g.enabled ? '' : ' off'}">${esc(g.name)}<small>${esc(g.layer)}</small></span>`).join('')}</div>`
+          : `<div class="help">${esc(t('wt.card.groups_none'))}</div>`)
+        + `</div>`;
+
+      body.innerHTML = allocGrid + runtimeSplit + groupsBlock;
+      return;
+    }
+
+    if (inspectTab === 'wireguard') {
+      if (tun.purpose === 'mgmt') {
+        body.innerHTML = `<div class="callout">${icon('i-shield', 'icon-16')}<div>${esc(t('wt.inspect.wg_not_used'))}</div></div>`;
+        return;
+      }
+      body.innerHTML = `<div class="wt-ins-split">`
+        + renderWGPanel(t('wt.inspect.wg_entry'), inspectData?.entry_wg, tun.wg_entry_pub, tun.wg_iface, tun.wg_mtu)
+        + renderWGPanel(t('wt.inspect.wg_exit'), inspectData?.exit_wg, tun.wg_exit_pub, tun.wg_iface, tun.wg_mtu)
+        + `</div>`;
+      return;
+    }
+
+    if (inspectTab === 'configs') {
+      const entryCfg = (inspectData?.entry_config_redacted || '').trim();
+      const exitCfg = (inspectData?.exit_config_redacted || '').trim();
+      const cfgCard = (title: string, content: string, id: string, errMsg?: string) =>
+        `<div class="wt-ins-panel">`
+        + `<div class="wt-ins-panel-h"><span>${esc(title)}</span>`
+        + (content ? `<button type="button" class="btn wt-btn-xs" data-copy-cfg="${id}">${icon('i-copy', 'icon-14')}<span>${esc(t('common.copy'))}</span></button>` : '')
+        + `</div>`
+        + (errMsg ? `<div class="wt-err-line" dir="ltr" title="${esc(errMsg)}">${esc(errMsg)}</div>` : '')
+        + `<pre class="wt-code-box" id="${id}">${esc(content || t('wt.inspect.cfg_empty'))}</pre>`
+        + `</div>`;
+      body.innerHTML = `<div class="wt-ins-split">`
+        + cfgCard(t('wt.inspect.cfg_entry'), entryCfg, 'ins-cfg-entry', inspectData?.entry_config_error)
+        + cfgCard(t('wt.inspect.cfg_exit'), exitCfg, 'ins-cfg-exit', inspectData?.exit_config_error)
+        + `</div>`;
+      return;
+    }
+
+    // Split Logs tab
+    const renderSplitLogText = (lines: LogLine[] | null | undefined, err?: string) => {
+      if (err) return `${t('wt.logs.error_prefix')}${err}`;
+      if (!inspectLogs) return t('common.loading');
+      const filtered = filterLogLines(lines, inspectLogFilter);
+      if (!filtered.length) return inspectLogFilter.trim() ? t('wt.inspect.logs_no_match') : t('wt.logs.empty');
+      return formatLogLines(filtered);
+    };
+
+    const existingFilter = document.getElementById('ins-log-filter') as HTMLInputElement | null;
+    if (!existingFilter) {
+      body.innerHTML = `<div class="toolbar" style="margin-bottom:10px">`
+        + `<label class="search" style="flex:1;min-width:200px">${icon('i-search', 'icon-16')}<input id="ins-log-filter" value="${esc(inspectLogFilter)}" placeholder="${esc(t('wt.inspect.logs_filter_ph'))}"></label>`
+        + `<button type="button" class="btn wt-btn-xs" id="ins-logs-refresh">${icon('i-refresh', 'icon-14')}<span>${esc(t('common.refresh'))}</span></button>`
+        + `</div>`
+        + `<div class="wt-ins-split">`
+        + `<div class="wt-ins-panel"><div class="wt-ins-panel-h"><span>${esc(t('wt.inspect.logs_entry'))}</span><button type="button" class="icon-btn" data-copy-cfg="ins-log-entry" style="width:26px;height:26px">${icon('i-copy', 'icon-14')}</button></div><pre class="wt-log" id="ins-log-entry" dir="ltr"></pre></div>`
+        + `<div class="wt-ins-panel"><div class="wt-ins-panel-h"><span>${esc(t('wt.inspect.logs_exit'))}</span><button type="button" class="icon-btn" data-copy-cfg="ins-log-exit" style="width:26px;height:26px">${icon('i-copy', 'icon-14')}</button></div><pre class="wt-log" id="ins-log-exit" dir="ltr"></pre></div>`
+        + `</div>`;
+      $('ins-log-filter').addEventListener('input', e => {
+        inspectLogFilter = (e.currentTarget as HTMLInputElement).value;
+        updateInspectLogPanes();
+      });
+      $('ins-logs-refresh').addEventListener('click', e => busy(e.currentTarget as HTMLElement, () => fetchInspectLogs()).catch(fail));
+    }
+    const updateInspectLogPanes = () => {
+      const ePre = document.getElementById('ins-log-entry');
+      const xPre = document.getElementById('ins-log-exit');
+      if (ePre) {
+        ePre.textContent = renderSplitLogText(inspectLogs?.entry, inspectLogs?.entry_error);
+        ePre.scrollTop = ePre.scrollHeight;
+      }
+      if (xPre) {
+        xPre.textContent = renderSplitLogText(inspectLogs?.exit, inspectLogs?.exit_error);
+        xPre.scrollTop = xPre.scrollHeight;
+      }
+    };
+    updateInspectLogPanes();
+  }
+
+  async function fetchInspectLogs() {
+    if (!inspectTunnelId) return;
+    inspectLogs = await get<TunnelLogsResponse>(`wattunnel/tunnels/${inspectTunnelId}/logs?limit=200`);
+    if (inspectTab === 'logs') renderInspectBody();
+  }
+
+  async function fetchInspectData() {
+    if (!inspectTunnelId) return;
+    inspectFallback = false;
+    try {
+      inspectData = await get<TunnelInspectResponse>(`wattunnel/tunnels/${inspectTunnelId}/inspect`);
+    } catch (err) {
+      if (err instanceof ApiError && (err.status === 404 || err.status === 405 || err.status === 501)) {
+        const localTun = tunnels.find(x => x.id === inspectTunnelId);
+        inspectFallback = true;
+        inspectData = localTun ? {
+          tunnel: localTun,
+          entry_node: nodeMap().get(localTun.entry_node_id) || null,
+          exit_node: nodeMap().get(localTun.exit_node_id) || null,
+          groups: linkedGroupsFor(localTun.id),
+        } : null;
+      } else {
+        throw err;
+      }
+    }
+    renderInspectBody();
+  }
+
+  function openInspectModal(tunnelId: number, initialTab: InspectTab = 'summary') {
+    closeQuickSwitch();
+    inspectTunnelId = tunnelId;
+    inspectTab = initialTab;
+    inspectData = null;
+    inspectLogs = null;
+    inspectFallback = false;
+    inspectLogFilter = '';
+    $('ins-tabs').querySelectorAll('button').forEach(b => b.classList.toggle('on', b.getAttribute('data-itab') === initialTab));
+    $('ins-body').innerHTML = `<div class="empty">${esc(t('common.loading'))}</div>`;
+    const tun = tunnels.find(x => x.id === tunnelId);
+    if (tun) {
+      $('ins-title').textContent = t('wt.inspect.title', { name: tun.name });
+      $('ins-status-pill').innerHTML = tunnelStatusPill(tun);
+    }
+    openModal('m-inspect');
+    void fetchInspectData().catch(fail);
+    if (initialTab === 'logs') void fetchInspectLogs().catch(fail);
+  }
+
+  // ---------- Full Check Runner (with graceful fallback to /test) ----------
+
+  async function executeFullCheck(tunnelId: number): Promise<FullCheckResponse> {
+    try {
+      return await post<FullCheckResponse>(`wattunnel/tunnels/${tunnelId}/full-check`, {});
+    } catch (err) {
+      if (err instanceof ApiError && (err.status === 404 || err.status === 405 || err.status === 501)) {
+        const t0 = Date.now();
+        try {
+          const r = await post<any>(`wattunnel/tunnels/${tunnelId}/test`, {});
+          const dur = Date.now() - t0;
+          const ok = r?.ok !== false && r?.connected !== false;
+          const summary = [r?.exit_ip, typeof r?.latency_ms === 'number' ? `${Math.round(r.latency_ms)} ms` : ''].filter(Boolean).join(' · ') || (ok ? 'OK' : 'Failed');
+          return {
+            ok,
+            total_ms: dur,
+            checks: [{ name: 'connectivity', ok, duration_ms: dur, summary, detail: r?.error || '' }],
+          };
+        } catch (testErr) {
+          const dur = Date.now() - t0;
+          const msg = testErr instanceof Error ? testErr.message : String(testErr);
+          return {
+            ok: false,
+            total_ms: dur,
+            checks: [{ name: 'connectivity', ok: false, duration_ms: dur, summary: t('wt.diag.fail'), detail: msg }],
+          };
+        }
+      }
+      throw err;
+    }
+  }
+
+  // ---------- Quick Switch Popover ----------
+
+  function openQuickSwitch(tunnelId: number, anchor: HTMLElement) {
+    const pop = $('wt-qs-pop');
+    if (!pop.hidden && qsTunnelId === tunnelId) {
+      closeQuickSwitch();
+      return;
+    }
+    const tun = tunnels.find(x => x.id === tunnelId);
+    if (!tun) return;
+    qsTunnelId = tunnelId;
+
+    const curPreset = String(tun.advanced?.preset || '');
+    const curCarrier = (tun.carrier || 'auto').toLowerCase();
+
+    const presetList = capabilities?.presets?.length ? capabilities.presets : [...QUICK_SWITCH_PRESETS];
+    const presetsToShow = Array.from(new Set([...QUICK_SWITCH_PRESETS, ...presetList]));
+
+    $('wt-qs-presets').innerHTML =
+      `<button type="button" class="wt-qs-opt${curPreset === '' ? ' on' : ''}" data-qs-preset="">none</button>`
+      + presetsToShow.map(p =>
+        `<button type="button" class="wt-qs-opt${curPreset === p ? ' on' : ''}" data-qs-preset="${esc(p)}">${esc(p)}</button>`,
+      ).join('');
+
+    $('wt-qs-carriers').innerHTML = QUICK_SWITCH_CARRIERS.map(c =>
+      `<button type="button" class="wt-qs-opt${curCarrier === c ? ' on' : ''}" data-qs-carrier="${esc(c)}">${esc(c)}</button>`,
+    ).join('');
+
+    pop.hidden = false;
+    const rect = anchor.getBoundingClientRect();
+    const popRect = pop.getBoundingClientRect();
+    const top = (rect.bottom + 6 + popRect.height > window.innerHeight)
+      ? Math.max(12, rect.top - popRect.height - 6)
+      : rect.bottom + 6;
+    let left = rect.left;
+    if (left + popRect.width > window.innerWidth - 12) {
+      left = Math.max(12, window.innerWidth - popRect.width - 12);
+    }
+    pop.style.top = `${Math.round(top)}px`;
+    pop.style.left = `${Math.round(left)}px`;
+  }
+
+  async function applyQuickSwitch(patch: { carrier?: string; preset?: string }) {
+    const id = qsTunnelId;
+    const tun = tunnels.find(x => x.id === id);
+    closeQuickSwitch();
+    if (!tun) return;
+    const changeLabel = patch.carrier !== undefined
+      ? `carrier:${patch.carrier}`
+      : `preset:${patch.preset || 'none'}`;
+    cardBusyStage.set(id, t('wt.card.qs_applying', { change: changeLabel, name: tun.name }));
+    renderTunnelCards();
+    try {
+      const payload = buildQuickSwitchPayload(tun, patch);
+      await put<WatTunnel>(`wattunnel/tunnels/${id}`, payload);
+      toast(t('wt.card.qs_applied', { name: tun.name, change: changeLabel }));
+      cardBusyStage.delete(id);
+      await loadAll();
+    } catch (err) {
+      cardBusyStage.delete(id);
+      renderTunnelCards();
+      fail(err);
+      await loadAll().catch(() => {});
+    }
+  }
+
+  // ---------- Create / Edit Modal Helpers ----------
 
   function populateCarrierAndPresetOptions() {
     const carrierSel = $<HTMLSelectElement>('t-carrier');
@@ -975,7 +1911,7 @@ function runPage() {
       if (!primary.length && !secondary.length) {
         return `<option value="">${esc(t('wt.modal.no_nodes'))}</option>`;
       }
-      const opt = (n: NodeSummary) => `<option value="${n.id}">${esc(n.local ? `${n.name} (${t('wt.panel_host')})` : `${n.name} (${n.addr})`)}${n.wt_entry || n.wt_exit ? '' : ''}</option>`;
+      const opt = (n: NodeSummary) => `<option value="${n.id}">${esc(n.local ? `${n.name} (${t('wt.panel_host')})` : `${n.name} (${n.addr})`)}</option>`;
       let html = '';
       if (primary.length) html += `<optgroup label="${esc(t('wt.modal.group_eligible'))}">${primary.map(opt).join('')}</optgroup>`;
       if (secondary.length) html += `<optgroup label="${esc(t('wt.modal.group_other'))}">${secondary.map(opt).join('')}</optgroup>`;
@@ -1002,6 +1938,7 @@ function runPage() {
   }
 
   function openTunnelModal(tun: WatTunnel | null) {
+    closeQuickSwitch();
     editingTunnel = tun;
     populateCarrierAndPresetOptions();
 
@@ -1099,6 +2036,7 @@ function runPage() {
     ]);
     overview = ov;
     tunnels = tuns || [];
+    recordLiveSamples(tunnels);
     renderOverview();
     renderTunnels();
   }
@@ -1141,6 +2079,7 @@ function runPage() {
       exits = ex || [];
       coreStatus = cs;
       settings = st;
+      recordLiveSamples(tunnels);
       renderOverview();
       renderTunnels();
       renderExits();
@@ -1155,9 +2094,7 @@ function runPage() {
   async function smartTick() {
     if (document.hidden || refreshing) return;
     try {
-      if (activeTab === 'overview') {
-        await loadOverviewAndTunnels();
-      } else if (activeTab === 'tunnels') {
+      if (activeTab === 'overview' || activeTab === 'tunnels') {
         await loadOverviewAndTunnels();
       } else if (activeTab === 'exits') {
         await loadExits();
@@ -1171,6 +2108,154 @@ function runPage() {
     updateRefreshIndicator();
   }
 
+  // ---------- Shared Tunnel Action Handler (Cards + Table) ----------
+
+  async function handleTunnelToggle(inp: HTMLInputElement) {
+    const id = Number(inp.getAttribute('data-wt-toggle'));
+    const tun = tunnels.find(x => x.id === id);
+    const enabled = inp.checked;
+    inp.disabled = true;
+    try {
+      await post(`wattunnel/tunnels/${id}/toggle`, { enabled });
+      toast(t(enabled ? 'wt.tunnels.toast_enabled' : 'wt.tunnels.toast_disabled', { name: tun?.name || `#${id}` }));
+      await loadAll();
+    } catch (err) {
+      inp.checked = !enabled;
+      fail(err);
+    } finally {
+      inp.disabled = false;
+    }
+  }
+
+  async function handleTunnelActionClick(el: HTMLElement) {
+    const copyIpBtn = el.closest<HTMLElement>('[data-copy-ip]');
+    if (copyIpBtn) {
+      await copyText(copyIpBtn.getAttribute('data-copy-ip') || '');
+      toast(t('wt.card.copied_ip'));
+      return;
+    }
+
+    const dismissChk = el.closest<HTMLElement>('[data-dismiss-check]');
+    if (dismissChk) {
+      cardFullChecks.delete(Number(dismissChk.getAttribute('data-dismiss-check')));
+      renderTunnelCards();
+      return;
+    }
+
+    const qsBtn = el.closest<HTMLElement>('[data-wt-qswitch]');
+    if (qsBtn) {
+      openQuickSwitch(Number(qsBtn.getAttribute('data-wt-qswitch')), qsBtn);
+      return;
+    }
+
+    const inspectBtn = el.closest<HTMLElement>('[data-wt-inspect]');
+    if (inspectBtn) {
+      openInspectModal(Number(inspectBtn.getAttribute('data-wt-inspect')), 'summary');
+      return;
+    }
+
+    const fullCheckBtn = el.closest<HTMLElement>('[data-wt-fullcheck]');
+    if (fullCheckBtn) {
+      const id = Number(fullCheckBtn.getAttribute('data-wt-fullcheck'));
+      const tun = tunnels.find(x => x.id === id);
+      busy(fullCheckBtn, async () => {
+        try {
+          const res = await executeFullCheck(id);
+          cardFullChecks.set(id, res);
+          lastFullCheck = { tunnelId: id, result: res };
+          renderTunnelCards();
+          renderFullCheckResult();
+          const passed = res.checks.filter(c => c.ok).length;
+          toast(
+            t(res.ok ? 'wt.card.check_passed' : 'wt.card.check_failed', {
+              passed,
+              total: res.checks.length,
+              ms: Math.round(res.total_ms || 0),
+            }),
+            res.ok ? 'ok' : 'err',
+          );
+        } catch (err) {
+          toast(t('wt.tunnels.toast_test_fail', { name: tun?.name || `#${id}`, error: err instanceof Error ? err.message : String(err) }), 'err');
+        }
+        await loadOverviewAndTunnels().catch(() => {});
+      });
+      return;
+    }
+
+    const restartBtn = el.closest<HTMLElement>('[data-wt-restart]');
+    if (restartBtn) {
+      const id = Number(restartBtn.getAttribute('data-wt-restart'));
+      const tun = tunnels.find(x => x.id === id);
+      busy(restartBtn, async () => {
+        await post(`wattunnel/tunnels/${id}/restart`);
+        toast(t('wt.tunnels.toast_restarted', { name: tun?.name || `#${id}` }));
+        await loadAll();
+      }).catch(fail);
+      return;
+    }
+
+    const editBtn = el.closest<HTMLElement>('[data-wt-edit]');
+    if (editBtn) {
+      const id = Number(editBtn.getAttribute('data-wt-edit'));
+      const tun = tunnels.find(x => x.id === id);
+      if (tun) openTunnelModal(tun);
+      return;
+    }
+
+    const logsBtn = el.closest<HTMLElement>('[data-wt-logs]');
+    if (logsBtn) {
+      closeQuickSwitch();
+      const id = Number(logsBtn.getAttribute('data-wt-logs'));
+      const tun = tunnels.find(x => x.id === id);
+      logsTunnelId = id;
+      logsTunnelName = tun?.name || `#${id}`;
+      logsData = null;
+      activeLogsTab = 'entry';
+      $('l-modal-title').textContent = t('wt.logs.title', { name: logsTunnelName });
+      $('l-tabs').querySelectorAll('button').forEach(b => b.classList.toggle('on', b.getAttribute('data-ltab') === 'entry'));
+      renderLogsViewer();
+      openModal('m-logs');
+      fetchTunnelLogs().catch(fail);
+      return;
+    }
+
+    const delBtn = el.closest<HTMLElement>('[data-wt-del]');
+    if (delBtn) {
+      closeQuickSwitch();
+      const id = Number(delBtn.getAttribute('data-wt-del'));
+      const tun = tunnels.find(x => x.id === id);
+      const name = tun?.name || `#${id}`;
+      const ok = await confirmBox(t('wt.tunnels.delete_title', { name }), esc(t('wt.tunnels.delete_body')), t('common.delete'), true);
+      if (!ok) return;
+      try {
+        await del(`wattunnel/tunnels/${id}`);
+        cardFullChecks.delete(id);
+        rttHistory.delete(id);
+        toast(t('wt.tunnels.toast_deleted', { name }));
+        await loadAll();
+      } catch (err) {
+        if (err instanceof ApiError && err.status === 409) {
+          const forceOk = await confirmBox(
+            t('wt.tunnels.delete_force_title', { name }),
+            esc(t('wt.tunnels.delete_force_body')),
+            t('wt.tunnels.delete_force_btn'),
+            true,
+          );
+          if (!forceOk) return;
+          try {
+            await del(`wattunnel/tunnels/${id}?force=1`);
+            cardFullChecks.delete(id);
+            rttHistory.delete(id);
+            toast(t('wt.tunnels.toast_deleted', { name }));
+            await loadAll();
+          } catch (err2) { fail(err2); }
+        } else {
+          fail(err);
+        }
+      }
+    }
+  }
+
   // ---------- Event Wiring ----------
 
   $('wt-tabs').addEventListener('click', e => {
@@ -1179,12 +2264,23 @@ function runPage() {
     setTab(btn.getAttribute('data-tab') as TabKey);
   });
 
+  $('ov-fleet-btn').addEventListener('click', () => setTab('core'));
+
   $('wt-refresh').addEventListener('click', e => busy(e.currentTarget as HTMLElement, async () => {
     await loadAll();
   }).catch(fail));
 
   $('wt-create-top').addEventListener('click', () => openTunnelModal(null));
+  $('ov-create-btn').addEventListener('click', () => openTunnelModal(null));
   $('wt-create-btn').addEventListener('click', () => openTunnelModal(null));
+
+  document.querySelectorAll<HTMLElement>('[data-ovfilter]').forEach(btn => {
+    btn.addEventListener('click', () => {
+      overviewFilter = btn.getAttribute('data-ovfilter') as 'all' | 'edge_traffic' | 'mgmt';
+      document.querySelectorAll('[data-ovfilter]').forEach(b => b.classList.toggle('on', b === btn));
+      renderTunnelCards();
+    });
+  });
 
   document.querySelectorAll<HTMLElement>('[data-tfilter]').forEach(btn => {
     btn.addEventListener('click', () => {
@@ -1194,6 +2290,75 @@ function runPage() {
     });
   });
 
+  // Overview Cards & Tunnels Table actions
+  for (const containerId of ['ov-tunnels-grid', 'wt-tunnels-rows']) {
+    $(containerId).addEventListener('change', e => {
+      const inp = (e.target as HTMLElement).closest<HTMLInputElement>('[data-wt-toggle]');
+      if (inp) void handleTunnelToggle(inp);
+    });
+    $(containerId).addEventListener('click', e => {
+      void handleTunnelActionClick(e.target as HTMLElement);
+    });
+  }
+
+  // Quick Switch Popover interactions
+  $('wt-qs-pop').addEventListener('click', e => {
+    const el = e.target as HTMLElement;
+    const presetBtn = el.closest<HTMLElement>('[data-qs-preset]');
+    if (presetBtn) {
+      void applyQuickSwitch({ preset: presetBtn.getAttribute('data-qs-preset') || '' });
+      return;
+    }
+    const carrierBtn = el.closest<HTMLElement>('[data-qs-carrier]');
+    if (carrierBtn) {
+      void applyQuickSwitch({ carrier: carrierBtn.getAttribute('data-qs-carrier') || 'auto' });
+    }
+  });
+  document.addEventListener('click', e => {
+    const pop = $('wt-qs-pop');
+    if (pop.hidden) return;
+    const el = e.target as HTMLElement;
+    if (!pop.contains(el) && !el.closest('[data-wt-qswitch]')) closeQuickSwitch();
+  });
+  document.addEventListener('keydown', e => {
+    if (e.key === 'Escape' && !$('wt-qs-pop').hidden) closeQuickSwitch();
+  });
+
+  // Inspect Modal interactions
+  $('ins-tabs').addEventListener('click', e => {
+    const b = (e.target as HTMLElement).closest<HTMLElement>('[data-itab]');
+    if (!b) return;
+    inspectTab = b.getAttribute('data-itab') as InspectTab;
+    $('ins-tabs').querySelectorAll('button').forEach(x => x.classList.toggle('on', x === b));
+    $('ins-body').innerHTML = '';
+    renderInspectBody();
+    if (inspectTab === 'logs' && !inspectLogs) {
+      void fetchInspectLogs().catch(fail);
+    }
+  });
+  $('ins-refresh').addEventListener('click', e => busy(e.currentTarget as HTMLElement, async () => {
+    await fetchInspectData();
+    if (inspectTab === 'logs' || inspectLogs) await fetchInspectLogs();
+  }).catch(fail));
+  $('ins-body').addEventListener('click', async e => {
+    const el = e.target as HTMLElement;
+    const valBtn = el.closest<HTMLElement>('[data-copy-val]');
+    if (valBtn) {
+      await copyText(valBtn.getAttribute('data-copy-val') || '');
+      toast(t('wt.inspect.copied'));
+      return;
+    }
+    const cfgBtn = el.closest<HTMLElement>('[data-copy-cfg]');
+    if (cfgBtn) {
+      const targetEl = document.getElementById(cfgBtn.getAttribute('data-copy-cfg') || '');
+      if (targetEl) {
+        await copyText(targetEl.textContent || '');
+        toast(t('wt.inspect.copied'));
+      }
+    }
+  });
+
+  // Create / Edit Modal wiring
   $<HTMLSelectElement>('t-purpose').addEventListener('change', e => {
     const p = (e.currentTarget as HTMLSelectElement).value as 'edge_traffic' | 'mgmt';
     populateNodeDropdowns(p);
@@ -1275,116 +2440,6 @@ function runPage() {
     }
   }));
 
-  // Tunnel table row actions
-  $('wt-tunnels-rows').addEventListener('change', async e => {
-    const inp = (e.target as HTMLElement).closest<HTMLInputElement>('[data-wt-toggle]');
-    if (!inp) return;
-    const id = Number(inp.getAttribute('data-wt-toggle'));
-    const tun = tunnels.find(x => x.id === id);
-    const enabled = inp.checked;
-    inp.disabled = true;
-    try {
-      await post(`wattunnel/tunnels/${id}/toggle`, { enabled });
-      toast(t(enabled ? 'wt.tunnels.toast_enabled' : 'wt.tunnels.toast_disabled', { name: tun?.name || `#${id}` }));
-      await loadAll();
-    } catch (err) {
-      inp.checked = !enabled;
-      fail(err);
-    } finally {
-      inp.disabled = false;
-    }
-  });
-
-  $('wt-tunnels-rows').addEventListener('click', async e => {
-    const el = e.target as HTMLElement;
-
-    const restartBtn = el.closest<HTMLElement>('[data-wt-restart]');
-    if (restartBtn) {
-      const id = Number(restartBtn.getAttribute('data-wt-restart'));
-      const tun = tunnels.find(x => x.id === id);
-      busy(restartBtn, async () => {
-        await post(`wattunnel/tunnels/${id}/restart`);
-        toast(t('wt.tunnels.toast_restarted', { name: tun?.name || `#${id}` }));
-        await loadAll();
-      }).catch(fail);
-      return;
-    }
-
-    const testBtn = el.closest<HTMLElement>('[data-wt-test]');
-    if (testBtn) {
-      const id = Number(testBtn.getAttribute('data-wt-test'));
-      const tun = tunnels.find(x => x.id === id);
-      busy(testBtn, async () => {
-        try {
-          const r = await post<any>(`wattunnel/tunnels/${id}/test`);
-          const parts: string[] = [];
-          if (r?.exit_ip) parts.push(r.exit_ip);
-          if (typeof r?.latency_ms === 'number' && r.latency_ms > 0) parts.push(`${Math.round(r.latency_ms)} ms`);
-          toast(t('wt.tunnels.toast_test_ok', { name: tun?.name || `#${id}`, detail: parts.join(' · ') || 'OK' }));
-        } catch (err) {
-          toast(t('wt.tunnels.toast_test_fail', { name: tun?.name || `#${id}`, error: err instanceof Error ? err.message : String(err) }), 'err');
-        }
-        await loadAll();
-      });
-      return;
-    }
-
-    const editBtn = el.closest<HTMLElement>('[data-wt-edit]');
-    if (editBtn) {
-      const id = Number(editBtn.getAttribute('data-wt-edit'));
-      const tun = tunnels.find(x => x.id === id);
-      if (tun) openTunnelModal(tun);
-      return;
-    }
-
-    const logsBtn = el.closest<HTMLElement>('[data-wt-logs]');
-    if (logsBtn) {
-      const id = Number(logsBtn.getAttribute('data-wt-logs'));
-      const tun = tunnels.find(x => x.id === id);
-      logsTunnelId = id;
-      logsTunnelName = tun?.name || `#${id}`;
-      logsData = null;
-      activeLogsTab = 'entry';
-      $('l-modal-title').textContent = t('wt.logs.title', { name: logsTunnelName });
-      $('l-tabs').querySelectorAll('button').forEach(b => b.classList.toggle('on', b.getAttribute('data-ltab') === 'entry'));
-      renderLogsViewer();
-      openModal('m-logs');
-      fetchTunnelLogs().catch(fail);
-      return;
-    }
-
-    const delBtn = el.closest<HTMLElement>('[data-wt-del]');
-    if (delBtn) {
-      const id = Number(delBtn.getAttribute('data-wt-del'));
-      const tun = tunnels.find(x => x.id === id);
-      const name = tun?.name || `#${id}`;
-      const ok = await confirmBox(t('wt.tunnels.delete_title', { name }), esc(t('wt.tunnels.delete_body')), t('common.delete'), true);
-      if (!ok) return;
-      try {
-        await del(`wattunnel/tunnels/${id}`);
-        toast(t('wt.tunnels.toast_deleted', { name }));
-        await loadAll();
-      } catch (err) {
-        if (err instanceof ApiError && err.status === 409) {
-          const forceOk = await confirmBox(
-            t('wt.tunnels.delete_force_title', { name }),
-            esc(t('wt.tunnels.delete_force_body')),
-            t('wt.tunnels.delete_force_btn'),
-            true,
-          );
-          if (!forceOk) return;
-          try {
-            await del(`wattunnel/tunnels/${id}?force=1`);
-            toast(t('wt.tunnels.toast_deleted', { name }));
-            await loadAll();
-          } catch (err2) { fail(err2); }
-        } else {
-          fail(err);
-        }
-      }
-    }
-  });
-
   // Logs modal controls
   $('l-tabs').addEventListener('click', e => {
     const b = (e.target as HTMLElement).closest<HTMLElement>('[data-ltab]');
@@ -1399,26 +2454,50 @@ function runPage() {
     toast(t('wt.logs.copied'));
   });
 
-  // Diagnostics controls
-  $<HTMLSelectElement>('d-type').addEventListener('change', e => {
-    const isSpeed = (e.currentTarget as HTMLSelectElement).value === 'speedtest';
-    $('d-speed-dir-wrap').hidden = !isSpeed;
-    $('d-speed-mb-wrap').hidden = !isSpeed;
-  });
+  // Diagnostics controls: Full Check, Speedtest, Targeted Probe
+  $('d-full-run').addEventListener('click', e => busy(e.currentTarget as HTMLElement, async () => {
+    const tunnelId = Number($<HTMLSelectElement>('d-tunnel').value);
+    if (!tunnelId) return;
+    $('d-full-pill').innerHTML = '';
+    $('d-full-body').innerHTML = `<div class="callout">${icon('i-refresh', 'icon-16')}<div>${esc(t('wt.diag.full_running'))}</div></div>`;
+    try {
+      const result = await executeFullCheck(tunnelId);
+      lastFullCheck = { tunnelId, result };
+      cardFullChecks.set(tunnelId, result);
+      renderTunnelCards();
+    } catch (err) {
+      lastFullCheck = { tunnelId, error: err instanceof Error ? err.message : String(err) };
+    }
+    renderFullCheckResult();
+  }));
+
+  $('d-speed-run').addEventListener('click', e => busy(e.currentTarget as HTMLElement, async () => {
+    const tunnelId = Number($<HTMLSelectElement>('d-tunnel').value);
+    if (!tunnelId) return;
+    const dir = $<HTMLSelectElement>('d-speed-dir').value || 'down';
+    const mb = Math.max(1, Math.min(256, Number($<HTMLInputElement>('d-speed-mb').value) || 8));
+    $('d-speed-pill').innerHTML = '';
+    $('d-speed-body').innerHTML = `<div class="wt-speed-box">`
+      + `<div style="font-size:calc(12.5px*var(--fs));font-weight:600">${esc(t('wt.diag.speed_running', { mb, dir }))}</div>`
+      + `<div class="wt-gauge indeterminate"><i></i></div>`
+      + `</div>`;
+    try {
+      const data = await post<Record<string, any>>(`wattunnel/tunnels/${tunnelId}/speedtest`, { dir, mb });
+      lastSpeedtest = { tunnelId, dir, mb, data };
+    } catch (err) {
+      lastSpeedtest = { tunnelId, dir, mb, error: err instanceof Error ? err.message : String(err) };
+    }
+    renderSpeedtestResult();
+  }));
 
   $('d-run').addEventListener('click', e => busy(e.currentTarget as HTMLElement, async () => {
     const tunnelId = Number($<HTMLSelectElement>('d-tunnel').value);
     if (!tunnelId) return;
     const type = $<HTMLSelectElement>('d-type').value;
-    const body: Record<string, any> = { tunnel_id: tunnelId, type };
-    if (type === 'speedtest') {
-      body.dir = $<HTMLSelectElement>('d-speed-dir').value || 'down';
-      body.mb = Math.max(1, Math.min(256, Number($<HTMLInputElement>('d-speed-mb').value) || 8));
-    }
     $('d-result-pill').innerHTML = '';
     $('d-result-body').innerHTML = `<div class="callout">${icon('i-refresh', 'icon-16')}<div>${esc(t('wt.diag.running'))}</div></div>`;
     try {
-      const data = await post<any>('wattunnel/diagnostics', body);
+      const data = await post<any>('wattunnel/diagnostics', { tunnel_id: tunnelId, type });
       lastDiagResult = { tunnelId, type, data };
     } catch (err) {
       lastDiagResult = { tunnelId, type, error: err instanceof Error ? err.message : String(err) };
@@ -1431,6 +2510,68 @@ function runPage() {
     const cur = selectedCoreTarget();
     $<HTMLButtonElement>('c-rollback').disabled = !cur.core?.has_rollback;
     renderReleases();
+  });
+
+  $('c-targets-rows').addEventListener('click', async e => {
+    const fixBtn = (e.target as HTMLElement).closest<HTMLElement>('[data-copy-fix]');
+    if (!fixBtn) return;
+    await copyText(WG_PREFLIGHT_FIX_CMD);
+    toast(t('wt.core.copy_fix_toast'));
+  });
+
+  $('c-install-all').addEventListener('click', async e => {
+    const version = ($<HTMLInputElement>('cs-pinned').value || settings?.pinned_version || capabilities?.version || 'v5.0.2').trim();
+    const targets: { target: 'panel' | 'node'; node_id: number; label: string }[] = [
+      { target: 'panel', node_id: 0, label: t('wt.panel_host') },
+    ];
+    for (const row of coreStatus?.nodes || []) {
+      if (!row.error) {
+        targets.push({ target: 'node', node_id: row.node_id, label: row.name });
+      }
+    }
+    const ok = await confirmBox(
+      t('wt.core.install_all_confirm_title', { version }),
+      esc(t('wt.core.install_all_confirm_body', { version, count: targets.length })),
+      t('wt.core.install_btn'),
+      false,
+    );
+    if (!ok) return;
+
+    const btn = e.currentTarget as HTMLElement;
+    const bar = $('c-bulk-progress');
+    const lbl = $('c-bulk-label');
+    const pct = $('c-bulk-pct');
+    const fill = $('c-bulk-fill');
+    await busy(btn, async () => {
+      bar.hidden = false;
+      let okCount = 0;
+      let failCount = 0;
+      for (let i = 0; i < targets.length; i++) {
+        const cur = targets[i];
+        const msg = t('wt.core.install_all_progress', { version, target: cur.label, current: i + 1, total: targets.length });
+        lbl.textContent = msg;
+        const p = Math.round((i / targets.length) * 100);
+        pct.textContent = `${p}%`;
+        fill.style.width = `${p}%`;
+        toast(msg);
+        try {
+          await post('wattunnel/core/install', { target: cur.target, node_id: cur.node_id, version });
+          okCount++;
+        } catch (err) {
+          failCount++;
+          toast(`${cur.label}: ${err instanceof Error ? err.message : String(err)}`, 'err');
+        }
+      }
+      pct.textContent = '100%';
+      fill.style.width = '100%';
+      if (failCount === 0) {
+        toast(t('wt.core.install_all_done', { version, ok: okCount, total: targets.length }));
+      } else {
+        toast(t('wt.core.install_all_partial', { version, ok: okCount, total: targets.length, failed: failCount }), 'err');
+      }
+      await loadCoreTab().catch(() => {});
+      window.setTimeout(() => { bar.hidden = true; }, 1800);
+    });
   });
 
   $('c-fetch-releases').addEventListener('click', e => busy(e.currentTarget as HTMLElement, async () => {
@@ -1515,15 +2656,21 @@ function runPage() {
     if (!document.hidden) void smartTick();
   });
 
-  // Re-render dynamic tables/labels cleanly on EN <-> FA language switch
+  // Re-render dynamic views cleanly on EN <-> FA language switch
   window.addEventListener('dns-ui:lang', () => {
     updateRefreshIndicator();
     renderOverview();
     renderTunnels();
     renderExits();
+    renderFullCheckResult();
+    renderSpeedtestResult();
     renderDiagnosticResult();
     renderCoreTargets();
     renderReleases();
+    if (inspectTunnelId && !$('m-inspect').hidden) {
+      $('ins-body').innerHTML = '';
+      renderInspectBody();
+    }
   });
 
   // Support hash deep-linking (#tunnels, #exits, #diagnostics, #core)

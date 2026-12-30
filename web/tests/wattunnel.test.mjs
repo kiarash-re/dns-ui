@@ -44,7 +44,7 @@ test('i18n key parity, non-empty values, and placeholder parity between EN and F
   const enKeys = Object.keys(wt.wattunnelEn).sort();
   const faKeys = Object.keys(wt.wattunnelFa).sort();
   assert.deepEqual(enKeys, faKeys, 'EN and FA must define the exact same WatTunnel keys');
-  assert.ok(enKeys.length > 100, 'WatTunnel i18n dictionary should be comprehensive');
+  assert.ok(enKeys.length > 180, 'WatTunnel i18n dictionary should be comprehensive');
   assert.equal(wt.wattunnelEn['nav.wattunnel'], 'WatTunnel');
   assert.equal(wt.wattunnelFa['nav.wattunnel'], 'WatTunnel');
 
@@ -108,6 +108,136 @@ test('unavailable and unmeasured metrics never fabricate numbers', () => {
   } finally {
     wt.setLang('en');
   }
+});
+
+test('sparkline SVG never fabricates values when fewer than 2 real samples exist', () => {
+  for (const input of [null, undefined, [], [42], [0, -5, Number.NaN, Infinity]]) {
+    const svg = wt.renderSparklineSVG(input);
+    assert.match(svg, /data-spark-empty="1"/, `expected empty sparkline indicator for ${JSON.stringify(input)}`);
+    assert.doesNotMatch(svg, /<path /, 'must not draw a fabricated data path');
+  }
+
+  const liveSvg = wt.renderSparklineSVG([38, 44, 41, 52]);
+  assert.match(liveSvg, /data-spark-points="4"/);
+  assert.match(liveSvg, /<path d="M0 /);
+  assert.match(liveSvg, /<circle /);
+  assert.doesNotMatch(liveSvg, /data-spark-empty/);
+
+  // Filters invalid readings out of mixed arrays; only 1 valid -> empty indicator
+  const filteredSingle = wt.renderSparklineSVG([0, -1, 25, Number.NaN]);
+  assert.match(filteredSingle, /data-spark-empty="1"/);
+});
+
+test('quick-switch payload preserves all existing tunnel settings and advanced options', () => {
+  const existingTunnel = {
+    id: 7,
+    name: 'Tehran-DE',
+    purpose: 'edge_traffic',
+    enabled: true,
+    entry_node_id: 2,
+    exit_node_id: 5,
+    carrier: 'wss',
+    reverse_mode: true,
+    bond_mode: 'adaptive',
+    transport_port: 8443,
+    local_bind_port: 18080,
+    metrics_port: 19090,
+    wg_listen_port: 51821,
+    wg_mtu: 1380,
+    advanced: {
+      preset: 'mci',
+      sni: 'cdn.example.com',
+      host: 'ws.example.com',
+      path: '/stream',
+      fingerprint: 'chrome',
+      fake_sni: 'mci.ir',
+      custom_flag: 'keep-me',
+    },
+  };
+
+  // Switching preset preserves carrier and all other advanced keys
+  const presetSwitch = wt.buildQuickSwitchPayload(existingTunnel, { preset: 'blackout' });
+  assert.equal(presetSwitch.carrier, 'wss');
+  assert.equal(presetSwitch.reverse_mode, true);
+  assert.equal(presetSwitch.bond_mode, 'adaptive');
+  assert.equal(presetSwitch.transport_port, 8443);
+  assert.equal(presetSwitch.wg_mtu, 1380);
+  assert.deepEqual(presetSwitch.advanced, {
+    preset: 'blackout',
+    sni: 'cdn.example.com',
+    host: 'ws.example.com',
+    path: '/stream',
+    fingerprint: 'chrome',
+    fake_sni: 'mci.ir',
+    custom_flag: 'keep-me',
+  });
+
+  // Clearing preset removes only preset while preserving all other advanced options
+  const clearPreset = wt.buildQuickSwitchPayload(existingTunnel, { preset: '' });
+  assert.equal('preset' in clearPreset.advanced, false);
+  assert.equal(clearPreset.advanced.sni, 'cdn.example.com');
+  assert.equal(clearPreset.advanced.custom_flag, 'keep-me');
+
+  // Switching carrier preserves preset and all advanced options
+  const carrierSwitch = wt.buildQuickSwitchPayload(existingTunnel, { carrier: 'grpc' });
+  assert.equal(carrierSwitch.carrier, 'grpc');
+  assert.equal(carrierSwitch.advanced.preset, 'mci');
+  assert.equal(carrierSwitch.advanced.path, '/stream');
+  assert.equal(carrierSwitch.advanced.fingerprint, 'chrome');
+
+  // Management tunnel quick-switch locks entry_node_id to 0, clears bond_mode, and omits wg_mtu
+  const mgmtTunnel = {
+    ...existingTunnel,
+    purpose: 'mgmt',
+    entry_node_id: 99,
+    bond_mode: 'balanced',
+  };
+  const mgmtSwitch = wt.buildQuickSwitchPayload(mgmtTunnel, { carrier: 'tls' });
+  assert.equal(mgmtSwitch.entry_node_id, 0);
+  assert.equal(mgmtSwitch.bond_mode, '');
+  assert.equal('wg_mtu' in mgmtSwitch, false);
+  assert.equal(mgmtSwitch.carrier, 'tls');
+  assert.equal(mgmtSwitch.advanced.sni, 'cdn.example.com');
+});
+
+test('speedtest parser, preflight fix helper, handshake age, and log filter behave strictly', () => {
+  wt.setLang('en');
+  assert.equal(wt.parseSpeedtestResult(null).ok, false);
+  assert.equal(wt.parseSpeedtestResult({ error: 'timed out' }).ok, false);
+  assert.equal(wt.parseSpeedtestResult({ error: 'timed out' }).error, 'timed out');
+
+  const sp = wt.parseSpeedtestResult({ mbps: 84.5, duration_ms: 1200, bytes: 12582912, dir: 'down' });
+  assert.equal(sp.ok, true);
+  assert.equal(sp.mbps, 84.5);
+  assert.equal(sp.durationMs, 1200);
+  assert.equal(sp.bytesTotal, 12582912);
+
+  // Derived Mbps from real bytes + duration_s when mbps field omitted
+  const derived = wt.parseSpeedtestResult({ bytes: 10_000_000, duration_s: 2, dir: 'up' });
+  assert.equal(derived.ok, true);
+  assert.equal(derived.mbps, 40);
+  assert.equal(derived.durationMs, 2000);
+
+  assert.equal(wt.needsPreflightFix({ ok: true, has_wg: true, has_ip: true, has_nft: true }), false);
+  assert.equal(wt.needsPreflightFix({ ok: false, has_wg: false }), true);
+  assert.equal(wt.needsPreflightFix({ ok: false, errors: ['wg unavailable'] }), true);
+  assert.match(wt.WG_PREFLIGHT_FIX_CMD, /wireguard-tools/);
+
+  assert.equal(wt.formatHandshakeAge(-1, 0), 'Never');
+  assert.equal(wt.formatHandshakeAge(45, 1700000000), '45 s ago');
+
+  const lines = [
+    { ts: 1000, tunnel: 'dnswt0', line: 'connected via wss' },
+    { ts: 2000, tunnel: 'dnswt0', line: 'retrans timeout on peer' },
+  ];
+  assert.equal(wt.filterLogLines(lines, '').length, 2);
+  assert.equal(wt.filterLogLines(lines, 'WSS').length, 1);
+  assert.equal(wt.filterLogLines(lines, 'missing').length, 0);
+
+  assert.equal(wt.formatCheckDetail(null), '');
+  assert.equal(wt.formatCheckDetail('ok'), 'ok');
+  assert.equal(wt.formatCheckDetail({ installed: true, version: 'v5.0.2' }), 'installed=true · version=v5.0.2');
+  assert.doesNotMatch(wt.formatCheckDetail({ nested: { ok: true } }), /\[object Object\]/);
 });
 
 test('tunnel payload builder enforces backend API contract for edge_traffic and mgmt', () => {
@@ -221,6 +351,22 @@ test('WatTunnel route, navigation, HTML structure, and build output are wired pr
     assert.ok(html.includes(`data-tab="${tab}"`), `tab ${tab} present`);
     assert.ok(html.includes(`data-pane="${tab}"`), `pane ${tab} present`);
   }
+  for (const id of [
+    'wt-kpi-ribbon',
+    'ov-tunnels-grid',
+    'wt-qs-pop',
+    'm-inspect',
+    'ins-tabs',
+    'd-full-run',
+    'd-speed-run',
+    'c-install-all',
+  ]) {
+    assert.ok(html.includes(`id="${id}"`), `Ops Console element #${id} present`);
+  }
+
+  // Verify mixed-L7 WatTunnel filtering in dns.ts
+  const dnsTs = read('../src/pages/dns.ts');
+  assert.match(dnsTs, /targetSet\.has\(t\.entry_node_id\)/);
 
   const distHtmlPath = fileURLToPath(new URL('../../internal/webui/dist/wattunnel.html', import.meta.url));
   assert.ok(existsSync(distHtmlPath), 'npm run build must generate internal/webui/dist/wattunnel.html');

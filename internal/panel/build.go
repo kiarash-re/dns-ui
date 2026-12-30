@@ -65,9 +65,12 @@ func (p *Panel) snapshot() (*snapshot, error) {
 
 func supportsWT(h node.Hello) bool { return h.WatTunnel != nil && h.WatTunnel.Supported }
 
-func (p *Panel) wtTarget(n *store.Node, t store.WatTunnel) bool {
-	if n == nil || t.Purpose != wattunnel.PurposeEdgeTraffic || n.ID != t.EntryNodeID {
+func (p *Panel) wtTarget(g *store.Group, n *store.Node, t store.WatTunnel) bool {
+	if n == nil || t.ID != g.WTTunnelID || t.Purpose != wattunnel.PurposeEdgeTraffic {
 		return false
+	}
+	if n.ID != t.EntryNodeID {
+		return g.Layer == "L7"
 	}
 	if n.Local {
 		return true
@@ -82,10 +85,14 @@ func (p *Panel) wtTarget(n *store.Node, t store.WatTunnel) bool {
 	return false
 }
 
-func wtGroupConf(g *store.Group, t store.WatTunnel) engine.GroupConf {
+func wtGroupConf(g *store.Group, t store.WatTunnel, nodeID int64) engine.GroupConf {
 	c := engine.GroupConf{ID: g.ID, Name: g.Name, Layer: g.Layer, Domains: g.Domains, ExcludeDomains: g.ExcludeDomains, Geosite: g.Geosite, Pool: g.PoolIP, Ports: g.Ports, XrayOutbound: g.XrayOutbound}
 	if g.WTTunnelID > 0 {
 		c.XrayOutbound = ""
+		// Only the Entry tunnels traffic. Other L7 members serve it directly.
+		if g.Layer == "L7" && t.ID == g.WTTunnelID && nodeID != t.EntryNodeID {
+			return c
+		}
 		c.WTTunnelID, c.WTFailOpen = g.WTTunnelID, g.WTFailOpen
 		c.WTTunnelName = t.Name
 		// Keep the ID even while disabled. An unavailable interface makes the
@@ -304,7 +311,7 @@ func (p *Panel) applySnapshot(s *snapshot, throttle []engine.Throttle, pw packet
 		if g.WTTunnelID > 0 {
 			t := s.tunnels[g.WTTunnelID]
 			targetIDs = slices.DeleteFunc(targetIDs, func(id int64) bool {
-				if p.wtTarget(nodeByID[id], t) {
+				if p.wtTarget(g, nodeByID[id], t) {
 					return false
 				}
 				if p.Log != nil {
@@ -502,7 +509,7 @@ func (p *Panel) applySnapshot(s *snapshot, throttle []engine.Throttle, pw packet
 			if !targeted {
 				continue
 			}
-			cfg.Groups = append(cfg.Groups, wtGroupConf(g, s.tunnels[g.WTTunnelID]))
+			cfg.Groups = append(cfg.Groups, wtGroupConf(g, s.tunnels[g.WTTunnelID], n.ID))
 		}
 		if n.Local {
 			if p.Xray != nil {
