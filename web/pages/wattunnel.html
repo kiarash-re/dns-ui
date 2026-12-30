@@ -1,0 +1,546 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>DNS-UI · WatTunnel</title>
+<link rel="stylesheet" href="assets/base.css">
+<link rel="stylesheet" href="assets/console.css">
+<link rel="stylesheet" href="assets/app.css">
+<style>
+.wt-head-meta{ display:flex; align-items:center; gap:8px; flex-wrap:wrap; }
+.wt-sub{ font-size:calc(12.5px*var(--fs)); color:var(--text-2); margin-top:2px; }
+.wt-grid{ display:grid; grid-template-columns:repeat(auto-fit,minmax(210px,1fr)); gap:10px; margin-bottom:14px; }
+.wt-stat{ background:var(--surface); border:1px solid var(--border); border-radius:12px; padding:12px 14px; min-width:0; }
+.wt-stat small{ display:block; font-size:calc(11px*var(--fs)); font-weight:600; color:var(--text-3); margin-bottom:5px; }
+.wt-stat b{ font-family:var(--font-mono); font-size:calc(15px*var(--fs)); font-weight:600; display:flex; align-items:center; gap:6px; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
+.wt-stat .wt-meta{ font-size:calc(11.5px*var(--fs)); color:var(--text-3); margin-top:4px; }
+.wt-sec{ margin-bottom:14px; }
+.wt-card-head{ display:flex; align-items:center; justify-content:space-between; gap:10px; flex-wrap:wrap; padding:12px 16px; border-bottom:1px solid var(--border); }
+.wt-card-head h2{ font-size:calc(14px*var(--fs)); font-weight:600; margin:0; display:flex; align-items:center; gap:7px; }
+.wt-card-body{ padding:14px 16px; }
+.wt-row{ display:flex; gap:8px; align-items:center; flex-wrap:wrap; }
+.wt-row .select, .wt-row .input{ width:auto; min-width:180px; }
+.wt-form-grid{ display:grid; grid-template-columns:repeat(auto-fit,minmax(210px,1fr)); gap:12px; }
+.wt-adv{ border:1px solid var(--border); border-radius:10px; padding:10px 12px; background:var(--surface-2); margin-bottom:12px; }
+.wt-adv > summary{ cursor:pointer; font-size:calc(13px*var(--fs)); font-weight:600; color:var(--text); list-style:none; display:flex; align-items:center; justify-content:space-between; gap:8px; }
+.wt-adv > summary::-webkit-details-marker{ display:none; }
+.wt-adv > summary::after{ content:'▸'; color:var(--text-3); transition:transform var(--dur-fast); }
+.wt-adv[open] > summary::after{ transform:rotate(90deg); }
+.wt-adv-body{ padding-top:12px; margin-top:10px; border-top:1px solid var(--border); }
+.wt-log{ background:var(--bg); border:1px solid var(--border); border-radius:10px; padding:10px 12px; font-family:var(--font-mono); font-size:calc(11.5px*var(--fs)); line-height:1.55; max-height:360px; overflow:auto; white-space:pre-wrap; word-break:break-all; color:var(--text-2); direction:ltr; text-align:left; }
+.wt-stages{ border:1px solid var(--border); border-radius:10px; padding:10px 12px; background:var(--surface-2); margin-top:10px; }
+.wt-stages-head{ display:flex; align-items:center; justify-content:space-between; gap:8px; margin-bottom:8px; font-size:calc(12.5px*var(--fs)); font-weight:600; }
+.wt-stage-list{ display:flex; flex-direction:column; gap:6px; }
+.wt-stage{ display:grid; grid-template-columns:22px minmax(0,1fr) auto; gap:8px; align-items:start; padding:6px 8px; border-radius:8px; background:var(--surface); border:1px solid var(--border); font-size:calc(12px*var(--fs)); }
+.wt-stage.ok{ border-color:color-mix(in srgb,var(--ok) 30%,var(--border)); }
+.wt-stage.failed{ border-color:color-mix(in srgb,var(--error) 45%,var(--border)); background:var(--error-weak); }
+.wt-stage .wt-st-ic{ display:flex; align-items:center; justify-content:center; padding-top:1px; }
+.wt-stage.ok .wt-st-ic{ color:var(--ok); }
+.wt-stage.failed .wt-st-ic{ color:var(--error); }
+.wt-stage .wt-st-msg{ font-family:var(--font-mono); font-size:calc(11px*var(--fs)); color:var(--text-2); margin-top:3px; word-break:break-word; }
+.wt-stage .wt-st-dur{ font-family:var(--font-mono); font-size:calc(11px*var(--fs)); color:var(--text-3); white-space:nowrap; }
+.wt-diag-grid{ display:grid; grid-template-columns:repeat(auto-fit,minmax(200px,1fr)); gap:10px; margin-top:10px; }
+.wt-diag-item{ background:var(--surface-2); border:1px solid var(--border); border-radius:10px; padding:10px 12px; min-width:0; }
+.wt-diag-item small{ display:block; font-size:calc(10.5px*var(--fs)); font-weight:700; letter-spacing:.05em; text-transform:uppercase; color:var(--text-3); margin-bottom:4px; }
+.wt-diag-item b{ font-size:calc(13px*var(--fs)); font-weight:600; display:flex; align-items:center; gap:6px; flex-wrap:wrap; word-break:break-word; }
+.wt-entries{ display:flex; flex-wrap:wrap; gap:4px; margin-top:4px; }
+.wt-actions{ display:inline-flex; gap:2px; align-items:center; flex-wrap:nowrap; }
+.wt-err-line{ font-family:var(--font-mono); font-size:calc(11px*var(--fs)); color:var(--error); margin-top:2px; max-width:260px; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
+.wt-unavail{ color:var(--text-3); font-style:normal; font-weight:500; }
+.wt-dialog{ max-width:680px; }
+.wt-dialog-logs{ max-width:780px; }
+.wt-table-wrap{ overflow-x:auto; }
+@media (max-width:760px){
+  .wt-table-wrap table.lt thead{ display:none; }
+  .wt-table-wrap table.lt, .wt-table-wrap table.lt tbody, .wt-table-wrap table.lt tr, .wt-table-wrap table.lt td{ display:block; width:100%; }
+  .wt-table-wrap table.lt tr{ border-bottom:1px solid var(--border); padding:8px 6px; }
+  .wt-table-wrap table.lt td{ border:0; padding:4px 8px; display:flex; align-items:center; justify-content:space-between; gap:10px; text-align:end; }
+  .wt-table-wrap table.lt td::before{ content:attr(data-label); font-size:calc(11px*var(--fs)); font-weight:600; color:var(--text-3); text-align:start; flex-shrink:0; }
+  .wt-table-wrap table.lt td.empty{ display:block; text-align:center; }
+  .wt-table-wrap table.lt td.empty::before{ content:none; }
+}
+[dir="rtl"] .wt-adv > summary::after{ content:'◂'; }
+[dir="rtl"] .wt-adv[open] > summary::after{ transform:rotate(-90deg); }
+[dir="rtl"] .lt th{ text-align:right; }
+[dir="rtl"] .lt .r{ text-align:left; }
+</style>
+<link rel="stylesheet" href="assets/workspace.css">
+<link rel="stylesheet" href="assets/domain-detail.css">
+</head>
+<body>
+<div class="app">
+  <aside data-rail="wattunnel" data-links></aside>
+  <div class="main">
+    <header data-topbar></header>
+    <main class="content">
+      <div class="head">
+        <div>
+          <h1 data-i18n="wt.title">WatTunnel</h1>
+          <div class="wt-sub" data-i18n="wt.subtitle">Managed multi-carrier WireGuard &amp; management tunnels across your DNS-UI fleet.</div>
+        </div>
+        <div class="btn-row wt-head-meta">
+          <span class="pill pill--off" id="wt-refresh-pill"><span class="dot dot--ok" id="wt-refresh-dot"></span><span id="wt-refresh-label" data-i18n="wt.auto_refresh_on">Live 10s</span></span>
+          <button type="button" class="btn" id="wt-refresh"><svg class="icon icon-14"><use href="#i-refresh"></use></svg><span data-i18n="wt.refresh">Refresh</span></button>
+          <button type="button" class="btn btn--primary" id="wt-create-top"><svg class="icon icon-14"><use href="#i-plus"></use></svg><span data-i18n="wt.create_tunnel">Create Tunnel</span></button>
+        </div>
+      </div>
+
+      <nav class="tabs" id="wt-tabs" role="tablist" aria-label="WatTunnel sections">
+        <button type="button" class="tab on" role="tab" aria-selected="true" data-tab="overview"><svg class="icon icon-14"><use href="#i-activity"></use></svg><span data-i18n="wt.tab.overview">Overview</span></button>
+        <button type="button" class="tab" role="tab" aria-selected="false" data-tab="tunnels"><svg class="icon icon-14"><use href="#i-route"></use></svg><span data-i18n="wt.tab.tunnels">Tunnels</span><b id="wt-tab-tunnels-count">0</b></button>
+        <button type="button" class="tab" role="tab" aria-selected="false" data-tab="exits"><svg class="icon icon-14"><use href="#i-server"></use></svg><span data-i18n="wt.tab.exits">Exit Servers</span><b id="wt-tab-exits-count">0</b></button>
+        <button type="button" class="tab" role="tab" aria-selected="false" data-tab="diagnostics"><svg class="icon icon-14"><use href="#i-shield"></use></svg><span data-i18n="wt.tab.diagnostics">Diagnostics</span></button>
+        <button type="button" class="tab" role="tab" aria-selected="false" data-tab="core"><svg class="icon icon-14"><use href="#i-cpu"></use></svg><span data-i18n="wt.tab.core">Core Management</span></button>
+      </nav>
+
+      <!-- TAB 1: OVERVIEW -->
+      <section class="pane on" data-pane="overview">
+        <section class="c-card flush wt-sec">
+          <div class="wt-card-head">
+            <h2><svg class="icon icon-16"><use href="#i-cpu"></use></svg><span data-i18n="wt.overview.core_title">Core &amp; Fleet Readiness</span></h2>
+            <span id="ov-core-pill"></span>
+          </div>
+          <div class="wt-card-body">
+            <div class="kvg" style="grid-template-columns:repeat(auto-fit,minmax(170px,1fr))">
+              <div><small data-i18n="wt.overview.panel_core">Panel Core</small><b id="ov-core-ver" dir="ltr">—</b></div>
+              <div><small data-i18n="wt.overview.arch">Architecture</small><b id="ov-core-arch" dir="ltr">—</b></div>
+              <div><small data-i18n="wt.overview.running_tunnels">Running Processes</small><b id="ov-core-procs" dir="ltr">—</b></div>
+              <div><small data-i18n="wt.overview.fleet_ready">Fleet Readiness</small><b id="ov-fleet-ready">—</b></div>
+            </div>
+            <div id="ov-core-err" class="callout err" style="margin-top:10px" hidden></div>
+          </div>
+        </section>
+
+        <div class="wt-grid">
+          <div class="wt-stat">
+            <small data-i18n="wt.overview.active_tunnels">Active Tunnels</small>
+            <b id="ov-active">0</b>
+            <div class="wt-meta" id="ov-active-sub">—</div>
+          </div>
+          <div class="wt-stat">
+            <small data-i18n="wt.overview.disconnected_tunnels">Disconnected Tunnels</small>
+            <b id="ov-disconnected">0</b>
+            <div class="wt-meta" id="ov-disabled-sub">—</div>
+          </div>
+          <div class="wt-stat">
+            <small data-i18n="wt.overview.total_traffic">Total Traffic (Up / Down)</small>
+            <b id="ov-traffic" dir="ltr">—</b>
+          </div>
+          <div class="wt-stat">
+            <small data-i18n="wt.overview.throughput">Current Throughput</small>
+            <b id="ov-throughput" dir="ltr">—</b>
+          </div>
+          <div class="wt-stat">
+            <small data-i18n="wt.overview.latency">Latency (RTT)</small>
+            <b id="ov-latency" dir="ltr">—</b>
+          </div>
+          <div class="wt-stat">
+            <small data-i18n="wt.overview.packet_loss">Packet Loss</small>
+            <b id="ov-loss" dir="ltr">—</b>
+          </div>
+        </div>
+
+        <section class="c-card flush wt-sec">
+          <div class="wt-card-head">
+            <h2><svg class="icon icon-16"><use href="#i-file"></use></svg><span data-i18n="wt.overview.recent_events">Recent Failures &amp; Events</span></h2>
+          </div>
+          <div class="wt-table-wrap">
+            <table class="lt">
+              <thead>
+                <tr>
+                  <th data-i18n="wt.overview.col_time">Time</th>
+                  <th data-i18n="wt.overview.col_level">Level</th>
+                  <th data-i18n="wt.overview.col_tunnel">Tunnel</th>
+                  <th data-i18n="wt.overview.col_action">Action</th>
+                  <th data-i18n="wt.overview.col_message">Message</th>
+                </tr>
+              </thead>
+              <tbody id="ov-events"><tr><td colspan="5" class="empty" data-i18n="common.loading">Loading…</td></tr></tbody>
+            </table>
+          </div>
+        </section>
+      </section>
+
+      <!-- TAB 2: TUNNELS -->
+      <section class="pane" data-pane="tunnels">
+        <div class="toolbar">
+          <button type="button" class="chip-f on" data-tfilter="all"><span data-i18n="wt.tunnels.filter_all">All</span><b id="tf-all">0</b></button>
+          <button type="button" class="chip-f" data-tfilter="edge_traffic"><span data-i18n="wt.tunnels.filter_edge">Edge Traffic</span><b id="tf-edge">0</b></button>
+          <button type="button" class="chip-f" data-tfilter="mgmt"><span data-i18n="wt.tunnels.filter_mgmt">Node Management</span><b id="tf-mgmt">0</b></button>
+          <span class="spacer"></span>
+          <button type="button" class="btn btn--primary" id="wt-create-btn"><svg class="icon icon-14"><use href="#i-plus"></use></svg><span data-i18n="wt.create_tunnel">Create Tunnel</span></button>
+        </div>
+
+        <section class="c-card flush wt-sec">
+          <div class="wt-table-wrap">
+            <table class="lt">
+              <thead>
+                <tr>
+                  <th data-i18n="wt.tunnels.col_name">Name</th>
+                  <th data-i18n="wt.tunnels.col_purpose">Purpose</th>
+                  <th data-i18n="wt.tunnels.col_route">Entry → Exit</th>
+                  <th data-i18n="wt.tunnels.col_carrier">Carrier</th>
+                  <th data-i18n="wt.tunnels.col_wg">WireGuard / Subnet</th>
+                  <th data-i18n="wt.tunnels.col_status">Status</th>
+                  <th data-i18n="wt.tunnels.col_live">Latency / Throughput</th>
+                  <th data-i18n="wt.tunnels.col_rev">Revision</th>
+                  <th class="r" data-i18n="wt.tunnels.col_actions">Actions</th>
+                </tr>
+              </thead>
+              <tbody id="wt-tunnels-rows"><tr><td colspan="9" class="empty" data-i18n="common.loading">Loading…</td></tr></tbody>
+            </table>
+          </div>
+        </section>
+      </section>
+
+      <!-- TAB 3: EXIT SERVERS -->
+      <section class="pane" data-pane="exits">
+        <section class="c-card flush wt-sec">
+          <div class="wt-card-head">
+            <div>
+              <h2><svg class="icon icon-16"><use href="#i-server"></use></svg><span data-i18n="wt.exits.title">Managed Exit Servers</span></h2>
+              <div class="c-sub" data-i18n="wt.exits.subtitle">Nodes with the WatTunnel Exit role enabled and their authorized Entry connections.</div>
+            </div>
+          </div>
+          <div class="wt-table-wrap">
+            <table class="lt">
+              <thead>
+                <tr>
+                  <th data-i18n="wt.exits.col_node">Node</th>
+                  <th data-i18n="wt.exits.col_health">Health</th>
+                  <th data-i18n="wt.exits.col_exit_ip">Observed Exit IP</th>
+                  <th data-i18n="wt.exits.col_entries">Connected Entry Nodes</th>
+                  <th data-i18n="wt.exits.col_traffic">Traffic (Up / Down)</th>
+                  <th data-i18n="wt.exits.col_core">Core Version</th>
+                  <th data-i18n="wt.exits.col_resources">CPU / RAM</th>
+                </tr>
+              </thead>
+              <tbody id="wt-exits-rows"><tr><td colspan="7" class="empty" data-i18n="common.loading">Loading…</td></tr></tbody>
+            </table>
+          </div>
+        </section>
+      </section>
+
+      <!-- TAB 4: DIAGNOSTICS -->
+      <section class="pane" data-pane="diagnostics">
+        <section class="c-card flush wt-sec">
+          <div class="wt-card-head">
+            <div>
+              <h2><svg class="icon icon-16"><use href="#i-shield"></use></svg><span data-i18n="wt.diag.title">Tunnel Diagnostics</span></h2>
+              <div class="c-sub" data-i18n="wt.diag.subtitle">Run live verification probes directly against Entry and Exit nodes without fabricating metrics.</div>
+            </div>
+          </div>
+          <div class="wt-card-body">
+            <div class="wt-form-grid">
+              <div class="field">
+                <label for="d-tunnel" data-i18n="wt.diag.select_tunnel">Target Tunnel</label>
+                <select class="select" id="d-tunnel"></select>
+              </div>
+              <div class="field">
+                <label for="d-type" data-i18n="wt.diag.select_type">Diagnostic Test</label>
+                <select class="select" id="d-type">
+                  <option value="connectivity" data-i18n="wt.diag.type.connectivity">Connectivity</option>
+                  <option value="carrier" data-i18n="wt.diag.type.carrier">Carrier Capabilities</option>
+                  <option value="speedtest" data-i18n="wt.diag.type.speedtest">Speed Test</option>
+                  <option value="mtu" data-i18n="wt.diag.type.mtu">MTU / Echo</option>
+                  <option value="wg_handshake" data-i18n="wt.diag.type.wg_handshake">WireGuard Handshake</option>
+                  <option value="routing" data-i18n="wt.diag.type.routing">Routing Verification</option>
+                  <option value="exit_ip" data-i18n="wt.diag.type.exit_ip">Exit IP Verification</option>
+                  <option value="firewall" data-i18n="wt.diag.type.firewall">Firewall Diagnostics</option>
+                </select>
+              </div>
+              <div class="field" id="d-speed-dir-wrap" hidden>
+                <label for="d-speed-dir" data-i18n="wt.diag.speed_dir">Direction</label>
+                <select class="select" id="d-speed-dir">
+                  <option value="down" data-i18n="wt.diag.speed_down">Download (Exit → Entry)</option>
+                  <option value="up" data-i18n="wt.diag.speed_up">Upload (Entry → Exit)</option>
+                </select>
+              </div>
+              <div class="field" id="d-speed-mb-wrap" hidden>
+                <label for="d-speed-mb" data-i18n="wt.diag.speed_mb">Payload (MiB)</label>
+                <input class="input mono" dir="ltr" type="number" id="d-speed-mb" min="1" max="256" value="8">
+              </div>
+            </div>
+            <div class="btn-row" style="margin-top:12px">
+              <button type="button" class="btn btn--primary" id="d-run"><svg class="icon icon-14"><use href="#i-activity"></use></svg><span data-i18n="wt.diag.run">Run Diagnostic</span></button>
+            </div>
+          </div>
+        </section>
+
+        <section class="c-card flush wt-sec">
+          <div class="wt-card-head">
+            <h2><svg class="icon icon-16"><use href="#i-check"></use></svg><span data-i18n="wt.diag.result_title">Diagnostic Result</span></h2>
+            <span id="d-result-pill"></span>
+          </div>
+          <div class="wt-card-body" id="d-result-body">
+            <div class="empty" data-i18n="wt.diag.result_empty">Select a tunnel and diagnostic test, then click "Run Diagnostic".</div>
+          </div>
+        </section>
+      </section>
+
+      <!-- TAB 5: CORE MANAGEMENT -->
+      <section class="pane" data-pane="core">
+        <section class="c-card flush wt-sec">
+          <div class="wt-card-head">
+            <h2><svg class="icon icon-16"><use href="#i-server"></use></svg><span data-i18n="wt.core.targets_title">Core Targets (Panel &amp; Fleet)</span></h2>
+            <div class="wt-row">
+              <label for="c-target" class="lbl" data-i18n="wt.core.select_target">Active Target</label>
+              <select class="select" id="c-target" style="min-width:190px"></select>
+              <button type="button" class="btn btn--danger" id="c-rollback" disabled><svg class="icon icon-14"><use href="#i-refresh"></use></svg><span data-i18n="wt.core.rollback_btn">Rollback Core</span></button>
+            </div>
+          </div>
+          <div class="wt-table-wrap">
+            <table class="lt">
+              <thead>
+                <tr>
+                  <th data-i18n="wt.core.col_target">Host</th>
+                  <th data-i18n="wt.core.col_installed">Core Status</th>
+                  <th data-i18n="wt.core.col_version">Installed Version</th>
+                  <th data-i18n="wt.core.col_arch">Architecture</th>
+                  <th data-i18n="wt.core.col_service">Tunnels Running</th>
+                  <th data-i18n="wt.core.col_rollback">Rollback Slot</th>
+                  <th data-i18n="wt.core.col_preflight">WireGuard Preflight</th>
+                </tr>
+              </thead>
+              <tbody id="c-targets-rows"><tr><td colspan="7" class="empty" data-i18n="common.loading">Loading…</td></tr></tbody>
+            </table>
+          </div>
+        </section>
+
+        <section class="c-card flush wt-sec">
+          <div class="wt-card-head">
+            <h2><svg class="icon icon-16"><use href="#i-download"></use></svg><span data-i18n="wt.core.releases_title">Upstream Releases</span></h2>
+            <button type="button" class="btn" id="c-fetch-releases"><svg class="icon icon-14"><use href="#i-refresh"></use></svg><span data-i18n="wt.core.fetch_releases">Fetch Releases</span></button>
+          </div>
+          <div class="wt-table-wrap">
+            <table class="lt">
+              <thead>
+                <tr>
+                  <th data-i18n="wt.core.col_release_tag">Version</th>
+                  <th data-i18n="wt.core.col_release_asset">Asset</th>
+                  <th data-i18n="wt.core.col_release_size">Size</th>
+                  <th data-i18n="wt.core.col_release_date">Published</th>
+                  <th class="r"></th>
+                </tr>
+              </thead>
+              <tbody id="c-releases-rows"><tr><td colspan="5" class="empty" data-i18n="wt.core.releases_empty">Click "Fetch Releases" to load verified upstream WatTunnel builds for this architecture.</td></tr></tbody>
+            </table>
+          </div>
+        </section>
+
+        <section class="c-card flush wt-sec">
+          <div class="wt-card-head">
+            <h2><svg class="icon icon-16"><use href="#i-upload"></use></svg><span data-i18n="wt.core.upload_title">Offline Binary Upload</span></h2>
+          </div>
+          <div class="wt-card-body">
+            <div class="help" style="margin-bottom:12px" data-i18n="wt.core.upload_hint">Upload a Linux ELF wattun binary directly to the selected target (pushed over mTLS for remote nodes without GitHub access).</div>
+            <div class="wt-form-grid">
+              <div class="field">
+                <label for="c-upload-file" data-i18n="wt.core.upload_file">Binary File</label>
+                <input type="file" class="input" id="c-upload-file">
+              </div>
+              <div class="field">
+                <label for="c-upload-sha" data-i18n="wt.core.upload_sha">Expected SHA-256 (optional)</label>
+                <input type="text" class="input mono" dir="ltr" id="c-upload-sha" data-i18n-placeholder="wt.core.upload_sha_ph" placeholder="64-character hex digest (optional)" autocomplete="off">
+              </div>
+            </div>
+            <div class="btn-row" style="margin-top:12px">
+              <button type="button" class="btn btn--primary" id="c-upload-btn"><svg class="icon icon-14"><use href="#i-upload"></use></svg><span data-i18n="wt.core.upload_btn">Upload &amp; Activate</span></button>
+            </div>
+          </div>
+        </section>
+
+        <section class="c-card flush wt-sec">
+          <div class="wt-card-head">
+            <h2><svg class="icon icon-16"><use href="#i-sliders"></use></svg><span data-i18n="wt.core.settings_title">Core Settings</span></h2>
+            <button type="button" class="btn btn--primary" id="c-settings-save"><span data-i18n="wt.core.save_settings">Save Settings</span></button>
+          </div>
+          <div class="wt-card-body">
+            <div class="wt-form-grid">
+              <div class="field">
+                <label for="cs-repo" data-i18n="wt.core.set_repo">GitHub Repository</label>
+                <input class="input mono" dir="ltr" id="cs-repo" placeholder="JohnWatsoon/WatTunnel">
+              </div>
+              <div class="field">
+                <label for="cs-pinned" data-i18n="wt.core.set_pinned">Pinned Version</label>
+                <input class="input mono" dir="ltr" id="cs-pinned" placeholder="v5.0.2">
+              </div>
+              <div class="field">
+                <label for="cs-mirror" data-i18n="wt.core.set_mirror">Mirror / Proxy URL</label>
+                <input class="input mono" dir="ltr" id="cs-mirror" data-i18n-placeholder="wt.core.set_mirror_ph" placeholder="Optional (https://mirror/ or socks5://host:port)">
+              </div>
+              <div class="field">
+                <label for="cs-mtu" data-i18n="wt.core.set_mtu">Default WireGuard MTU</label>
+                <input class="input mono" dir="ltr" type="number" id="cs-mtu" min="1280" max="1420" value="1360">
+              </div>
+              <div class="field">
+                <label for="cs-log" data-i18n="wt.core.set_log_level">Log Level</label>
+                <select class="select" id="cs-log">
+                  <option value="error">error</option>
+                  <option value="warn">warn</option>
+                  <option value="info">info</option>
+                  <option value="debug">debug</option>
+                </select>
+              </div>
+              <div class="field">
+                <label data-i18n="wt.core.set_auto_heal">Auto-Heal Tunnels</label>
+                <div style="display:flex;align-items:center;gap:10px;padding-top:6px">
+                  <label class="switch"><input type="checkbox" id="cs-autoheal"><i></i></label>
+                  <span class="help" data-i18n="wt.core.set_auto_heal_hint">Automatically reconcile and restart unhealthy WatTunnel instances.</span>
+                </div>
+              </div>
+            </div>
+          </div>
+        </section>
+      </section>
+    </main>
+  </div>
+</div>
+
+<!-- Create / Edit Tunnel Modal -->
+<div class="modal" id="m-tunnel" hidden>
+  <div class="dialog wt-dialog" role="dialog" aria-modal="true" aria-labelledby="t-modal-title">
+    <div class="dialog-head">
+      <h2 id="t-modal-title" data-i18n="wt.modal.create_title">Create WatTunnel</h2>
+      <button type="button" class="icon-btn" data-close aria-label="Close"><svg class="icon icon-16"><use href="#i-x"></use></svg></button>
+    </div>
+    <div class="dialog-body">
+      <div class="frow">
+        <label class="mid" for="t-enabled" data-i18n="wt.modal.enabled">Enabled</label>
+        <div><label class="switch"><input type="checkbox" id="t-enabled" checked><i></i></label></div>
+      </div>
+      <div class="frow">
+        <label for="t-name" data-i18n="wt.modal.name">Tunnel Name</label>
+        <div><input class="input" id="t-name" data-i18n-placeholder="wt.modal.name_ph" placeholder="e.g. Tehran-Germany"></div>
+      </div>
+      <div class="frow">
+        <label for="t-purpose" data-i18n="wt.modal.purpose">Purpose</label>
+        <div>
+          <select class="select" id="t-purpose">
+            <option value="edge_traffic" data-i18n="wt.modal.purpose_edge">Edge Traffic (WireGuard over WatTunnel)</option>
+            <option value="mgmt" data-i18n="wt.modal.purpose_mgmt">Node Management (mTLS over WatTunnel TCP)</option>
+          </select>
+          <div class="hint" id="t-purpose-lock" hidden data-i18n="wt.modal.purpose_lock_hint">Purpose and endpoints cannot be changed after creation. Create a new tunnel instead.</div>
+        </div>
+      </div>
+      <div class="frow">
+        <label for="t-entry" data-i18n="wt.modal.entry_node">Entry Node</label>
+        <div>
+          <select class="select" id="t-entry"></select>
+          <div class="hint" id="t-mgmt-entry-hint" hidden data-i18n="wt.modal.mgmt_entry_hint">Management tunnels always originate from the Panel host.</div>
+        </div>
+      </div>
+      <div class="frow">
+        <label for="t-exit" data-i18n="wt.modal.exit_node">Exit Node</label>
+        <div><select class="select" id="t-exit"></select></div>
+      </div>
+      <div class="frow">
+        <label for="t-carrier" data-i18n="wt.modal.carrier">Carrier</label>
+        <div>
+          <select class="select mono" dir="ltr" id="t-carrier"></select>
+          <div class="hint" id="t-carrier-hint"></div>
+        </div>
+      </div>
+
+      <details class="wt-adv" id="t-adv-details">
+        <summary data-i18n="wt.modal.advanced_summary">Advanced Settings</summary>
+        <div class="wt-adv-body">
+          <div class="frow">
+            <label class="mid" for="t-reverse" data-i18n="wt.modal.reverse_mode">Reverse Mode</label>
+            <div>
+              <label class="switch"><input type="checkbox" id="t-reverse"><i></i></label>
+              <div class="hint" id="t-reverse-hint" data-i18n="wt.modal.reverse_hint">Exit dials Entry (useful when Entry is behind strict NAT/filtering). Forces single session.</div>
+            </div>
+          </div>
+          <div class="frow" id="t-bond-row">
+            <label for="t-bond" data-i18n="wt.modal.bond_mode">Bond Mode</label>
+            <div>
+              <select class="select" id="t-bond">
+                <option value="" data-i18n="wt.modal.bond_none">Default (no bonding)</option>
+                <option value="balanced" data-i18n="wt.modal.bond_balanced">Balanced</option>
+                <option value="active-backup" data-i18n="wt.modal.bond_active_backup">Active-Backup</option>
+                <option value="replicate" data-i18n="wt.modal.bond_replicate">Replicate</option>
+                <option value="adaptive" data-i18n="wt.modal.bond_adaptive">Adaptive</option>
+              </select>
+            </div>
+          </div>
+          <div class="frow">
+            <label for="t-preset" data-i18n="wt.modal.preset">Anti-Censorship Preset</label>
+            <div><select class="select mono" dir="ltr" id="t-preset"></select></div>
+          </div>
+          <div class="wt-form-grid" style="margin-bottom:12px">
+            <div class="field">
+              <label for="t-port" data-i18n="wt.modal.transport_port">Transport Port</label>
+              <input class="input mono" dir="ltr" type="number" id="t-port" min="0" max="65535" data-i18n-placeholder="wt.modal.transport_port_ph" placeholder="0 (auto)">
+            </div>
+            <div class="field" id="t-mtu-field">
+              <label for="t-mtu" data-i18n="wt.modal.wg_mtu">WireGuard MTU</label>
+              <input class="input mono" dir="ltr" type="number" id="t-mtu" min="1280" max="1420" value="1360">
+              <div class="help" data-i18n="wt.modal.wg_mtu_hint">Valid range: 1280–1420 (default 1360).</div>
+            </div>
+          </div>
+          <div class="wt-form-grid">
+            <div class="field">
+              <label for="t-sni" data-i18n="wt.modal.sni">SNI</label>
+              <input class="input mono" dir="ltr" id="t-sni" placeholder="example.com">
+            </div>
+            <div class="field">
+              <label for="t-host" data-i18n="wt.modal.host">HTTP Host</label>
+              <input class="input mono" dir="ltr" id="t-host" placeholder="cdn.example.com">
+            </div>
+            <div class="field">
+              <label for="t-path" data-i18n="wt.modal.path">Path</label>
+              <input class="input mono" dir="ltr" id="t-path" placeholder="/ws">
+            </div>
+            <div class="field">
+              <label for="t-fp" data-i18n="wt.modal.fingerprint">TLS Fingerprint</label>
+              <input class="input mono" dir="ltr" id="t-fp" placeholder="chrome">
+            </div>
+            <div class="field">
+              <label for="t-fakesni" data-i18n="wt.modal.fake_sni">Fake SNI</label>
+              <input class="input mono" dir="ltr" id="t-fakesni" placeholder="www.cloudflare.com">
+            </div>
+          </div>
+        </div>
+      </details>
+
+      <div id="t-deploy-box" hidden></div>
+    </div>
+    <div class="dialog-foot">
+      <button type="button" class="btn" data-close data-i18n="common.close">Close</button>
+      <button type="button" class="btn btn--primary" id="t-save" data-i18n="wt.modal.save_create">Create &amp; Provision</button>
+    </div>
+  </div>
+</div>
+
+<!-- Tunnel Logs Modal -->
+<div class="modal" id="m-logs" hidden>
+  <div class="dialog wt-dialog-logs" role="dialog" aria-modal="true" aria-labelledby="l-modal-title">
+    <div class="dialog-head">
+      <h2 id="l-modal-title">Tunnel Logs</h2>
+      <button type="button" class="icon-btn" data-close aria-label="Close"><svg class="icon icon-16"><use href="#i-x"></use></svg></button>
+    </div>
+    <div class="dialog-body">
+      <div class="toolbar" style="margin-bottom:10px">
+        <div class="seg" id="l-tabs">
+          <button type="button" class="on" data-ltab="entry" data-i18n="wt.logs.tab_entry">Entry Logs</button>
+          <button type="button" data-ltab="exit" data-i18n="wt.logs.tab_exit">Exit Logs</button>
+          <button type="button" data-ltab="events" data-i18n="wt.logs.tab_events">Events</button>
+        </div>
+        <span class="spacer"></span>
+        <button type="button" class="btn" id="l-copy"><svg class="icon icon-14"><use href="#i-copy"></use></svg><span data-i18n="common.copy">Copy</span></button>
+        <button type="button" class="btn" id="l-refresh"><svg class="icon icon-14"><use href="#i-refresh"></use></svg><span data-i18n="common.refresh">Refresh</span></button>
+      </div>
+      <div id="l-err" class="callout err" style="margin-bottom:8px" hidden></div>
+      <pre class="wt-log" id="l-viewer" dir="ltr">No log lines captured yet.</pre>
+    </div>
+    <div class="dialog-foot">
+      <button type="button" class="btn" data-close data-i18n="common.close">Close</button>
+    </div>
+  </div>
+</div>
+
+<script src="assets/js/wattunnel.js"></script>
+</body>
+</html>

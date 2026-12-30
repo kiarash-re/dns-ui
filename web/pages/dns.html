@@ -11,7 +11,7 @@
 <style>
 .chips{ display:flex; gap:4px; flex-wrap:wrap; max-width:440px; }
 .chips .more{ font-size:calc(11.5px*var(--fs)); color:var(--text-3); align-self:center; margin-left:2px; }
-.fwd{ display:inline-flex; align-items:center; gap:6px; font-family:var(--font-mono); font-size:calc(12.5px*var(--fs)); }
+.fwd{ display:inline-flex; flex-wrap:wrap; align-items:center; gap:6px; font-family:var(--font-mono); font-size:calc(12.5px*var(--fs)); }
 .fwd-sub{ font-family:var(--font-mono); font-size:calc(11.5px*var(--fs)); color:var(--text-3); margin-top:3px; }
 .fwd-sub b{ color:var(--s3); font-weight:600; }
 .off td{ opacity:.5; } .off td:first-child{ opacity:1; }
@@ -394,10 +394,25 @@
           <div class="l7-list" id="f-node-list"></div>
         </div>
       </div></div>
-      <div class="frow reveal" id="r-xray" hidden><label for="f-xray">Xray tunnel</label><div>
-        <select class="select" id="f-xray"></select>
-        <div class="hint">Route this group's traffic out through Xray-core instead of direct. Layer 7 picks the chosen outbound; Layer 4 routes through the TUN interface.</div>
+      <div class="frow"><label for="f-outbound" data-out-fa="مسیر خروجی">Outbound</label><div>
+        <select class="select" id="f-outbound">
+          <option value="direct" data-out-fa="مستقیم">Direct</option>
+          <option value="xray">Xray</option>
+          <option value="wattunnel">WatTunnel</option>
+        </select>
       </div></div>
+      <div class="frow reveal" id="r-xray" hidden><label for="f-xray" data-out-fa="خروجی Xray">Xray outbound</label><div>
+        <select class="select" id="f-xray"></select>
+        <div class="hint" data-out-fa="لایه ۷ از خروجی انتخاب‌شده و لایه ۴ از رابط TUN استفاده می‌کند.">Layer 7 uses the selected outbound. Layer 4 uses the TUN interface.</div>
+      </div></div>
+      <div class="frow reveal" id="r-wt" hidden><label for="f-wt-tunnel" data-out-fa="تونل ترافیک">Traffic tunnel</label><div>
+        <select class="select" id="f-wt-tunnel" aria-describedby="f-outbound-warning"></select>
+        <label class="l7-all" style="margin-top:10px"><input type="checkbox" id="f-wt-fail-open"><span>
+          <b data-out-fa="اجازه اتصال مستقیم هنگام خرابی (Fail-Open)">Allow direct fallback on failure (Fail-Open)</b>
+          <small data-out-fa="به‌طور پیش‌فرض هنگام قطع تونل، ترافیک مسدود می‌شود. فعال کردن این گزینه آدرس IP نود ورودی را آشکار می‌کند.">By default, the kill switch blocks traffic if the tunnel fails. Direct fallback exposes the Entry node’s IP.</small>
+        </span></label>
+      </div></div>
+      <div class="callout warn" id="f-outbound-warning" role="status" hidden></div>
       <div class="frow reveal" id="r-ports"><label>Ports</label><div>
         <div id="f-ports" class="prows"></div>
         <button type="button" class="btn btn--ghost" id="f-port-add" style="margin-top:4px;padding-left:2px"><svg class="icon icon-14"><use href="#i-plus"></use></svg>Add port</button>

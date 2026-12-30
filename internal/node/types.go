@@ -4,6 +4,7 @@ import (
 	"errors"
 
 	"github.com/Sir-MmD/dns-ui/internal/engine"
+	"github.com/Sir-MmD/dns-ui/internal/wattunnel"
 	"github.com/Sir-MmD/dns-ui/internal/xray"
 )
 
@@ -115,4 +116,105 @@ type RelayLearnRequest struct {
 type RelayActivateRequest struct {
 	NodeID   int64 `json:"node_id"`
 	ClientID int64 `json:"client_id"`
+}
+
+type WatTunnelHelloStatus struct {
+	Supported      bool   `json:"supported"`
+	CoreInstalled  bool   `json:"core_installed"`
+	CoreVersion    string `json:"core_version"`
+	RunningTunnels int    `json:"running_tunnels"`
+	TotalTunnels   int    `json:"total_tunnels"`
+	WGReady        bool   `json:"wg_ready"`
+	MgmtActive     bool   `json:"mgmt_active"`
+}
+
+type WatTunnelStatusResponse struct {
+	Core         wattunnel.CoreStatus            `json:"core"`
+	Tunnels      []wattunnel.TunnelRuntimeStatus `json:"tunnels"`
+	WGPreflight  wattunnel.WGPreflightResult     `json:"wg_preflight"`
+	WGInterfaces []wattunnel.WGStatus            `json:"wg_interfaces"`
+	Error        string                          `json:"error,omitempty"`
+}
+
+type WatTunnelInstallRequest struct {
+	Repo    string `json:"repo,omitempty"`
+	Version string `json:"version,omitempty"`
+	Mirror  string `json:"mirror,omitempty"`
+	URL     string `json:"url,omitempty"`
+	SHA256  string `json:"sha256,omitempty"`
+}
+
+type WatTunnelEdgeRouting struct {
+	Slot     int    `json:"slot"`
+	ExitWGIP string `json:"exit_wg_ip"`
+}
+
+type WatTunnelExitNetworking struct {
+	Enabled      bool     `json:"enabled"`
+	EdgeInnerIPs []string `json:"edge_inner_ips,omitempty"`
+}
+
+// Key is the WatTunnel shared secret, sent over mTLS only. WGSpec has
+// public peer material only. The node owns its WireGuard private key.
+type WatTunnelEnsureRequest struct {
+	Config         wattunnel.TunnelConfig   `json:"config"`
+	Key            string                   `json:"key"`
+	WGConfig       *wattunnel.WGSpec        `json:"wg_config,omitempty"`
+	EdgeRouting    *WatTunnelEdgeRouting    `json:"edge_routing,omitempty"`
+	ExitNetworking *WatTunnelExitNetworking `json:"exit_networking,omitempty"`
+}
+
+type WatTunnelEnsureResponse struct {
+	OK            bool                          `json:"ok"`
+	WGPublicKey   string                        `json:"wg_public_key,omitempty"`
+	RuntimeStatus wattunnel.TunnelRuntimeStatus `json:"runtime_status"`
+	WGStatus      *wattunnel.WGStatus           `json:"wg_status,omitempty"`
+	Error         string                        `json:"error,omitempty"`
+}
+
+type WatTunnelLogsResponse struct {
+	Lines []wattunnel.LogLine `json:"lines"`
+}
+
+type WGKeyRequest struct {
+	Interface string `json:"interface"`
+}
+type WGKeyResponse struct {
+	PublicKey string `json:"public_key"`
+}
+
+type WatTunnelExitIPRequest struct {
+	Interface string `json:"interface"`
+	Slot      int    `json:"slot,omitempty"`
+}
+type WatTunnelExitIPResponse struct {
+	ExitIP         string                         `json:"exit_ip,omitempty"`
+	LatencyMS      *int64                         `json:"latency_ms,omitempty"`
+	WGStatus       *wattunnel.WGStatus            `json:"wg_status,omitempty"`
+	Routing        *wattunnel.RoutingVerification `json:"routing,omitempty"`
+	Firewall       *wattunnel.ExitNetVerification `json:"firewall,omitempty"`
+	EdgeFirewallOK *bool                          `json:"edge_firewall_ok,omitempty"`
+	Error          string                         `json:"error,omitempty"`
+}
+
+type WatTunnelSpeedtestRequest struct {
+	Name string `json:"name"`
+	Dir  string `json:"dir"`
+	MB   int    `json:"mb"`
+}
+
+type MgmtWatTunnelApplyRequest struct {
+	Config           wattunnel.TunnelConfig `json:"config"`
+	Key              string                 `json:"key"`
+	Staged           bool                   `json:"staged,omitempty"`
+	CommitTimeoutSec int                    `json:"commit_timeout_sec,omitempty"`
+}
+
+type MgmtWatTunnelStatusResponse struct {
+	Configured      bool                           `json:"configured"`
+	Committed       *wattunnel.TunnelConfig        `json:"committed,omitempty"`
+	Staged          *wattunnel.TunnelConfig        `json:"staged,omitempty"`
+	StagedExpiresAt int64                          `json:"staged_expires_at,omitempty"`
+	RuntimeStatus   *wattunnel.TunnelRuntimeStatus `json:"runtime_status,omitempty"`
+	Error           string                         `json:"error,omitempty"`
 }

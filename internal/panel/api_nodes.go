@@ -417,9 +417,13 @@ func (w *webServer) getNode(rw http.ResponseWriter, r *http.Request) {
 }
 
 func (w *webServer) saveNode(rw http.ResponseWriter, r *http.Request) {
+	w.p.wtMu.Lock()
+	defer w.p.wtMu.Unlock()
 	var in struct {
 		store.Node
 		Settings *store.NodeMgmtSettings `json:"mgmt_settings"`
+		Entry    *bool                   `json:"wt_entry"`
+		Exit     *bool                   `json:"wt_exit"`
 	}
 	if err := readJSON(r, &in); err != nil {
 		writeErr(rw, 400, err.Error())
@@ -447,6 +451,10 @@ func (w *webServer) saveNode(rw http.ResponseWriter, r *http.Request) {
 			writeErr(rw, 400, "enter the node's public IPv4 address")
 			return
 		}
+		if n.EffectiveMgmtMode() == store.MgmtModeWatTunnel && (a.String() != n.Addr || in.APIPort > 0 && in.APIPort != n.APIPort) {
+			writeErr(rw, 409, "disconnect management WatTunnel before changing node address or API port")
+			return
+		}
 		n.Addr = a.String()
 		if in.APIPort > 0 && in.APIPort < 65536 {
 			n.APIPort = in.APIPort
@@ -470,7 +478,20 @@ func (w *webServer) saveNode(rw http.ResponseWriter, r *http.Request) {
 		}
 		n.MgmtPort = in.MgmtPort
 		mgmtMode := strings.ToLower(strings.TrimSpace(in.MgmtMode))
+		if n.EffectiveMgmtMode() == store.MgmtModeWatTunnel {
+			if mgmtMode != "" && mgmtMode != store.MgmtModeWatTunnel {
+				writeErr(rw, 409, "use the WatTunnel disconnect endpoint to verify fallback first")
+				return
+			}
+			mgmtMode = store.MgmtModeWatTunnel
+		}
 		switch mgmtMode {
+		case store.MgmtModeWatTunnel:
+			// Config, PSK and verified state are owned by the staged management API.
+			if n.EffectiveMgmtMode() != mgmtMode || !n.MgmtWT.Enabled {
+				writeErr(rw, 400, "use the WatTunnel apply endpoint to enable management")
+				return
+			}
 		case "", store.MgmtModeDirect:
 			n.MgmtMode = store.MgmtModeDirect
 			n.MgmtXrayTag = ""
@@ -511,7 +532,7 @@ func (w *webServer) saveNode(rw http.ResponseWriter, r *http.Request) {
 			n.MgmtMode = mgmtMode
 			n.MgmtXrayTag = ""
 		default:
-			writeErr(rw, 400, "management mode must be direct, xray, gre4 or gre6")
+			writeErr(rw, 400, "management mode must be direct, xray, gre4, gre6 or wattunnel")
 			return
 		}
 	}
@@ -525,11 +546,17 @@ func (w *webServer) saveNode(rw http.ResponseWriter, r *http.Request) {
 	n.Enabled = in.Enabled || n.Local
 	n.L7, n.L4 = in.L7, in.L4
 	n.Xray = in.Xray
+	if in.Entry != nil {
+		n.WTEntry = *in.Entry
+	}
+	if in.Exit != nil {
+		n.WTExit = *in.Exit
+	}
 	n.Drain = in.Drain
 	if !n.Local {
 		n.DNS = in.DNS
-		if !n.L7 && !n.L4 && !n.DNS && !n.Xray {
-			writeErr(rw, 400, "choose at least one role: Layer 7, Layer 4, DNS Server or Xray")
+		if !n.L7 && !n.L4 && !n.DNS && !n.Xray && !n.WTEntry && !n.WTExit {
+			writeErr(rw, 400, "choose at least one role: Layer 7, Layer 4, DNS Server, Xray, WatTunnel Entry or Exit")
 			return
 		}
 	}
@@ -673,6 +700,8 @@ func layers(n *store.Node) string {
 }
 
 func (w *webServer) toggleNode(rw http.ResponseWriter, r *http.Request) {
+	w.p.wtMu.Lock()
+	defer w.p.wtMu.Unlock()
 	var in struct {
 		Enabled *bool `json:"enabled"`
 		Drain   *bool `json:"drain"`
@@ -702,10 +731,23 @@ func (w *webServer) toggleNode(rw http.ResponseWriter, r *http.Request) {
 }
 
 func (w *webServer) deleteNode(rw http.ResponseWriter, r *http.Request) {
+	w.p.wtMu.Lock()
+	defer w.p.wtMu.Unlock()
 	n, err := w.p.DB.Node(pathID(r))
 	if err != nil || n.Local {
 		writeErr(rw, 404, "no such node")
 		return
+	}
+	tunnels, err := w.p.DB.ListWatTunnels(r.Context())
+	if err != nil {
+		writeErr(rw, 500, err.Error())
+		return
+	}
+	for _, t := range tunnels {
+		if t.EntryNodeID == n.ID || t.ExitNodeID == n.ID {
+			writeErr(rw, 409, "delete WatTunnel "+t.Name+" before removing this node")
+			return
+		}
 	}
 	w.p.forgetPendingCerts(n.ID)
 	if err := w.p.DB.DeleteNode(n.ID); err != nil {

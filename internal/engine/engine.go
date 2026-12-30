@@ -31,15 +31,21 @@ import (
 
 // GroupConf is a DNS group forwarded through this engine.
 type GroupConf struct {
-	ID             int64        `json:"id"`
-	Name           string       `json:"name"`
-	Layer          string       `json:"layer"`
-	Domains        []string     `json:"domains"`
-	Geosite        []string     `json:"geosite"`
-	ExcludeDomains []string     `json:"exclude_domains,omitempty"`
-	Pool           string       `json:"pool,omitempty"`
-	Ports          []store.Port `json:"ports,omitempty"`
-	XrayOutbound   string       `json:"xray_outbound,omitempty"`
+	ID              int64        `json:"id"`
+	Name            string       `json:"name"`
+	Layer           string       `json:"layer"`
+	Domains         []string     `json:"domains"`
+	Geosite         []string     `json:"geosite"`
+	ExcludeDomains  []string     `json:"exclude_domains,omitempty"`
+	Pool            string       `json:"pool,omitempty"`
+	Ports           []store.Port `json:"ports,omitempty"`
+	XrayOutbound    string       `json:"xray_outbound,omitempty"`
+	WTTunnelID      int64        `json:"wt_tunnel_id,omitempty"`
+	WTTunnelSlot    int          `json:"wt_tunnel_slot,omitempty"`
+	WTTunnelIface   string       `json:"wt_tunnel_iface,omitempty"`
+	WTTunnelName    string       `json:"wt_tunnel_name,omitempty"`
+	WTTunnelLocalIP string       `json:"wt_tunnel_local_ip,omitempty"`
+	WTFailOpen      bool         `json:"wt_fail_open,omitempty"`
 }
 
 // ClientConf is a whitelist client as the engine sees it.
@@ -167,6 +173,8 @@ type Engine struct {
 	acme          func(host, path string) ([]byte, bool) // answers HTTP-01 challenges on port 80 (panel only)
 	xrayDial      func(ctx context.Context, tag, addr string) (net.Conn, string, error)
 	xrayActiveTag func() string
+	wtDial        func(ctx context.Context, g GroupConf, addr string) (net.Conn, error)
+	dialDirect    func(network, address string, timeout time.Duration) (net.Conn, error)
 
 	applyMu     sync.Mutex // one Apply at a time, so an older config never lands after a newer one
 	cfg         atomic.Pointer[compiled]
@@ -215,13 +223,20 @@ type Options struct {
 	ACME          func(host, path string) ([]byte, bool)
 	XrayDial      func(ctx context.Context, tag, addr string) (net.Conn, string, error)
 	XrayActiveTag func() string
+	// WTDial overrides the marked socket dial after tunnel and address validation.
+	WTDial func(ctx context.Context, g GroupConf, addr string) (net.Conn, error)
 	// L7Ports overrides 443 and 80 (tests).
 	HTTPSPort, HTTPPort int
 }
 
 // New creates an engine with nothing running.
 func New(o Options) *Engine {
-	e := &Engine{log: o.Log, geo: o.Geo, events: o.Events, acme: o.ACME, xrayDial: o.XrayDial, xrayActiveTag: o.XrayActiveTag, usage: map[string]int64{}, buckets: map[netip.Addr]*bucket{}}
+	e := &Engine{
+		log: o.Log, geo: o.Geo, events: o.Events, acme: o.ACME,
+		xrayDial: o.XrayDial, xrayActiveTag: o.XrayActiveTag,
+		wtDial: o.WTDial, dialDirect: net.DialTimeout,
+		usage: map[string]int64{}, buckets: map[netip.Addr]*bucket{},
+	}
 	e.l7Ports = [2]int{443, 80}
 	if o.HTTPSPort > 0 {
 		e.l7Ports[0] = o.HTTPSPort

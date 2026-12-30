@@ -1,0 +1,391 @@
+package store
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"net"
+	"strings"
+	"time"
+
+	"github.com/Sir-MmD/dns-ui/internal/wattunnel"
+	"github.com/jackc/pgx/v5"
+)
+
+type NodeWTMgmtConfig struct {
+	Enabled       bool            `json:"enabled,omitempty"`
+	TunnelID      int64           `json:"tunnel_id,omitempty"`
+	Carrier       string          `json:"carrier,omitempty"`
+	Reverse       bool            `json:"reverse,omitempty"`
+	TransportPort int             `json:"transport_port,omitempty"`
+	LocalBindPort int             `json:"local_bind_port,omitempty"`
+	MetricsPort   int             `json:"metrics_port,omitempty"`
+	FallbackMode  string          `json:"fallback_mode,omitempty"`
+	Advanced      json.RawMessage `json:"advanced,omitempty"`
+	PSK           string          `json:"-"`
+}
+
+// Only the database representation includes the provisioning secret.
+type storedWTMgmtConfig struct {
+	NodeWTMgmtConfig
+	Secret string `json:"psk,omitempty"`
+}
+
+type NodeWTMgmtState struct {
+	Status         string          `json:"status,omitempty"`
+	Active         bool            `json:"active,omitempty"`
+	FallbackMode   string          `json:"fallback_mode,omitempty"`
+	LastError      string          `json:"last_error,omitempty"`
+	LastVerifiedAt int64           `json:"last_verified_at,omitempty"`
+	LatencyMs      float64         `json:"latency_ms,omitempty"`
+	Stages         []WTStageResult `json:"stages,omitempty"`
+}
+
+type WTStageResult struct {
+	Stage      string `json:"stage"`
+	Status     string `json:"status"`
+	Message    string `json:"message,omitempty"`
+	DurationMs int64  `json:"duration_ms,omitempty"`
+}
+
+type WatTunnel struct {
+	ID              int64                   `json:"id"`
+	Name            string                  `json:"name"`
+	Purpose         wattunnel.TunnelPurpose `json:"purpose"`
+	Enabled         bool                    `json:"enabled"`
+	EntryNodeID     int64                   `json:"entry_node_id"`
+	ExitNodeID      int64                   `json:"exit_node_id"`
+	Carrier         string                  `json:"carrier"`
+	ReverseMode     bool                    `json:"reverse_mode"`
+	BondMode        string                  `json:"bond_mode"`
+	Advanced        json.RawMessage         `json:"advanced"`
+	TransportPort   int                     `json:"transport_port"`
+	LocalBindPort   int                     `json:"local_bind_port"`
+	MetricsPort     int                     `json:"metrics_port"`
+	PSK             string                  `json:"-"`
+	HasPSK          bool                    `json:"has_psk"`
+	WGEnabled       bool                    `json:"wg_enabled"`
+	WGIface         string                  `json:"wg_iface"`
+	WGSubnet        string                  `json:"wg_subnet"`
+	WGEntryIP       string                  `json:"wg_entry_ip"`
+	WGExitIP        string                  `json:"wg_exit_ip"`
+	WGEntryPub      string                  `json:"wg_entry_pub"`
+	WGExitPub       string                  `json:"wg_exit_pub"`
+	WGListenPort    int                     `json:"wg_listen_port"`
+	WGMTU           int                     `json:"wg_mtu"`
+	RouteTable      int                     `json:"route_table"`
+	FWMark          uint32                  `json:"fwmark"`
+	RouteSlot       int                     `json:"route_slot"`
+	DesiredRev      int64                   `json:"desired_rev"`
+	AppliedEntryRev int64                   `json:"applied_entry_rev"`
+	AppliedExitRev  int64                   `json:"applied_exit_rev"`
+	DeployStatus    string                  `json:"deploy_status"`
+	DeployStages    []WTStageResult         `json:"deploy_stages"`
+	LastError       string                  `json:"last_error"`
+	HealthState     json.RawMessage         `json:"health_state"`
+	StatsSnapshot   json.RawMessage         `json:"stats_snapshot"`
+	CreatedAt       time.Time               `json:"created_at"`
+	UpdatedAt       time.Time               `json:"updated_at"`
+}
+
+type WatTunnelEvent struct {
+	ID       int64           `json:"id"`
+	TunnelID int64           `json:"tunnel_id"`
+	TS       time.Time       `json:"ts"`
+	Level    string          `json:"level"`
+	Action   string          `json:"action"`
+	Message  string          `json:"message"`
+	Detail   json.RawMessage `json:"detail"`
+}
+
+func wtObject(raw json.RawMessage) json.RawMessage {
+	if len(raw) == 0 || bytes.Equal(bytes.TrimSpace(raw), []byte("null")) {
+		return json.RawMessage("{}")
+	}
+	return raw
+}
+
+func validateWTOptions(carrier string, reverse bool, advanced json.RawMessage, ports ...int) error {
+	if carrier != "" && carrier != "auto" {
+		if err := wattunnel.ValidateCarrierExpr(carrier, reverse); err != nil {
+			return err
+		}
+	}
+	for _, port := range ports {
+		if port < 0 || port > 65535 {
+			return errors.New("WatTunnel ports must be between 0 and 65535")
+		}
+	}
+	if len(advanced) > 0 {
+		var options map[string]json.RawMessage
+		if err := json.Unmarshal(advanced, &options); err != nil {
+			return errors.New("WatTunnel advanced options must be a JSON object")
+		}
+		for key := range options {
+			if strings.EqualFold(key, "psk") || strings.EqualFold(key, "key") {
+				return errors.New("WatTunnel secrets must be supplied separately from advanced options")
+			}
+		}
+	}
+	return nil
+}
+
+func (c NodeWTMgmtConfig) Validate() error {
+	if c.TunnelID < 0 {
+		return errors.New("invalid management tunnel ID")
+	}
+	switch c.FallbackMode {
+	case "", MgmtModeDirect, MgmtModeXray:
+	default:
+		return errors.New("invalid WatTunnel fallback mode")
+	}
+	return validateWTOptions(c.Carrier, c.Reverse, c.Advanced, c.TransportPort, c.LocalBindPort, c.MetricsPort)
+}
+
+func (t *WatTunnel) normalize() {
+	t.Name = strings.TrimSpace(t.Name)
+	if t.Purpose == "" {
+		t.Purpose = wattunnel.PurposeEdgeTraffic
+	}
+	if t.Carrier == "" {
+		t.Carrier = "auto"
+	}
+	if t.WGMTU == 0 {
+		t.WGMTU = 1360
+	}
+	if t.DesiredRev == 0 {
+		t.DesiredRev = 1
+	}
+	if t.DeployStatus == "" {
+		t.DeployStatus = "pending"
+	}
+	if t.DeployStages == nil {
+		t.DeployStages = []WTStageResult{}
+	}
+	t.Advanced = wtObject(t.Advanced)
+	t.HealthState = wtObject(t.HealthState)
+	t.StatsSnapshot = wtObject(t.StatsSnapshot)
+}
+
+func (t WatTunnel) Validate() error {
+	if strings.TrimSpace(t.Name) == "" {
+		return errors.New("WatTunnel name is required")
+	}
+	switch t.Purpose {
+	case "", wattunnel.PurposeEdgeTraffic:
+		if t.EntryNodeID <= 0 || t.ExitNodeID <= 0 || t.EntryNodeID == t.ExitNodeID {
+			return errors.New("edge tunnel requires distinct entry and exit nodes")
+		}
+	case wattunnel.PurposeMgmt:
+		// The panel endpoint may be represented by node ID zero.
+		if t.EntryNodeID < 0 || t.ExitNodeID < 0 || t.EntryNodeID == t.ExitNodeID {
+			return errors.New("invalid management tunnel endpoints")
+		}
+	default:
+		return errors.New("invalid WatTunnel purpose")
+	}
+	if t.RouteSlot < 0 || t.RouteSlot > wattunnel.MaxTunnelSlots {
+		return errors.New("invalid WatTunnel route slot")
+	}
+	if t.WGMTU < 0 || t.WGMTU > 65535 || t.DesiredRev < 0 || t.AppliedEntryRev < 0 || t.AppliedExitRev < 0 {
+		return errors.New("invalid WatTunnel MTU or revision")
+	}
+	return validateWTOptions(t.Carrier, t.ReverseMode, t.Advanced, t.TransportPort, t.LocalBindPort, t.MetricsPort, t.WGListenPort)
+}
+
+const wtFields = `name,purpose,enabled,entry_node_id,exit_node_id,carrier,reverse_mode,bond_mode,advanced,
+	transport_port,local_bind_port,metrics_port,psk,wg_enabled,wg_iface,wg_subnet,wg_entry_ip,wg_exit_ip,
+	wg_entry_pub,wg_exit_pub,wg_listen_port,wg_mtu,route_table,fwmark,route_slot,desired_rev,
+	applied_entry_rev,applied_exit_rev,deploy_status,deploy_stages,last_error,health_state,stats_snapshot`
+
+const wtSelect = `SELECT id,` + wtFields + `,created_at,updated_at FROM wattunnel_tunnels`
+
+func scanWatTunnel(row pgx.Row) (*WatTunnel, error) {
+	var t WatTunnel
+	err := row.Scan(&t.ID, &t.Name, &t.Purpose, &t.Enabled, &t.EntryNodeID, &t.ExitNodeID, &t.Carrier, &t.ReverseMode, &t.BondMode, &t.Advanced,
+		&t.TransportPort, &t.LocalBindPort, &t.MetricsPort, &t.PSK, &t.WGEnabled, &t.WGIface, &t.WGSubnet, &t.WGEntryIP, &t.WGExitIP,
+		&t.WGEntryPub, &t.WGExitPub, &t.WGListenPort, &t.WGMTU, &t.RouteTable, &t.FWMark, &t.RouteSlot, &t.DesiredRev,
+		&t.AppliedEntryRev, &t.AppliedExitRev, &t.DeployStatus, &t.DeployStages, &t.LastError, &t.HealthState, &t.StatsSnapshot,
+		&t.CreatedAt, &t.UpdatedAt)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return nil, ErrNotFound
+	}
+	if err != nil {
+		return nil, err
+	}
+	t.HasPSK = t.PSK != ""
+	return &t, nil
+}
+
+func (d *DB) ListWatTunnels(ctx context.Context) ([]WatTunnel, error) {
+	rows, err := d.Pool.Query(ctx, wtSelect+` ORDER BY id`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := []WatTunnel{}
+	for rows.Next() {
+		t, err := scanWatTunnel(rows)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, *t)
+	}
+	return out, rows.Err()
+}
+
+func (d *DB) GetWatTunnel(ctx context.Context, id int64) (*WatTunnel, error) {
+	return scanWatTunnel(d.Pool.QueryRow(ctx, wtSelect+` WHERE id=$1`, id))
+}
+
+func (d *DB) GetWatTunnelByName(ctx context.Context, name string) (*WatTunnel, error) {
+	return scanWatTunnel(d.Pool.QueryRow(ctx, wtSelect+` WHERE name=$1`, name))
+}
+
+func (d *DB) SaveWatTunnel(ctx context.Context, t *WatTunnel) (int64, error) {
+	if t == nil {
+		return 0, errors.New("missing WatTunnel")
+	}
+	t.normalize()
+	if err := t.Validate(); err != nil {
+		return 0, err
+	}
+	args := []any{t.Name, string(t.Purpose), t.Enabled, t.EntryNodeID, t.ExitNodeID, t.Carrier, t.ReverseMode, t.BondMode, string(t.Advanced),
+		t.TransportPort, t.LocalBindPort, t.MetricsPort, t.PSK, t.WGEnabled, t.WGIface, t.WGSubnet, t.WGEntryIP, t.WGExitIP,
+		t.WGEntryPub, t.WGExitPub, t.WGListenPort, t.WGMTU, t.RouteTable, t.FWMark, t.RouteSlot, t.DesiredRev,
+		t.AppliedEntryRev, t.AppliedExitRev, t.DeployStatus, marshalJSON(t.DeployStages), t.LastError, string(t.HealthState), string(t.StatsSnapshot)}
+	const beforeKey = `($1,$2,$3,$4,$5,$6,$7,$8,$9::jsonb,$10,$11,$12,`
+	const afterKey = `,$14,$15,$16,$17,$18,$19,$20,$21,$22,$23,$24,$25,$26,$27,$28,$29,$30::jsonb,$31,$32::jsonb,$33::jsonb)`
+	query := `INSERT INTO wattunnel_tunnels (` + wtFields + `) VALUES ` + beforeKey + `$13` + afterKey
+	if t.ID != 0 {
+		// A redacted API round trip must not clear an existing key.
+		query = `UPDATE wattunnel_tunnels SET (` + wtFields + `)=` + beforeKey + `COALESCE(NULLIF($13,''),psk)` + afterKey + `,updated_at=now() WHERE id=$34`
+		args = append(args, t.ID)
+	}
+	err := d.Pool.QueryRow(ctx, query+` RETURNING id,created_at,updated_at,psk`, args...).Scan(&t.ID, &t.CreatedAt, &t.UpdatedAt, &t.PSK)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return 0, ErrNotFound
+	}
+	if err != nil {
+		return 0, uniq(err, "a WatTunnel with this name exists")
+	}
+	t.HasPSK = t.PSK != ""
+	return t.ID, nil
+}
+
+func (d *DB) UpdateWatTunnelRuntime(ctx context.Context, id int64, status string, stages []WTStageResult, lastErr string, appliedEntryRev, appliedExitRev int64, healthJSON, statsJSON []byte) error {
+	if stages == nil {
+		stages = []WTStageResult{}
+	}
+	tag, err := d.Pool.Exec(ctx, `UPDATE wattunnel_tunnels SET deploy_status=$2,deploy_stages=$3::jsonb,
+		last_error=$4,applied_entry_rev=$5,applied_exit_rev=$6,
+		health_state=COALESCE(NULLIF($7,'')::jsonb,health_state),
+		stats_snapshot=COALESCE(NULLIF($8,'')::jsonb,stats_snapshot),updated_at=now() WHERE id=$1`,
+		id, status, marshalJSON(stages), lastErr, appliedEntryRev, appliedExitRev, string(healthJSON), string(statsJSON))
+	if err == nil && tag.RowsAffected() == 0 {
+		return ErrNotFound
+	}
+	return err
+}
+
+func (d *DB) DeleteWatTunnel(ctx context.Context, id int64) error {
+	tag, err := d.Pool.Exec(ctx, `DELETE FROM wattunnel_tunnels WHERE id=$1`, id)
+	if err == nil && tag.RowsAffected() == 0 {
+		return ErrNotFound
+	}
+	return err
+}
+
+func (d *DB) AddWatTunnelEvent(ctx context.Context, ev WatTunnelEvent) error {
+	if ev.Level == "" {
+		ev.Level = "info"
+	}
+	if ev.TS.IsZero() {
+		ev.TS = time.Now()
+	}
+	_, err := d.Pool.Exec(ctx, `INSERT INTO wattunnel_events(tunnel_id,ts,level,action,message,detail)
+		VALUES($1,$2,$3,$4,$5,$6::jsonb)`, ev.TunnelID, ev.TS, ev.Level, ev.Action, ev.Message, string(wtObject(ev.Detail)))
+	return err
+}
+
+func (d *DB) ListWatTunnelEvents(ctx context.Context, tunnelID int64, limit int) ([]WatTunnelEvent, error) {
+	if limit <= 0 {
+		limit = 100
+	}
+	rows, err := d.Pool.Query(ctx, `SELECT id,tunnel_id,ts,level,action,message,detail FROM wattunnel_events
+		WHERE ($1::bigint=0 OR tunnel_id=$1) ORDER BY ts DESC,id DESC LIMIT $2`, tunnelID, limit)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	events := []WatTunnelEvent{}
+	for rows.Next() {
+		var ev WatTunnelEvent
+		if err := rows.Scan(&ev.ID, &ev.TunnelID, &ev.TS, &ev.Level, &ev.Action, &ev.Message, &ev.Detail); err != nil {
+			return nil, err
+		}
+		events = append(events, ev)
+	}
+	return events, rows.Err()
+}
+
+func (d *DB) NextFreeRouteSlot(ctx context.Context, entryNodeID int64) (int, error) {
+	var slot int
+	err := d.Pool.QueryRow(ctx, `SELECT slot FROM generate_series(1,$2::int) slot
+		WHERE NOT EXISTS (SELECT 1 FROM wattunnel_tunnels WHERE entry_node_id=$1 AND route_slot=slot)
+		ORDER BY slot LIMIT 1`, entryNodeID, wattunnel.MaxTunnelSlots).Scan(&slot)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return 0, fmt.Errorf("no free WatTunnel route slots on node %d", entryNodeID)
+	}
+	return slot, err
+}
+
+// NextFreeLocalPort checks saved allocations (including stopped tunnels) and
+// live loopback listeners. The caller must bind the returned port before use.
+func (d *DB) NextFreeLocalPort(ctx context.Context, basePort int) (int, error) {
+	if basePort < 1 || basePort > 65535 {
+		return 0, errors.New("invalid WatTunnel base port")
+	}
+	rows, err := d.Pool.Query(ctx, `SELECT port FROM (
+		SELECT unnest(ARRAY[local_bind_port,metrics_port,transport_port,wg_listen_port]) AS port FROM wattunnel_tunnels
+		UNION ALL SELECT unnest(ARRAY[(mgmt_wt->>'local_bind_port')::int,(mgmt_wt->>'metrics_port')::int,
+			(mgmt_wt->>'transport_port')::int]) FROM nodes WHERE mgmt_wt <> '{}'::jsonb
+	) allocations WHERE port >= $1`, basePort)
+	if err != nil {
+		return 0, err
+	}
+	defer rows.Close()
+	used := make(map[int]bool)
+	for rows.Next() {
+		var port int
+		if err := rows.Scan(&port); err != nil {
+			return 0, err
+		}
+		used[port] = true
+	}
+	if err := rows.Err(); err != nil {
+		return 0, err
+	}
+	for port := basePort; port <= 65535; port++ {
+		if err := ctx.Err(); err != nil {
+			return 0, err
+		}
+		if used[port] {
+			continue
+		}
+		addr := fmt.Sprintf("127.0.0.1:%d", port)
+		tcp, err := net.Listen("tcp4", addr)
+		if err != nil {
+			continue
+		}
+		tcp.Close()
+		udp, err := net.ListenPacket("udp4", addr)
+		if err == nil {
+			udp.Close()
+			return port, nil
+		}
+	}
+	return 0, errors.New("no free WatTunnel loopback port")
+}

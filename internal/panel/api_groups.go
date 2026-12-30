@@ -1,8 +1,10 @@
 package panel
 
 import (
+	"context"
 	"errors"
 	"fmt"
+	"github.com/Sir-MmD/dns-ui/internal/wattunnel"
 	"net/http"
 	"net/netip"
 	"sort"
@@ -461,6 +463,17 @@ func (p *Panel) validateGroup(g *store.Group) error {
 	if err := p.checkStandbyDrain(g); err != nil {
 		return err
 	}
+	if g.WTTunnelID < 0 {
+		return errors.New("invalid WatTunnel ID")
+	}
+	if g.WTTunnelID > 0 {
+		t, err := p.DB.GetWatTunnel(context.Background(), g.WTTunnelID)
+		if err != nil {
+			return fmt.Errorf("WatTunnel %d: %w", g.WTTunnelID, err)
+		}
+		return validateWTGroup(g, t, targetNodes)
+	}
+	g.WTFailOpen = false
 	if g.XrayOutbound != "" {
 		anyXray := false
 		for _, tn := range targetNodes {
@@ -470,7 +483,7 @@ func (p *Panel) validateGroup(g *store.Group) error {
 			}
 		}
 		if !anyXray {
-			g.XrayOutbound = ""
+			return errors.New("selected outbound requires an Xray-enabled target")
 		}
 	}
 	return nil
@@ -486,14 +499,29 @@ func (w *webServer) getGroup(rw http.ResponseWriter, r *http.Request) {
 	writeJSON(rw, w.p.groupOutput(g, n))
 }
 
-func (w *webServer) saveGroup(rw http.ResponseWriter, r *http.Request) {
-	var g store.Group
-	if err := readJSON(r, &g); err != nil {
-		writeErr(rw, 400, err.Error())
-		return
+func validateWTGroup(g *store.Group, t *store.WatTunnel, targets []*store.Node) error {
+	if t == nil || t.ID != g.WTTunnelID || t.Purpose != wattunnel.PurposeEdgeTraffic {
+		return errors.New("choose an edge traffic WatTunnel")
 	}
+	if g.XrayOutbound != "" {
+		return errors.New("choose either Xray or WatTunnel for the outbound")
+	}
+	if len(targets) == 0 || g.StandbyNodeID != 0 && g.StandbyNodeID != t.EntryNodeID {
+		return errors.New("WatTunnel requires all targets including standby to be on its Entry node")
+	}
+	for _, n := range targets {
+		if n.ID != t.EntryNodeID {
+			return fmt.Errorf("WatTunnel %s requires Entry node %d, incompatible with %s", t.Name, t.EntryNodeID, n.Name)
+		}
+	}
+	return nil
+}
+
+func (w *webServer) saveGroup(rw http.ResponseWriter, r *http.Request) {
+	w.p.wtMu.Lock()
+	defer w.p.wtMu.Unlock()
 	id := pathID(r)
-	g.ID = id
+	var g store.Group
 	var before *store.Group
 	if id != 0 {
 		var err error
@@ -501,6 +529,16 @@ func (w *webServer) saveGroup(rw http.ResponseWriter, r *http.Request) {
 			writeErr(rw, 404, "no such group")
 			return
 		}
+		// Decode over the stored value so older editors and partial updates
+		// preserve omitted outbounds. Explicit empty strings and zero clear them.
+		g = *before
+	}
+	if err := readJSON(r, &g); err != nil {
+		writeErr(rw, 400, err.Error())
+		return
+	}
+	g.ID = id
+	if before != nil {
 		g.Position, g.Created = before.Position, before.Created
 	}
 	if err := w.p.validateGroup(&g); err != nil {

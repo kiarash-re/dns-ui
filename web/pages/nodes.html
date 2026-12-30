@@ -120,7 +120,8 @@
 .nx-cur{ padding:10px 12px; border-radius:10px; background:var(--surface-2); font-size:calc(12.5px*var(--fs)); margin-bottom:14px; display:flex; align-items:center; gap:8px; flex-wrap:wrap; }
 
 /* GRE tunnel modal */
-#m-node-gre .dialog-foot{ flex-wrap:wrap; align-items:center; }
+#m-node-gre .dialog-foot,#m-node-wt .dialog-foot{ flex-wrap:wrap; align-items:center; }
+#m-node-wt .dialog-body{ overflow-wrap:anywhere; }
 .ng-sec{ margin-bottom:14px; }
 .ng-summary{ display:flex; align-items:center; gap:8px; flex-wrap:wrap; padding:10px 12px; border-radius:10px; background:var(--surface-2); border:1px solid var(--border); font-size:calc(12px*var(--fs)); }
 .ng-summary .ng-kv{ display:inline-flex; align-items:center; gap:5px; color:var(--text-2); }
@@ -204,6 +205,8 @@
         <label class="lay"><input type="checkbox" id="n-l4"><span><b>Layer 4</b><small>Forwards any port, TCP or UDP. Needs pool IPs: extra public IPv4 addresses on this server.</small></span></label>
         <label class="lay" id="n-dns-row"><input type="checkbox" id="n-dns"><span><b>DNS Server</b><small id="n-dns-hint">Runs an independent DNS server on port 53 (UDP/TCP) synced from this panel. Uncheck all roles on this server for Pure Control Plane mode.</small></span></label>
         <label class="lay" id="n-xray-row"><input type="checkbox" id="n-xray"><span><b>Xray-core</b><small>Runs Xray-core TUN/SOCKS5 on this node so DNS groups targeting it can route through Xray outbounds.</small></span></label>
+        <label class="lay"><input type="checkbox" id="n-wt-entry"><span><b data-wt-fa="ورودی WatTunnel">WatTunnel Entry</b><small data-wt-fa="ترافیک گروه‌های DNS را از این نود به یک خروجی مدیریت‌شده می‌فرستد.">Send DNS group traffic from this Edge to a managed Exit.</small></span></label>
+        <label class="lay"><input type="checkbox" id="n-wt-exit"><span><b data-wt-fa="خروجی WatTunnel">WatTunnel Exit</b><small data-wt-fa="ترافیک ورودی‌ها را به اینترنت می‌فرستد. این نقش به‌تنهایی کافی است.">Forward traffic from Entries to the internet. This can be the node’s only role.</small></span></label>
       </div></div>
       <div class="frow reveal" id="n-preferred-edge-row" hidden><label for="n-preferred-edge" data-i18n="nodes.preferred_edge">Preferred Edge</label><div>
         <select class="select" id="n-preferred-edge">
@@ -229,6 +232,7 @@
           <option value="xray" data-i18n="nodes.mgmt_xray">Via Panel Xray</option>
           <option value="gre4" data-i18n="nodes.mgmt_gre4">GRE4 Tunnel (IPv4)</option>
           <option value="gre6" data-i18n="nodes.mgmt_gre6">GRE6 Tunnel (IPv6)</option>
+          <option value="wattunnel" data-wt-fa="WatTunnel (mTLS روی TCP)">WatTunnel (mTLS over TCP)</option>
         </select>
         <div class="hint" data-i18n="nodes.mgmt_mode_hint">How the panel connects to this node's mTLS API. DNS answers always return the node's public address.</div>
       </div></div>
@@ -246,6 +250,12 @@
             </div>
           </div>
         </div>
+      </div></div>
+      <div class="frow" id="n-mgmt-wt-row" hidden><label>WatTunnel</label><div>
+        <div class="callout"><svg class="icon icon-16"><use href="#i-link"></use></svg><div>
+          <div id="n-mgmt-wt-text"></div>
+          <div class="ng-callout-actions"><button type="button" class="btn btn--primary" id="n-open-wt" data-wt-fa="مدیریت تونل WatTunnel">Manage WatTunnel</button></div>
+        </div></div>
       </div></div>
       <div class="frow" id="n-mgmt-addr-row"><label for="n-mgmt-addr" data-i18n="nodes.mgmt_endpoint">Management address</label><div>
         <div style="display:flex;gap:8px;flex-wrap:wrap">
@@ -379,6 +389,53 @@
       <span style="flex:1"></span>
       <button type="button" class="btn" data-close data-i18n="common.cancel">Cancel</button>
       <button type="button" class="btn btn--primary" id="nx-update"><svg class="icon icon-14"><use href="#i-download"></use></svg><span data-i18n="nodes.install_update">Install / Update Xray</span></button>
+    </div>
+  </div>
+</div>
+
+<!-- WatTunnel management -->
+<div class="modal" id="m-node-wt" hidden>
+  <div class="dialog dialog--wide" role="dialog" aria-modal="true" aria-labelledby="nw-title">
+    <div class="dialog-head"><h2 id="nw-title"><span data-wt-fa="تونل مدیریت WatTunnel">WatTunnel Management Tunnel</span> · <bdi id="nw-name"></bdi></h2>
+      <button class="icon-btn" data-close data-i18n-aria="common.close" aria-label="Close"><svg class="icon icon-16"><use href="#i-x"></use></svg></button>
+    </div>
+    <div class="dialog-body">
+      <div class="ng-sec ng-summary" id="nw-status" role="status"></div>
+      <div class="ng-sec callout warn" id="nw-live-error" hidden></div>
+      <div class="ng-sec ng-grid" id="nw-fields">
+        <div class="field"><label for="nw-carrier" data-wt-fa="حامل">Carrier</label>
+          <select class="select" id="nw-carrier" dir="ltr">
+            <option value="auto" data-wt-fa="خودکار (UDP)">Auto (UDP)</option>
+            <option value="tls">TLS</option><option value="tcp">TCP</option><option value="wss">WSS</option>
+            <option value="grpc">gRPC</option><option value="udp">UDP</option><option value="icmp">ICMP</option>
+          </select>
+        </div>
+        <div class="field"><label for="nw-port" data-wt-fa="درگاه انتقال (۰ برای تخصیص خودکار)">Transport port (0 for automatic allocation)</label>
+          <input class="input mono" type="number" dir="ltr" id="nw-port" min="0" max="65535" value="0" required>
+        </div>
+        <div class="field"><label for="nw-fallback" data-i18n="nodes.gre_fallback_mode">Fallback management path</label>
+          <select class="select" id="nw-fallback">
+            <option value="direct" data-i18n="nodes.mgmt_direct">Direct</option>
+            <option value="xray" data-i18n="nodes.mgmt_xray">Via Panel Xray</option>
+          </select>
+        </div>
+        <label class="lay"><input type="checkbox" id="nw-reverse"><span><b data-wt-fa="حالت معکوس">Reverse mode</b><small data-wt-fa="نود اتصال به پنل را آغاز می‌کند.">The node initiates the connection to the panel.</small></span></label>
+      </div>
+      <div class="ng-sec callout"><svg class="icon icon-16"><use href="#i-link"></use></svg><div data-wt-fa="پنل پیش از تغییر مسیر، اتصال mTLS و بازگشت ۴ کیلوبایت داده را آزمایش می‌کند. اگر نود تا ۴۵ ثانیه پس از آماده‌سازی تأیید نگیرد، تنظیمات قبلی را خودکار برمی‌گرداند. هنگام قطع تونل فعال، ابتدا مسیر جایگزین آزمایش می‌شود.">The panel checks mTLS and a 4 KB echo before switching. If the node receives no commit within 45 seconds of staging, it automatically restores the previous configuration. Disconnecting an active tunnel verifies the fallback path first.</div></div>
+      <div id="nw-error" class="ng-sec callout err" role="alert" hidden></div>
+      <div class="ng-stages">
+        <div class="ng-stages-h"><span data-i18n="nodes.gre_stages_title">Cutover pipeline (6 stages)</span><span id="nw-progress" role="status"></span></div>
+        <div class="ng-stage-list" id="nw-stages"></div>
+      </div>
+    </div>
+    <div class="dialog-foot">
+      <button type="button" class="btn" id="nw-refresh" data-i18n="common.refresh">Refresh</button>
+      <button type="button" class="btn btn--danger" id="nw-delete" data-i18n="nodes.gre_delete" hidden>Delete Tunnel</button>
+      <button type="button" class="btn" id="nw-disconnect" data-i18n="nodes.gre_disconnect" hidden>Disconnect (Fallback)</button>
+      <button type="button" class="btn" id="nw-reconnect" data-i18n="nodes.gre_reconnect" hidden>Reconnect</button>
+      <span style="flex:1"></span>
+      <button type="button" class="btn" id="nw-back" data-wt-fa="بازگشت به نود">Back to node</button>
+      <button type="button" class="btn btn--primary" id="nw-apply" data-i18n="nodes.gre_apply" disabled>Setup &amp; Activate Tunnel</button>
     </div>
   </div>
 </div>

@@ -270,7 +270,7 @@ func (w *webServer) doh(rw http.ResponseWriter, r *http.Request) {
 	w.p.DNS.ServeDoHWithToken(rw, r, clientIP(r), r.PathValue("token"))
 }
 
-var pages = map[string]string{"/automation": "automation.html", "/": "index.html", "/analytics": "analytics.html", "/dns": "dns.html", "/nodes": "nodes.html", "/xray": "xray.html", "/clients": "clients.html", "/settings": "settings.html", "/logs": "logs.html", "/api-docs": "api.html"}
+var pages = map[string]string{"/automation": "automation.html", "/": "index.html", "/analytics": "analytics.html", "/dns": "dns.html", "/nodes": "nodes.html", "/xray": "xray.html", "/wattunnel": "wattunnel.html", "/clients": "clients.html", "/settings": "settings.html", "/logs": "logs.html", "/api-docs": "api.html"}
 
 var superadminPages = map[string]bool{
 	"/automation": true,
@@ -278,6 +278,7 @@ var superadminPages = map[string]bool{
 	"/dns":        true,
 	"/nodes":      true,
 	"/xray":       true,
+	"/wattunnel":  true,
 	"/logs":       true,
 }
 

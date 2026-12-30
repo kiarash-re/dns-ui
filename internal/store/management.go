@@ -1,6 +1,22 @@
 package store
 
-import "fmt"
+import (
+	"fmt"
+	"strings"
+)
+
+const MgmtModeWatTunnel = "wattunnel"
+
+// NormalizeMgmtMode defaults empty or unknown transport modes to direct.
+func NormalizeMgmtMode(mode string) string {
+	mode = strings.ToLower(strings.TrimSpace(mode))
+	switch mode {
+	case MgmtModeXray, MgmtModeGRE4, MgmtModeGRE6, MgmtModeWatTunnel:
+		return mode
+	default:
+		return MgmtModeDirect
+	}
+}
 
 type NodeMgmtSettings struct {
 	Protocol            string `json:"protocol,omitempty"`

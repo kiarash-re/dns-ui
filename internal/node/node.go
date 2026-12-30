@@ -47,6 +47,7 @@ import (
 	"github.com/Sir-MmD/dns-ui/internal/resolver"
 	"github.com/Sir-MmD/dns-ui/internal/store"
 	"github.com/Sir-MmD/dns-ui/internal/version"
+	"github.com/Sir-MmD/dns-ui/internal/wattunnel"
 	"github.com/Sir-MmD/dns-ui/internal/xray"
 )
 
@@ -148,6 +149,7 @@ type ConfigStatus struct {
 
 // Hello is a node's description of itself.
 type Hello struct {
+	WatTunnel         *WatTunnelHelloStatus  `json:"wattunnel,omitempty"`
 	Incidents         []abuse.Decision       `json:"incidents,omitempty"`
 	Admission         []dnssrv.AdmissionStat `json:"admission,omitempty"`
 	L4Standby         bool                   `json:"l4_standby,omitempty"`
@@ -294,6 +296,7 @@ type Server struct {
 	geo            *geo.Store
 	geoBusy        atomic.Bool
 	gre            *greController
+	wt             *watTunnelService
 	started        time.Time
 
 	dnsDiagnosticsInFlight atomic.Int32
@@ -359,6 +362,11 @@ func Run(ctx context.Context, dir string, log *slog.Logger) error {
 	if err := s.gre.LoadAndEnsure(ctx); err != nil {
 		log.Warn("saved GRE tunnel ensure failed", "err", err)
 	}
+	s.wt = newWatTunnelService(dir, s.state.Port, log.With("comp", "wattunnel"), nil)
+	if err := s.wt.LoadAndEnsure(ctx); err != nil {
+		log.Warn("saved WatTunnel state ensure failed", "err", err)
+	}
+	defer s.wt.close()
 	s.xray = xray.NewManager(dir, filepath.Join(dir, "geo"), log.With("comp", "xray"), nil)
 	s.eng = engine.New(engine.Options{StateDir: nd, Log: log, Geo: gs, Events: s.addEvent, XrayDial: s.xray.DialWithOutbound, XrayActiveTag: s.xray.ActiveTag})
 	s.dns = dnssrv.New(log, nil, s.country, nodeMapper{s}, s.dnsCert.Load)
@@ -375,6 +383,9 @@ func Run(ctx context.Context, dir string, log *slog.Logger) error {
 	defer s.eng.Close()
 	go s.xray.RunFailoverLoop(ctx)
 	go s.gre.Watchdog(ctx)
+	wtCtx, stopWatchdog := context.WithCancel(ctx)
+	defer stopWatchdog()
+	go s.wt.Watchdog(wtCtx)
 	if gs != nil {
 		go geoLoop(ctx, gs, log)
 	}
@@ -437,6 +448,7 @@ func Run(ctx context.Context, dir string, log *slog.Logger) error {
 	mux.HandleFunc("POST /v1/geo/update", s.geoUpdate)
 	mux.HandleFunc("PATCH /v1/clients", s.patchClients)
 	mux.HandleFunc("POST /v1/clients/delta", s.clientDelta)
+	s.wt.register(mux)
 	mux.HandleFunc("GET /v1/mgmt/gre", s.getMgmtGRE)
 	mux.HandleFunc("PUT /v1/mgmt/gre", s.putMgmtGRE)
 	mux.HandleFunc("POST /v1/mgmt/gre/commit", s.commitMgmtGRE)
@@ -662,6 +674,7 @@ func (s *Server) hello() Hello {
 		Errors:         cfgErr,
 		Docker:         version.Docker(),
 		Xray:           xr,
+		WatTunnel:      s.wt.hello(),
 		Sys:            sys,
 		GeoVersion:     geoVer,
 		DNSRunning:     resolvers.dnsRunning,
@@ -2480,4 +2493,136 @@ func (c *Client) ProbeDomain(ctx context.Context, req DomainProbeRequest) (probe
 	var out probe.DomainProbeResult
 	err := c.do(ctx, http.MethodPost, "/v1/probe/domain", req, &out)
 	return out, err
+}
+
+// WatTunnel RPCs use the same end-to-end mTLS client as config sync.
+func (c *Client) GetWatTunnelStatus(ctx context.Context) (out WatTunnelStatusResponse, err error) {
+	err = c.do(ctx, http.MethodGet, "/v1/wattunnel/status", nil, &out)
+	return
+}
+
+func (c *Client) InstallWatTunnelCore(ctx context.Context, req WatTunnelInstallRequest) (out wattunnel.CoreStatus, err error) {
+	long := *c.hc
+	long.Timeout = 6 * time.Minute
+	err = c.doWith(&long, ctx, http.MethodPost, "/v1/wattunnel/core/install", req, &out)
+	return
+}
+
+// UploadWatTunnelCore streams an image without JSON or a second client-side copy.
+func (c *Client) UploadWatTunnelCore(ctx context.Context, image io.Reader, sha256 string) (out wattunnel.CoreStatus, err error) {
+	ctx, cancel := context.WithTimeout(ctx, 6*time.Minute)
+	defer cancel()
+	if c.lifetime != nil {
+		stop := context.AfterFunc(c.lifetime, cancel)
+		defer stop()
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, "https://"+c.Addr+"/v1/wattunnel/core/upload", image)
+	if err != nil {
+		return out, err
+	}
+	req.Header.Set("Content-Type", "application/octet-stream")
+	if sha256 != "" {
+		req.Header.Set("X-WatTunnel-SHA256", sha256)
+	}
+	resp, err := c.hc.Do(req)
+	if err != nil {
+		return out, err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode == http.StatusNotFound {
+		return out, ErrUnsupported
+	}
+	d := json.NewDecoder(io.LimitReader(resp.Body, 1<<20))
+	if resp.StatusCode != http.StatusOK {
+		var failure WatTunnelEnsureResponse
+		_ = d.Decode(&failure)
+		return out, fmt.Errorf("WatTunnel upload HTTP %d: %s", resp.StatusCode, failure.Error)
+	}
+	err = d.Decode(&out)
+	return
+}
+
+func (c *Client) RollbackWatTunnelCore(ctx context.Context) (out wattunnel.CoreStatus, err error) {
+	err = c.do(ctx, http.MethodPost, "/v1/wattunnel/core/rollback", nil, &out)
+	return
+}
+
+func (c *Client) UninstallWatTunnelCore(ctx context.Context) (out wattunnel.CoreStatus, err error) {
+	err = c.do(ctx, http.MethodPost, "/v1/wattunnel/core/uninstall", nil, &out)
+	return
+}
+
+func (c *Client) EnsureWatTunnel(ctx context.Context, name string, req WatTunnelEnsureRequest) (out WatTunnelEnsureResponse, err error) {
+	if req.Key == "" {
+		req.Key = req.Config.Key
+	}
+	err = c.do(ctx, http.MethodPut, "/v1/wattunnel/tunnels/"+url.PathEscape(name), req, &out)
+	if err != nil {
+		out.Error = err.Error()
+	}
+	return
+}
+
+func (c *Client) DeleteWatTunnel(ctx context.Context, name string, removeKey bool) error {
+	return c.do(ctx, http.MethodDelete, "/v1/wattunnel/tunnels/"+url.PathEscape(name)+"?remove_key="+strconv.FormatBool(removeKey), nil, nil)
+}
+
+func (c *Client) RestartWatTunnel(ctx context.Context, name string) (out wattunnel.TunnelRuntimeStatus, err error) {
+	err = c.do(ctx, http.MethodPost, "/v1/wattunnel/tunnels/"+url.PathEscape(name)+"/restart", nil, &out)
+	return
+}
+
+func (c *Client) WatTunnelLogs(ctx context.Context, name string, limit int) ([]wattunnel.LogLine, error) {
+	var out WatTunnelLogsResponse
+	err := c.do(ctx, http.MethodGet, "/v1/wattunnel/tunnels/"+url.PathEscape(name)+"/logs?limit="+strconv.Itoa(limit), nil, &out)
+	return out.Lines, err
+}
+
+func (c *Client) EnsureWGKey(ctx context.Context, iface string) (string, error) {
+	var out WGKeyResponse
+	err := c.do(ctx, http.MethodPost, "/v1/wattunnel/wg/keygen", WGKeyRequest{Interface: iface}, &out)
+	return out.PublicKey, err
+}
+
+func (c *Client) DiagWatTunnelExitIP(ctx context.Context, req WatTunnelExitIPRequest) (out WatTunnelExitIPResponse, err error) {
+	err = c.do(ctx, http.MethodPost, "/v1/wattunnel/diag/exit-ip", req, &out)
+	if err == nil && out.Error != "" {
+		err = errors.New(out.Error)
+	}
+	return
+}
+
+func (c *Client) DiagWatTunnelSpeedtest(ctx context.Context, req WatTunnelSpeedtestRequest) (out map[string]any, err error) {
+	long := *c.hc
+	long.Timeout = 130 * time.Second
+	err = c.doWith(&long, ctx, http.MethodPost, "/v1/wattunnel/diag/speedtest", req, &out)
+	return
+}
+
+func (c *Client) GetMgmtWatTunnel(ctx context.Context) (out MgmtWatTunnelStatusResponse, err error) {
+	err = c.do(ctx, http.MethodGet, "/v1/mgmt/wattunnel", nil, &out)
+	return
+}
+
+func (c *Client) PutMgmtWatTunnel(ctx context.Context, req MgmtWatTunnelApplyRequest) (out MgmtWatTunnelStatusResponse, err error) {
+	if req.Key == "" {
+		req.Key = req.Config.Key
+	}
+	err = c.do(ctx, http.MethodPut, "/v1/mgmt/wattunnel", req, &out)
+	return
+}
+
+func (c *Client) CommitMgmtWatTunnel(ctx context.Context) (out MgmtWatTunnelStatusResponse, err error) {
+	err = c.do(ctx, http.MethodPost, "/v1/mgmt/wattunnel/commit", nil, &out)
+	return
+}
+
+func (c *Client) RollbackMgmtWatTunnel(ctx context.Context) (out MgmtWatTunnelStatusResponse, err error) {
+	err = c.do(ctx, http.MethodPost, "/v1/mgmt/wattunnel/rollback", nil, &out)
+	return
+}
+
+func (c *Client) DeleteMgmtWatTunnel(ctx context.Context) (out MgmtWatTunnelStatusResponse, err error) {
+	err = c.do(ctx, http.MethodDelete, "/v1/mgmt/wattunnel", nil, &out)
+	return
 }

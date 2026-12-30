@@ -6,8 +6,17 @@
 #   docker compose --profile pgbouncer up -d
 #
 # dns-ui uses the host's network, like the installer's service: DNS on 53, Layer 7 on 80 and 443,
-# Layer 4 with nftables. Nothing else on the server may use those ports. Layer 4 also needs IP
-# forwarding on the host: sysctl -w net.ipv4.ip_forward=1 (keep it in /etc/sysctl.conf).
+# Layer 4 with nftables. Nothing else on the server may use those ports. Layer 4 and WatTunnel
+# Managed Exit nodes also need IP forwarding on the host: sysctl -w net.ipv4.ip_forward=1
+# (keep it in /etc/sysctl.conf).
+#
+# WatTunnel & WireGuard-over-WatTunnel compatibility:
+#   - NET_ADMIN is required to manage WireGuard interfaces (dnswt*), policy routing tables, and
+#     nftables rules. Add NET_RAW to cap_add if using raw-IP WatTunnel carriers (icmp, gre, ipip,
+#     ptcp, spray, or raw shaped carriers).
+#   - Kernel WireGuard support is required on the host (Linux >= 5.6 / `modprobe wireguard`).
+#   - DNS-UI stores its own SHA-256-verified wattun binary inside the persistent /etc/dns-ui volume
+#     (/etc/dns-ui/wattunnel/bin/wattun) and never runs WatTunnel's standalone wattun-panel.service.
 services:
   timescaledb:
     image: timescale/timescaledb:latest-pg17
@@ -80,9 +89,9 @@ services:
     image: ghcr.io/kiarash-re/dns-ui:latest
     container_name: dns-ui
     network_mode: host
-    cap_add: [NET_ADMIN]
+    cap_add: [NET_ADMIN] # required for Layer 4 nftables, GRE, and WatTunnel WireGuard interfaces (add NET_RAW for raw-IP carriers like icmp/gre/ipip)
     devices:
-      - /dev/net/tun:/dev/net/tun # for Xray-core TUN tunnel (optional)
+      - /dev/net/tun:/dev/net/tun # for Xray-core TUN and optional TUN compatibility (kernel WireGuard uses NET_ADMIN netlink; remove if host lacks /dev/net/tun)
     restart: unless-stopped
     depends_on:
       timescaledb:

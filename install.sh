@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
-# DNS-UI installer and updater, pacman style. It takes no options: run it as root and answer
-# the questions.
+# DNS-UI installer and updater, pacman style. Run it as root and answer the questions, or pass
+# --help for options and Managed Exit (--exit-node) enrollment notes.
 #
 #   bash <(curl -fsSL https://raw.githubusercontent.com/kiarash-re/dns-ui/main/install.sh)
 #
@@ -48,9 +48,59 @@ error() { printf '%serror:%s %s\n' "$RED" "$OFF" "$*" >&2; }
 die() { error "$*"; exit 1; }
 label() { printf '%s%-12s%s %s\n' "$BOLD" "$1" "$OFF" "$2"; }
 
+usage() {
+  cat <<EOF
+Usage: bash install.sh [OPTIONS]
+
+Install or update DNS-UI on a Linux (amd64/arm64) server with systemd.
+
+Options:
+  --exit-node   Prepare a host as a pure WatTunnel Managed Exit node (checks/installs
+                wireguard-tools, iproute2, nftables, and ethtool, verifies kernel WireGuard
+                support, and prints enrollment instructions without installing a panel or
+                binding DNS/L4/L7/Xray ports).
+  -h, --help    Show this help message and exit.
+
+Managed Exit (--exit-node) enrollment without DNS/L4/L7/Xray:
+  1. In the DNS-UI Panel, open Nodes -> Add node, enable WatTunnel Managed Exit (wt_exit),
+     and leave DNS, Layer 7, Layer 4, and Xray disabled so ports 53/80/443 stay untouched.
+  2. (Optional) Run 'bash install.sh --exit-node' as root on the Exit server to pre-install
+     WireGuard/networking prerequisites (wireguard-tools, iproute2, nftables, ethtool).
+  3. Run the 'node.sh --join <TOKEN>' command (or Docker DNS_UI_JOIN command) shown by the
+     panel's Add node dialog to enroll the Managed Exit over mTLS.
+
+Note on WatTunnel binaries:
+  DNS-UI never installs or starts WatTunnel's standalone wattun-panel.service and never
+  overwrites an existing /usr/local/bin/wattun. DNS-UI manages its own SHA-256-verified
+  binary under <dataDir>/wattunnel/bin/wattun (default: $DIR/wattunnel/bin/wattun).
+
+Environment variables:
+  DNS_UI_BIN              Path to a local dns-ui binary to install instead of GitHub release
+  DNS_UI_DIR              Data directory (default: /etc/dns-ui)
+  DNS_UI_NONINTERACTIVE   Set to 1 for unattended installation
+EOF
+}
+
+EXIT_NODE_PREP=0
+while [ "$#" -gt 0 ]; do
+  case "$1" in
+    -h | --help)
+      usage
+      exit 0
+      ;;
+    --exit-node)
+      EXIT_NODE_PREP=1
+      shift
+      ;;
+    *)
+      die "unknown option: $1 (run with --help for usage)"
+      ;;
+  esac
+done
+
 # answers come from the terminal (fd 3), also when the script itself arrives on stdin
 # (curl | bash)
-if [ "${DNS_UI_NONINTERACTIVE:-}" != 1 ]; then
+if [ "${DNS_UI_NONINTERACTIVE:-}" != 1 ] && [ "$EXIT_NODE_PREP" != 1 ]; then
   if ! { : </dev/tty; } 2>/dev/null; then die "install.sh asks questions: run it in a terminal"; fi
   exec 3</dev/tty
 fi
@@ -224,6 +274,76 @@ pkg_install() {
     quiet "yum install" yum install -y -q "$@"
   else
     die "install $* yourself, then run this again"
+  fi
+}
+
+# Non-fatal package installer for optional WatTunnel / Managed Exit host prerequisites.
+# Supports Debian/Ubuntu (apt-get), Alpine (apk), and RHEL/Fedora/Rocky/Alma (dnf/yum).
+try_pkg_install() {
+  if [ "$#" -eq 0 ]; then return 0; fi
+  if command -v apt-get >/dev/null 2>&1; then
+    apt-get update -qq >/dev/null 2>&1 || true
+    env DEBIAN_FRONTEND=noninteractive apt-get install -y -qq "$@" >/dev/null 2>&1
+  elif command -v apk >/dev/null 2>&1; then
+    apk add --no-cache "$@" >/dev/null 2>&1
+  elif command -v dnf >/dev/null 2>&1; then
+    dnf install -y -q "$@" >/dev/null 2>&1
+  elif command -v yum >/dev/null 2>&1; then
+    yum install -y -q "$@" >/dev/null 2>&1
+  else
+    return 1
+  fi
+}
+
+# Safe, non-destructive WatTunnel & Managed Exit host prerequisites check/install.
+# Never installs wattun-panel.service or overwrites /usr/local/bin/wattun; DNS-UI manages
+# its own SHA-256-verified wattun binary under <dataDir>/wattunnel/bin/wattun.
+ensure_wattunnel_prereqs() {
+  local ip_pkg=iproute2
+  local missing_pkgs=()
+  local missing_cmds=()
+  local pkg cmd
+
+  if ! command -v apt-get >/dev/null 2>&1 && ! command -v apk >/dev/null 2>&1 &&
+    { command -v dnf >/dev/null 2>&1 || command -v yum >/dev/null 2>&1; }; then
+    ip_pkg=iproute
+  fi
+
+  command -v wg >/dev/null 2>&1 || missing_pkgs+=(wireguard-tools)
+  command -v ip >/dev/null 2>&1 || missing_pkgs+=("$ip_pkg")
+  command -v nft >/dev/null 2>&1 || missing_pkgs+=(nftables)
+  command -v ethtool >/dev/null 2>&1 || missing_pkgs+=(ethtool)
+
+  if [ "${#missing_pkgs[@]}" -gt 0 ]; then
+    msg "Installing WatTunnel & Managed Exit prerequisites (${missing_pkgs[*]})..."
+    if ! try_pkg_install "${missing_pkgs[@]}"; then
+      for pkg in "${missing_pkgs[@]}"; do
+        try_pkg_install "$pkg" || true
+      done
+    fi
+  fi
+
+  for cmd in wg ip nft ethtool; do
+    command -v "$cmd" >/dev/null 2>&1 || missing_cmds+=("$cmd")
+  done
+
+  if [ "${#missing_cmds[@]}" -gt 0 ]; then
+    warn "optional WatTunnel host tools unavailable (${missing_cmds[*]}): continuing without failing"
+    warn "install wireguard-tools, iproute2, nftables, and ethtool to enable WireGuard-over-WatTunnel"
+  else
+    if [ "${#missing_pkgs[@]}" -gt 0 ] || [ "${EXIT_NODE_PREP:-0}" = 1 ]; then
+      msg "WatTunnel & Managed Exit host prerequisites ready (wg, ip, nft, ethtool)"
+    fi
+  fi
+
+  if [ "${EXIT_NODE_PREP:-0}" = 1 ]; then
+    if [ -d /sys/module/wireguard ]; then
+      msg "Kernel WireGuard module is loaded"
+    elif command -v modprobe >/dev/null 2>&1 && modprobe -n wireguard >/dev/null 2>&1; then
+      msg "Kernel WireGuard module is available"
+    else
+      warn "kernel WireGuard support was not detected (ensure Linux >= 5.6 or wireguard kernel module is installed)"
+    fi
   fi
 }
 
@@ -429,6 +549,20 @@ EOF
 # --- checks --------------------------------------------------------------------------------
 
 [ "$(id -u)" = 0 ] || die "run this as root"
+if [ "$EXIT_NODE_PREP" = 1 ]; then
+  msg "Preparing host prerequisites for a pure DNS-UI WatTunnel Managed Exit node..."
+  ensure_wattunnel_prereqs
+  echo
+  msg "Managed Exit host preparation complete"
+  echo "DNS-UI did not touch /usr/local/bin/wattun or install wattun-panel.service."
+  echo "DNS-UI manages its own verified wattun binary under $DIR/wattunnel/bin/wattun."
+  echo
+  echo "Next steps to enroll this server as a pure Managed Exit (without DNS/L4/L7/Xray):"
+  echo "  1. In the DNS-UI Panel, open Nodes -> Add node."
+  echo "  2. Enable WatTunnel Managed Exit (wt_exit) and leave DNS, L7, L4, and Xray disabled."
+  echo "  3. Run the panel-generated join command (node.sh --join <TOKEN> or Docker DNS_UI_JOIN) here."
+  exit 0
+fi
 [ -d "$SYSTEMD_RUN_DIR" ] || die "DNS-UI needs systemd"
 case "$(uname -m)" in
   x86_64 | amd64) ARCH=amd64 ;;
@@ -1097,6 +1231,7 @@ if ! command -v nft >/dev/null 2>&1; then
   msg "Installing nftables (needed for Layer 4)..."
   pkg_install nftables
 fi
+ensure_wattunnel_prereqs
 
 if [ -z "$FILE" ]; then
   base="https://github.com/$REPO/releases/download/$VERSION"

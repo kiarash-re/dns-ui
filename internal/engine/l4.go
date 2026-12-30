@@ -10,10 +10,11 @@ import (
 	"net/netip"
 	"os"
 	"os/exec"
-	"sort"
 	"strings"
 	"sync"
 	"time"
+
+	"github.com/Sir-MmD/dns-ui/internal/wattunnel"
 )
 
 // Layer 4 runs in nftables, table "ip dns-ui":
@@ -65,7 +66,18 @@ func newL4(log *slog.Logger) *nftL4 {
 	return &nftL4{log: log, run: nft, groups: map[int64]bool{}, maps: map[int64]map[netip.Addr]mapping{}, last: map[string][2]int64{}, lastAcc: map[string]int64{}, usageAc: map[string]int64{}}
 }
 
+// l4ThrottleRules emits a Direct/Xray mark check. Move that check to the
+// jumps in l4_count so one per-client rate limit covers all outbound paths.
+// Apply the same transformation to full policies and client-only updates.
+func sharedThrottleRules(script, prefix string) string {
+	match := fmt.Sprintf("%sct mark & 0x%08x == 0x%08x ct direction ", prefix, markAllMask, markBase)
+	return strings.ReplaceAll(script, match, prefix+"ct direction ")
+}
+
 func nft(parent context.Context, script string) error {
+	if strings.HasPrefix(script, "flush chain ip "+nftTable+" "+l4ThrottleChain+"\n") {
+		script = sharedThrottleRules(script, "add rule ip "+nftTable+" "+l4ThrottleChain+" ")
+	}
 	ctx, cancel := context.WithTimeout(parent, 5*time.Second)
 	defer cancel()
 	cmd := exec.CommandContext(ctx, "nft", "-f", "-")
@@ -85,6 +97,21 @@ func nft(parent context.Context, script string) error {
 	return nil
 }
 
+// A zero base means the group must be blocked before DNAT.
+func (g GroupConf) l4MarkBase(xrayEnabled bool) uint32 {
+	if g.WTTunnelID > 0 {
+		if mark, err := g.wtMark(); err == nil {
+			return mark
+		}
+		if !g.WTFailOpen {
+			return 0
+		}
+	} else if g.XrayOutbound != "" && xrayEnabled {
+		return markXray
+	}
+	return markBase
+}
+
 // ruleset builds the nftables script for the Layer 4 groups of cfg.
 func ruleset(cfg Config) (string, map[int64]bool) {
 	groups := map[int64]bool{}
@@ -96,8 +123,7 @@ func ruleset(cfg Config) (string, map[int64]bool) {
 	b.WriteString("\tset flow_up { type mark . ipv4_addr . ipv4_addr . ifname; size 65535; flags dynamic,timeout; timeout 2h; }\n")
 	b.WriteString("\tset flow_down { type mark . ipv4_addr . ipv4_addr . ifname; size 65535; flags dynamic,timeout; timeout 2h; }\n")
 
-	var rules []string
-	ids := make([]int, 0)
+	var rules, guards, drops []string
 	for _, g := range cfg.Groups {
 		if g.Layer != "L4" || g.Pool == "" || len(g.Ports) == 0 {
 			continue
@@ -107,7 +133,6 @@ func ruleset(cfg Config) (string, map[int64]bool) {
 			continue
 		}
 		groups[g.ID] = true
-		ids = append(ids, int(g.ID))
 		fmt.Fprintf(&b, "\tmap g%d { type ipv4_addr : ipv4_addr; size 262144; flags timeout; timeout %dm; }\n", g.ID, int(mapTTL.Minutes()))
 		byProto := map[string][]string{}
 		for _, p := range g.Ports {
@@ -121,49 +146,77 @@ func ruleset(cfg Config) (string, map[int64]bool) {
 				}
 			}
 		}
+		base := g.l4MarkBase(cfg.XrayEnabled)
+		strictWT := g.WTTunnelID > 0 && !g.WTFailOpen
+		if strictWT && base != 0 {
+			guards = append(guards, fmt.Sprintf("\t\tct direction original ct mark & 0x%08x == 0x%08x oifname != %q drop\n",
+				wattunnel.WatTunnelMarkSlotMask, base, g.WTTunnelIface))
+		}
+		markVal := base | (uint32(g.ID) & 0xffff)
 		for _, proto := range []string{"tcp", "udp"} {
 			if len(byProto[proto]) == 0 {
 				continue
 			}
-			var base int64 = markBase
-			if g.XrayOutbound != "" && cfg.XrayEnabled {
-				base = markXray
+			match := fmt.Sprintf("ip daddr %s %s dport { %s }", pool, proto, strings.Join(byProto[proto], ", "))
+			if base == 0 {
+				// Prerouting mangle also sees existing flows that skip dstnat.
+				drops = append(drops, "\t\tct direction original "+match+" drop\n")
+				continue
 			}
-			markVal := base | (g.ID & 0xffff)
-			if base == markXray {
-				rules = append(rules, fmt.Sprintf("\t\tip daddr %s %s dport { %s } ct mark set 0x%08x meta mark set 0x%08x dnat ip to ip saddr map @g%d",
-					pool, proto, strings.Join(byProto[proto], ", "), markVal, markVal, g.ID))
-			} else {
-				rules = append(rules, fmt.Sprintf("\t\tip daddr %s %s dport { %s } ct mark set 0x%08x dnat ip to ip saddr map @g%d",
-					pool, proto, strings.Join(byProto[proto], ", "), markVal, g.ID))
+			if strictWT {
+				// Never reuse a previous direct DNAT after a group switches to a tunnel.
+				drops = append(drops, fmt.Sprintf("\t\tct direction original %s ct status dnat ct mark != 0x%08x drop\n", match, markVal))
 			}
+			marks := fmt.Sprintf("ct mark set 0x%08x", markVal)
+			if base != markBase {
+				marks += fmt.Sprintf(" meta mark set 0x%08x", markVal)
+			}
+			rules = append(rules, fmt.Sprintf("\t\t%s %s dnat ip to ip saddr map @g%d", match, marks, g.ID))
 		}
 	}
-	sort.Ints(ids)
 	b.WriteString("\tchain l4_mangle {\n\t\ttype filter hook prerouting priority mangle; policy accept;\n")
+	for _, drop := range drops {
+		b.WriteString(drop)
+	}
 	fmt.Fprintf(&b, "\t\tct mark & 0x%08x == 0x%08x ct direction original meta mark set ct mark\n", markMask, markXray)
+	fmt.Fprintf(&b, "\t\tct mark & 0x%08x == 0x%08x ct direction original meta mark set ct mark\n", wattunnel.WatTunnelMarkClassMask, wattunnel.WatTunnelMarkClass)
 	b.WriteString("\t}\n")
 	b.WriteString("\tchain l4_pre {\n\t\ttype nat hook prerouting priority dstnat; policy accept;\n")
 	for _, r := range rules {
 		b.WriteString(r + "\n")
 	}
 	b.WriteString("\t}\n")
-	fmt.Fprintf(&b, "\tchain l4_post {\n\t\ttype nat hook postrouting priority srcnat; policy accept;\n\t\tct mark & 0x%08x == 0x%08x masquerade\n\t}\n", markAllMask, markBase)
-	fmt.Fprintf(&b, "\tchain %s {\n", l4ThrottleChain)
-	for prefix, rate := range ipv4ThrottleRates(cfg.Throttle) {
-		l4ThrottleRules(&b, "\t\t", prefix, rate)
+	b.WriteString("\tchain l4_post {\n\t\ttype nat hook postrouting priority srcnat; policy accept;\n")
+	classes := []string{
+		fmt.Sprintf("ct mark & 0x%08x == 0x%08x", markAllMask, markBase),
+		fmt.Sprintf("ct mark & 0x%08x == 0x%08x", wattunnel.WatTunnelMarkClassMask, wattunnel.WatTunnelMarkClass),
 	}
+	for _, class := range classes {
+		fmt.Fprintf(&b, "\t\t%s masquerade\n", class)
+	}
+	b.WriteString("\t}\n")
+	fmt.Fprintf(&b, "\tchain %s {\n", l4ThrottleChain)
+	var limits strings.Builder
+	for prefix, rate := range ipv4ThrottleRates(cfg.Throttle) {
+		l4ThrottleRules(&limits, "\t\t", prefix, rate)
+	}
+	b.WriteString(sharedThrottleRules(limits.String(), "\t\t"))
 	b.WriteString("\t}\n")
 	fmt.Fprintf(&b, "\tchain l4_count {\n\t\ttype filter hook forward priority filter; policy accept;\n")
 	if cfg.XrayEnabled && cfg.XrayKillSwitch && isSafeIface(cfg.XrayTUN) {
 		// Fail-closed L4 kill switch: drop Xray-marked flows if they would ever leave a non-TUN interface.
 		fmt.Fprintf(&b, "\t\tct mark & 0x%08x == 0x%08x ct direction original oifname != %q drop\n", markMask, markXray, cfg.XrayTUN)
 	}
-	fmt.Fprintf(&b, "\t\tjump %s\n", l4ThrottleChain)
-	fmt.Fprintf(&b, "\t\tct mark & 0x%08x == 0x%08x ct direction original update @flow_up { ct mark . ip saddr . ip daddr . meta oifname counter }\n", markAllMask, markBase)
-	fmt.Fprintf(&b, "\t\tct mark & 0x%08x == 0x%08x ct direction reply update @flow_down { ct mark . ip daddr . ip saddr . meta iifname counter }\n", markAllMask, markBase)
-	fmt.Fprintf(&b, "\t\tct mark & 0x%08x == 0x%08x ct direction original counter name up update @acct_up { ip saddr counter } accept\n", markAllMask, markBase)
-	fmt.Fprintf(&b, "\t\tct mark & 0x%08x == 0x%08x ct direction reply counter name down update @acct_down { ip daddr counter } accept\n", markAllMask, markBase)
+	for _, guard := range guards {
+		b.WriteString(guard)
+	}
+	for _, class := range classes {
+		fmt.Fprintf(&b, "\t\t%s jump %s\n", class, l4ThrottleChain)
+		fmt.Fprintf(&b, "\t\t%s ct direction original update @flow_up { ct mark . ip saddr . ip daddr . meta oifname counter }\n", class)
+		fmt.Fprintf(&b, "\t\t%s ct direction reply update @flow_down { ct mark . ip daddr . ip saddr . meta iifname counter }\n", class)
+		fmt.Fprintf(&b, "\t\t%s ct direction original counter name up update @acct_up { ip saddr counter } accept\n", class)
+		fmt.Fprintf(&b, "\t\t%s ct direction reply counter name down update @acct_down { ip daddr counter } accept\n", class)
+	}
 	b.WriteString("\t}\n}\n")
 	return b.String(), groups
 }
@@ -309,9 +362,9 @@ func (l *nftL4) counters() (up, down, conns int64) {
 			continue
 		}
 		var c struct {
-			Name  string `json:"name"`
-			Bytes int64 `json:"bytes"`
-			Packets int64 `json:"packets"`
+			Name    string `json:"name"`
+			Bytes   int64  `json:"bytes"`
+			Packets int64  `json:"packets"`
 		}
 		json.Unmarshal(raw, &c)
 		prev := l.last[c.Name]

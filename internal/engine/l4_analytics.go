@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/Sir-MmD/dns-ui/internal/logs"
+	"github.com/Sir-MmD/dns-ui/internal/wattunnel"
 )
 
 type l4FlowKey struct {
@@ -113,20 +114,32 @@ func (l *nftL4) sampleFlowCounters(c *compiled, now time.Time, activeTag string)
 		}
 		maps.Copy(counts, parsed)
 	}
-	var out []logs.Conn
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	if generation != l.flowGeneration {
 		return nil
 	}
+	return l.flowEvents(c, now, activeTag, counts)
+}
 
+// flowEvents converts a sample into per-flow deltas with l.mu held.
+func (l *nftL4) flowEvents(c *compiled, now time.Time, activeTag string, counts map[l4FlowCounter]int64) []logs.Conn {
+	var out []logs.Conn
 	ids := make(map[uint64]int64, len(l.groups))
-	for id := range l.groups {
-		key := uint64(id) & 0xffff
+	index := func(key uint64, id int64) {
 		if _, exists := ids[key]; exists {
-			ids[key] = 0 // An old nftables mark cannot distinguish these group IDs.
+			ids[key] = 0 // Ambiguous even with the available mark bits.
 		} else {
 			ids[key] = id
+		}
+	}
+	for id := range l.groups {
+		key := uint64(id) & 0xffff
+		index(key, id)
+		if g := c.groups[id]; g != nil {
+			if base := g.l4MarkBase(c.cfg.XrayEnabled); base != 0 {
+				index(uint64(base)|key, id)
+			}
 		}
 	}
 	flows := make(map[l4FlowKey]l4FlowBytes, len(counts))
@@ -148,7 +161,13 @@ func (l *nftL4) sampleFlowCounters(c *compiled, now time.Time, activeTag string)
 	}
 	l.flowLast = counts
 	for k, value := range flows {
-		gid := ids[k.mark&0xffff]
+		wt := uint32(k.mark)&wattunnel.WatTunnelMarkClassMask == wattunnel.WatTunnelMarkClass
+		gid, known := ids[k.mark]
+		if !known {
+			// Old conntrack marks may outlive a policy change. Only use
+			// the low bits alone when they identify a unique group.
+			gid = ids[k.mark&0xffff]
+		}
 		g := c.groups[gid]
 		if g == nil {
 			continue
@@ -162,7 +181,13 @@ func (l *nftL4) sampleFlowCounters(c *compiled, now time.Time, activeTag string)
 		if cl, ok := c.client(k.client); ok && cl != nil {
 			e.ClientID = cl.ID
 		}
-		if k.mark&markMask == markXray && c.cfg.XrayTUN != "" && k.iface == c.cfg.XrayTUN {
+		if wt {
+			e.OutboundTag = "wt:" + g.WTTunnelName
+			slot := int(k.mark >> 16 & 0xf)
+			if g.WTTunnelName == "" || g.WTTunnelSlot != 0 && g.WTTunnelSlot != slot {
+				e.OutboundTag = "wt:slot-" + strconv.Itoa(slot)
+			}
+		} else if k.mark&markMask == markXray && c.cfg.XrayTUN != "" && k.iface == c.cfg.XrayTUN {
 			e.ViaXray, e.OutboundTag = true, activeTag
 		}
 		out = append(out, e)

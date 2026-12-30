@@ -364,6 +364,9 @@ func (m *nodeManager) sync(nodes []*store.Node) {
 		host := n.EffectiveMgmtAddr()
 		port := n.EffectiveMgmtPort()
 		mode := n.EffectiveMgmtMode()
+		if mode == store.MgmtModeWatTunnel {
+			host, port = "127.0.0.1", n.MgmtWT.LocalBindPort
+		}
 		tag := strings.TrimSpace(n.MgmtXrayTag)
 		greSig := nodeGRESignature(n.MgmtGRE)
 		r.mu.Lock()
@@ -433,7 +436,11 @@ func (p *Panel) managementClient(n *store.Node, mode string) *node.Client {
 	id := n.ID
 	var dial node.DialFunc
 	var host string
+	port := n.EffectiveMgmtPort()
 	switch strings.ToLower(strings.TrimSpace(mode)) {
+	case store.MgmtModeWatTunnel:
+		// Only the socket address changes. TLS still pins node-<id> and its current serial.
+		host, port = "127.0.0.1", n.MgmtWT.LocalBindPort
 	case store.MgmtModeGRE4, store.MgmtModeGRE6:
 		host = strings.TrimSpace(n.MgmtGRE.NodeInnerIP)
 		if host == "" {
@@ -458,7 +465,7 @@ func (p *Panel) managementClient(n *store.Node, mode string) *node.Client {
 		}
 	}
 	o := n.EffectiveMgmtSettings()
-	return node.NewClientWithOptions(id, host, n.EffectiveMgmtPort(), p.CA, func(serial string) bool {
+	return node.NewClientWithOptions(id, host, port, p.CA, func(serial string) bool {
 		return p.greCertOK(id, serial)
 	}, dial, node.ClientOptions{
 		Protocol:          o.Protocol,
@@ -718,6 +725,7 @@ func (m *nodeManager) health(ctx context.Context, r *remoteNode, c *node.Client)
 		return
 	}
 	previous := r.hello.Xray
+	wasSupported := supportsWT(r.hello)
 	r.unhealthy, r.authFailed = false, false
 	r.reachable, r.apiResponsive, r.authOK = true, true, true
 	r.lastSeen = time.Now()
@@ -735,8 +743,12 @@ func (m *nodeManager) health(ctx context.Context, r *remoteNode, c *node.Client)
 		}
 	}
 	r.seenOnce = true
+	changedWT := wasSupported != supportsWT(r.hello)
 	m.transition(r)
 	r.mu.Unlock()
+	if changedWT {
+		m.p.Rebuild()
+	}
 	m.tick(ctx, r, time.Now())
 	if back {
 		m.p.notify("node_back_online", "Node "+name+" is back online")
@@ -1109,8 +1121,15 @@ func (m *nodeManager) sendConfig(ctx context.Context, r *remoteNode, force bool)
 		return errors.New("node configuration is not ready")
 	}
 	var err error
-	if initial {
-		_, err = c.Hello(ctx)
+	// A binary downgrade between build and sync must never turn a marked
+	// outbound into a direct connection via ignored JSON fields.
+	usesWT := slices.ContainsFunc(cfg.Groups, func(g engine.GroupConf) bool { return g.WTTunnelID != 0 })
+	if initial || usesWT {
+		var hello node.Hello
+		hello, err = c.Hello(ctx)
+		if err == nil && usesWT && !supportsWT(hello) {
+			err = errors.New("node lacks WatTunnel support, refusing unsafe config sync")
+		}
 	}
 	if err == nil {
 		if full {

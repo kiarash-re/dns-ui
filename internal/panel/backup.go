@@ -43,6 +43,9 @@ func BackupName(encrypted bool) string {
 // ---- v2 PostgreSQL snapshot schema ----
 
 type backupSnapshot struct {
+	WatTunnels      []snapWatTunnel      `json:"wattunnel_tunnels,omitempty"`
+	WatTunnelEvents []snapWatTunnelEvent `json:"wattunnel_events,omitempty"`
+
 	Packetway              packetwayBackup   `json:"packetway,omitempty"`
 	Version                int               `json:"version"`
 	CreatedAt              time.Time         `json:"created_at"`
@@ -136,7 +139,61 @@ type snapWebhook struct {
 	Created time.Time       `json:"created"`
 }
 
+// Backups must retain provisioning keys. API models deliberately omit them.
+type snapWatTunnel struct {
+	ID              int64           `json:"id"`
+	Name            string          `json:"name"`
+	Purpose         string          `json:"purpose"`
+	Enabled         bool            `json:"enabled"`
+	EntryNodeID     int64           `json:"entry_node_id"`
+	ExitNodeID      int64           `json:"exit_node_id"`
+	Carrier         string          `json:"carrier"`
+	ReverseMode     bool            `json:"reverse_mode"`
+	BondMode        string          `json:"bond_mode"`
+	Advanced        json.RawMessage `json:"advanced"`
+	TransportPort   int             `json:"transport_port"`
+	LocalBindPort   int             `json:"local_bind_port"`
+	MetricsPort     int             `json:"metrics_port"`
+	PSK             string          `json:"psk"`
+	WGEnabled       bool            `json:"wg_enabled"`
+	WGIface         string          `json:"wg_iface"`
+	WGSubnet        string          `json:"wg_subnet"`
+	WGEntryIP       string          `json:"wg_entry_ip"`
+	WGExitIP        string          `json:"wg_exit_ip"`
+	WGEntryPub      string          `json:"wg_entry_pub"`
+	WGExitPub       string          `json:"wg_exit_pub"`
+	WGListenPort    int             `json:"wg_listen_port"`
+	WGMTU           int             `json:"wg_mtu"`
+	RouteTable      int             `json:"route_table"`
+	FWMark          uint32          `json:"fwmark"`
+	RouteSlot       int             `json:"route_slot"`
+	DesiredRev      int64           `json:"desired_rev"`
+	AppliedEntryRev int64           `json:"applied_entry_rev"`
+	AppliedExitRev  int64           `json:"applied_exit_rev"`
+	DeployStatus    string          `json:"deploy_status"`
+	DeployStages    json.RawMessage `json:"deploy_stages"`
+	LastError       string          `json:"last_error"`
+	HealthState     json.RawMessage `json:"health_state"`
+	StatsSnapshot   json.RawMessage `json:"stats_snapshot"`
+	CreatedAt       time.Time       `json:"created_at"`
+	UpdatedAt       time.Time       `json:"updated_at"`
+}
+
+type snapWatTunnelEvent struct {
+	ID       int64           `json:"id"`
+	TunnelID int64           `json:"tunnel_id"`
+	TS       time.Time       `json:"ts"`
+	Level    string          `json:"level"`
+	Action   string          `json:"action"`
+	Message  string          `json:"message"`
+	Detail   json.RawMessage `json:"detail"`
+}
+
 type snapNode struct {
+	WTEntry         bool            `json:"wt_entry,omitempty"`
+	WTExit          bool            `json:"wt_exit,omitempty"`
+	MgmtWT          json.RawMessage `json:"mgmt_wt,omitempty"`
+	MgmtWTState     json.RawMessage `json:"mgmt_wt_state,omitempty"`
 	PreferredEdgeID int64           `json:"preferred_edge_id,omitempty"`
 	EdgeOverrides   json.RawMessage `json:"edge_overrides,omitempty"`
 	ID              int64           `json:"id"`
@@ -172,6 +229,8 @@ type snapNode struct {
 }
 
 type snapGroup struct {
+	WTTunnelID    int64           `json:"wt_tunnel_id,omitempty"`
+	WTFailOpen    bool            `json:"wt_fail_open,omitempty"`
 	StandbyNodeID int64           `json:"standby_node_id,omitempty"`
 	StandbyPoolIP string          `json:"standby_pool_ip,omitempty"`
 	StandbyPorts  json.RawMessage `json:"standby_ports,omitempty"`
@@ -369,7 +428,7 @@ func (p *Panel) exportSnapshot(ctx context.Context) (*backupSnapshot, error) {
 
 	// nodes
 	rows, err = tx.Query(ctx, `SELECT id, name, local, enabled, addr, addr6, api_port, mgmt_addr, mgmt_port, mgmt_mode, mgmt_xray_tag, l7, l4, dns, xray, drain, pool::text, cert_serial, cert_expires, join_hash, join_expires, joined, info::text, created, mgmt_settings::text, preferred_edge_id, edge_overrides::text, mgmt_gre::text, mgmt_gre_state::text,
-		dns_upstreams::text, dns_upstreams_health::text FROM nodes ORDER BY id`)
+		dns_upstreams::text, dns_upstreams_health::text, wt_entry, wt_exit, NULLIF(mgmt_wt,'{}'::jsonb), NULLIF(mgmt_wt_state,'{}'::jsonb) FROM nodes ORDER BY id`)
 	if err != nil {
 		return nil, fmt.Errorf("nodes: %w", err)
 	}
@@ -378,7 +437,7 @@ func (p *Panel) exportSnapshot(ctx context.Context) (*backupSnapshot, error) {
 		var pool, info, mgmtSettings, overrides, mgmtGRE, mgmtGREState string
 		var dnsUpstreams, dnsHealth string
 		if err := rows.Scan(&r.ID, &r.Name, &r.Local, &r.Enabled, &r.Addr, &r.Addr6, &r.APIPort, &r.MgmtAddr, &r.MgmtPort, &r.MgmtMode, &r.MgmtXrayTag, &r.L7, &r.L4, &r.DNS, &r.Xray, &r.Drain, &pool, &r.CertSerial, &r.CertExpires, &r.JoinHash, &r.JoinExpires, &r.Joined, &info, &r.Created, &mgmtSettings, &r.PreferredEdgeID, &overrides, &mgmtGRE, &mgmtGREState,
-			&dnsUpstreams, &dnsHealth); err != nil {
+			&dnsUpstreams, &dnsHealth, &r.WTEntry, &r.WTExit, &r.MgmtWT, &r.MgmtWTState); err != nil {
 			rows.Close()
 			return nil, err
 		}
@@ -399,14 +458,14 @@ func (p *Panel) exportSnapshot(ctx context.Context) (*backupSnapshot, error) {
 	rows.Close()
 
 	// groups
-	rows, err = tx.Query(ctx, `SELECT id, name, enabled, position, domains::text, exclude_domains::text, geosite::text, layer, node_id, node_ids::text, all_nodes, pool_ip, pool_auto, ports::text, xray_outbound, created, updated, standby_node_id, standby_pool_ip, standby_ports FROM groups ORDER BY id`)
+	rows, err = tx.Query(ctx, `SELECT id, name, enabled, position, domains::text, exclude_domains::text, geosite::text, layer, node_id, node_ids::text, all_nodes, pool_ip, pool_auto, ports::text, xray_outbound, created, updated, standby_node_id, standby_pool_ip, standby_ports, wt_tunnel_id, wt_fail_open FROM groups ORDER BY id`)
 	if err != nil {
 		return nil, fmt.Errorf("groups: %w", err)
 	}
 	for rows.Next() {
 		var r snapGroup
 		var domains, excludeDomains, geosite, nodeIDs, ports string
-		if err := rows.Scan(&r.ID, &r.Name, &r.Enabled, &r.Position, &domains, &excludeDomains, &geosite, &r.Layer, &r.NodeID, &nodeIDs, &r.AllNodes, &r.PoolIP, &r.PoolAuto, &ports, &r.XrayOutbound, &r.Created, &r.Updated, &r.StandbyNodeID, &r.StandbyPoolIP, &r.StandbyPorts); err != nil {
+		if err := rows.Scan(&r.ID, &r.Name, &r.Enabled, &r.Position, &domains, &excludeDomains, &geosite, &r.Layer, &r.NodeID, &nodeIDs, &r.AllNodes, &r.PoolIP, &r.PoolAuto, &ports, &r.XrayOutbound, &r.Created, &r.Updated, &r.StandbyNodeID, &r.StandbyPoolIP, &r.StandbyPorts, &r.WTTunnelID, &r.WTFailOpen); err != nil {
 			rows.Close()
 			return nil, err
 		}
@@ -425,6 +484,13 @@ func (p *Panel) exportSnapshot(ctx context.Context) (*backupSnapshot, error) {
 		return nil, err
 	}
 	rows.Close()
+
+	if err := tx.QueryRow(ctx, `SELECT COALESCE(jsonb_agg(t ORDER BY id), '[]'::jsonb) FROM wattunnel_tunnels t`).Scan(&snap.WatTunnels); err != nil {
+		return nil, fmt.Errorf("wattunnel_tunnels: %w", err)
+	}
+	if err := tx.QueryRow(ctx, `SELECT COALESCE(jsonb_agg(e ORDER BY id), '[]'::jsonb) FROM wattunnel_events e`).Scan(&snap.WatTunnelEvents); err != nil {
+		return nil, fmt.Errorf("wattunnel_events: %w", err)
+	}
 
 	// templates
 	rows, err = tx.Query(ctx, `SELECT id, name, limit_gb, speed_mbps, duration_days, reset, all_groups, group_ids::text, max_devices, on_hold_default, created, updated FROM templates ORDER BY id`)
@@ -654,6 +720,32 @@ func (p *Panel) importSnapshot(ctx context.Context, snap *backupSnapshot) error 
 	return nil
 }
 
+func wtBackupObject(raw json.RawMessage) string {
+	s := strings.TrimSpace(string(raw))
+	if s == "" || s == "null" {
+		return "{}"
+	}
+	return s
+}
+
+func (snap *backupSnapshot) hasWatTunnelData() bool {
+	if len(snap.WatTunnels) != 0 || len(snap.WatTunnelEvents) != 0 {
+		return true
+	}
+	for _, n := range snap.Nodes {
+		if n.WTEntry || n.WTExit || store.NormalizeMgmtMode(n.MgmtMode) == store.MgmtModeWatTunnel ||
+			wtBackupObject(n.MgmtWT) != "{}" || wtBackupObject(n.MgmtWTState) != "{}" {
+			return true
+		}
+	}
+	for _, g := range snap.Groups {
+		if g.WTTunnelID != 0 || g.WTFailOpen {
+			return true
+		}
+	}
+	return false
+}
+
 func importSnapshotTx(ctx context.Context, tx pgx.Tx, snap *backupSnapshot) error {
 	// A snapshot staged by v9 can be activated before startup runs migration 10.
 	// Never silently discard a newer snapshot's journal on an older destination.
@@ -733,7 +825,21 @@ func importSnapshotTx(ctx context.Context, tx pgx.Tx, snap *backupSnapshot) erro
 			}
 		}
 	}
+	var hasWT bool
+	if err := tx.QueryRow(ctx, `SELECT to_regclass('wattunnel_tunnels') IS NOT NULL AND to_regclass('wattunnel_events') IS NOT NULL
+		AND (SELECT count(*) = 4 FROM pg_attribute WHERE attrelid = 'nodes'::regclass
+			AND attname IN ('wt_entry','wt_exit','mgmt_wt','mgmt_wt_state') AND NOT attisdropped)
+		AND (SELECT count(*) = 2 FROM pg_attribute WHERE attrelid = 'groups'::regclass
+			AND attname IN ('wt_tunnel_id','wt_fail_open') AND NOT attisdropped)`).Scan(&hasWT); err != nil {
+		return err
+	}
+	if !hasWT && snap.hasWatTunnelData() {
+		return errors.New("restoring WatTunnel data requires migration 21")
+	}
 	tables := `TRUNCATE abuse_actions, settings, admins, sessions, api_tokens, nodes, groups, templates, webhooks, clients, public_usage, audit, roll_dns, roll_traffic, roll_outbound_traffic, roll_domain_traffic, node_sys_stats, domain_probes`
+	if hasWT {
+		tables += ", wattunnel_tunnels, wattunnel_events"
+	}
 	if hasClientStatus {
 		tables += ", client_status_stats"
 	}
@@ -785,12 +891,7 @@ func importSnapshotTx(ctx context.Context, tx pgx.Tx, snap *backupSnapshot) erro
 		}
 	}
 	for _, r := range snap.Nodes {
-		mgmtMode := strings.ToLower(strings.TrimSpace(r.MgmtMode))
-		switch mgmtMode {
-		case store.MgmtModeXray, store.MgmtModeGRE4, store.MgmtModeGRE6:
-		default:
-			mgmtMode = store.MgmtModeDirect
-		}
+		mgmtMode := store.NormalizeMgmtMode(r.MgmtMode)
 		query := `INSERT INTO nodes(id, name, local, enabled, addr, addr6, api_port, mgmt_addr, mgmt_port, mgmt_mode, mgmt_xray_tag, l7, l4, dns, xray, drain, pool, cert_serial, cert_expires, join_hash, join_expires, joined, info, created, mgmt_settings`
 		values := ` VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17::jsonb,$18,$19,$20,$21,$22,$23::jsonb,$24,$25::jsonb`
 		args := []any{r.ID, r.Name, r.Local, r.Enabled, r.Addr, r.Addr6, r.APIPort, r.MgmtAddr, r.MgmtPort, mgmtMode, r.MgmtXrayTag, r.L7, r.L4, r.DNS, r.Xray, r.Drain, jsonOrDefault(r.Pool, "[]"), r.CertSerial, r.CertExpires, r.JoinHash, r.JoinExpires, r.Joined, jsonOrDefault(r.Info, "{}"), r.Created, jsonOrDefault(r.MgmtSettings, "{}")}
@@ -821,6 +922,11 @@ func importSnapshotTx(ctx context.Context, tx pgx.Tx, snap *backupSnapshot) erro
 			values += fmt.Sprintf(",$%d::jsonb,$%d::jsonb", len(args)+1, len(args)+2)
 			args = append(args, upCfg, upHealth)
 		}
+		if hasWT {
+			query += ", wt_entry, wt_exit, mgmt_wt, mgmt_wt_state"
+			values += fmt.Sprintf(",$%d,$%d,$%d::jsonb,$%d::jsonb", len(args)+1, len(args)+2, len(args)+3, len(args)+4)
+			args = append(args, r.WTEntry, r.WTExit, wtBackupObject(r.MgmtWT), wtBackupObject(r.MgmtWTState))
+		}
 		if _, err := tx.Exec(ctx, query+")"+values+")", args...); err != nil {
 			return fmt.Errorf("nodes %d: %w", r.ID, err)
 		}
@@ -831,9 +937,34 @@ func importSnapshotTx(ctx context.Context, tx pgx.Tx, snap *backupSnapshot) erro
 			excl = []string{}
 		}
 		exclJSON, _ := json.Marshal(excl)
-		if _, err := tx.Exec(ctx, `INSERT INTO groups(id, name, enabled, position, domains, exclude_domains, geosite, layer, node_id, node_ids, all_nodes, pool_ip, pool_auto, ports, xray_outbound, created, updated,standby_node_id,standby_pool_ip,standby_ports) VALUES($1,$2,$3,$4,$5::jsonb,$6::jsonb,$7::jsonb,$8,$9,$10::jsonb,$11,$12,$13,$14::jsonb,$15,$16,$17,$18,$19,$20::jsonb)`,
-			r.ID, r.Name, r.Enabled, r.Position, jsonOrDefault(r.Domains, "[]"), string(exclJSON), jsonOrDefault(r.Geosite, "[]"), r.Layer, r.NodeID, jsonOrDefault(r.NodeIDs, "[]"), r.AllNodes, r.PoolIP, r.PoolAuto, jsonOrDefault(r.Ports, "[]"), r.XrayOutbound, r.Created, r.Updated, r.StandbyNodeID, r.StandbyPoolIP, jsonOrDefault(r.StandbyPorts, "[]")); err != nil {
+		query := `INSERT INTO groups(id, name, enabled, position, domains, exclude_domains, geosite, layer, node_id, node_ids, all_nodes, pool_ip, pool_auto, ports, xray_outbound, created, updated,standby_node_id,standby_pool_ip,standby_ports`
+		values := ` VALUES($1,$2,$3,$4,$5::jsonb,$6::jsonb,$7::jsonb,$8,$9,$10::jsonb,$11,$12,$13,$14::jsonb,$15,$16,$17,$18,$19,$20::jsonb`
+		args := []any{r.ID, r.Name, r.Enabled, r.Position, jsonOrDefault(r.Domains, "[]"), string(exclJSON), jsonOrDefault(r.Geosite, "[]"), r.Layer, r.NodeID, jsonOrDefault(r.NodeIDs, "[]"), r.AllNodes, r.PoolIP, r.PoolAuto, jsonOrDefault(r.Ports, "[]"), r.XrayOutbound, r.Created, r.Updated, r.StandbyNodeID, r.StandbyPoolIP, jsonOrDefault(r.StandbyPorts, "[]")}
+		if hasWT {
+			query += ", wt_tunnel_id, wt_fail_open"
+			values += ",$21,$22"
+			args = append(args, r.WTTunnelID, r.WTFailOpen)
+		}
+		if _, err := tx.Exec(ctx, query+")"+values+")", args...); err != nil {
 			return fmt.Errorf("groups %d: %w", r.ID, err)
+		}
+	}
+	if len(snap.WatTunnels) > 0 {
+		data, err := json.Marshal(snap.WatTunnels)
+		if err != nil {
+			return err
+		}
+		if _, err := tx.Exec(ctx, `INSERT INTO wattunnel_tunnels SELECT * FROM jsonb_populate_recordset(NULL::wattunnel_tunnels, $1::jsonb)`, string(data)); err != nil {
+			return fmt.Errorf("restore wattunnel_tunnels: %w", err)
+		}
+	}
+	if len(snap.WatTunnelEvents) > 0 {
+		data, err := json.Marshal(snap.WatTunnelEvents)
+		if err != nil {
+			return err
+		}
+		if _, err := tx.Exec(ctx, `INSERT INTO wattunnel_events SELECT * FROM jsonb_populate_recordset(NULL::wattunnel_events, $1::jsonb)`, string(data)); err != nil {
+			return fmt.Errorf("restore wattunnel_events: %w", err)
 		}
 	}
 	for _, r := range snap.Templates {
@@ -965,7 +1096,11 @@ func importSnapshotTx(ctx context.Context, tx pgx.Tx, snap *backupSnapshot) erro
 		}
 	}
 
-	for _, tbl := range []string{"admins", "api_tokens", "nodes", "groups", "templates", "webhooks", "clients", "audit"} {
+	sequences := []string{"admins", "api_tokens", "nodes", "groups", "templates", "webhooks", "clients", "audit"}
+	if hasWT {
+		sequences = append(sequences, "wattunnel_tunnels", "wattunnel_events")
+	}
+	for _, tbl := range sequences {
 		q := fmt.Sprintf(`SELECT setval(pg_get_serial_sequence('%s', 'id'), COALESCE((SELECT MAX(id) FROM %s), 1), (SELECT COUNT(*) > 0 FROM %s))`, tbl, tbl, tbl)
 		if _, err := tx.Exec(ctx, q); err != nil {
 			return fmt.Errorf("reset sequence %s: %w", tbl, err)

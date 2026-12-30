@@ -7,13 +7,14 @@ import { probesEn, probesFa } from './probes';
 import { fa } from './fa';
 import { analyticsEn, analyticsFa } from './analytics';
 import { commercialEn, commercialFa } from './commercial';
+import { wattunnelEn, wattunnelFa } from './wattunnel';
 
 export type Lang = 'en' | 'fa';
 
 const STORE_KEY = 'dns-ui-lang';
 const dict: Record<Lang, Record<string, string>> = {
-  en: { ...en, ...packetway.en, ...analyticsEn, ...probesEn, ...commercialEn, ...automationEn, ...dnsUpstreamsEn },
-  fa: { ...fa, ...packetway.fa, ...analyticsFa, ...probesFa, ...commercialFa, ...automationFa, ...dnsUpstreamsFa },
+  en: { ...en, ...packetway.en, ...analyticsEn, ...probesEn, ...commercialEn, ...automationEn, ...dnsUpstreamsEn, ...wattunnelEn },
+  fa: { ...fa, ...packetway.fa, ...analyticsFa, ...probesFa, ...commercialFa, ...automationFa, ...dnsUpstreamsFa, ...wattunnelFa },
 };
 
 function readSavedLang(): Lang {

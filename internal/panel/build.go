@@ -1,7 +1,10 @@
 package panel
 
 import (
+	"context"
 	"fmt"
+	"github.com/Sir-MmD/dns-ui/internal/node"
+	"github.com/Sir-MmD/dns-ui/internal/wattunnel"
 	"net/netip"
 	"os"
 	"reflect"
@@ -24,6 +27,7 @@ import (
 // snapshot is everything read from the database for one rebuild.
 type snapshot struct {
 	groups     []*store.Group
+	tunnels    map[int64]store.WatTunnel
 	nodes      []*store.Node
 	clients    []*store.Client
 	gen        config.General
@@ -46,7 +50,51 @@ func (p *Panel) snapshot() (*snapshot, error) {
 	s.dns.Normalize()
 	s.xray.Normalize()
 	s.groups, s.nodes, s.clients = rows.Groups, rows.Nodes, rows.Clients
+	if slices.ContainsFunc(s.groups, func(g *store.Group) bool { return g.WTTunnelID > 0 }) {
+		tunnels, err := p.DB.ListWatTunnels(context.Background())
+		if err != nil {
+			return nil, err
+		}
+		s.tunnels = make(map[int64]store.WatTunnel, len(tunnels))
+		for _, t := range tunnels {
+			s.tunnels[t.ID] = t
+		}
+	}
 	return s, nil
+}
+
+func supportsWT(h node.Hello) bool { return h.WatTunnel != nil && h.WatTunnel.Supported }
+
+func (p *Panel) wtTarget(n *store.Node, t store.WatTunnel) bool {
+	if n == nil || t.Purpose != wattunnel.PurposeEdgeTraffic || n.ID != t.EntryNodeID {
+		return false
+	}
+	if n.Local {
+		return true
+	}
+	if p.nodes != nil && n.Joined {
+		if remote := p.nodes.get(n.ID); remote != nil {
+			remote.mu.Lock()
+			defer remote.mu.Unlock()
+			return supportsWT(remote.hello)
+		}
+	}
+	return false
+}
+
+func wtGroupConf(g *store.Group, t store.WatTunnel) engine.GroupConf {
+	c := engine.GroupConf{ID: g.ID, Name: g.Name, Layer: g.Layer, Domains: g.Domains, ExcludeDomains: g.ExcludeDomains, Geosite: g.Geosite, Pool: g.PoolIP, Ports: g.Ports, XrayOutbound: g.XrayOutbound}
+	if g.WTTunnelID > 0 {
+		c.XrayOutbound = ""
+		c.WTTunnelID, c.WTFailOpen = g.WTTunnelID, g.WTFailOpen
+		c.WTTunnelName = t.Name
+		// Keep the ID even while disabled. An unavailable interface makes the
+		// engine fail closed unless this group explicitly opted into fallback.
+		if t.Enabled && t.ID == g.WTTunnelID {
+			c.WTTunnelSlot, c.WTTunnelIface, c.WTTunnelLocalIP = t.RouteSlot, t.WGIface, t.WGEntryIP
+		}
+	}
+	return c
 }
 
 // clientBlocked reports whether a client may not use the service now.
@@ -253,6 +301,18 @@ func (p *Panel) applySnapshot(s *snapshot, throttle []engine.Throttle, pw packet
 		}
 		effective[g.ID] = g
 		targetIDs := eligiblePolicyTargets(g, allL7, nodeByID)
+		if g.WTTunnelID > 0 {
+			t := s.tunnels[g.WTTunnelID]
+			targetIDs = slices.DeleteFunc(targetIDs, func(id int64) bool {
+				if p.wtTarget(nodeByID[id], t) {
+					return false
+				}
+				if p.Log != nil {
+					p.Log.Warn("excluding incompatible WatTunnel target", "node", id, "group", g.ID, "tunnel", g.WTTunnelID)
+				}
+				return true
+			})
+		}
 		if len(targetIDs) == 0 {
 			continue
 		}
@@ -425,7 +485,7 @@ func (p *Panel) applySnapshot(s *snapshot, throttle []engine.Throttle, pw packet
 				continue
 			}
 			targeted := false
-			if g.Layer == "L4" && g.StandbyNodeID > 0 {
+			if g.Layer == "L4" && g.StandbyNodeID > 0 && g.WTTunnelID == 0 {
 				if n.ID == g.StandbyNodeID {
 					g = standbyGroup(g)
 				} else if n.ID != g.NodeID {
@@ -442,7 +502,7 @@ func (p *Panel) applySnapshot(s *snapshot, throttle []engine.Throttle, pw packet
 			if !targeted {
 				continue
 			}
-			cfg.Groups = append(cfg.Groups, engine.GroupConf{ID: g.ID, Name: g.Name, Layer: g.Layer, Domains: g.Domains, ExcludeDomains: g.ExcludeDomains, Geosite: g.Geosite, Pool: g.PoolIP, Ports: g.Ports, XrayOutbound: g.XrayOutbound})
+			cfg.Groups = append(cfg.Groups, wtGroupConf(g, s.tunnels[g.WTTunnelID]))
 		}
 		if n.Local {
 			if p.Xray != nil {

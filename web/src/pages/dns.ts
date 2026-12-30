@@ -12,10 +12,13 @@ import { mountEdgeQuality } from '../edge-quality';
 import { mountPacketWayMonitoring } from '../packetway-monitoring';
 
 interface Port { proto: string; from: number | ''; to?: number | '' }
+interface TrafficTunnel { id: number; name: string; purpose: string; entry_node_id: number; enabled: boolean }
+const outboundText = (en: string, fa: string) => document.documentElement.lang === 'fa' ? fa : en;
+
 interface Group extends L4StandbyFields {
   id: number; name: string; enabled: boolean; position: number; domains: string[]; geosite: string[]; exclude_domains?: string[]; layer: string;
   node_id: number; node_ids?: number[]; all_nodes?: boolean;
-  pool_ip: string; pool_auto: boolean; ports: Port[]; xray_outbound?: string; queries_24h: number;
+  pool_ip: string; pool_auto: boolean; ports: Port[]; xray_outbound?: string; wt_tunnel_id?: number; wt_fail_open?: boolean; queries_24h: number;
 }
 interface Node { id: number; name: string; local: boolean; enabled: boolean; l7: boolean; l4: boolean; dns?: boolean; xray?: boolean; pool: string[]; cc: string; joined: boolean }
 interface Clash { row: number; mine: Port; theirs: Port; group: string; pool: string }
@@ -100,26 +103,29 @@ const kind = (d: string) => d.indexOf('regexp:') === 0 ? 're' : d.indexOf('*') >
 start(async () => {
   ensurePacketWayCStyles();
   let groups: Group[] = [], nodes: Node[] = [], sites: { name: string; rules: number }[] = [];
+  let tunnels: TrafficTunnel[] | null = null;
   let xrayEnabled = false;
   let xrayOutbounds: { tag: string; name: string; enabled: boolean }[] = [];
   const nodeOf = (id: number) => nodes.find(n => n.id === id);
   const nodeName = (n: Node) => n.local ? 'This server' : n.name;
 
   function fwdHtml(g: Group): string {
-    const xrayBadge = g.xray_outbound ? ' <span class="dtag sm" style="background:var(--accent-weak);color:var(--accent)">Xray: ' + esc(g.xray_outbound) + '</span>' : '';
+    const label = g.wt_tunnel_id ? 'WatTunnel: ' + (tunnels?.find(t => t.id === g.wt_tunnel_id)?.name || '#' + g.wt_tunnel_id)
+      : g.xray_outbound ? 'Xray: ' + g.xray_outbound : outboundText('Direct', 'مستقیم');
+    const outboundBadge = ' <span class="dtag sm"' + (g.wt_tunnel_id || g.xray_outbound ? ' style="background:var(--accent-weak);color:var(--accent)"' : '') + '><bdi>' + esc(label) + '</bdi></span>';
     if (g.layer === 'L7' && g.all_nodes) {
-      return '<span class="fwd">' + icon('i-server', 'icon-14" style="color:var(--s2)') + 'All L7 nodes' + xrayBadge + '</span>';
+      return '<span class="fwd">' + icon('i-server', 'icon-14" style="color:var(--s2)') + 'All L7 nodes' + outboundBadge + '</span>';
     }
     if (g.layer === 'L7' && g.node_ids && g.node_ids.length > 1) {
       const list = g.node_ids.map(nodeOf).filter((x): x is Node => !!x);
       const first = list[0];
       const names = list.map(nodeName);
       const label = names.length <= 2 ? names.join(', ') : names[0] + ' +' + (names.length - 1);
-      return '<span class="fwd" title="' + esc(names.join(', ')) + '">' + (first && !first.local && first.cc ? flag(first.cc) : icon('i-server', 'icon-14" style="color:var(--text-3)')) + esc(label) + xrayBadge + '</span>';
+      return '<span class="fwd" title="' + esc(names.join(', ')) + '">' + (first && !first.local && first.cc ? flag(first.cc) : icon('i-server', 'icon-14" style="color:var(--text-3)')) + esc(label) + outboundBadge + '</span>';
     }
     const targetId = (g.layer === 'L7' && g.node_ids && g.node_ids.length === 1) ? g.node_ids[0] : g.node_id;
     const n = nodeOf(targetId);
-    let h = '<span class="fwd">' + (n && !n.local && n.cc ? flag(n.cc) : icon('i-server', 'icon-14" style="color:var(--text-3)')) + esc(n ? nodeName(n) : '?') + xrayBadge + '</span>';
+    let h = '<span class="fwd">' + (n && !n.local && n.cc ? flag(n.cc) : icon('i-server', 'icon-14" style="color:var(--text-3)')) + esc(n ? nodeName(n) : '?') + outboundBadge + '</span>';
     if (g.layer === 'L4') {
       h += '<div class="fwd-sub" title="' + esc(g.ports.map(portText).join(', ')) + '"><b>' + esc(g.pool_ip) + '</b> · ' + g.ports.slice(0, 2).map(portText).join(', ') + (g.ports.length > 2 ? ' +' + (g.ports.length - 2) : '') + '</div>';
       if (g.standby_node_id && g.standby_node_id > 0) {
@@ -161,7 +167,10 @@ start(async () => {
       : '<tr><td colspan="7" class="empty">' + (groups.length ? 'No group matches' : 'No DNS groups yet. Add one with the domains that need a foreign address.') + '</td></tr>';
   }
   async function load() {
-    [groups, nodes] = await Promise.all([get<Group[]>('groups'), get<Node[]>('nodes')]);
+    [groups, nodes, tunnels] = await Promise.all([
+      get<Group[]>('groups'), get<Node[]>('nodes'),
+      get<TrafficTunnel[]>('wattunnel/tunnels').then(list => (list || []).filter(t => t.purpose === 'edge_traffic')).catch(() => null),
+    ]);
     $('n-groups').textContent = groups.length ? short(groups.length) : '';
     draw();
     populateDiscNodeSelects();
@@ -535,7 +544,7 @@ start(async () => {
   get<{ settings: { enabled?: boolean; outbounds: { tag: string; name: string; enabled: boolean }[] } }>('xray').then(r => {
     xrayEnabled = !!(r.settings && r.settings.enabled);
     xrayOutbounds = (r.settings && r.settings.outbounds) || [];
-    if (!$('m-group').hidden) drawXraySelect(self ? (self.xray_outbound || '') : undefined);
+    if (!$('m-group').hidden) drawOutbound();
   }).catch(() => { /* optional */ });
   $('q').addEventListener('input', draw);
   window.addEventListener('dns-ui:lang', () => draw());
@@ -629,7 +638,7 @@ start(async () => {
       if (first) selectedNodes = [first.id];
     }
     drawL7Nodes();
-    drawXraySelect();
+    drawOutbound();
   });
   $('f-node-list').addEventListener('change', e => {
     const t = e.target as HTMLInputElement, raw = t.getAttribute('data-nid');
@@ -638,7 +647,7 @@ start(async () => {
     const idx = selectedNodes.indexOf(id);
     if (t.checked && idx < 0) selectedNodes.push(id);
     if (!t.checked && idx > -1) selectedNodes.splice(idx, 1);
-    drawXraySelect();
+    drawOutbound();
   });
 
   function hasXrayTarget(): boolean {
@@ -698,11 +707,7 @@ start(async () => {
 
   function syncSaveDisabled() {
     const save = $<HTMLButtonElement>('f-save');
-    if (layer !== 'L4') {
-      save.disabled = false;
-      return;
-    }
-    save.disabled = checkPending || standbyCheckPending || !primaryL4Ok || !standbyL4Ok;
+    save.disabled = !outboundValid || (layer === 'L4' && (checkPending || standbyCheckPending || !primaryL4Ok || !standbyL4Ok));
   }
 
   function drawStandbySelect() {
@@ -799,20 +804,83 @@ start(async () => {
       else { const f = nodes.find(usable); if (f) sel('f-fwd').value = String(f.id); }
       drawStandbySelect();
     }
-    drawXraySelect();
+    drawOutbound();
     checkL4();
   }
-  function drawXraySelect(want?: string) {
-    const xrayReady = xrayEnabled || xrayOutbounds.some(o => o.enabled);
-    const show = hasXrayTarget() && xrayReady;
-    $('r-xray').hidden = !show;
-    if (!show) return;
-    const prev = want !== undefined ? want : sel('f-xray').value;
-    sel('f-xray').innerHTML = '<option value="">None (direct)</option>'
-      + '<option value="auto">Xray · Auto (active / failover)</option>'
-      + xrayOutbounds.filter(o => o.enabled).map(o => '<option value="' + esc(o.tag) + '">Xray · ' + esc(o.name) + ' (' + esc(o.tag) + ')</option>').join('');
-    sel('f-xray').value = prev || '';
+  // Keep the user's choice independent of option lists rebuilt after target or catalog changes.
+  let xrayTag = 'auto', tunnelId = 0, outboundValid = true;
+  const outbound = sel('f-outbound'), xray = sel('f-xray'), tunnel = sel('f-wt-tunnel');
+  const failOpen = $<HTMLInputElement>('f-wt-fail-open');
+
+  function labelOutbounds() {
+    document.querySelectorAll<HTMLElement>('[data-out-fa]').forEach(el => {
+      el.dataset.outEn ??= el.textContent || '';
+      el.textContent = outboundText(el.dataset.outEn, el.dataset.outFa!);
+    });
   }
+  labelOutbounds();
+
+  function drawOutbound() {
+    const mode = outbound.value;
+    $('r-xray').hidden = mode !== 'xray';
+    $('r-wt').hidden = mode !== 'wattunnel';
+    let warning = '';
+    outboundValid = true;
+    if (mode === 'xray') {
+      const enabled = xrayOutbounds.filter(o => o.enabled);
+      xray.replaceChildren(new Option(outboundText('Auto (active / failover)', 'خودکار (فعال / جایگزین)'), 'auto'));
+      for (const o of enabled) xray.add(new Option(o.name + ' (' + o.tag + ')', o.tag));
+      const saved = xrayTag === self?.xray_outbound;
+      const missing = xrayTag !== 'auto' && !enabled.some(o => o.tag === xrayTag);
+      if (missing) xray.add(new Option(xrayTag + outboundText(' (saved)', ' (ذخیره‌شده)'), xrayTag));
+      xray.value = xrayTag;
+      if (!hasXrayTarget()) {
+        warning = outboundText('Choose an Xray-enabled target.', 'نود مقصدی با Xray فعال انتخاب کنید.');
+        outboundValid = false;
+      } else if (missing || (!xrayEnabled && !enabled.length)) {
+        warning = saved ? outboundText('Xray outbound unavailable. The saved tag will be kept.', 'خروجی Xray در دسترس نیست. برچسب ذخیره‌شده حفظ می‌شود.')
+          : outboundText('Enable an Xray outbound first.', 'ابتدا یک خروجی Xray فعال کنید.');
+        outboundValid = saved;
+      }
+    } else if (mode === 'wattunnel') {
+      const targets = layer === 'L4' ? [+sel('f-fwd').value, ...(standbyNodeId ? [standbyNodeId] : [])]
+        : allNodes ? nodes.filter(n => n.enabled && n.l7).map(n => n.id) : selectedNodes;
+      const entry = targets[0];
+      const singleEntry = !!entry && targets.every(id => id === entry);
+      const compatible = singleEntry ? tunnels?.filter(t => t.entry_node_id === entry && (t.enabled || t.id === self?.wt_tunnel_id)) || [] : [];
+      tunnel.replaceChildren(new Option(outboundText('Choose a tunnel', 'انتخاب تونل'), ''));
+      for (const t of compatible) tunnel.add(new Option(t.name + (t.enabled ? '' : outboundText(' (disabled)', ' (غیرفعال)')), String(t.id)));
+      const selected = compatible.find(t => t.id === tunnelId);
+      tunnel.value = selected ? String(selected.id) : '';
+      tunnel.disabled = !compatible.length;
+      outboundValid = !!selected;
+      if (!singleEntry) {
+        warning = outboundText('WatTunnel needs one Entry node for all targets, including standby.', 'همه مقصدها از جمله نود آماده‌به‌کار باید روی یک ورودی WatTunnel باشند.');
+      } else if (!tunnels) {
+        // The API validates the saved ID again. Never infer Direct from a failed catalog request.
+        outboundValid = !!tunnelId && tunnelId === self?.wt_tunnel_id && entry === self.node_id;
+        warning = outboundValid ? outboundText('Could not load tunnels. Keeping saved tunnel #', 'بارگیری تونل‌ها ناموفق بود. تونل ذخیره‌شده حفظ می‌شود #') + tunnelId
+          : outboundText('Could not load tunnels. Reload and try again.', 'بارگیری تونل‌ها ناموفق بود. صفحه را دوباره بارگیری کنید.');
+      } else if (!compatible.length) {
+        warning = outboundText('No enabled traffic tunnel starts on this Edge. Configure an Entry here first.', 'تونل ترافیک فعالی روی این نود وجود ندارد. ابتدا ورودی را روی همین نود تنظیم کنید.');
+      } else if (!selected && tunnelId) {
+        warning = outboundText('The previous tunnel is unavailable on this Edge. Choose a compatible tunnel.', 'تونل قبلی روی این نود موجود نیست. یک تونل سازگار انتخاب کنید.');
+      } else if (selected && !selected.enabled) {
+        warning = outboundText('The saved tunnel is disabled. Its failure policy applies.', 'تونل ذخیره‌شده غیرفعال است. سیاست خرابی آن اعمال می‌شود.');
+      }
+    }
+    $('f-outbound-warning').textContent = warning;
+    $('f-outbound-warning').hidden = !warning;
+    syncSaveDisabled();
+  }
+  outbound.addEventListener('change', drawOutbound);
+  xray.addEventListener('change', () => { xrayTag = xray.value; drawOutbound(); });
+  tunnel.addEventListener('change', () => {
+    if (+tunnel.value !== tunnelId) failOpen.checked = false;
+    tunnelId = +tunnel.value;
+    drawOutbound();
+  });
+
   function drawPorts(bad: Record<number, string> = {}) {
     $('f-ports').innerHTML = ports.map((r, i) => {
       const ok = portOk(r);
@@ -1015,7 +1083,7 @@ start(async () => {
     syncSaveDisabled();
     void checkStandbyL4();
   }
-  sel('f-fwd').addEventListener('change', () => { poolPick = 'auto'; drawStandbySelect(); drawXraySelect(); checkL4(); });
+  sel('f-fwd').addEventListener('change', () => { poolPick = 'auto'; drawStandbySelect(); drawOutbound(); checkL4(); });
   sel('f-pool').addEventListener('change', () => { poolPick = sel('f-pool').value; checkL4(); });
   sel('f-standby-fwd').addEventListener('change', () => {
     standbyNodeId = +sel('f-standby-fwd').value || 0;
@@ -1029,6 +1097,7 @@ start(async () => {
     }
     $('r-standby-detail').hidden = standbyNodeId <= 0;
     drawStandbyPorts();
+    drawOutbound();
     void checkStandbyL4();
   });
   sel('f-standby-pool').addEventListener('change', () => { standbyPoolPick = sel('f-standby-pool').value; void checkStandbyL4(); });
@@ -1071,8 +1140,11 @@ start(async () => {
     sel('f-fwd').innerHTML = g && g.node_id ? '<option value="' + g.node_id + '"></option>' : '';
     if (g && g.node_id) sel('f-fwd').value = String(g.node_id);
     drawDoms(); drawGeo(); drawExcl(); drawPorts(); drawStandbyPorts();
+    xrayTag = g?.xray_outbound || 'auto';
+    tunnelId = g?.wt_tunnel_id || 0;
+    failOpen.checked = !!tunnelId && !!g?.wt_fail_open;
+    outbound.value = tunnelId ? 'wattunnel' : g?.xray_outbound ? 'xray' : 'direct';
     drawLayer();
-    drawXraySelect(g ? (g.xray_outbound || '') : '');
   }
   $('f-save').addEventListener('click', e => {
     const pend = $<HTMLInputElement>('f-dom-q'); if (pend.value.trim()) pend.dispatchEvent(new Event('blur'));
@@ -1132,7 +1204,9 @@ start(async () => {
         }
       }
     }
-    const xrayAllowed = hasXrayTarget() && (xrayEnabled || xrayOutbounds.some(o => o.enabled));
+    drawOutbound();
+    if (!outboundValid) return;
+    const viaWT = outbound.value === 'wattunnel';
     const hasStandby = layer === 'L4' && standbyNodeId > 0;
     const body = {
       name: $<HTMLInputElement>('f-name').value, enabled: $<HTMLInputElement>('f-on').checked, domains: doms, geosite: geo, exclude_domains: excl, layer,
@@ -1144,7 +1218,9 @@ start(async () => {
       standby_node_id: hasStandby ? standbyNodeId : 0,
       standby_pool_ip: hasStandby ? resolvedStandbyPool : '',
       standby_ports: hasStandby ? validStandbyPorts : [],
-      xray_outbound: xrayAllowed ? sel('f-xray').value : '',
+      xray_outbound: outbound.value === 'xray' ? xrayTag : '',
+      wt_tunnel_id: viaWT ? tunnelId : 0,
+      wt_fail_open: viaWT && failOpen.checked,
     };
     busy(e.currentTarget as HTMLElement, async () => {
       await (self ? put('groups/' + self.id, body) : post('groups', body));
@@ -1253,12 +1329,14 @@ start(async () => {
     const rme = t.closest('[data-rme]'); if (rme) { excl.splice(+rme.getAttribute('data-rme')!, 1); drawExcl(); return; }
     const rmp = t.closest('[data-rmp]'); if (rmp) { ports.splice(+rmp.getAttribute('data-rmp')!, 1); checkL4(); return; }
     const srmp = t.closest('[data-srmp]'); if (srmp) { standbyPorts.splice(+srmp.getAttribute('data-srmp')!, 1); void checkStandbyL4(); return; }
-    const alt = t.closest('[data-alt]'); if (alt) { sel('f-fwd').value = alt.getAttribute('data-alt')!; poolPick = 'auto'; drawStandbySelect(); checkL4(); return; }
+    const alt = t.closest('[data-alt]'); if (alt) { sel('f-fwd').value = alt.getAttribute('data-alt')!; poolPick = 'auto'; drawStandbySelect(); drawOutbound(); checkL4(); return; }
     const lb = t.closest('#f-layer button'); if (lb) { layer = lb.getAttribute('data-v')!; drawLayer(); return; }
     if (!t.closest('#picker')) $('f-geo-list').hidden = true;
   });
   window.addEventListener('dns-ui:lang', () => {
     applyStandbyLabels();
+    labelOutbounds();
+    if (!$('m-group').hidden) drawOutbound();
     draw();
     if (!$('m-group').hidden && layer === 'L4') {
       drawStandbySelect();

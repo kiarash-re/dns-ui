@@ -7,7 +7,8 @@ import { applyI18n, getLang, t, toggleLang } from './i18n';
 
 export class ApiError extends Error {
   status: number;
-  constructor(status: number, msg: string) { super(msg); this.status = status; }
+  data?: any;
+  constructor(status: number, msg: string, data?: any) { super(msg); this.status = status; this.data = data; }
 }
 
 /** Calls api/v1/<path> (relative to the panel path). Throws ApiError with the server message. */
@@ -26,7 +27,7 @@ export async function api<T = any>(method: string, path: string, body?: unknown)
   const text = await r.text();
   let data: any = null;
   try { data = text ? JSON.parse(text) : null; } catch { /* not JSON */ }
-  if (!r.ok) throw new ApiError(r.status, (data && data.error) || text || r.statusText);
+  if (!r.ok) throw new ApiError(r.status, (data && data.error) || text || r.statusText, data);
   return data as T;
 }
 
@@ -148,6 +149,7 @@ const NAV = [
     ['edges', 'i-server', 'nodes?role=edge'],
     ['routing', 'i-globe', 'dns'],
     ['xray', 'i-zap', 'xray'],
+    ['wattunnel', 'i-wattunnel', 'wattunnel'],
   ]],
   ['monitor', [
     ['live', 'i-activity', 'dns#monitoring'],
@@ -162,9 +164,11 @@ const NAV = [
   ]],
 ] as const;
 
+const WATTUNNEL_ICON = '<symbol id="i-wattunnel" viewBox="0 0 24 24"><path d="M4 17a8 8 0 0 1 16 0"/><path d="M7.5 17a4.5 4.5 0 0 1 9 0"/><path d="M2.5 17h19"/><circle cx="12" cy="17" r="1.5" fill="currentColor" stroke="none"/></symbol>';
+
 function injectSprite() {
   const d = document.createElement('div');
-  d.innerHTML = '<svg style="position:absolute;width:0;height:0;overflow:hidden" aria-hidden="true"><defs>' + SPRITE + '</defs></svg>';
+  d.innerHTML = '<svg style="position:absolute;width:0;height:0;overflow:hidden" aria-hidden="true"><defs>' + SPRITE + WATTUNNEL_ICON + '</defs></svg>';
   document.body.insertBefore(d.firstChild!, document.body.firstChild);
 }
 

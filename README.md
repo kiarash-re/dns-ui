@@ -25,6 +25,7 @@ Gemini and Spotify.
 - Domains, wildcards, regex and geosite categories
 - Layer 7 (SNI) and Layer 4 (port) forwarding
 - Remote nodes over mutual TLS, added with one command
+- Native WatTunnel management transport and WireGuard-over-WatTunnel Managed Exit tunnels ([docs/wattunnel.md](docs/wattunnel.md))
 - Client whitelist with data limits, speed caps and expiry dates
 - Live stats and searchable logs
 - [Optional direct-path checks, download bypass safeguards and edge failover](docs/packetway/reliability.md)
@@ -195,12 +196,35 @@ those requests can fail even while Layer 7 traffic continues.
 
 ### GRE4 & GRE6 management tunnels
 
-Remote nodes support four management transports: **Direct**, **Via Panel Xray**,
-**GRE4** (GRE over IPv4), and **GRE6** (GRE over IPv6). Open **Nodes → GRE Tunnel**
-on any remote node to configure, verify (mTLS + 4 KB MTU check), cut over,
-reconnect, disconnect to a fallback mode, or delete the tunnel from the Web UI
-with automatic lockout-proof rollback. See [docs/gre-management.md](docs/gre-management.md)
-for OS/firewall prerequisites, addressing limits, and recovery details.
+Remote nodes support five management transports: **Direct**, **Via Panel Xray**,
+**GRE4** (GRE over IPv4), **GRE6** (GRE over IPv6), and **WatTunnel**. Open
+**Nodes → GRE Tunnel** on any remote node to configure, verify (mTLS + 4 KB MTU
+check), cut over, reconnect, disconnect to a fallback mode, or delete the tunnel
+from the Web UI with automatic lockout-proof rollback. See
+[docs/gre-management.md](docs/gre-management.md) for OS/firewall prerequisites,
+addressing limits, and recovery details.
+
+### WatTunnel & Managed Exit tunnels
+
+DNS-UI integrates upstream [JohnWatsoon/WatTunnel](https://github.com/JohnWatsoon/WatTunnel)
+(`v5.0.2`, MIT, SHA-256 verified) as a private managed binary under
+`<dataDir>/wattunnel/bin/wattun` (never exposing WatTunnel's standalone Web
+Panel) for two independent use cases:
+
+- **Use Case A — Management over WatTunnel:** Carries panel-to-node management
+  traffic (`mgmt_mode = "wattunnel"`) over any supported WatTunnel carrier
+  (including bonded and reverse modes) while preserving end-to-end TLS 1.3 mTLS
+  and lockout-proof 6-stage cutover with dead-man's-switch rollback.
+- **Use Case B — Edge Traffic over WireGuard-over-WatTunnel → Managed Exit:**
+  Routes selected DNS groups' Layer 7 (`SO_MARK`) and Layer 4 (`nftables` mark)
+  egress through kernel WireGuard (`dnswt*`) over WatTunnel UDP to a dedicated
+  **Managed Exit** node with NAT, multi-edge peer isolation, private/cloud-metadata
+  egress blocking, and a multi-layer fail-closed kill switch (`wt_fail_open=false`
+  by default).
+
+See [docs/wattunnel.md](docs/wattunnel.md) for architecture diagrams, the full
+28-carrier capability matrix, collision-free resource allocation, Managed Exit
+enrollment (`install.sh --exit-node`), and troubleshooting.
 
 ## How it works
 

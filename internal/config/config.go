@@ -2,11 +2,13 @@
 package config
 
 import (
+	"encoding/json"
 	"net/netip"
 	"regexp"
 	"strings"
 
 	"github.com/Sir-MmD/dns-ui/internal/store"
+	"github.com/Sir-MmD/dns-ui/internal/wattunnel"
 	"github.com/Sir-MmD/dns-ui/internal/xray"
 )
 
@@ -149,14 +151,15 @@ func DefaultUpdate() Update { return Update{NodesToo: true, CheckDaily: true} }
 
 // Keys of the sections in the settings table.
 const (
-	KeyGeneral  = "general"
-	KeySSL      = "ssl"
-	KeyDNS      = "dns"
-	KeyGeo      = "geo"
-	KeyTelegram = "telegram"
-	KeyAPI      = "api"
-	KeyUpdate   = "update"
-	KeyXray     = "xray"
+	KeyGeneral   = "general"
+	KeySSL       = "ssl"
+	KeyDNS       = "dns"
+	KeyGeo       = "geo"
+	KeyTelegram  = "telegram"
+	KeyAPI       = "api"
+	KeyUpdate    = "update"
+	KeyXray      = "xray"
+	KeyWatTunnel = "wattunnel"
 )
 
 // ReadGeneralRevision distinguishes absent settings from query or decode errors.
@@ -258,6 +261,27 @@ func LoadAPI(db *store.DB) API {
 func LoadUpdate(db *store.DB) Update {
 	v := DefaultUpdate()
 	db.GetJSON(KeyUpdate, &v)
+	return v
+}
+
+func ReadWatTunnel(raw string) wattunnel.CoreSettings {
+	defaults := wattunnel.CoreSettings{
+		Repo: wattunnel.DefaultRepo, PinnedVersion: wattunnel.DefaultPinnedVersion,
+		AutoHeal: true, DefaultMTU: 1360,
+	}
+	v := defaults
+	if err := json.Unmarshal([]byte(raw), &v); err != nil {
+		return defaults
+	}
+	if strings.TrimSpace(v.Repo) == "" {
+		v.Repo = defaults.Repo
+	}
+	if strings.TrimSpace(v.PinnedVersion) == "" {
+		v.PinnedVersion = defaults.PinnedVersion
+	}
+	if v.DefaultMTU <= 0 {
+		v.DefaultMTU = defaults.DefaultMTU
+	}
 	return v
 }
 

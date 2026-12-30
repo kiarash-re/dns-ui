@@ -78,6 +78,34 @@ Copy the snippet from **Settings > API > Client config**:
 - `save_dns_settings` (`global_bypass_domains`, `add_bypass_domains`, `remove_bypass_domains`, `upstreams`, `cache`, `ttl`, `auto_learn_ttl_h`, `panel_dns`, `flush_cache`)
 - `review_discovered_domain` — Validate, apply, retry or roll back a policy decision (superadmins only).
 
+### WatTunnel
+
+Only superadmins can list or call WatTunnel tools. Read-only mode hides and blocks all nine write tools. The panel audits write calls and omits pre-shared keys and WireGuard private keys from results. `has_psk` indicates whether a key is set.
+
+| Tool | Access | Arguments and behavior |
+| --- | --- | --- |
+| `wattunnel_overview` | Read | Returns panel core status, tunnel counts, throughput, latency, loss and up to 30 recent events. |
+| `wattunnel_capabilities` | Read | Lists verified upstream v5.0.2 carriers, presets, commit and capability matrix. |
+| `list_wattunnel_tunnels` | Read | Lists managed tunnels with deployment and health snapshots. |
+| `get_wattunnel_tunnel` | Read | Takes a tunnel `id` and returns its configuration and deployment stages. |
+| `list_wattunnel_exits` | Read | Lists managed Exits, their Entries, connection health, exit IP, traffic and available core versions. |
+| `get_wattunnel_core_status` | Read | Checks installation and versions on the panel and remote nodes. |
+| `get_node_wattunnel_mgmt` | Read | Takes `node_id` and reports management configuration and runtime on both endpoints. |
+| `run_wattunnel_diagnostics` | Read | Takes `tunnel_id` and `type`. Speed tests also accept `dir` and `mb`. |
+| `save_wattunnel_tunnel` | Write | Omit `id` to create or supply it to update. Enabled tunnels provision automatically with rollback on failure. |
+| `delete_wattunnel_tunnel` | Write | Tears down and removes the tunnel by `id`. Remove DNS group references first. |
+| `toggle_wattunnel_tunnel` | Write | Takes `id` and a boolean `enabled`. |
+| `restart_wattunnel_tunnel` | Write | Restarts an enabled tunnel by `id`. |
+| `apply_node_wattunnel_mgmt` | Write | Takes `node_id` and optional `carrier`, `reverse`, ports, `advanced` and `fallback_mode`. Runs the six-stage cutover with verification and rollback. |
+| `disconnect_node_wattunnel_mgmt` | Write | Takes `node_id` and an explicit `fallback_mode` of `direct` or `xray`. Verifies fallback before disconnecting and keeps the configuration. |
+| `delete_node_wattunnel_mgmt` | Write | Takes `node_id` and optional `fallback_mode`. Switches to fallback and clears the configuration. Both disconnect and delete accept `mgmt_xray_tag` for Xray. |
+| `install_wattunnel_core` | Write | Installs a verified release using the pinned version unless `version` is supplied. |
+| `rollback_wattunnel_core` | Write | Restores the previous binary. Both core operations default to the panel. Use `target` set to `node` with a positive `node_id` for a remote node. |
+
+For `save_wattunnel_tunnel`, supply a `name` and distinct positive `entry_node_id` and `exit_node_id` values for the default `edge_traffic` purpose. For `mgmt`, the panel is the Entry (omit `entry_node_id` or use zero) and `exit_node_id` identifies the remote node. Changing purpose or endpoints requires a new tunnel. Set `enabled` to false to save without provisioning.
+
+Diagnostics support `connectivity`, `carrier`, `mtu` and `speedtest` on enabled tunnels. Edge traffic tunnels also support `wg_handshake`, `routing`, `exit_ip` and `firewall`. A speed test transfers 1–256 MiB even in read-only mode. It defaults to 8 MiB and `dir` set to `down`. Use `up` for upload.
+
 ### Per-node DNS upstreams
 
 All six upstream tools require a superadmin token. Use the positive `node_id` from `list_nodes`, including for the local panel. Only `list_node_dns_upstreams` takes no arguments.

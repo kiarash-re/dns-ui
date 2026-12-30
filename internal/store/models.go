@@ -36,6 +36,8 @@ func (p Port) Overlaps(q Port) bool {
 
 // Group is a DNS group.
 type Group struct {
+	WTTunnelID    int64  `json:"wt_tunnel_id,omitempty"`
+	WTFailOpen    bool   `json:"wt_fail_open"`
 	StandbyNodeID int64  `json:"standby_node_id,omitempty"`
 	StandbyPoolIP string `json:"standby_pool_ip,omitempty"`
 	StandbyPorts  []Port `json:"standby_ports,omitempty"`
@@ -105,6 +107,10 @@ type NodeInfo struct {
 
 // Node is a forwarding server. The panel server itself is the node with Local=true.
 type Node struct {
+	WTEntry         bool             `json:"wt_entry"`
+	WTExit          bool             `json:"wt_exit"`
+	MgmtWT          NodeWTMgmtConfig `json:"mgmt_wt"`
+	MgmtWTState     NodeWTMgmtState  `json:"mgmt_wt_state"`
 	PreferredEdgeID int64            `json:"preferred_edge_id,omitempty"`
 	EdgeOverrides   map[int64]int64  `json:"edge_overrides,omitempty"`
 	ID              int64            `json:"id"`
@@ -117,7 +123,7 @@ type Node struct {
 	MgmtSettings    NodeMgmtSettings `json:"mgmt_settings,omitempty"`
 	MgmtAddr        string           `json:"mgmt_addr,omitempty"`
 	MgmtPort        int              `json:"mgmt_port,omitempty"`
-	MgmtMode        string           `json:"mgmt_mode,omitempty"` // "direct" (default), "xray", "gre4", or "gre6"
+	MgmtMode        string           `json:"mgmt_mode,omitempty"`
 	MgmtXrayTag     string           `json:"mgmt_xray_tag,omitempty"`
 	MgmtGRE         NodeGREConfig    `json:"mgmt_gre"`
 	MgmtGREState    NodeGREState     `json:"mgmt_gre_state"`
@@ -169,18 +175,9 @@ func (n *Node) EffectiveMgmtPort() int {
 	return n.APIPort
 }
 
-// EffectiveMgmtMode returns the normalized management transport mode ("direct", "xray", "gre4", or "gre6").
+// EffectiveMgmtMode returns the normalized management transport mode.
 func (n *Node) EffectiveMgmtMode() string {
-	switch strings.ToLower(strings.TrimSpace(n.MgmtMode)) {
-	case MgmtModeXray:
-		return MgmtModeXray
-	case MgmtModeGRE4:
-		return MgmtModeGRE4
-	case MgmtModeGRE6:
-		return MgmtModeGRE6
-	default:
-		return MgmtModeDirect
-	}
+	return NormalizeMgmtMode(n.MgmtMode)
 }
 
 // NextPlan holds a queued renewal plan applied automatically on quota reach or expiry.
@@ -266,10 +263,11 @@ func nonNilStrings(s []string) []string {
 
 // ---- nodes ----
 
-const nodeCols = `id,name,local,enabled,addr,addr6,api_port,mgmt_addr,mgmt_port,mgmt_mode,mgmt_xray_tag,l7,l4,dns,xray,drain,pool,cert_serial,cert_expires,join_hash,join_expires,joined,info,created,mgmt_settings,preferred_edge_id,edge_overrides,mgmt_gre,mgmt_gre_state,dns_upstreams,dns_upstreams_health`
+const nodeCols = `id,name,local,enabled,addr,addr6,api_port,mgmt_addr,mgmt_port,mgmt_mode,mgmt_xray_tag,l7,l4,dns,xray,drain,pool,cert_serial,cert_expires,join_hash,join_expires,joined,info,created,mgmt_settings,preferred_edge_id,edge_overrides,mgmt_gre,mgmt_gre_state,dns_upstreams,dns_upstreams_health,wt_entry,wt_exit,mgmt_wt,mgmt_wt_state`
 
 func scanNode(sc interface{ Scan(...any) error }) (*Node, error) {
 	var n Node
+	var wt storedWTMgmtConfig
 	var pool, info, overrides, mgmtGRE, mgmtGREState []byte
 	var dnsHealth []byte
 	var certExp, joinExp *time.Time
@@ -279,10 +277,12 @@ func scanNode(sc interface{ Scan(...any) error }) (*Node, error) {
 		&n.MgmtAddr, &n.MgmtPort, &n.MgmtMode, &n.MgmtXrayTag,
 		&n.L7, &n.L4, &n.DNS, &n.Xray, &n.Drain,
 		&pool, &n.CertSerial, &certExp, &n.JoinHash, &joinExp, &n.Joined, &info, &created, &n.MgmtSettings, &n.PreferredEdgeID, &overrides, &mgmtGRE, &mgmtGREState,
-		&n.DNSUpstreams, &dnsHealth,
+		&n.DNSUpstreams, &dnsHealth, &n.WTEntry, &n.WTExit, &wt, &n.MgmtWTState,
 	); err != nil {
 		return nil, err
 	}
+	n.MgmtWT = wt.NodeWTMgmtConfig
+	n.MgmtWT.PSK = wt.Secret
 	if n.MgmtMode == "" {
 		n.MgmtMode = MgmtModeDirect
 	}
@@ -375,6 +375,17 @@ func (d *DB) SaveNode(n *Node) error {
 		overrides = map[int64]int64{}
 	}
 	n.MgmtMode = n.EffectiveMgmtMode()
+	if err := n.MgmtWT.Validate(); err != nil {
+		return err
+	}
+	wt, err := json.Marshal(storedWTMgmtConfig{NodeWTMgmtConfig: n.MgmtWT, Secret: n.MgmtWT.PSK})
+	if err != nil {
+		return err
+	}
+	wtState, err := json.Marshal(n.MgmtWTState)
+	if err != nil {
+		return err
+	}
 	ctx, cancel := d.queryCtx()
 	defer cancel()
 
@@ -383,28 +394,33 @@ func (d *DB) SaveNode(n *Node) error {
 		err := d.Pool.QueryRow(ctx, `INSERT INTO nodes(
 			name,local,enabled,addr,addr6,api_port,mgmt_addr,mgmt_port,mgmt_mode,mgmt_xray_tag,l7,l4,dns,xray,drain,
 			pool,cert_serial,cert_expires,join_hash,join_expires,joined,info,created,mgmt_settings,preferred_edge_id,edge_overrides,mgmt_gre,mgmt_gre_state,
-			dns_upstreams,dns_upstreams_health
-		) VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16::jsonb,$17,$18,$19,$20,$21,$22::jsonb,$23,$24::jsonb,$25,$26::jsonb,$27::jsonb,$28::jsonb,$29::jsonb,$30::jsonb)
+			dns_upstreams,dns_upstreams_health,wt_entry,wt_exit,mgmt_wt,mgmt_wt_state
+		) VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16::jsonb,$17,$18,$19,$20,$21,$22::jsonb,$23,$24::jsonb,$25,$26::jsonb,$27::jsonb,$28::jsonb,$29::jsonb,$30::jsonb,$31,$32,$33::jsonb,$34::jsonb)
 		RETURNING id`,
 			n.Name, n.Local, n.Enabled, n.Addr, n.Addr6, n.APIPort,
 			n.MgmtAddr, n.MgmtPort, n.MgmtMode, n.MgmtXrayTag,
 			n.L7, n.L4, n.DNS, n.Xray, n.Drain,
 			marshalJSON(n.Pool), n.CertSerial, unixToNullTime(n.CertExpires),
 			n.JoinHash, unixToNullTime(n.JoinExpires), n.Joined, marshalJSON(n.Info), unixToTime(n.Created), marshalJSON(n.MgmtSettings), n.PreferredEdgeID, marshalJSON(overrides), marshalJSON(n.MgmtGRE), marshalJSON(n.MgmtGREState),
-			marshalJSON(n.DNSUpstreams), health,
+			marshalJSON(n.DNSUpstreams), health, n.WTEntry, n.WTExit, string(wt), string(wtState),
 		).Scan(&n.ID)
 		return uniq(err, "a node with this name exists")
 	}
 
 	_, err = d.Pool.Exec(ctx, `UPDATE nodes SET
 		name=$1,enabled=$2,addr=$3,addr6=$4,api_port=$5,mgmt_addr=$6,mgmt_port=$7,mgmt_mode=$8,mgmt_xray_tag=$9,l7=$10,l4=$11,dns=$12,xray=$13,drain=$14,
-		pool=$15::jsonb,join_hash=$16,join_expires=$17,joined=$18,info=$19::jsonb,mgmt_settings=$21::jsonb,preferred_edge_id=$22,edge_overrides=$23::jsonb,mgmt_gre=$24::jsonb,mgmt_gre_state=$25::jsonb
+		pool=$15::jsonb,join_hash=$16,join_expires=$17,joined=$18,info=$19::jsonb,mgmt_settings=$21::jsonb,preferred_edge_id=$22,edge_overrides=$23::jsonb,mgmt_gre=$24::jsonb,mgmt_gre_state=$25::jsonb,
+		wt_entry=$26,wt_exit=$27,mgmt_wt_state=$29::jsonb,
+		mgmt_wt=CASE WHEN mgmt_wt ? 'psk' AND NOT ($28::jsonb ? 'psk') AND $28::jsonb <> '{}'::jsonb
+			AND (mgmt_wt->'tunnel_id') IS NOT DISTINCT FROM ($28::jsonb->'tunnel_id')
+			THEN $28::jsonb || jsonb_build_object('psk',mgmt_wt->'psk') ELSE $28::jsonb END
 		WHERE id=$20`,
 		n.Name, n.Enabled, n.Addr, n.Addr6, n.APIPort,
 		n.MgmtAddr, n.MgmtPort, n.MgmtMode, n.MgmtXrayTag,
 		n.L7, n.L4, n.DNS, n.Xray, n.Drain,
 		marshalJSON(n.Pool), n.JoinHash, unixToNullTime(n.JoinExpires),
 		n.Joined, marshalJSON(n.Info), n.ID, marshalJSON(n.MgmtSettings), n.PreferredEdgeID, marshalJSON(overrides), marshalJSON(n.MgmtGRE), marshalJSON(n.MgmtGREState),
+		n.WTEntry, n.WTExit, string(wt), string(wtState),
 	)
 	return uniq(err, "a node with this name exists")
 }
@@ -500,7 +516,7 @@ func (d *DB) DeleteNode(id int64) error {
 
 // ---- groups ----
 
-const groupCols = `id,name,enabled,position,domains,exclude_domains,geosite,layer,node_id,node_ids,all_nodes,pool_ip,pool_auto,ports,xray_outbound,created,updated,standby_node_id,standby_pool_ip,standby_ports`
+const groupCols = `id,name,enabled,position,domains,exclude_domains,geosite,layer,node_id,node_ids,all_nodes,pool_ip,pool_auto,ports,xray_outbound,created,updated,standby_node_id,standby_pool_ip,standby_ports,wt_tunnel_id,wt_fail_open`
 
 func scanGroup(sc interface{ Scan(...any) error }) (*Group, error) {
 	var g Group
@@ -509,7 +525,7 @@ func scanGroup(sc interface{ Scan(...any) error }) (*Group, error) {
 	if err := sc.Scan(
 		&g.ID, &g.Name, &g.Enabled, &g.Position,
 		&doms, &excl, &geo, &g.Layer, &g.NodeID, &nodeIDs, &g.AllNodes,
-		&g.PoolIP, &g.PoolAuto, &ports, &g.XrayOutbound, &created, &updated, &g.StandbyNodeID, &g.StandbyPoolIP, &g.StandbyPorts,
+		&g.PoolIP, &g.PoolAuto, &ports, &g.XrayOutbound, &created, &updated, &g.StandbyNodeID, &g.StandbyPoolIP, &g.StandbyPorts, &g.WTTunnelID, &g.WTFailOpen,
 	); err != nil {
 		return nil, err
 	}
@@ -601,14 +617,14 @@ func (d *DB) SaveGroup(g *Group) error {
 		}
 		err := d.Pool.QueryRow(ctx, `INSERT INTO groups(
 			name,enabled,position,domains,exclude_domains,geosite,layer,node_id,node_ids,all_nodes,
-			pool_ip,pool_auto,ports,xray_outbound,created,updated,standby_node_id,standby_pool_ip,standby_ports
-		) VALUES($1,$2,$3,$4::jsonb,$5::jsonb,$6::jsonb,$7,$8,$9::jsonb,$10,$11,$12,$13::jsonb,$14,$15,$16,$17,$18,$19::jsonb)
+			pool_ip,pool_auto,ports,xray_outbound,created,updated,standby_node_id,standby_pool_ip,standby_ports,wt_tunnel_id,wt_fail_open
+		) VALUES($1,$2,$3,$4::jsonb,$5::jsonb,$6::jsonb,$7,$8,$9::jsonb,$10,$11,$12,$13::jsonb,$14,$15,$16,$17,$18,$19::jsonb,$20,$21)
 		RETURNING id`,
 			g.Name, g.Enabled, g.Position,
 			marshalJSON(g.Domains), marshalJSON(nonNilStrings(g.ExcludeDomains)), marshalJSON(g.Geosite), g.Layer,
 			g.NodeID, marshalJSON(g.NodeIDs), g.AllNodes,
 			g.PoolIP, g.PoolAuto, marshalJSON(g.Ports), g.XrayOutbound,
-			unixToTime(g.Created), unixToTime(g.Updated), g.StandbyNodeID, g.StandbyPoolIP, marshalJSON(g.StandbyPorts),
+			unixToTime(g.Created), unixToTime(g.Updated), g.StandbyNodeID, g.StandbyPoolIP, marshalJSON(g.StandbyPorts), g.WTTunnelID, g.WTFailOpen,
 		).Scan(&g.ID)
 		return uniq(err, "a group with this name exists")
 	}
@@ -616,13 +632,13 @@ func (d *DB) SaveGroup(g *Group) error {
 	_, err := d.Pool.Exec(ctx, `UPDATE groups SET
 		name=$1,enabled=$2,position=$3,domains=$4::jsonb,exclude_domains=$5::jsonb,geosite=$6::jsonb,layer=$7,
 		node_id=$8,node_ids=$9::jsonb,all_nodes=$10,pool_ip=$11,pool_auto=$12,
-		ports=$13::jsonb,xray_outbound=$14,updated=$15,standby_node_id=$17,standby_pool_ip=$18,standby_ports=$19::jsonb
+		ports=$13::jsonb,xray_outbound=$14,updated=$15,standby_node_id=$17,standby_pool_ip=$18,standby_ports=$19::jsonb,wt_tunnel_id=$20,wt_fail_open=$21
 		WHERE id=$16`,
 		g.Name, g.Enabled, g.Position,
 		marshalJSON(g.Domains), marshalJSON(nonNilStrings(g.ExcludeDomains)), marshalJSON(g.Geosite), g.Layer,
 		g.NodeID, marshalJSON(g.NodeIDs), g.AllNodes,
 		g.PoolIP, g.PoolAuto, marshalJSON(g.Ports), g.XrayOutbound,
-		unixToTime(g.Updated), g.ID, g.StandbyNodeID, g.StandbyPoolIP, marshalJSON(g.StandbyPorts),
+		unixToTime(g.Updated), g.ID, g.StandbyNodeID, g.StandbyPoolIP, marshalJSON(g.StandbyPorts), g.WTTunnelID, g.WTFailOpen,
 	)
 	return uniq(err, "a group with this name exists")
 }

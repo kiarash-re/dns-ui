@@ -136,12 +136,29 @@ interface GREApplyResponse {
   error?: string;
   hint?: string;
 }
+interface WTStage { stage: string; status: string; duration_ms?: number; message?: string }
+interface WTState {
+  status?: string; active?: boolean; latency_ms?: number; last_verified_at?: number;
+  last_error?: string; stages?: WTStage[];
+}
+interface WTRuntime { running: boolean; state: string; last_error?: string }
+interface WTManagement {
+  mgmt_mode: string;
+  mgmt_wt: { tunnel_id?: number; carrier?: string; reverse?: boolean; transport_port?: number; fallback_mode?: string; advanced?: unknown };
+  mgmt_wt_state: WTState;
+  local?: WTRuntime;
+  remote?: { staged_expires_at?: number; runtime_status?: WTRuntime; error?: string };
+  error?: string;
+}
+const wtText = (en: string, fa: string) => document.documentElement.lang === 'fa' ? fa : en;
+
 const availabilityWindows = ['24h', '7d', '30d'] as const;
 interface Node extends NodeDNSFields {
   availability?: Record<typeof availabilityWindows[number], { percent: number; samples: number; expected: number }>;
   id: number; name: string; local: boolean; enabled: boolean; drain?: boolean; addr: string; addr6: string; api_port: number;
   mgmt_settings?: { protocol?: string; [key: string]: string | number | undefined };
   mgmt_addr?: string; mgmt_port?: number; mgmt_mode?: string; mgmt_xray_tag?: string;
+  wt_entry?: boolean; wt_exit?: boolean; mgmt_wt_state?: WTState;
   mgmt_gre?: NodeGREConfig; mgmt_gre_state?: NodeGREState;
   l7: boolean; l4: boolean; dns: boolean; xray: boolean; pool: string[];
   preferred_edge_id?: number; edge_overrides?: Record<string, number>;
@@ -150,7 +167,7 @@ interface Node extends NodeDNSFields {
   pool_use: Record<string, { group: string; ports: Port[] }[]>; detected: string[]; install?: string; install_docker?: string;
 }
 interface Diagnostics {
-  ok: boolean; mode: 'direct' | 'xray'; address: string;
+  ok: boolean; mode: 'direct' | 'xray' | 'gre4' | 'gre6' | 'wattunnel'; address: string;
   stage: string; error?: string;
   connect_ms?: number; tls_ms?: number; ttfb_ms?: number; total_ms: number;
   tls_version?: string; protocol?: string; mtls: boolean; status_code?: number;
@@ -212,7 +229,8 @@ function isGREConfigured(cfg?: NodeGREConfig | null): boolean {
   );
 }
 
-function greModeDisplay(mode?: string): string {
+function managementModeLabel(mode?: string): string {
+  if (mode === 'wattunnel') return 'WatTunnel';
   if (mode === 'gre4') return 'GRE4';
   if (mode === 'gre6') return 'GRE6';
   if (mode === 'xray') return tr('nodes.mgmt_xray', 'Via Panel Xray');
@@ -235,7 +253,7 @@ function greStatusTone(st?: string): string {
   }
 }
 
-async function greRequest<T>(method: string, path: string, body?: unknown): Promise<{ ok: boolean; status: number; data: T | null; errorText: string }> {
+async function tunnelRequest<T>(method: string, path: string, body?: unknown): Promise<{ ok: boolean; status: number; data: T | null; errorText: string }> {
   const init: RequestInit = { method, headers: { 'X-DNS-UI': '1' }, credentials: 'same-origin' };
   if (body !== undefined) {
     (init.headers as Record<string, string>)['Content-Type'] = 'application/json';
@@ -291,13 +309,23 @@ start(async () => {
   }
 
   function isControlPlane(n: Node): boolean {
+    if (n.wt_entry || n.wt_exit) return false;
     if (n.local) return !n.dns && !n.l7 && !n.l4;
     return !n.dns && !n.l7 && !n.l4 && !n.xray;
   }
 
   function isEdgeOnly(n: Node): boolean {
+    if (n.wt_entry || n.wt_exit) return !n.dns;
     if (n.local) return !n.dns && (n.l7 || n.l4);
     return !n.dns && (n.l7 || n.l4 || n.xray);
+  }
+
+  function wtPill(state?: WTState, unreachable = false): string {
+    const status = unreachable ? 'degraded' : state?.status || (state?.active ? 'active' : 'unconfigured');
+    const label = status === 'cleanup_failed' ? wtText('Cleanup failed', 'پاک‌سازی ناموفق') : greStatusLabel(status);
+    const latency = state?.latency_ms != null ? ' · <bdi>' + state.latency_ms.toFixed(1) + ' ms</bdi>' : '';
+    return '<span class="badge ' + (status === 'cleanup_failed' ? 'err' : greStatusTone(status)) + '">'
+      + wtText('Mgmt', 'مدیریت') + ' · WatTunnel · ' + esc(label) + latency + '</span>';
   }
 
   function stateHtml(n: Node): string {
@@ -456,6 +484,7 @@ start(async () => {
     const canUpdate = isUpdatable(n);
     const canOperate = n.local || n.joined;
     const isSpinning = restartingIds.has(n.id);
+    const tunnelLabel = n.mgmt_mode === 'wattunnel' ? wtText('Manage WatTunnel', 'مدیریت تونل WatTunnel') : tr('nodes.gre_btn', 'GRE Tunnel');
 
     return '<div class="node' + cls + '" data-node-card="' + n.id + '">'
       + '<div class="n-head">'
@@ -472,6 +501,9 @@ start(async () => {
       + (n.l4 ? '<span class="tag tag--l4">L4</span>' : '')
       + (n.dns ? '<span class="tag tag--dns">DNS</span>' : '')
       + (n.xray ? '<span class="tag tag--xray">Xray</span>' : '')
+      + (n.wt_entry ? '<span class="tag tag--gre">' + wtText('WatTunnel Entry', 'ورودی WatTunnel') + '</span>' : '')
+      + (n.wt_exit ? '<span class="tag tag--gre">' + wtText('WatTunnel Exit', 'خروجی WatTunnel') + '</span>' : '')
+      + (!n.local && n.mgmt_mode === 'wattunnel' ? wtPill(n.mgmt_wt_state, l.status === 'down' || l.status === 'warn') : '')
       + (!n.local && n.mgmt_mode === 'xray' ? '<span class="tag tag--xray" title="' + esc(tr('nodes.mgmt_via_xray_tip', 'Managed via panel Xray')) + '">' + esc(tr('nodes.mgmt_xray_badge', 'Mgmt: Xray')) + (n.mgmt_xray_tag ? ' (' + esc(n.mgmt_xray_tag) + ')' : '') + '</span>' : '')
       + (!n.local && isGREMode(n.mgmt_mode) ? (() => {
         const modeUp = n.mgmt_mode!.toUpperCase();
@@ -507,7 +539,8 @@ start(async () => {
       + '<div class="n-actions">'
       + '<button type="button" class="icon-btn" data-stats="' + n.id + '" data-id="' + n.id + '" aria-label="Stats" title="' + esc(tr('nodes.stats', 'Stats')) + '">' + icon('i-gauge', 'icon-16') + '</button>'
       + (!n.local && n.joined ? '<button type="button" class="icon-btn" data-diag="' + n.id + '" aria-label="' + esc(t('nodes.diag')) + '" title="' + esc(t('nodes.diag')) + '">' + icon('i-activity', 'icon-16') + '</button>' : '')
-      + (!n.local ? '<button type="button" class="icon-btn' + (isGREMode(n.mgmt_mode) ? ' is-on' : '') + '" data-gre="' + n.id + '" data-id="' + n.id + '" aria-label="' + esc(tr('nodes.gre_btn', 'GRE Tunnel')) + '" title="' + esc(tr('nodes.gre_btn', 'GRE Tunnel')) + '">' + icon('i-link', 'icon-16') + '</button>' : '')
+      + (!n.local ? '<button type="button" class="icon-btn' + (isGREMode(n.mgmt_mode) || n.mgmt_mode === 'wattunnel' ? ' is-on' : '') + '" '
+        + (n.mgmt_mode === 'wattunnel' ? 'data-wt' : 'data-gre') + '="' + n.id + '" data-id="' + n.id + '" aria-label="' + esc(tunnelLabel) + '" title="' + esc(tunnelLabel) + '">' + icon('i-link', 'icon-16') + '</button>' : '')
       + (canOperate ? '<button type="button" class="icon-btn" data-logs="' + n.id + '" data-id="' + n.id + '" aria-label="Logs" title="' + esc(tr('nodes.live_logs', 'Live logs')) + '">' + icon('i-terminal', 'icon-16') + '</button>' : '')
       + (canOperate ? '<button type="button" class="icon-btn" data-sync="' + n.id + '" data-id="' + n.id + '" aria-label="Force sync" title="' + esc(tr('nodes.sync', 'Force sync')) + '">' + icon('i-route', 'icon-16') + '</button>' : '')
       + (canOperate ? '<button type="button" class="icon-btn" data-geo="' + n.id + '" data-id="' + n.id + '" aria-label="Update geofiles" title="' + esc(tr('nodes.geo_update', 'Update geofiles')) + '">' + icon('i-map', 'icon-16') + '</button>' : '')
@@ -700,6 +733,18 @@ start(async () => {
     select.innerHTML = opts.join('');
     select.value = String(selectedId || 0);
   }
+  function labelWT() {
+    document.querySelectorAll<HTMLElement>('[data-wt-fa]').forEach(el => {
+      el.dataset.wtEn ??= el.textContent || '';
+      el.textContent = wtText(el.dataset.wtEn, el.dataset.wtFa!);
+    });
+  }
+  labelWT();
+  window.addEventListener('dns-ui:lang', () => {
+    labelWT();
+    if (!$('m-node').hidden) mgmtVis();
+  });
+
   function mgmtVis() {
     const isLocal = !!(self && self.local);
     const mode = sel('n-mgmt-mode').value;
@@ -709,6 +754,16 @@ start(async () => {
     $('n-mgmt-addr-row').hidden = isLocal;
     $('n-mgmt-xray-row').hidden = isLocal || mode !== 'xray';
     $('n-mgmt-gre-row').hidden = !isGRE;
+    const activeWT = self?.mgmt_mode === 'wattunnel';
+    sel('n-mgmt-mode').disabled = activeWT;
+    inp('n-addr').disabled = isLocal || activeWT;
+    $('n-mgmt-wt-row').hidden = isLocal || mode !== 'wattunnel';
+    $('n-open-wt').hidden = !self;
+    $('n-mgmt-wt-text').textContent = activeWT
+      ? wtText('Disconnect in the wizard to verify fallback before changing the management path or address.', 'پیش از تغییر مسیر مدیریت یا آدرس، تونل را در راهنما قطع کنید تا مسیر جایگزین بررسی شود.')
+      : self?.enabled && self.joined
+        ? wtText('Verify and switch management in six stages. The wizard uses the saved node settings.', 'مسیر مدیریت در شش مرحله با تنظیمات ذخیره‌شده نود بررسی و تغییر می‌کند.')
+        : wtText('Save, enable and join the node via Direct or Xray first.', 'ابتدا نود را با مسیر مستقیم یا Xray ذخیره، فعال و متصل کنید.');
     if (isGRE) {
       const openBtn = $<HTMLButtonElement>('n-open-gre');
       if (self) {
@@ -800,20 +855,21 @@ start(async () => {
     inp('n-drain').checked = n ? !!n.drain : false;
     inp('n-name').value = n ? n.name : ''; inp('n-addr').value = n ? n.addr : '';
     inp('n-port').value = String(n && n.api_port ? n.api_port : 2097);
-    const curMgmtMode = n && (n.mgmt_mode === 'xray' || n.mgmt_mode === 'gre4' || n.mgmt_mode === 'gre6') ? n.mgmt_mode : 'direct';
-    sel('n-mgmt-mode').value = curMgmtMode;
+    sel('n-mgmt-mode').value = n?.mgmt_mode || 'direct';
     inp('n-mgmt-xray-tag').value = n && n.mgmt_xray_tag ? n.mgmt_xray_tag : '';
     inp('n-mgmt-addr').value = n && n.mgmt_addr ? n.mgmt_addr : '';
     inp('n-mgmt-port').value = n && n.mgmt_port ? String(n.mgmt_port) : '';
     inp('n-l7').checked = n ? n.l7 : true; inp('n-l4').checked = n ? n.l4 : false;
     inp('n-dns').checked = n ? !!n.dns : false; inp('n-xray').checked = n ? !!n.xray : false;
+    inp('n-wt-entry').checked = !!n?.wt_entry;
+    inp('n-wt-exit').checked = !!n?.wt_exit;
     // Always show #n-dns-row (including for n.local) so admins can toggle Pure Control Plane mode.
     $('n-dns-row').hidden = false;
     $('n-dns-hint').textContent = n && n.local
-      ? 'Runs the Panel DNS server on this server. Uncheck DNS, Layer 7, Layer 4, and Xray to run Pure Control Plane mode.'
+      ? wtText('Runs the Panel DNS server here. Uncheck all roles for Pure Control Plane mode.', 'سرویس DNS پنل را اینجا اجرا می‌کند. برای حالت فقط مدیریت، همه نقش‌ها را غیرفعال کنید.')
       : 'Runs an independent Secondary DNS server on port 53 (UDP/TCP) synced from this panel. Survives panel restarts and sends query logs back.';
     pool = n ? n.pool.slice() : [];
-    inp('n-name').disabled = !!(n && n.local); inp('n-addr').disabled = !!(n && n.local);
+    inp('n-name').disabled = !!n?.local;
     $('n-port-row').hidden = !!(n && (n.local || n.joined));
     inp('n-on').closest('.frow')!.toggleAttribute('hidden', !!(n && n.local));
     $('n-token').hidden = !(n && !n.local);
@@ -825,6 +881,7 @@ start(async () => {
   inp('n-l4').addEventListener('change', poolVis);
   inp('n-dns').addEventListener('change', dnsVis);
   sel('n-mgmt-mode').addEventListener('change', mgmtVis);
+  $('n-open-wt').addEventListener('click', () => { if (self) openWTModal(self); });
   $('n-open-gre').addEventListener('click', () => {
     if (!self) return;
     const target = self;
@@ -845,8 +902,12 @@ start(async () => {
       const pending = inp('n-pool-q').value.trim(); if (pending) { if (!commitPool(pending)) return; inp('n-pool-q').value = ''; }
       const invalid = settings.find(el => !el.validity.valid);
       if (invalid && !self?.local) { advanced.open = true; invalid.reportValidity(); return; }
-      const rawMgmtMode = sel('n-mgmt-mode').value;
-      const mgmtMode = (rawMgmtMode === 'xray' || rawMgmtMode === 'gre4' || rawMgmtMode === 'gre6') ? rawMgmtMode : 'direct';
+      const mgmtMode = sel('n-mgmt-mode').value || 'direct';
+      if (mgmtMode === 'wattunnel' && self?.mgmt_mode !== 'wattunnel') {
+        if (self?.enabled && self.joined) openWTModal(self);
+        else toast($('n-mgmt-wt-text').textContent!, 'err');
+        return;
+      }
       if (!self?.local && isGREMode(mgmtMode)) {
         const hasMatchingGRE = !!(self && isGREConfigured(self.mgmt_gre) && (self.mgmt_gre?.mode || '').toLowerCase() === mgmtMode);
         if (!hasMatchingGRE) {
@@ -872,6 +933,8 @@ start(async () => {
         l4: inp('n-l4').checked,
         dns: inp('n-dns').checked,
         xray: inp('n-xray').checked,
+        wt_entry: inp('n-wt-entry').checked,
+        wt_exit: inp('n-wt-exit').checked,
         pool,
         preferred_edge_id: prefEdgeVal,
         ...(self?.edge_overrides ? { edge_overrides: self.edge_overrides } : {}),
@@ -1160,7 +1223,7 @@ start(async () => {
       + esc(d.ok ? t('nodes.diag_done') : t('nodes.diag_failed') + ' ' + stage) + '</strong>'
       + '<bdi dir="ltr" class="mono">' + esc(d.address) + '</bdi>'
       + (d.error && d.error !== d.stage + ' failed' ? '<div class="ns-err" dir="auto">' + esc(managementError(d.error)) + '</div>' : '')
-      + '<dl>' + row(t('nodes.mgmt_mode'), t(viaXray ? 'nodes.mgmt_xray' : 'nodes.mgmt_direct'))
+      + '<dl>' + row(t('nodes.mgmt_mode'), managementModeLabel(d.mode))
       + row(connect, ms(d.connect_ms)) + row(t('nodes.diag_tls'), ms(d.tls_ms))
       + row('mTLS', t(d.mtls ? 'nodes.diag_verified' : 'nodes.diag_unknown'))
       + row(t('nodes.diag_protocol'), [d.tls_version, d.protocol].filter(Boolean).join(' · ') || '—')
@@ -1222,7 +1285,7 @@ start(async () => {
     const mode = sel('nd-mode'), protocol = sel('nd-protocol'), test = sel('nd-test');
     const out = $('nd-result'), summary = $('nd-summary'), tabs = $('nd-tabs');
     const path = 'nodes/' + n.id + '/diagnostics';
-    const nonDirect = n.mgmt_mode === 'xray' || isGREMode(n.mgmt_mode);
+    const nonDirect = !!n.mgmt_mode && n.mgmt_mode !== 'direct';
     const report: Record<string, HistoryReport | TestResult> = {};
     const choices: Record<string, string[]> = {
       overview: ['single'], connection: ['single', 'repeated', 'protocol_compare'],
@@ -1230,7 +1293,7 @@ start(async () => {
     };
     let tab = 'overview';
     $('nd-name').textContent = n.name;
-    $('nd-current').textContent = t('nodes.diag_current') + ' · ' + greModeDisplay(n.mgmt_mode);
+    $('nd-current').textContent = t('nodes.diag_current') + ' · ' + managementModeLabel(n.mgmt_mode);
     mode.value = 'current';
     mode.options[1].hidden = !nonDirect;
     protocol.value = n.mgmt_settings?.protocol || 'auto';
@@ -1334,7 +1397,7 @@ start(async () => {
     const statusKey = st.status || (isGREConfigured(data.config) ? 'disconnected' : 'unconfigured');
     const tone = greStatusTone(statusKey);
     const parts: string[] = [
-      '<span class="ng-kv">' + esc(tr('nodes.gre_active_mode', 'Active management')) + ': <b>' + esc(greModeDisplay(data.mgmt_mode)) + '</b></span>',
+      '<span class="ng-kv">' + esc(tr('nodes.gre_active_mode', 'Active management')) + ': <b>' + esc(managementModeLabel(data.mgmt_mode)) + '</b></span>',
       '<span class="ng-kv">' + esc(tr('nodes.gre_tunnel_status', 'Tunnel status')) + ': <span class="badge' + (tone ? ' ' + tone : '') + '">' + esc(greStatusLabel(statusKey)) + '</span></span>',
     ];
     if (st.last_attempt_at) {
@@ -1443,20 +1506,14 @@ start(async () => {
     box.innerHTML = '<div class="' + cls + '">' + icon('i-alert', 'icon-16') + inner + '</div>';
   }
 
-  function renderGREStages(stages?: GREStageResult[]) {
-    const el = $('ng-stages');
-    if (!stages || !stages.length) {
-      el.hidden = true;
-      el.innerHTML = '';
-      return;
-    }
+  function tunnelStageRows(stages: GREStageResult[]) {
     const badgeFor = (st: string) => {
       const cls = st === 'ok' ? 'ok' : st === 'failed' ? 'err' : st === 'rolled_back' ? 'warn' : st === 'running' ? 'info' : '';
-      const lbl = tr('nodes.gre_stage_status_' + st, st);
+      const lbl = st === 'pending' ? wtText('Pending', 'در انتظار') : tr('nodes.gre_stage_status_' + st, st);
       return '<span class="badge' + (cls ? ' ' + cls : '') + '">' + esc(lbl) + '</span>';
     };
-    const rows = stages.map(s => {
-      const lbl = tr('nodes.gre_stage_' + s.stage, s.label || s.stage);
+    return stages.map(s => {
+      const lbl = s.label || s.stage;
       const ms = typeof s.duration_ms === 'number' && s.status !== 'running' ? s.duration_ms + ' ms' : '';
       return '<div class="ng-stage">'
         + badgeFor(s.status)
@@ -1467,6 +1524,16 @@ start(async () => {
         + '<span class="ng-stage-ms" dir="ltr">' + esc(ms) + '</span>'
         + '</div>';
     }).join('');
+  }
+
+  function renderGREStages(stages?: GREStageResult[]) {
+    const el = $('ng-stages');
+    if (!stages || !stages.length) {
+      el.hidden = true;
+      el.innerHTML = '';
+      return;
+    }
+    const rows = tunnelStageRows(stages.map(s => ({ ...s, label: tr('nodes.gre_stage_' + s.stage, s.label || s.stage) })));
     el.hidden = false;
     el.innerHTML = '<div class="ng-stages"><div class="ng-stages-h">' + icon('i-route', 'icon-14') + '<span>' + esc(tr('nodes.gre_stages_title', 'Cutover pipeline (6 stages)')) + '</span></div>'
       + '<div class="ng-stage-list">' + rows + '</div></div>';
@@ -1638,7 +1705,7 @@ start(async () => {
     renderGREStages(GRE_PIPELINE_STAGES.map(s => ({ stage: s.stage, label: s.fallback, status: 'running' })));
     try {
       await busy(e.currentTarget as HTMLElement, async () => {
-        const res = await greRequest<GREApplyResponse>('POST', 'nodes/' + id + '/gre/apply', cfg);
+        const res = await tunnelRequest<GREApplyResponse>('POST', 'nodes/' + id + '/gre/apply', cfg);
         const d = res.data;
         const stages = d?.stages || d?.state?.stages;
         const rolledBack = d?.state?.status === 'rolled_back' || !!(stages && stages.some(s => s.status === 'rolled_back'));
@@ -1677,7 +1744,7 @@ start(async () => {
     updateGREActionButtons(greData);
     try {
       await busy(e.currentTarget as HTMLElement, async () => {
-        const res = await greRequest<GREApplyResponse>('POST', 'nodes/' + id + '/gre/reconnect', {});
+        const res = await tunnelRequest<GREApplyResponse>('POST', 'nodes/' + id + '/gre/reconnect', {});
         const d = res.data;
         const stages = d?.stages || d?.state?.stages;
         const rolledBack = d?.state?.status === 'rolled_back' || !!(stages && stages.some(s => s.status === 'rolled_back'));
@@ -1712,7 +1779,7 @@ start(async () => {
     try {
       await busy(e.currentTarget as HTMLElement, async () => {
         await post('nodes/' + id + '/gre/disconnect', { fallback_mode: fb });
-        toast(tr('nodes.gre_toast_disconnected', '{name}: GRE disconnected, switched to {mode}', { name: n ? n.name : '#' + id, mode: greModeDisplay(fb) }));
+        toast(tr('nodes.gre_toast_disconnected', '{name}: GRE disconnected, switched to {mode}', { name: n ? n.name : '#' + id, mode: managementModeLabel(fb) }));
         await load();
         await loadGREData(id, false);
       });
@@ -1732,7 +1799,7 @@ start(async () => {
     const name = n ? n.name : '#' + id;
     const ok = await confirmBox(
       tr('nodes.gre_delete_title', 'Delete GRE tunnel for {name}?', { name }),
-      tr('nodes.gre_delete_body', 'Removes the GRE interface on both panel and node, clears the saved GRE configuration, and switches management to <b>{fallback}</b>.', { fallback: esc(greModeDisplay(fb)) }),
+      tr('nodes.gre_delete_body', 'Removes the GRE interface on both panel and node, clears the saved GRE configuration, and switches management to <b>{fallback}</b>.', { fallback: esc(managementModeLabel(fb)) }),
       tr('nodes.gre_delete', 'Delete Tunnel'),
       true,
     );
@@ -1752,6 +1819,197 @@ start(async () => {
     }
   });
 
+  // ---- WatTunnel management ----
+  function renderWTStages(stages: WTStage[] = [], staged = false) {
+    const labels: Record<string, string> = {
+      preflight: wtText('Check the current path, cores and ports', 'بررسی مسیر فعلی، هسته‌ها و درگاه‌ها'),
+      stage_node: wtText('Stage the node listener and arm rollback', 'آماده‌سازی نود و فعال‌سازی بازگشت خودکار'),
+      start_client: wtText('Start the panel client', 'راه‌اندازی کلاینت پنل'),
+      verify: wtText('Verify mTLS and 4 KB echo', 'بررسی mTLS و بازگشت ۴ کیلوبایت داده'),
+      commit: wtText('Commit on the node', 'تثبیت تنظیمات در نود'),
+      cutover: wtText('Switch panel management to WatTunnel', 'تغییر مسیر مدیریت پنل به WatTunnel'),
+    };
+    if (stages.some(s => s.stage === 'rollback')) labels.rollback = wtText('Restore the previous configuration', 'بازیابی تنظیمات قبلی');
+    const failed = stages.some(s => s.status === 'failed');
+    $('nw-stages').innerHTML = tunnelStageRows(Object.entries(labels).map(([stage, label], index) => {
+      const result = stages.find(s => s.stage === stage);
+      // The GET endpoint exposes the staging deadline, not a stream of individual stage results.
+      const status = failed ? 'skipped' : staged && index < 2 ? 'ok' : 'pending';
+      return { stage, label, status, ...result };
+    }));
+  }
+
+  let wtSession = 0;
+  function openWTModal(n: Node) {
+    if (inp('n-addr').value.trim() !== n.addr) {
+      sel('n-mgmt-mode').value = n.mgmt_mode || 'direct';
+      mgmtVis();
+      toast(wtText('Save the new address before configuring WatTunnel.', 'پیش از تنظیم WatTunnel آدرس جدید را ذخیره کنید.'), 'err');
+      return;
+    }
+    const session = ++wtSession;
+    const modal = $('m-node-wt');
+    const visible = () => session === wtSession && !modal.hidden;
+    const path = 'nodes/' + n.id + '/wattunnel';
+    const carrier = sel('nw-carrier'), port = inp('nw-port'), reverse = inp('nw-reverse'), fallback = sel('nw-fallback');
+    const button = (action: string) => $<HTMLButtonElement>('nw-' + action);
+    let data: WTManagement | undefined, results: WTStage[] | undefined;
+    let timer = 0, request = 0, working = false, populate = true, failedTunnel = false;
+    const eligible = n.enabled && n.joined;
+    $('m-node').hidden = true;
+    $('nw-name').textContent = n.name;
+    $('nw-status').textContent = t('common.loading');
+    $('nw-error').hidden = $('nw-live-error').hidden = true;
+    $('nw-progress').textContent = '';
+    $('nw-fields').hidden = true;
+    renderWTStages();
+    openModal(modal.id);
+
+    function controls() {
+      const configured = !!data?.mgmt_wt.tunnel_id;
+      const active = data?.mgmt_mode === 'wattunnel';
+      button('delete').hidden = !configured && !failedTunnel;
+      button('reconnect').hidden = !configured;
+      button('disconnect').hidden = !active && data?.mgmt_wt_state.status !== 'cleanup_failed';
+      const locked = working || !data || populate || !!data.remote?.staged_expires_at;
+      button('apply').disabled = button('reconnect').disabled = locked || !eligible;
+      button('disconnect').disabled = button('delete').disabled = locked;
+      button('back').disabled = working;
+      carrier.disabled = reverse.disabled = port.disabled = fallback.disabled = locked;
+    }
+
+    function showStatus(d: WTManagement) {
+      const cfg = d.mgmt_wt, state = d.mgmt_wt_state;
+      const remote = d.remote?.runtime_status, deadline = d.remote?.staged_expires_at;
+      if (populate) {
+        carrier.querySelector('[data-saved]')?.remove();
+        if (cfg.carrier && !Array.from(carrier.options).some(o => o.value === cfg.carrier)) {
+          const saved = new Option(cfg.carrier, cfg.carrier);
+          saved.dataset.saved = 'true';
+          carrier.add(saved);
+        }
+        carrier.value = cfg.carrier || 'auto';
+        reverse.checked = !!cfg.reverse;
+        port.value = String(cfg.transport_port || 0);
+        fallback.value = cfg.fallback_mode || (d.mgmt_mode === 'xray' ? 'xray' : 'direct');
+        populate = false;
+        $('nw-fields').hidden = false;
+      }
+      const runtime = (r?: WTRuntime) => r?.state || (r?.running ? wtText('Running', 'فعال') : wtText('Stopped', 'متوقف'));
+      const parts = [t('nodes.gre_active_mode') + ' · ' + managementModeLabel(d.mgmt_mode),
+        wtText('Panel', 'پنل') + ' · ' + runtime(d.local),
+        wtText('Node', 'نود') + ' · ' + (d.remote ? runtime(remote) : wtText('Unavailable', 'در دسترس نیست'))];
+      if (state.last_verified_at) parts.push(wtText('Verified', 'تأیید شد') + ' · ' + dateTime(state.last_verified_at * 1000));
+      if (deadline) parts.push(wtText('Automatic rollback at ', 'زمان بازگشت خودکار ') + dateTime(deadline * 1000));
+      $('nw-status').innerHTML = wtPill(state, d.mgmt_mode === 'wattunnel' && (!!d.error || !d.local?.running || !remote?.running))
+        + parts.map(part => '<span>' + esc(part) + '</span>').join('');
+      const warning = [!eligible && wtText('Enable and join this node before activation.', 'پیش از فعال‌سازی، نود را فعال و متصل کنید.'),
+        d.error, d.remote?.error, state.last_error, d.local?.last_error, remote?.last_error].filter(Boolean).join(' · ');
+      $('nw-live-error').textContent = warning;
+      $('nw-live-error').hidden = !warning;
+      renderWTStages(results ?? state.stages, !!deadline);
+      controls();
+    }
+
+    function schedule() {
+      clearTimeout(timer);
+      timer = window.setTimeout(() => { if (visible()) void refresh(); }, working ? 2000 : 10000);
+    }
+    async function refresh() {
+      const seq = ++request;
+      clearTimeout(timer);
+      button('refresh').disabled = true;
+      try {
+        const d = await get<WTManagement>(path);
+        if (!visible() || seq !== request) return;
+        data = d;
+        showStatus(d);
+      } catch (e) {
+        if (!visible() || seq !== request) return;
+        $('nw-live-error').textContent = String(e);
+        $('nw-live-error').hidden = false;
+        if (!data) $('nw-status').textContent = wtText('Status unavailable', 'وضعیت در دسترس نیست');
+      } finally {
+        if (visible() && seq === request) {
+          button('refresh').disabled = false;
+          schedule();
+        }
+      }
+    }
+
+    async function change(action: 'apply' | 'reconnect' | 'disconnect' | 'delete') {
+      if (working || !data || !visible()) return;
+      if (action === 'apply' && !port.reportValidity()) return;
+      if (action === 'delete') {
+        const ok = await confirmBox(wtText('Delete management WatTunnel?', 'تونل مدیریت WatTunnel حذف شود؟'),
+          wtText('Remove the saved tunnel on both hosts. Fallback path', 'تونل ذخیره‌شده در دو میزبان حذف می‌شود. مسیر جایگزین') + ' · ' + esc(managementModeLabel(fallback.value)), t('nodes.gre_delete'));
+        if (session !== wtSession) return;
+        openModal(modal.id);
+        if (!ok) return;
+      }
+      const cutover = action === 'apply' || action === 'reconnect';
+      working = true;
+      controls();
+      $('nw-error').hidden = true;
+      $('nw-progress').textContent = cutover ? t('nodes.gre_applying') : wtText('Checking fallback…', 'بررسی مسیر جایگزین…');
+      if (cutover) {
+        results = [];
+        renderWTStages(results);
+      }
+      schedule();
+      try {
+        const body = action === 'apply' ? {
+          carrier: carrier.value, reverse: reverse.checked, transport_port: port.valueAsNumber,
+          fallback_mode: fallback.value, advanced: data.mgmt_wt.advanced,
+        } : action === 'reconnect' ? {} : { fallback_mode: fallback.value };
+        const remove = action === 'delete';
+        const res = await tunnelRequest<{ id?: number; deploy_stages?: WTStage[] }>(remove ? 'DELETE' : 'POST',
+          remove ? path + '?fallback_mode=' + encodeURIComponent(fallback.value) : path + '/' + action, remove ? undefined : body);
+        if (!visible()) return;
+        results = res.data?.deploy_stages ?? (res.ok ? undefined : results);
+        if (results) renderWTStages(results);
+        if (!res.ok) {
+          // A failed first deployment can leave a disabled row without a committed node config.
+          if (res.data?.id) failedTunnel = true;
+          throw new Error(res.errorText);
+        }
+        failedTunnel = false;
+        populate = true;
+        toast(n.name + ' · ' + wtText('WatTunnel updated', 'WatTunnel به‌روز شد'));
+      } catch (e) {
+        if (!visible()) return;
+        $('nw-error').textContent = e instanceof Error ? e.message : String(e);
+        $('nw-error').hidden = false;
+      } finally {
+        void load().catch(fail);
+        if (visible()) {
+          $('nw-progress').textContent = '';
+          await refresh();
+          if (visible()) {
+            working = false;
+            controls();
+            schedule();
+          }
+        }
+      }
+    }
+    for (const action of ['apply', 'reconnect', 'disconnect', 'delete'] as const) {
+      button(action).onclick = () => void change(action);
+    }
+    button('refresh').onclick = () => void refresh();
+    button('back').onclick = () => {
+      modal.hidden = true;
+      clearTimeout(timer);
+      self = nodeById(n.id) || n;
+      if (data && !populate) self = { ...self, mgmt_mode: data.mgmt_mode };
+      sel('n-mgmt-mode').value = self.mgmt_mode || 'direct';
+      mgmtVis();
+      openModal('m-node');
+    };
+    controls();
+    void refresh();
+  }
+
   // ---- Global Click Actions (all indexed by data-id) ----
   document.addEventListener('click', async e => {
     const el = e.target as HTMLElement;
@@ -1767,6 +2025,12 @@ start(async () => {
     if (diagBtn) {
       const n = nodeById(Number(diagBtn.dataset.diag));
       if (n) openDiagnostics(n);
+      return;
+    }
+    const wtBtn = el.closest<HTMLElement>('[data-wt]');
+    if (wtBtn) {
+      const n = nodeById(Number(wtBtn.dataset.wt));
+      if (n) { fill(n); openWTModal(n); }
       return;
     }
     const greBtn = el.closest<HTMLElement>('[data-gre]');

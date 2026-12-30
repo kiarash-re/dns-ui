@@ -32,6 +32,7 @@ const (
 	FailStageTCPDialFailed      = "tcp_dial_failed"
 	FailStageInitialWriteFailed = "initial_write_failed"
 	FailStageXrayDialFailed     = "xray_dial_failed"
+	FailStageWTDialFailed       = "wt_dial_failed"
 )
 
 func isL7Timeout(err error) bool {
@@ -301,7 +302,11 @@ func (e *Engine) handle(c net.Conn, tlsPort bool) {
 
 	var up net.Conn
 	g := cfg.groups[gid]
-	useXray := g != nil && g.XrayOutbound != "" && cfg.cfg.XrayEnabled && e.xrayDial != nil
+	useWT := g != nil && g.WTTunnelID > 0
+	useXray := !useWT && g != nil && g.XrayOutbound != "" && cfg.cfg.XrayEnabled && e.xrayDial != nil
+	if useWT {
+		ev.OutboundTag = g.wtTag()
+	}
 	if useXray {
 		dctx, dcancel := context.WithTimeout(context.Background(), 10*time.Second)
 		var outbound string
@@ -325,7 +330,7 @@ func (e *Engine) handle(c net.Conn, tlsPort bool) {
 		cancel()
 		var dest netip.Addr
 		for _, ip := range ips {
-			if e.allowedDest(ip) {
+			if (!useWT || ip.Is4()) && e.allowedDest(ip) {
 				dest = ip
 				break
 			}
@@ -339,11 +344,26 @@ func (e *Engine) handle(c net.Conn, tlsPort bool) {
 			finish("failed")
 			return
 		}
-		up, err = net.DialTimeout("tcp", netip.AddrPortFrom(dest, uint16(port)).String(), 8*time.Second)
-		if err != nil {
-			ev.FailStage = classifyDialFailStage(err)
-			finish("failed")
-			return
+		if useWT {
+			dctx, dcancel := context.WithTimeout(context.Background(), 8*time.Second)
+			up, err = e.WTTunnelDialer(dctx, *g, dest.String(), port)
+			dcancel()
+			if err != nil {
+				if !g.WTFailOpen {
+					ev.FailStage = FailStageWTDialFailed
+					finish("wt_dial_failed")
+					return
+				}
+				ev.OutboundTag = "direct_fallback"
+			}
+		}
+		if up == nil {
+			up, err = e.dialDirect("tcp", netip.AddrPortFrom(dest, uint16(port)).String(), 8*time.Second)
+			if err != nil {
+				ev.FailStage = classifyDialFailStage(err)
+				finish("failed")
+				return
+			}
 		}
 	}
 	defer up.Close()

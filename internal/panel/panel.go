@@ -32,6 +32,7 @@ import (
 	"github.com/Sir-MmD/dns-ui/internal/node"
 	"github.com/Sir-MmD/dns-ui/internal/pki"
 	"github.com/Sir-MmD/dns-ui/internal/store"
+	"github.com/Sir-MmD/dns-ui/internal/wattunnel"
 	"github.com/Sir-MmD/dns-ui/internal/webhook"
 	"github.com/Sir-MmD/dns-ui/internal/xray"
 )
@@ -45,17 +46,20 @@ type Panel struct {
 	packetwayObservations func() []packetwayHealthObservation // immutable A3 snapshot provider, installed before startup
 	standbyEvents         chan struct{}
 
-	Dir      string
-	DB       *store.DB
-	Log      *slog.Logger
-	Geo      *geo.Store
-	Logs     *logs.Logs
-	CA       *pki.CA
-	DNS      *dnssrv.Server
-	Engine   *engine.Engine
-	Xray     *xray.Manager
-	Webhooks *webhook.Dispatcher
-	Started  time.Time
+	Dir       string
+	DB        *store.DB
+	Log       *slog.Logger
+	Geo       *geo.Store
+	Logs      *logs.Logs
+	CA        *pki.CA
+	DNS       *dnssrv.Server
+	Engine    *engine.Engine
+	Xray      *xray.Manager
+	WatTunnel *wattunnel.Manager
+	WG        *wattunnel.WGManager
+	wtMu      sync.Mutex // serialize allocations, deployments and management cutovers
+	Webhooks  *webhook.Dispatcher
+	Started   time.Time
 
 	nodes            *nodeManager
 	availability     atomic.Pointer[availabilitySnapshot]
@@ -123,6 +127,8 @@ func OpenWithConfig(dir string, cfg store.Config) (*Panel, error) {
 		return nil, fmt.Errorf("database: %w", err)
 	}
 	p := &Panel{standbyEvents: make(chan struct{}, 1), Dir: dir, DB: db, Started: time.Now(), restart: make(chan struct{}, 1), m: newMetrics(), greMgr: gre.NewManager(nil)}
+	p.WatTunnel = wattunnel.NewManager(dir)
+	p.WG = wattunnel.NewWGManager(dir, nil)
 	p.bindPacketWay()
 	p.usage = newUsageTracker(p)
 	p.sys = newSysHandler(slog.NewTextHandler(os.Stderr, &slog.HandlerOptions{Level: slog.LevelInfo}), db)
@@ -183,6 +189,7 @@ func (p *Panel) Run(ctx context.Context) error {
 	p.Webhooks.Start(ctx)
 	defer p.Webhooks.Close()
 
+	defer p.WatTunnel.StopAll()
 	workersCtx, workersCancel := context.WithCancel(ctx)
 	var workersWG sync.WaitGroup
 	defer func() {
@@ -251,6 +258,9 @@ func (p *Panel) Run(ctx context.Context) error {
 	}()
 	p.nodes = newNodeManager(p)
 	p.bindApprovedArtifacts()
+	p.restoreLocalWatTunnels(workersCtx)
+	workersWG.Add(1)
+	go func() { defer workersWG.Done(); p.watTunnelLoop(workersCtx) }()
 	p.Geo.OnChange(func(f *geo.Files) {
 		p.Log.Info("geo files loaded", "comp", "geo", "version", f.Version)
 		if ns, err := p.DB.Nodes(); err == nil {

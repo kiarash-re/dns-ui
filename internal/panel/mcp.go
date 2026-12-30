@@ -128,6 +128,7 @@ func (w *webServer) registerMCPTools(s *mcp.Server, admin *store.Admin) {
 
 	w.registerAutomationMCP(s, admin)
 	w.registerGREMCP(s, admin)
+	w.registerWatTunnelMCP(s, admin)
 	w.registerNodeDNSMCP(s, admin)
 
 	// ---- Read-only tools ----
@@ -727,8 +728,12 @@ func (w *webServer) registerMCPTools(s *mcp.Server, admin *store.Admin) {
 			"pool_auto":       map[string]any{"type": "boolean"},
 			"pool_ip":         map[string]any{"type": "string"},
 			"xray_outbound":   map[string]any{"type": "string", "description": "Optional Xray outbound tag to route this group through"},
+			"wt_tunnel_id":    map[string]any{"type": "integer", "description": "Optional managed WatTunnel edge_traffic tunnel ID to route this group through"},
+			"wt_fail_open":    map[string]any{"type": "boolean", "description": "Optional explicit direct fallback when WatTunnel fails (default false = fail-closed kill switch)"},
 		}, "name", "layer"),
 		Handler: func(ctx context.Context, raw json.RawMessage) (any, error) {
+			w.p.wtMu.Lock()
+			defer w.p.wtMu.Unlock()
 			var g store.Group
 			g.Enabled = true
 			g.PoolAuto = true
@@ -741,6 +746,18 @@ func (w *webServer) registerMCPTools(s *mcp.Server, admin *store.Admin) {
 					return nil, errors.New("group not found")
 				}
 				g.Position, g.Created = before.Position, before.Created
+				var present map[string]json.RawMessage
+				if json.Unmarshal(raw, &present) == nil {
+					if _, ok := present["xray_outbound"]; !ok {
+						g.XrayOutbound = before.XrayOutbound
+					}
+					if _, ok := present["wt_tunnel_id"]; !ok {
+						g.WTTunnelID = before.WTTunnelID
+					}
+					if _, ok := present["wt_fail_open"]; !ok {
+						g.WTFailOpen = before.WTFailOpen
+					}
+				}
 			}
 			if g.Layer == "L4" {
 				g.AllNodes = false
@@ -1223,9 +1240,15 @@ func (w *webServer) registerMCPTools(s *mcp.Server, admin *store.Admin) {
 					if err != nil || !a.Is4() {
 						return nil, errors.New("addr must be a valid IPv4 address")
 					}
+					if n.ID != 0 && n.EffectiveMgmtMode() == store.MgmtModeWatTunnel && a.String() != n.Addr {
+						return nil, errors.New("disconnect management WatTunnel before changing node addr")
+					}
 					n.Addr = a.String()
 				}
 				if in.APIPort != nil && *in.APIPort > 0 && *in.APIPort < 65536 {
+					if n.ID != 0 && n.EffectiveMgmtMode() == store.MgmtModeWatTunnel && *in.APIPort != n.APIPort {
+						return nil, errors.New("disconnect management WatTunnel before changing node api_port")
+					}
 					n.APIPort = *in.APIPort
 				}
 				if in.Enabled != nil {
@@ -1264,8 +1287,8 @@ func (w *webServer) registerMCPTools(s *mcp.Server, admin *store.Admin) {
 			if in.Drain != nil {
 				n.Drain = *in.Drain
 			}
-			if !n.Local && !n.L7 && !n.L4 && !n.DNS && !n.Xray {
-				return nil, errors.New("choose at least one role: l7, l4, dns, or xray")
+			if !n.Local && !n.L7 && !n.L4 && !n.DNS && !n.Xray && !n.WTEntry && !n.WTExit {
+				return nil, errors.New("choose at least one role: l7, l4, dns, xray, wt_entry, or wt_exit")
 			}
 			if in.PreferredEdgeID != nil {
 				n.PreferredEdgeID = *in.PreferredEdgeID
