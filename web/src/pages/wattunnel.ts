@@ -18,13 +18,19 @@ export interface CoreStatus {
   last_error?: string;
 }
 
+export interface CarrierStateEntry {
+  muted?: boolean;
+  active?: boolean;
+  state?: string;
+}
+
 export interface LiveStats {
   alive?: boolean;
   last_rx_age_ms?: number;
-  srtt_ms?: number;
-  min_rtt_ms?: number;
-  rate_bps?: number;
-  loss_pct?: number;
+  srtt_ms?: number | null;
+  min_rtt_ms?: number | null;
+  rate_bps?: number | null;
+  loss_pct?: number | null;
   streams?: number;
   sessions?: number;
   sessions_up?: number;
@@ -35,6 +41,8 @@ export interface LiveStats {
   retrans?: number;
   send_errors?: number;
   version?: string;
+  muted_carriers?: string[] | null;
+  carrier_states?: Record<string, boolean | string | CarrierStateEntry> | null;
 }
 
 export interface TunnelRuntimeStatus {
@@ -181,8 +189,65 @@ export interface WatTunnel {
   last_error: string;
   health_state?: WtHealth | null;
   stats_snapshot?: LiveStats | null;
+  stats?: LiveStats | null;
+  per_leg_ports?: Record<string, number> | null;
   created_at?: string;
   updated_at?: string;
+}
+
+export interface HistorySample {
+  ts: number;
+  alive?: boolean;
+  srtt_ms?: number | null;
+  min_rtt_ms?: number | null;
+  rate_bps?: number | null;
+  loss_pct?: number | null;
+  retrans?: number;
+  bytes_in?: number;
+  bytes_out?: number;
+  sessions_up?: number;
+}
+
+export interface TunnelHistoryResponse {
+  tunnel_id: number;
+  name: string;
+  samples: HistorySample[];
+}
+
+export interface CarrierToggleResponse {
+  tunnel_id: number;
+  carrier: string;
+  muted: boolean;
+  status?: string;
+}
+
+export interface BenchmarkPathResult {
+  transport: string;
+  label: string;
+  available: boolean;
+  latency_ms?: number | null;
+  throughput_mbps?: number | null;
+  throughput_scope?: string;
+  exit_ip?: string;
+  error?: string;
+  reason?: string;
+}
+
+export interface BenchmarkResponse {
+  edge_node_id: number;
+  edge_node_name: string;
+  tunnel_id?: number;
+  tunnel_name?: string;
+  measured_at: number;
+  paths: BenchmarkPathResult[];
+}
+
+export interface BenchmarkRequest {
+  edge_node_id?: number;
+  tunnel_id?: number;
+  xray_tag?: string;
+  target_url?: string;
+  bytes?: number;
 }
 
 export interface NodeSummary {
@@ -344,7 +409,519 @@ export interface TunnelFormInput {
 
 export const QUICK_SWITCH_PRESETS = ['mci', 'irancell', 'blackout', 'cf', 'rst-fast', 'stealth', 'plain'] as const;
 export const QUICK_SWITCH_CARRIERS = ['tls', 'tcp', 'udp', 'wss', 'grpc', 'icmp'] as const;
+export const FORTRESS_LEGS = ['icmp', 'tcp', 'tls', 'wss', 'udp'] as const;
 export const WG_PREFLIGHT_FIX_CMD = 'apt-get update && apt-get install -y wireguard-tools iproute2 nftables ethtool';
+export const SPARKLINE_WINDOW_SEC = 300;
+export const MAX_SPARK_SAMPLES = 60;
+
+export interface SparklineSample {
+  ts: number;
+  rtt: number;
+}
+
+export type LegMuteState = 'muted' | 'active' | 'unknown';
+
+export function normalizeSampleTs(ts: number | string | null | undefined): number | null {
+  if (typeof ts === 'number') {
+    if (!Number.isFinite(ts) || ts <= 0) return null;
+    return ts >= 1e11 ? Math.floor(ts / 1000) : Math.floor(ts);
+  }
+  if (typeof ts === 'string') {
+    const trimmed = ts.trim();
+    if (!trimmed) return null;
+    const ms = Date.parse(trimmed);
+    if (!Number.isFinite(ms) || ms <= 0) return null;
+    return Math.floor(ms / 1000);
+  }
+  return null;
+}
+
+/**
+ * Deduplicates by timestamp, enforces the rolling 5-minute window (300s), and caps sample count.
+ */
+export function pruneSparklineSamples(
+  samples: readonly SparklineSample[] | null | undefined,
+  opts: { nowSec?: number; windowSec?: number; maxSamples?: number } = {},
+): SparklineSample[] {
+  if (!samples || !samples.length) return [];
+  const windowSec = typeof opts.windowSec === 'number' && opts.windowSec > 0 ? opts.windowSec : SPARKLINE_WINDOW_SEC;
+  const maxSamples = typeof opts.maxSamples === 'number' && opts.maxSamples > 0 ? opts.maxSamples : MAX_SPARK_SAMPLES;
+
+  const byTs = new Map<number, number>();
+  for (const s of samples) {
+    if (!s) continue;
+    const ts = normalizeSampleTs(s.ts);
+    const rtt = s.rtt;
+    if (ts === null || typeof rtt !== 'number' || !Number.isFinite(rtt) || rtt <= 0) continue;
+    byTs.set(ts, rtt);
+  }
+  if (!byTs.size) return [];
+
+  const sorted = Array.from(byTs.entries())
+    .sort((a, b) => a[0] - b[0])
+    .map(([ts, rtt]) => ({ ts, rtt }));
+
+  const latestTs = sorted[sorted.length - 1].ts;
+  const normNow = normalizeSampleTs(opts.nowSec);
+  const anchor = normNow !== null ? Math.max(normNow, latestTs) : latestTs;
+  const cutoff = anchor - windowSec;
+
+  const windowed = sorted.filter(s => s.ts >= cutoff);
+  if (windowed.length > maxSamples) return windowed.slice(windowed.length - maxSamples);
+  return windowed;
+}
+
+/**
+ * Extracts timestamped, deduplicated, 5-minute-windowed srtt_ms samples from /history.
+ * Never fabricates placeholder points when empty, invalid, or alive===false.
+ */
+export function extractHistorySparklineSamples(
+  res: TunnelHistoryResponse | null | undefined,
+  opts: { nowSec?: number; windowSec?: number; maxSamples?: number } = {},
+): SparklineSample[] {
+  if (!res || !Array.isArray(res.samples) || !res.samples.length) return [];
+  const raw: SparklineSample[] = [];
+  for (const s of res.samples) {
+    if (!s || s.alive === false) continue;
+    const ts = normalizeSampleTs(s.ts);
+    const rtt = s.srtt_ms;
+    if (ts !== null && typeof rtt === 'number' && Number.isFinite(rtt) && rtt > 0) {
+      raw.push({ ts, rtt });
+    }
+  }
+  return pruneSparklineSamples(raw, opts);
+}
+
+/**
+ * Extracts real finite positive srtt_ms samples from GET /api/v1/wattunnel/tunnels/{id}/history.
+ * Never fabricates placeholder points when empty, invalid, or alive===false.
+ */
+export function extractHistoryRttSamples(
+  res: TunnelHistoryResponse | null | undefined,
+  maxSamples = 60,
+): number[] {
+  if (!res || !Array.isArray(res.samples) || !res.samples.length) return [];
+  const pts: number[] = [];
+  for (const s of res.samples) {
+    if (!s || s.alive === false) continue;
+    const rtt = s.srtt_ms;
+    if (typeof rtt === 'number' && Number.isFinite(rtt) && rtt > 0) {
+      pts.push(rtt);
+    }
+  }
+  if (pts.length > maxSamples) return pts.slice(pts.length - maxSamples);
+  return pts;
+}
+
+/**
+ * Combines real /history points with observed live points without ever fabricating synthetic values.
+ */
+export function mergeHistorySamples(
+  historyPoints: number[],
+  livePoints: number[],
+  maxSamples = 60,
+): number[] {
+  const valid = [...(historyPoints || []), ...(livePoints || [])].filter(
+    v => typeof v === 'number' && Number.isFinite(v) && v > 0,
+  );
+  if (valid.length > maxSamples) return valid.slice(valid.length - maxSamples);
+  return valid;
+}
+
+export interface SparklineStore {
+  getSamples(tunnelId: number, nowSec?: number): SparklineSample[];
+  getRttValues(tunnelId: number, nowSec?: number): number[];
+  needsHistorySeed(tunnelId: number, force?: boolean): boolean;
+  hasHistoryFailed(tunnelId: number): boolean;
+  applyHistorySuccess(
+    tunnelId: number,
+    res: TunnelHistoryResponse | null | undefined,
+    opts?: { force?: boolean; nowSec?: number },
+  ): boolean;
+  applyHistoryFailure(tunnelId: number): void;
+  recordSnapshot(tun: Pick<WatTunnel, 'id' | 'enabled' | 'updated_at' | 'health_state' | 'stats_snapshot' | 'stats'>, nowSec?: number): boolean;
+  clear(tunnelId: number): void;
+}
+
+/**
+ * Manages timestamped per-tunnel RTT sparkline buffers with:
+ * - 5-minute (300s) rolling window enforcement
+ * - snapshot deduplication (unchanged updated_at never appends duplicate points)
+ * - retryable failed /history fetches (never marked seeded on failure)
+ * - stale-point clearing when /history succeeds with empty samples
+ */
+export function createSparklineStore(opts: {
+  windowSec?: number;
+  maxSamples?: number;
+  nowSec?: () => number;
+} = {}): SparklineStore {
+  const windowSec = typeof opts.windowSec === 'number' && opts.windowSec > 0 ? opts.windowSec : SPARKLINE_WINDOW_SEC;
+  const maxSamples = typeof opts.maxSamples === 'number' && opts.maxSamples > 0 ? opts.maxSamples : MAX_SPARK_SAMPLES;
+  const clockSec = opts.nowSec || (() => Math.floor(Date.now() / 1000));
+
+  const buffers = new Map<number, SparklineSample[]>();
+  const seeded = new Set<number>();
+  const failed = new Set<number>();
+  const lastSnapshotTs = new Map<number, number>();
+
+  const getSamples = (tunnelId: number, nowSec?: number): SparklineSample[] => {
+    const cur = buffers.get(tunnelId);
+    if (!cur || !cur.length) return [];
+    const pruned = pruneSparklineSamples(cur, { nowSec: nowSec ?? clockSec(), windowSec, maxSamples });
+    if (pruned.length !== cur.length) {
+      if (pruned.length) buffers.set(tunnelId, pruned);
+      else buffers.delete(tunnelId);
+    }
+    return pruned;
+  };
+
+  return {
+    getSamples,
+    getRttValues(tunnelId: number, nowSec?: number): number[] {
+      return getSamples(tunnelId, nowSec).map(s => s.rtt);
+    },
+    needsHistorySeed(tunnelId: number, force = false): boolean {
+      return force || !seeded.has(tunnelId);
+    },
+    hasHistoryFailed(tunnelId: number): boolean {
+      return failed.has(tunnelId);
+    },
+    applyHistorySuccess(
+      tunnelId: number,
+      res: TunnelHistoryResponse | null | undefined,
+      applyOpts: { force?: boolean; nowSec?: number } = {},
+    ): boolean {
+      const hadFailure = failed.delete(tunnelId);
+      seeded.add(tunnelId);
+      const now = applyOpts.nowSec ?? clockSec();
+      const prev = buffers.get(tunnelId) || [];
+      const pts = extractHistorySparklineSamples(res, { nowSec: now, windowSec, maxSamples });
+      if (!pts.length) {
+        buffers.delete(tunnelId);
+        return hadFailure || prev.length > 0;
+      }
+      const existing = applyOpts.force ? [] : prev;
+      const merged = pruneSparklineSamples([...existing, ...pts], { nowSec: now, windowSec, maxSamples });
+      buffers.set(tunnelId, merged);
+      return true;
+    },
+    applyHistoryFailure(tunnelId: number): void {
+      seeded.delete(tunnelId);
+      failed.add(tunnelId);
+    },
+    recordSnapshot(
+      tun: Pick<WatTunnel, 'id' | 'enabled' | 'updated_at' | 'health_state' | 'stats_snapshot' | 'stats'>,
+      nowSec?: number,
+    ): boolean {
+      const snapTs = normalizeSampleTs(tun.updated_at);
+      if (!tun.enabled || !tun.health_state?.connected) {
+        if (snapTs !== null) lastSnapshotTs.set(tun.id, snapTs);
+        return false;
+      }
+      // Do not manufacture trend points when /history has failed or has not yet seeded.
+      if (failed.has(tun.id) || !seeded.has(tun.id)) {
+        if (snapTs !== null) lastSnapshotTs.set(tun.id, snapTs);
+        return false;
+      }
+      // Require an explicit, strictly newer observation timestamp so repeated polls never append duplicates.
+      if (snapTs === null) return false;
+      const prevSnap = lastSnapshotTs.get(tun.id);
+      if (prevSnap !== undefined && snapTs <= prevSnap) return false;
+      lastSnapshotTs.set(tun.id, snapTs);
+
+      // Use live stats srtt_ms only (never repeatedly append stale cached health_state.latency_ms).
+      const st = tun.stats ?? tun.stats_snapshot;
+      if (!st || st.alive === false) return false;
+      const rtt = st.srtt_ms;
+      if (typeof rtt !== 'number' || !Number.isFinite(rtt) || rtt <= 0) return false;
+
+      const now = nowSec ?? clockSec();
+      const existing = getSamples(tun.id, now);
+      if (existing.length && snapTs <= existing[existing.length - 1].ts) return false;
+
+      const next = pruneSparklineSamples([...existing, { ts: snapTs, rtt }], { nowSec: now, windowSec, maxSamples });
+      const appended = next.some(s => s.ts === snapTs && s.rtt === rtt);
+      if (next.length) buffers.set(tun.id, next);
+      else buffers.delete(tun.id);
+      return appended;
+    },
+    clear(tunnelId: number): void {
+      buffers.delete(tunnelId);
+      seeded.delete(tunnelId);
+      failed.delete(tunnelId);
+      lastSnapshotTs.delete(tunnelId);
+    },
+  };
+}
+
+/**
+ * Extracts individual carrier leg IDs for bonded tunnels (carrier contains '+' or equals 'fortress').
+ * Returns [] for non-bonded single-carrier tunnels.
+ */
+export function extractBondedLegs(carrier: string | null | undefined): string[] {
+  const expr = (carrier || '').trim().toLowerCase();
+  if (!expr) return [];
+  if (expr === 'fortress') return [...FORTRESS_LEGS];
+  if (!expr.includes('+')) return [];
+  const seen = new Set<string>();
+  const out: string[] = [];
+  for (const raw of expr.split('+')) {
+    const leg = raw.trim();
+    if (!leg || seen.has(leg)) continue;
+    seen.add(leg);
+    out.push(leg);
+  }
+  return out;
+}
+
+export function formatPerLegPorts(
+  perLegPorts: Record<string, number> | null | undefined,
+): Array<{ carrier: string; port: number }> {
+  if (!perLegPorts || typeof perLegPorts !== 'object') return [];
+  const out: Array<{ carrier: string; port: number }> = [];
+  for (const [carrier, port] of Object.entries(perLegPorts)) {
+    const key = carrier.trim();
+    if (!key) continue;
+    if (typeof port === 'number' && Number.isFinite(port) && port > 0) {
+      out.push({ carrier: key, port: Math.floor(port) });
+    }
+  }
+  return out;
+}
+
+function parseCarrierStateEntry(entry: unknown): LegMuteState | null {
+  if (typeof entry === 'string') {
+    const v = entry.trim().toLowerCase();
+    if (v === 'muted' || v === 'disabled' || v === 'paused') return 'muted';
+    if (v === 'active' || v === 'enabled' || v === 'up') return 'active';
+    return null;
+  }
+  if (typeof entry === 'boolean') {
+    return entry ? 'active' : 'muted';
+  }
+  if (entry && typeof entry === 'object') {
+    const obj = entry as CarrierStateEntry;
+    if (typeof obj.muted === 'boolean') return obj.muted ? 'muted' : 'active';
+    if (typeof obj.state === 'string') return parseCarrierStateEntry(obj.state);
+    if (typeof obj.active === 'boolean') return obj.active ? 'active' : 'muted';
+  }
+  return null;
+}
+
+export function hasLiveCarrierMuteState(st: LiveStats | null | undefined): boolean {
+  if (!st || typeof st !== 'object') return false;
+  if (Array.isArray(st.muted_carriers)) return true;
+  if (st.carrier_states && typeof st.carrier_states === 'object' && Object.keys(st.carrier_states).length > 0) {
+    return true;
+  }
+  return false;
+}
+
+/**
+ * Resolves a bonded leg's mute state honestly:
+ * - Uses confirmed in-session toggle state or live stats (`carrier_states` / `muted_carriers`) when present.
+ * - Returns `'unknown'` when neither source reports the leg's state (never falsely assumes Active).
+ */
+export function resolveLegMuteState(
+  leg: string,
+  opts: {
+    liveStats?: LiveStats | null;
+    legStates?: Map<string, boolean> | Record<string, boolean> | null;
+    mutedLegs?: Set<string> | null;
+  } = {},
+): LegMuteState {
+  const norm = (leg || '').trim().toLowerCase();
+  if (!norm) return 'unknown';
+  const base = norm.split(':')[0];
+
+  // 1. Confirmed in-session toggle state ({ muted: boolean })
+  if (opts.legStates instanceof Map) {
+    if (opts.legStates.has(norm)) return opts.legStates.get(norm) ? 'muted' : 'active';
+    if (opts.legStates.has(leg)) return opts.legStates.get(leg) ? 'muted' : 'active';
+  } else if (opts.legStates && typeof opts.legStates === 'object') {
+    if (typeof opts.legStates[norm] === 'boolean') return opts.legStates[norm] ? 'muted' : 'active';
+    if (typeof opts.legStates[leg] === 'boolean') return opts.legStates[leg] ? 'muted' : 'active';
+  }
+
+  // 2. Legacy explicit muted set: only proves muted when present; never implies active when absent
+  if (opts.mutedLegs && (opts.mutedLegs.has(norm) || opts.mutedLegs.has(leg))) {
+    return 'muted';
+  }
+
+  // 3. Live stats carrier_states or muted_carriers
+  const st = opts.liveStats;
+  if (st && typeof st === 'object') {
+    if (st.carrier_states && typeof st.carrier_states === 'object') {
+      const lowered = new Map<string, unknown>();
+      for (const [k, v] of Object.entries(st.carrier_states)) {
+        lowered.set(k.trim().toLowerCase(), v);
+      }
+      const matched = lowered.has(norm)
+        ? parseCarrierStateEntry(lowered.get(norm))
+        : (lowered.has(base) ? parseCarrierStateEntry(lowered.get(base)) : null);
+      if (matched) return matched;
+    }
+    if (Array.isArray(st.muted_carriers)) {
+      const mutedSet = new Set(
+        st.muted_carriers
+          .filter((c): c is string => typeof c === 'string')
+          .map(c => c.trim().toLowerCase()),
+      );
+      return (mutedSet.has(norm) || mutedSet.has(base)) ? 'muted' : 'active';
+    }
+  }
+
+  return 'unknown';
+}
+
+export function renderBondedLegsHTML(opts: {
+  tunnelId: number;
+  carrier: string | null | undefined;
+  enabled: boolean;
+  perLegPorts?: Record<string, number> | null;
+  liveStats?: LiveStats | null;
+  legStates?: Map<string, boolean> | Record<string, boolean> | null;
+  mutedLegs?: Set<string> | null;
+  togglingLegs?: Set<string> | null;
+}): string {
+  const legs = extractBondedLegs(opts.carrier);
+  if (!legs.length) return '';
+  const ports = opts.perLegPorts || {};
+  const toggling = opts.togglingLegs || new Set<string>();
+
+  const chips = legs.map(leg => {
+    const base = leg.split(':')[0];
+    const port = ports[leg] || ports[base] || 0;
+    const label = port > 0 ? `${leg}:${port}` : leg;
+    const state = resolveLegMuteState(leg, {
+      liveStats: opts.liveStats,
+      legStates: opts.legStates,
+      mutedLegs: opts.mutedLegs,
+    });
+    const isBusy = toggling.has(`${opts.tunnelId}:${leg}`);
+    const disabled = !opts.enabled || isBusy;
+    const chipCls = state === 'muted' ? ' is-muted' : (state === 'active' ? ' is-active' : ' is-unknown');
+    const stateDot = state === 'muted'
+      ? 'dot--warn'
+      : (state === 'active' ? (opts.enabled ? 'dot--ok' : 'dot--off') : 'dot--off');
+    const stateBadge = state === 'muted'
+      ? `<span class="wt-leg-state">${esc(t('wt.legs.muted'))}</span>`
+      : (state === 'active' ? `<span class="wt-leg-state">${esc(t('wt.legs.active'))}</span>` : '');
+    const btnText = state === 'muted'
+      ? t('wt.legs.unmute')
+      : (state === 'active' ? t('wt.legs.mute') : t('wt.legs.toggle'));
+    return `<span class="wt-leg-chip${chipCls}" data-leg-state="${state}">`
+      + `<span class="dot ${stateDot}"></span>`
+      + `<span class="wt-leg-id" dir="ltr">${esc(label)}</span>`
+      + stateBadge
+      + `<button type="button" class="wt-leg-btn" data-wt-leg-toggle="${opts.tunnelId}" data-leg-carrier="${esc(leg)}"${disabled ? ' disabled' : ''}>${esc(btnText)}</button>`
+      + `</span>`;
+  }).join('');
+
+  return `<div class="wt-legs">`
+    + `<div class="wt-legs-head"><span>${esc(t('wt.legs.title'))}</span><span class="mono" dir="ltr">${legs.length}</span></div>`
+    + `<div class="wt-legs-row">${chips}</div>`
+    + `</div>`;
+}
+
+export function buildBenchmarkRequest(opts: {
+  edgeNodeId?: number;
+  tunnelId?: number;
+  mb?: number;
+  xrayTag?: string;
+  targetUrl?: string;
+}): BenchmarkRequest {
+  const rawMb = typeof opts.mb === 'number' && Number.isFinite(opts.mb) ? Math.floor(opts.mb) : 8;
+  const clampedMb = Math.max(1, Math.min(256, rawMb));
+  const req: BenchmarkRequest = {
+    bytes: clampedMb * 1024 * 1024,
+  };
+  if (typeof opts.edgeNodeId === 'number' && opts.edgeNodeId > 0) {
+    req.edge_node_id = opts.edgeNodeId;
+  }
+  if (typeof opts.tunnelId === 'number' && opts.tunnelId > 0) {
+    req.tunnel_id = opts.tunnelId;
+  }
+  if (opts.xrayTag && opts.xrayTag.trim()) {
+    req.xray_tag = opts.xrayTag.trim();
+  }
+  if (opts.targetUrl && opts.targetUrl.trim()) {
+    req.target_url = opts.targetUrl.trim();
+  }
+  return req;
+}
+
+export function renderBenchmarkResultHTML(
+  res: BenchmarkResponse | null | undefined,
+  error?: string,
+): string {
+  if (error) {
+    return `<div class="callout err">${icon('i-alert', 'icon-16')}<div class="mono" dir="ltr">${esc(error)}</div></div>`;
+  }
+  if (!res || !Array.isArray(res.paths) || !res.paths.length) {
+    return `<div class="empty">${esc(t('wt.diag.bench_empty'))}</div>`;
+  }
+  const timeStr = res.measured_at ? dateTime(res.measured_at * 1000) : '—';
+  const metaText = t('wt.diag.bench_meta', { node: res.edge_node_name || `#${res.edge_node_id}`, time: timeStr });
+  const tunTag = res.tunnel_name
+    ? `<span class="tag" dir="ltr">${esc(res.tunnel_name)}</span>`
+    : '';
+
+  const rows = res.paths.map(p => {
+    const statusPill = p.available
+      ? `<span class="pill pill--ok"><span class="dot dot--ok"></span>${esc(t('wt.diag.bench_available'))}</span>`
+      : `<span class="pill ${p.error ? 'pill--error' : 'pill--off'}"><span class="dot ${p.error ? 'dot--error' : 'dot--off'}"></span>${esc(t('wt.diag.bench_unavailable'))}</span>`;
+    const rtt = p.available ? formatLatencyMs(p.latency_ms, true) : '—';
+    const hasTp = p.available && typeof p.throughput_mbps === 'number' && Number.isFinite(p.throughput_mbps) && p.throughput_mbps > 0;
+    const rawScope = (p.throughput_scope || '').trim().toLowerCase();
+    let tpScopeAttr = '';
+    let tpHtml: string;
+    if (hasTp && rawScope !== 'latency_only') {
+      const mbpsStr = `${p.throughput_mbps! >= 100 ? p.throughput_mbps!.toFixed(0) : p.throughput_mbps!.toFixed(1)} Mbps`;
+      if (rawScope === 'wattunnel_engine') {
+        tpScopeAttr = ' data-throughput-scope="wattunnel_engine"';
+        tpHtml = `${esc(mbpsStr)} <span class="wt-bench-scope">(${esc(t('wt.diag.bench_scope_engine'))})</span>`;
+      } else {
+        if (rawScope) tpScopeAttr = ` data-throughput-scope="${esc(rawScope)}"`;
+        tpHtml = esc(mbpsStr);
+      }
+    } else if (p.available) {
+      tpScopeAttr = ' data-throughput-scope="latency_only"';
+      tpHtml = `<span class="wt-unavail">— (${esc(t('wt.diag.bench_latency_only'))})</span>`;
+    } else {
+      tpHtml = `<span class="wt-unavail">—</span>`;
+    }
+    const ip = p.available && (p.exit_ip || '').trim()
+      ? `<bdi class="mono" dir="ltr">${esc(p.exit_ip!.trim())}</bdi>`
+      : `<span class="wt-unavail">—</span>`;
+    const note = (p.error || p.reason || '').trim();
+    const noteHtml = note
+      ? `<span class="mono${p.error ? ' wt-err-line' : ' muted'}" dir="ltr" style="font-size:calc(11.5px*var(--fs));white-space:normal">${esc(note)}</span>`
+      : `<span class="wt-unavail">—</span>`;
+
+    return `<tr>`
+      + `<td data-label="${esc(t('wt.diag.bench_col_transport'))}"><b>${esc(p.label || p.transport)}</b></td>`
+      + `<td data-label="${esc(t('wt.diag.bench_col_status'))}">${statusPill}</td>`
+      + `<td class="mono" dir="ltr" data-label="${esc(t('wt.diag.bench_col_rtt'))}">${rtt === '—' ? '<span class="wt-unavail">—</span>' : esc(rtt)}</td>`
+      + `<td class="mono" dir="ltr" data-label="${esc(t('wt.diag.bench_col_throughput'))}"${tpScopeAttr}>${tpHtml}</td>`
+      + `<td data-label="${esc(t('wt.diag.bench_col_exit_ip'))}">${ip}</td>`
+      + `<td data-label="${esc(t('wt.diag.bench_col_notes'))}">${noteHtml}</td>`
+      + `</tr>`;
+  }).join('');
+
+  return `<div class="wt-bench-meta"><span>${esc(metaText)}</span>${tunTag}</div>`
+    + `<div class="wt-table-wrap"><table class="lt">`
+    + `<thead><tr>`
+    + `<th>${esc(t('wt.diag.bench_col_transport'))}</th>`
+    + `<th>${esc(t('wt.diag.bench_col_status'))}</th>`
+    + `<th>${esc(t('wt.diag.bench_col_rtt'))}</th>`
+    + `<th>${esc(t('wt.diag.bench_col_throughput'))}</th>`
+    + `<th>${esc(t('wt.diag.bench_col_exit_ip'))}</th>`
+    + `<th>${esc(t('wt.diag.bench_col_notes'))}</th>`
+    + `</tr></thead>`
+    + `<tbody>${rows}</tbody>`
+    + `</table></div>`;
+}
 
 export function unavailableText(): string {
   return t('wt.unavailable');
@@ -682,9 +1259,14 @@ function runPage() {
   let settingsDirty = false;
   let editingTunnel: WatTunnel | null = null;
 
-  // In-session live telemetry ring buffer (never fabricated!)
-  const MAX_SPARK_SAMPLES = 24;
-  const rttHistory = new Map<number, number[]>();
+  // Timestamped 5-minute RTT sparkline store seeded from /history (never fabricated!)
+  const sparklines = createSparklineStore({
+    windowSec: SPARKLINE_WINDOW_SEC,
+    maxSamples: MAX_SPARK_SAMPLES,
+  });
+  const historyInFlight = new Set<number>();
+  const legMuteStates = new Map<number, Map<string, boolean>>();
+  const togglingLegs = new Set<string>();
   const cardFullChecks = new Map<number, FullCheckResponse>();
   const cardBusyStage = new Map<number, string>();
 
@@ -708,6 +1290,7 @@ function runPage() {
   // Diagnostics tab state
   let lastFullCheck: { tunnelId: number; result?: FullCheckResponse; error?: string } | null = null;
   let lastSpeedtest: { tunnelId: number; dir: string; mb: number; data?: Record<string, any>; error?: string } | null = null;
+  let lastBenchmark: { result?: BenchmarkResponse; error?: string } | null = null;
   let lastDiagResult: { tunnelId: number; type: string; data?: any; error?: string } | null = null;
 
   let refreshTimer = 0;
@@ -738,19 +1321,33 @@ function runPage() {
 
   function recordLiveSamples(list: WatTunnel[]) {
     for (const tun of list) {
-      const h = tun.health_state || {};
-      const st = tun.stats_snapshot || {};
-      if (!tun.enabled || !h.connected) continue;
-      const rtt = (typeof st.srtt_ms === 'number' && Number.isFinite(st.srtt_ms) && st.srtt_ms > 0)
-        ? st.srtt_ms
-        : (typeof h.latency_ms === 'number' && Number.isFinite(h.latency_ms) && h.latency_ms > 0 ? h.latency_ms : null);
-      if (rtt !== null) {
-        const arr = rttHistory.get(tun.id) || [];
-        arr.push(rtt);
-        if (arr.length > MAX_SPARK_SAMPLES) arr.splice(0, arr.length - MAX_SPARK_SAMPLES);
-        rttHistory.set(tun.id, arr);
-      }
+      sparklines.recordSnapshot(tun);
     }
+  }
+
+  async function seedTunnelHistories(list: WatTunnel[], force = false) {
+    const targets = list.filter(
+      tun => tun.enabled && !historyInFlight.has(tun.id) && sparklines.needsHistorySeed(tun.id, force),
+    );
+    if (!targets.length) return;
+    let changed = false;
+    await Promise.allSettled(
+      targets.map(async tun => {
+        historyInFlight.add(tun.id);
+        try {
+          const res = await get<TunnelHistoryResponse>(`wattunnel/tunnels/${tun.id}/history`);
+          if (sparklines.applyHistorySuccess(tun.id, res, { force })) {
+            changed = true;
+          }
+        } catch {
+          sparklines.applyHistoryFailure(tun.id);
+          changed = true;
+        } finally {
+          historyInFlight.delete(tun.id);
+        }
+      }),
+    );
+    if (changed) renderTunnelCards();
   }
 
   function selectedCoreTarget(): { target: 'panel' | 'node'; node_id: number; label: string; core?: CoreStatus } {
@@ -894,8 +1491,10 @@ function runPage() {
       }
 
       // Sparkline & Telemetry Strip
-      const samples = rttHistory.get(tun.id) || [];
-      const sparkEmptyLbl = connected ? t('wt.card.spark_collecting') : t('wt.card.spark_inactive');
+      const samples = sparklines.getRttValues(tun.id);
+      const sparkEmptyLbl = sparklines.hasHistoryFailed(tun.id)
+        ? t('wt.card.spark_unavailable')
+        : (connected ? t('wt.card.spark_collecting') : t('wt.card.spark_inactive'));
       const sparkSvg = renderSparklineSVG(samples, {
         color: connected ? 'var(--ok)' : 'var(--accent)',
         emptyLabel: sparkEmptyLbl,
@@ -903,6 +1502,17 @@ function runPage() {
       const sparkMeta = samples.length >= 2
         ? `${formatLatencyMs(Math.min(...samples), true)}–${formatLatencyMs(Math.max(...samples), true)}`
         : sparkEmptyLbl;
+
+      // Bonded legs + per_leg_ports mute/unmute controls
+      const bondedLegsHtml = renderBondedLegsHTML({
+        tunnelId: tun.id,
+        carrier: tun.carrier,
+        enabled: tun.enabled,
+        perLegPorts: tun.per_leg_ports,
+        liveStats: tun.stats ?? tun.stats_snapshot,
+        legStates: legMuteStates.get(tun.id),
+        togglingLegs,
+      });
 
       const tpStr = connected && st.alive ? formatThroughputBps(st.rate_bps, true) : '—';
       const hasTraffic = ((st.bytes_in_total || st.bytes_in || 0) > 0 || (st.bytes_out_total || st.bytes_out || 0) > 0);
@@ -976,6 +1586,7 @@ function runPage() {
         + exitIPHtml
         + `</div>`
         + `<div class="wt-layers">${layerStripHtml}</div>`
+        + bondedLegsHtml
         + `<div class="wt-telemetry">`
         + `<div class="wt-spark-wrap">`
         + `<div class="wt-spark-head"><span>${esc(t('wt.card.spark_rtt'))}</span><span class="mono" dir="ltr">${esc(sparkMeta)}</span></div>`
@@ -1154,6 +1765,7 @@ function runPage() {
     }).join('') : `<tr><td colspan="9" class="empty">${esc(emptyMsg)}</td></tr>`;
 
     populateDiagnosticTunnels();
+    populateBenchmarkSelectors();
   }
 
   function renderExits() {
@@ -1229,6 +1841,58 @@ function runPage() {
       `<option value="${tun.id}">${esc(tun.name)} (${esc(t('wt.purpose.' + tun.purpose))} · ${esc(tun.carrier || 'auto')})</option>`,
     ).join('');
     if (prev && Array.from(sel.options).some(o => o.value === prev)) sel.value = prev;
+  }
+
+  function populateBenchmarkTunnels(edgeNodeId: number) {
+    const sel = $<HTMLSelectElement>('d-bench-tunnel');
+    const prev = sel.value;
+    const edgeTunnels = tunnels.filter(
+      x => x.enabled && x.purpose === 'edge_traffic' && (edgeNodeId <= 0 || x.entry_node_id === edgeNodeId),
+    );
+    sel.innerHTML = `<option value="">${esc(t('wt.diag.bench_tunnel_auto'))}</option>`
+      + edgeTunnels.map(tun => `<option value="${tun.id}">${esc(tun.name)} (${esc(tun.carrier || 'auto')})</option>`).join('');
+    if (prev && Array.from(sel.options).some(o => o.value === prev)) sel.value = prev;
+  }
+
+  function populateBenchmarkSelectors() {
+    const nodeSel = $<HTMLSelectElement>('d-bench-node');
+    const prev = nodeSel.value;
+    const eligible = nodes.filter(n => n.enabled && (n.local || n.joined));
+    const runBtn = $<HTMLButtonElement>('d-bench-run');
+    if (!eligible.length) {
+      nodeSel.innerHTML = `<option value="">${esc(t('wt.diag.bench_no_nodes'))}</option>`;
+      runBtn.disabled = true;
+      populateBenchmarkTunnels(0);
+      return;
+    }
+    runBtn.disabled = false;
+    nodeSel.innerHTML = eligible.map(n =>
+      `<option value="${n.id}">${esc(n.local ? `${n.name} (${t('wt.panel_host')})` : `${n.name} (${n.addr})`)}</option>`,
+    ).join('');
+    if (prev && Array.from(nodeSel.options).some(o => o.value === prev)) nodeSel.value = prev;
+    populateBenchmarkTunnels(Number(nodeSel.value) || 0);
+  }
+
+  function renderBenchmarkResult() {
+    const pill = $('d-bench-pill');
+    const body = $('d-bench-body');
+    if (!lastBenchmark) {
+      pill.innerHTML = '';
+      body.innerHTML = `<div class="empty">${esc(t('wt.diag.bench_empty'))}</div>`;
+      return;
+    }
+    if (lastBenchmark.error) {
+      pill.innerHTML = `<span class="pill pill--error"><span class="dot dot--error"></span>${esc(t('wt.diag.fail'))}</span>`;
+      body.innerHTML = renderBenchmarkResultHTML(null, lastBenchmark.error);
+      return;
+    }
+    const r = lastBenchmark.result;
+    const availCount = (r?.paths || []).filter(p => p.available).length;
+    const totalCount = (r?.paths || []).length;
+    pill.innerHTML = availCount > 0
+      ? `<span class="pill pill--ok"><span class="dot dot--ok"></span>${availCount}/${totalCount} ${esc(t('wt.diag.bench_available'))}</span>`
+      : `<span class="pill pill--warn"><span class="dot dot--warn"></span>0/${totalCount} ${esc(t('wt.diag.bench_available'))}</span>`;
+    body.innerHTML = renderBenchmarkResultHTML(r);
   }
 
   function renderFullCheckResult() {
@@ -1599,7 +2263,26 @@ function runPage() {
         + kv(t('wt.inspect.route_table'), tun.route_table ? String(tun.route_table) : '—')
         + kv(t('wt.inspect.fwmark'), tun.fwmark ? `0x${tun.fwmark.toString(16)} (${tun.fwmark})` : '—')
         + kv(t('wt.inspect.route_slot'), tun.route_slot ? String(tun.route_slot) : '—')
+        + (() => {
+          const legPorts = formatPerLegPorts(tun.per_leg_ports);
+          return legPorts.length
+            ? kv(t('wt.legs.ports_label'), legPorts.map(p => `${p.carrier}:${p.port}`).join(', '))
+            : '';
+        })()
         + `</div>`;
+
+      const insBondedLegs = renderBondedLegsHTML({
+        tunnelId: tun.id,
+        carrier: tun.carrier,
+        enabled: tun.enabled,
+        perLegPorts: tun.per_leg_ports,
+        liveStats: inspectData?.entry_runtime?.stats ?? tun.stats ?? tun.stats_snapshot,
+        legStates: legMuteStates.get(tun.id),
+        togglingLegs,
+      });
+      const bondedBlock = insBondedLegs
+        ? `<div class="wt-ins-panel" style="margin-bottom:12px">${insBondedLegs}</div>`
+        : '';
 
       const runtimeSplit = `<div class="wt-ins-split" style="margin-bottom:12px">`
         + renderRuntimePanel(t('wt.inspect.runtime_entry'), inspectData?.entry_runtime, inspectData?.entry_error)
@@ -1613,7 +2296,7 @@ function runPage() {
           : `<div class="help">${esc(t('wt.card.groups_none'))}</div>`)
         + `</div>`;
 
-      body.innerHTML = allocGrid + runtimeSplit + groupsBlock;
+      body.innerHTML = allocGrid + bondedBlock + runtimeSplit + groupsBlock;
       return;
     }
 
@@ -1711,6 +2394,9 @@ function runPage() {
       } else {
         throw err;
       }
+    }
+    if (inspectData && hasLiveCarrierMuteState(inspectData.entry_runtime?.stats)) {
+      legMuteStates.delete(inspectTunnelId);
     }
     renderInspectBody();
   }
@@ -2039,6 +2725,7 @@ function runPage() {
     recordLiveSamples(tunnels);
     renderOverview();
     renderTunnels();
+    void seedTunnelHistories(tunnels, false);
   }
 
   async function loadExits() {
@@ -2059,7 +2746,7 @@ function runPage() {
     renderSettings();
   }
 
-  async function loadAll() {
+  async function loadAll(forceHistory = false) {
     if (refreshing) return;
     refreshing = true;
     try {
@@ -2079,6 +2766,13 @@ function runPage() {
       exits = ex || [];
       coreStatus = cs;
       settings = st;
+      if (forceHistory) {
+        for (const tun of tunnels) {
+          if (hasLiveCarrierMuteState(tun.stats ?? tun.stats_snapshot)) {
+            legMuteStates.delete(tun.id);
+          }
+        }
+      }
       recordLiveSamples(tunnels);
       renderOverview();
       renderTunnels();
@@ -2086,6 +2780,7 @@ function runPage() {
       renderCoreTargets();
       renderReleases();
       renderSettings();
+      void seedTunnelHistories(tunnels, forceHistory);
     } finally {
       refreshing = false;
     }
@@ -2117,6 +2812,10 @@ function runPage() {
     inp.disabled = true;
     try {
       await post(`wattunnel/tunnels/${id}/toggle`, { enabled });
+      if (!enabled) {
+        sparklines.clear(id);
+        legMuteStates.delete(id);
+      }
       toast(t(enabled ? 'wt.tunnels.toast_enabled' : 'wt.tunnels.toast_disabled', { name: tun?.name || `#${id}` }));
       await loadAll();
     } catch (err) {
@@ -2127,7 +2826,43 @@ function runPage() {
     }
   }
 
+  async function handleCarrierToggle(tunnelId: number, carrier: string) {
+    const key = `${tunnelId}:${carrier}`;
+    if (togglingLegs.has(key)) return;
+    const tun = tunnels.find(x => x.id === tunnelId);
+    togglingLegs.add(key);
+    renderTunnelCards();
+    if (inspectTunnelId === tunnelId && !$('m-inspect').hidden) renderInspectBody();
+    try {
+      const res = await post<CarrierToggleResponse>(`wattunnel/tunnels/${tunnelId}/carrier-toggle`, {
+        carrier,
+        side: 'entry',
+      });
+      const stateMap = legMuteStates.get(tunnelId) || new Map<string, boolean>();
+      stateMap.set(carrier.trim().toLowerCase(), !!res.muted);
+      legMuteStates.set(tunnelId, stateMap);
+      toast(t(res.muted ? 'wt.legs.toast_muted' : 'wt.legs.toast_unmuted', {
+        carrier: res.carrier || carrier,
+        name: tun?.name || `#${tunnelId}`,
+      }));
+    } catch (err) {
+      fail(err);
+    } finally {
+      togglingLegs.delete(key);
+      renderTunnelCards();
+      if (inspectTunnelId === tunnelId && !$('m-inspect').hidden) renderInspectBody();
+    }
+  }
+
   async function handleTunnelActionClick(el: HTMLElement) {
+    const legBtn = el.closest<HTMLElement>('[data-wt-leg-toggle]');
+    if (legBtn) {
+      const id = Number(legBtn.getAttribute('data-wt-leg-toggle'));
+      const carrier = legBtn.getAttribute('data-leg-carrier') || '';
+      if (id && carrier) void handleCarrierToggle(id, carrier);
+      return;
+    }
+
     const copyIpBtn = el.closest<HTMLElement>('[data-copy-ip]');
     if (copyIpBtn) {
       await copyText(copyIpBtn.getAttribute('data-copy-ip') || '');
@@ -2188,8 +2923,10 @@ function runPage() {
       const tun = tunnels.find(x => x.id === id);
       busy(restartBtn, async () => {
         await post(`wattunnel/tunnels/${id}/restart`);
+        sparklines.clear(id);
+        legMuteStates.delete(id);
         toast(t('wt.tunnels.toast_restarted', { name: tun?.name || `#${id}` }));
-        await loadAll();
+        await loadAll(true);
       }).catch(fail);
       return;
     }
@@ -2230,7 +2967,8 @@ function runPage() {
       try {
         await del(`wattunnel/tunnels/${id}`);
         cardFullChecks.delete(id);
-        rttHistory.delete(id);
+        sparklines.clear(id);
+        legMuteStates.delete(id);
         toast(t('wt.tunnels.toast_deleted', { name }));
         await loadAll();
       } catch (err) {
@@ -2245,7 +2983,8 @@ function runPage() {
           try {
             await del(`wattunnel/tunnels/${id}?force=1`);
             cardFullChecks.delete(id);
-            rttHistory.delete(id);
+            sparklines.clear(id);
+            legMuteStates.delete(id);
             toast(t('wt.tunnels.toast_deleted', { name }));
             await loadAll();
           } catch (err2) { fail(err2); }
@@ -2267,7 +3006,7 @@ function runPage() {
   $('ov-fleet-btn').addEventListener('click', () => setTab('core'));
 
   $('wt-refresh').addEventListener('click', e => busy(e.currentTarget as HTMLElement, async () => {
-    await loadAll();
+    await loadAll(true);
   }).catch(fail));
 
   $('wt-create-top').addEventListener('click', () => openTunnelModal(null));
@@ -2342,6 +3081,13 @@ function runPage() {
   }).catch(fail));
   $('ins-body').addEventListener('click', async e => {
     const el = e.target as HTMLElement;
+    const legBtn = el.closest<HTMLElement>('[data-wt-leg-toggle]');
+    if (legBtn) {
+      const id = Number(legBtn.getAttribute('data-wt-leg-toggle'));
+      const carrier = legBtn.getAttribute('data-leg-carrier') || '';
+      if (id && carrier) void handleCarrierToggle(id, carrier);
+      return;
+    }
     const valBtn = el.closest<HTMLElement>('[data-copy-val]');
     if (valBtn) {
       await copyText(valBtn.getAttribute('data-copy-val') || '');
@@ -2488,6 +3234,31 @@ function runPage() {
       lastSpeedtest = { tunnelId, dir, mb, error: err instanceof Error ? err.message : String(err) };
     }
     renderSpeedtestResult();
+  }));
+
+  $<HTMLSelectElement>('d-bench-node').addEventListener('change', e => {
+    const nodeId = Number((e.currentTarget as HTMLSelectElement).value) || 0;
+    populateBenchmarkTunnels(nodeId);
+  });
+
+  $('d-bench-run').addEventListener('click', e => busy(e.currentTarget as HTMLElement, async () => {
+    const edgeNodeId = Number($<HTMLSelectElement>('d-bench-node').value) || 0;
+    const tunnelId = Number($<HTMLSelectElement>('d-bench-tunnel').value) || 0;
+    if (!edgeNodeId && !tunnelId) return;
+    const mb = Math.max(1, Math.min(256, Math.floor(Number($<HTMLInputElement>('d-bench-mb').value) || 8)));
+    $('d-bench-pill').innerHTML = '';
+    $('d-bench-body').innerHTML = `<div class="wt-speed-box">`
+      + `<div style="font-size:calc(12.5px*var(--fs));font-weight:600">${esc(t('wt.diag.bench_running', { mb }))}</div>`
+      + `<div class="wt-gauge indeterminate"><i></i></div>`
+      + `</div>`;
+    try {
+      const req = buildBenchmarkRequest({ edgeNodeId, tunnelId, mb });
+      const result = await post<BenchmarkResponse>('wattunnel/benchmark', req);
+      lastBenchmark = { result };
+    } catch (err) {
+      lastBenchmark = { error: err instanceof Error ? err.message : String(err) };
+    }
+    renderBenchmarkResult();
   }));
 
   $('d-run').addEventListener('click', e => busy(e.currentTarget as HTMLElement, async () => {
@@ -2664,6 +3435,7 @@ function runPage() {
     renderExits();
     renderFullCheckResult();
     renderSpeedtestResult();
+    renderBenchmarkResult();
     renderDiagnosticResult();
     renderCoreTargets();
     renderReleases();

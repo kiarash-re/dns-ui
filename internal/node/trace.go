@@ -22,6 +22,7 @@ const requestIDHeader = "X-DNS-UI-Req-ID"
 const timingHeader = "X-DNS-UI-Timing"
 
 type ClientOptions struct {
+	ModeLabel         string // Diagnostic mode override. Empty uses the dialer default.
 	Protocol          string
 	ConnectTimeout    time.Duration
 	RequestTimeout    time.Duration

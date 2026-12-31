@@ -9,11 +9,13 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"net"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"reflect"
 	"strconv"
 	"strings"
 	"sync"
@@ -89,6 +91,151 @@ func TestWatTunnelAllocationAndRoles(t *testing.T) {
 	n.Joined = false
 	if wtValidateNode(n, false, true) == nil {
 		t.Fatal("unjoined node accepted")
+	}
+}
+
+func TestWatTunnelBondedReverseConfig(t *testing.T) {
+	v := wtFixture(t, 1)
+	v.Carrier = "tls:up+tls-rev"
+	v.PerLegPorts = map[string]int{"tls": 4411, "tls-rev": 4412}
+	client, err := wtConfig(&v, true, "2001:db8::1", v.WGListenPort)
+	if err != nil {
+		t.Fatal(err)
+	}
+	server, err := wtConfig(&v, false, "2001:db8::2", v.WGListenPort)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if client.PerLegPeers["tls"] != "[2001:db8::1]:4411" || server.PerLegListens["tls"] != ":4411" ||
+		server.PerLegPeers["tls-rev"] != "[2001:db8::2]:4412" || client.PerLegListens["tls-rev"] != ":4412" {
+		t.Fatal("bonded endpoints ignored leg IDs, ports or direction")
+	}
+}
+
+func TestWatTunnelBondedPerLegPorts(t *testing.T) {
+	ctx := t.Context()
+	p := &Panel{DB: store.OpenTestDB(t)}
+	disabled := store.WatTunnel{Name: "disabled", EntryNodeID: 1, ExitNodeID: 2, Carrier: "tcp+tls",
+		TransportPort: 24000, MetricsPort: 28000, LocalBindPort: 26000, WGListenPort: 30000,
+		PerLegPorts: map[string]int{"tcp": 24001, "tls": 24002}}
+	if _, err := p.DB.SaveWatTunnel(ctx, &disabled); err != nil {
+		t.Fatal(err)
+	}
+	for carrier, ids := range map[string][]string{
+		"fortress":    {"tcp", "tls", "wss", "udp"},
+		"tcp+tls":     {"tcp", "tls"},
+		"tls+wss+udp": {"tls", "wss", "udp"},
+		"icmp+udp":    {"udp"},
+	} {
+		t.Run(carrier, func(t *testing.T) {
+			v := store.WatTunnel{Purpose: wattunnel.PurposeEdgeTraffic, Carrier: carrier, WGIface: "dnswt2"}
+			if carrier == "tls+wss+udp" {
+				v.PerLegPorts = map[string]int{"wss": 24003}
+			}
+			if err := p.allocateWTPorts(ctx, &v); err != nil {
+				t.Fatal(err)
+			}
+			client, err := wtConfig(&v, true, "203.0.113.1", v.WGListenPort)
+			if err != nil {
+				t.Fatal(err)
+			}
+			server, err := wtConfig(&v, false, "203.0.113.2", v.WGListenPort)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if len(v.PerLegPorts) != len(ids) || len(server.PerLegListens) != len(ids) || server.Listen != "" || client.Peer != "" {
+				t.Fatalf("unexpected listeners %v, global listen %q", server.PerLegListens, server.Listen)
+			}
+			used := map[int]bool{24000: true, 24001: true, 24002: true, 26000: true, 28000: true, 30000: true}
+			check := func(port int) {
+				t.Helper()
+				if port < 1 || port > 65535 || used[port] {
+					t.Fatalf("invalid or reused port %d", port)
+				}
+				used[port] = true
+			}
+			for _, port := range []int{v.TransportPort, v.LocalBindPort, v.MetricsPort, v.WGListenPort} {
+				check(port)
+			}
+			for _, id := range ids {
+				port := v.PerLegPorts[id]
+				check(port)
+				listen := fmt.Sprintf(":%d", port)
+				if server.PerLegListens[id] != listen || client.PerLegPeers[id] != "203.0.113.1"+listen {
+					t.Fatalf("%s port %d, listen %q, peer %q", id, port, server.PerLegListens[id], client.PerLegPeers[id])
+				}
+			}
+			if carrier == "tls+wss+udp" && server.PerLegListens["wss"] != ":24003" {
+				t.Fatal("explicit override lost")
+			}
+			if (carrier == "fortress" || carrier == "icmp+udp") && client.PerLegPeers["icmp"] != "203.0.113.1" {
+				t.Fatal("ICMP needs a bare address")
+			}
+		})
+	}
+	for name, ports := range map[string]map[string]int{
+		"duplicate":     {"tls": 4400, "tcp": 4400},
+		"disabled leg":  {"tls": 24001},
+		"disabled WG":   {"tcp": 30000},
+		"own transport": {"tls": 4500},
+		"own metrics":   {"tcp": 4501},
+	} {
+		t.Run(name, func(t *testing.T) {
+			v := store.WatTunnel{Carrier: "tcp+tls", Purpose: wattunnel.PurposeEdgeTraffic,
+				TransportPort: 4500, MetricsPort: 4501, PerLegPorts: ports}
+			before := v
+			before.PerLegPorts = maps.Clone(ports)
+			if err := p.allocateWTPorts(ctx, &v); !errors.Is(err, errWTConflict) {
+				t.Fatalf("expected port conflict, got %v", err)
+			}
+			if !reflect.DeepEqual(before, v) {
+				t.Fatal("failed allocation modified the tunnel")
+			}
+		})
+	}
+}
+
+func TestWatTunnelBondedEditConflict(t *testing.T) {
+	p := wtIntegrationPanel(t)
+	a := wtIntegrationNode(t, p, "entry", false)
+	b := wtIntegrationNode(t, p, "exit", true)
+	body := fmt.Sprintf(`{"name":"bond","entry_node_id":%d,"exit_node_id":%d,"carrier":"tcp+tls"}`, a.n.ID, b.n.ID)
+	v, err := p.mutateWT(httptest.NewRequest("POST", "/", strings.NewReader(body)), 0, "create")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(v.PerLegPorts) != 2 || v.PerLegPorts["tcp"] == v.PerLegPorts["tls"] {
+		t.Fatalf("invalid provisioned ports %v", v.PerLegPorts)
+	}
+	body = fmt.Sprintf(`{"per_leg_ports":{"tls":%d}}`, v.PerLegPorts["tcp"])
+	if _, err := p.mutateWT(httptest.NewRequest("PUT", "/", strings.NewReader(body)), v.ID, "update"); !errors.Is(err, errWTConflict) {
+		t.Errorf("expected conflict from provisioning, got %v", err)
+	}
+	saved, err := p.DB.GetWatTunnel(t.Context(), v.ID)
+	if err != nil || !maps.Equal(saved.PerLegPorts, v.PerLegPorts) || saved.DesiredRev != v.DesiredRev {
+		t.Fatalf("failed edit changed the saved allocation: %v", err)
+	}
+}
+
+func TestBackupWatTunnelLegacyPorts(t *testing.T) {
+	p, _ := openTestPanel(t)
+	ctx := t.Context()
+	v := store.WatTunnel{Name: "legacy", EntryNodeID: 1, ExitNodeID: 2, Carrier: "udp", TransportPort: 4411}
+	if _, err := p.DB.SaveWatTunnel(ctx, &v); err != nil {
+		t.Fatal(err)
+	}
+	for _, version := range []int{1, 2} {
+		snap := &backupSnapshot{Version: version}
+		if err := p.DB.Pool.QueryRow(ctx, `SELECT jsonb_agg(to_jsonb(t) - 'per_leg_ports') FROM wattunnel_tunnels t`).Scan(&snap.WatTunnels); err != nil {
+			t.Fatal(err)
+		}
+		if err := p.importSnapshot(ctx, snap); err != nil {
+			t.Fatal(err)
+		}
+		var ok bool
+		if err := p.DB.Pool.QueryRow(ctx, `SELECT per_leg_ports='{}'::jsonb AND transport_port=4411 FROM wattunnel_tunnels WHERE id=$1`, v.ID).Scan(&ok); err != nil || !ok {
+			t.Fatalf("legacy v%d restore: %v", snap.Version, err)
+		}
 	}
 }
 
@@ -224,7 +371,7 @@ func TestWatTunnelInspectConfigRedaction(t *testing.T) {
 func TestWatTunnelRoutes(t *testing.T) {
 	w := &webServer{}
 	routes := w.wtRoutes()
-	if len(routes) != 28 {
+	if len(routes) != 31 {
 		t.Fatalf("%d routes", len(routes))
 	}
 	m := http.NewServeMux()
@@ -564,6 +711,7 @@ func TestWatTunnelManagementRollbackAndCutover(t *testing.T) {
 		t.Fatal(err)
 	}
 	var staged, rollback, commits, echo atomic.Int32
+	var restored atomic.Value
 	var reject atomic.Bool
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /v1/hello", func(w http.ResponseWriter, r *http.Request) {
@@ -575,7 +723,16 @@ func TestWatTunnelManagementRollbackAndCutover(t *testing.T) {
 	})
 	mux.HandleFunc("PUT /v1/mgmt/wattunnel", func(w http.ResponseWriter, r *http.Request) {
 		var req node.MgmtWatTunnelApplyRequest
-		if readJSON(r, &req) != nil || !req.Staged || req.CommitTimeoutSec != 45 || req.Key == "" || req.Config.Mode != "server" || req.Config.Bind != "127.0.0.1" || req.Config.Ports[0] != fmt.Sprintf("%d/tcp", n.APIPort) {
+		if readJSON(r, &req) != nil {
+			http.Error(w, "invalid request", 400)
+			return
+		}
+		if !req.Staged {
+			restored.Store(req.Config.PerLegListens)
+			writeJSON(w, node.MgmtWatTunnelStatusResponse{Committed: &req.Config})
+			return
+		}
+		if req.CommitTimeoutSec != 45 || req.Key == "" || req.Config.Mode != "server" || req.Config.Bind != "127.0.0.1" || req.Config.Ports[0] != fmt.Sprintf("%d/tcp", n.APIPort) {
 			http.Error(w, "invalid management stage", 400)
 			return
 		}
@@ -625,7 +782,7 @@ func TestWatTunnelManagementRollbackAndCutover(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(p.WatTunnel.Dir(), "bin", "meta.json"), []byte(meta), 0600); err != nil {
 		t.Fatal(err)
 	}
-	cfg := store.NodeWTMgmtConfig{LocalBindPort: port, Carrier: "tls"}
+	cfg := store.NodeWTMgmtConfig{LocalBindPort: port, Carrier: "tcp+tls"}
 	reject.Store(true)
 	failed, err := p.ApplyNodeMgmtWatTunnel(t.Context(), n.ID, cfg)
 	saved, _ := p.DB.Node(n.ID)
@@ -649,6 +806,64 @@ func TestWatTunnelManagementRollbackAndCutover(t *testing.T) {
 		t.Fatal("live client did not cut over")
 	}
 	checkWTReport(t, p.wtFullCheck(t.Context(), active), "core_entry", "core_exit", "connectivity", "mtls_echo")
+	ctx := t.Context()
+	wantPorts := maps.Clone(active.PerLegPorts)
+	if len(wantPorts) != 2 || !maps.Equal(mgmtTunnel(saved).PerLegPorts, wantPorts) {
+		t.Error("bonded ports missing from persisted management state")
+	}
+	before, ok := p.WatTunnel.TunnelStatus(wtName(active))
+	if !ok || !before.Running {
+		t.Fatal("missing initial client")
+	}
+	// Pre-migration nodes can have no cached leg map. The tunnel row is authoritative.
+	if _, err := p.DB.Pool.Exec(ctx, `UPDATE nodes SET mgmt_wt=mgmt_wt-'per_leg_ports' WHERE id=$1`, n.ID); err != nil {
+		t.Fatal(err)
+	}
+	checkClient := func(stage string) {
+		t.Helper()
+		st, ok := p.WatTunnel.TunnelStatus(wtName(active))
+		if !ok || !st.Running || st.ConfigHash != before.ConfigHash {
+			t.Errorf("%s changed management client endpoints", stage)
+		}
+	}
+	for _, recovery := range []struct {
+		name string
+		run  func(context.Context)
+	}{{"startup", p.restoreLocalWatTunnels}, {"autoheal", p.refreshWT}} {
+		if err := p.WatTunnel.RemoveTunnel(wtName(active)); err != nil {
+			t.Fatal(err)
+		}
+		recovery.run(ctx)
+		checkClient(recovery.name)
+	}
+	edit := func(tlsPort int) error {
+		body := fmt.Sprintf(`{"per_leg_ports":{"tls":%d}}`, tlsPort)
+		_, err := p.mutateWT(httptest.NewRequest("PUT", "/", strings.NewReader(body)), active.ID, "update")
+		return err
+	}
+	reject.Store(true)
+	count := staged.Load()
+	if err := edit(n.APIPort); err == nil || !strings.Contains(err.Error(), "node API port") || staged.Load() != count {
+		t.Errorf("API conflict reached stage: %v", err)
+	}
+	if err := edit(wantPorts["tcp"]); !errors.Is(err, errWTConflict) {
+		t.Errorf("duplicate listener: %v", err)
+	}
+	if err := edit(4301); err == nil {
+		t.Error("accepted rejected cutover")
+	}
+	got, err := p.DB.GetWatTunnel(ctx, active.ID)
+	if err != nil || !maps.Equal(got.PerLegPorts, wantPorts) || got.DesiredRev != active.DesiredRev {
+		t.Errorf("rollback lost saved leg ports: %v", err)
+	}
+	listens, _ := restored.Load().(map[string]string)
+	for leg, port := range wantPorts {
+		if listens[leg] != fmt.Sprintf(":%d", port) {
+			t.Errorf("rollback lost %s listener: %v", leg, listens)
+		}
+	}
+	checkClient("rollback")
+	reject.Store(false)
 	if err = p.DisconnectNodeMgmtWatTunnel(context.Background(), n.ID, greFallbackRequest{FallbackMode: "direct"}); err != nil {
 		t.Fatal(err)
 	}
@@ -664,5 +879,180 @@ func TestWatTunnelDowngradeBeforeSync(t *testing.T) {
 	r.cfg = engine.Config{Version: 1, Groups: []engine.GroupConf{{WTTunnelID: 1}}}
 	if err := p.nodes.sendConfig(t.Context(), r, true); err == nil || !strings.Contains(err.Error(), "lacks WatTunnel") {
 		t.Fatalf("unsafe sync: %v", err)
+	}
+}
+
+func TestWatTunnelReverseUDPSharedExit(t *testing.T) {
+	p := &Panel{DB: store.OpenTestDB(t)}
+	seen := map[string]bool{}
+	for i, carrier := range []string{"fortress", "fortress", "tls+wss+udp", "tls+wss+udp", "udp"} {
+		v := store.WatTunnel{Name: fmt.Sprintf("reverse-%d", i), EntryNodeID: int64(i + 1), ExitNodeID: 9, Carrier: carrier, ReverseMode: true, WGIface: fmt.Sprintf("dnswt%d", i+1)}
+		if err := p.allocateWTPorts(t.Context(), &v); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := p.DB.SaveWatTunnel(t.Context(), &v); err != nil {
+			t.Fatal(err)
+		}
+		cfg, err := wtConfig(&v, false, "203.0.113.1", v.WGListenPort)
+		if err != nil {
+			t.Fatal(err)
+		}
+		port, listen, peer := v.PerLegPorts["udp"], cfg.PerLegListens["udp"], cfg.PerLegPeers["udp"]
+		if carrier == "udp" {
+			port, listen, peer = v.TransportPort, cfg.Listen, cfg.Peer
+		}
+		if port == 0 || seen[listen] || listen != fmt.Sprintf(":%d", port) || peer != "203.0.113.1"+listen {
+			t.Errorf("%s reverse UDP port %d, listener %q, peer %q", carrier, port, listen, peer)
+		}
+		seen[listen] = true
+	}
+}
+
+func TestWatTunnelManagementPortCopies(t *testing.T) {
+	v := store.WatTunnel{ID: 1, Carrier: "tcp+tls", PerLegPorts: map[string]int{"tcp": 4810, "tls": 4811}}
+	n := store.Node{ID: 2, MgmtWT: wtMgmtConfig(&v, "direct")}
+	v.PerLegPorts["tcp"] = 4812
+	restored := mgmtTunnel(&n)
+	if !maps.Equal(restored.PerLegPorts, map[string]int{"tcp": 4810, "tls": 4811}) {
+		t.Fatal("management snapshot lost or shared ports")
+	}
+	restored.PerLegPorts["tls"] = 4813
+	if mgmtTunnel(&n).PerLegPorts["tls"] != 4811 {
+		t.Error("restored tunnel aliases node state")
+	}
+}
+
+func TestWatTunnelManagementEditDecodeIsolation(t *testing.T) {
+	for _, body := range []string{`{"per_leg_ports":{"tls":4810}}`, `{"per_leg_ports":{"tls":4812},"name":5}`} {
+		old := store.WatTunnel{ID: 1, Name: "mgmt", ExitNodeID: 2, Purpose: wattunnel.PurposeMgmt, Carrier: "tcp+tls", PerLegPorts: map[string]int{"tcp": 4810, "tls": 4811}}
+		candidate := old
+		_, _ = wtEdit(httptest.NewRequest("PUT", "/", strings.NewReader(body)), &candidate)
+		if old.PerLegPorts["tls"] != 4811 {
+			t.Errorf("decode modified rollback snapshot: %v", old.PerLegPorts)
+		}
+	}
+}
+
+func TestWatTunnelDisabledPortConflict(t *testing.T) {
+	p := wtIntegrationPanel(t)
+	a := wtIntegrationNode(t, p, "entry", false)
+	b := wtIntegrationNode(t, p, "exit", true)
+	create := func(name string, port int) (*store.WatTunnel, error) {
+		body := fmt.Sprintf(`{"name":%q,"enabled":false,"entry_node_id":%d,"exit_node_id":%d,"carrier":"tcp+tls","per_leg_ports":{"tls":%d}}`, name, a.n.ID, b.n.ID, port)
+		return p.mutateWT(httptest.NewRequest("POST", "/", strings.NewReader(body)), 0, "create")
+	}
+	if _, err := create("first", 4850); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := create("duplicate", 4850); !errors.Is(err, errWTConflict) {
+		t.Errorf("disabled create: %v", err)
+	}
+	v, err := create("second", 4851)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, body := range []string{`{"per_leg_ports":{"tls":4850}}`, `{"per_leg_ports":{"wss":4852}}`} {
+		if _, err = p.mutateWT(httptest.NewRequest("PUT", "/", strings.NewReader(body)), v.ID, "update"); err == nil {
+			t.Errorf("accepted disabled edit %s", body)
+		}
+	}
+	got, err := p.DB.GetWatTunnel(t.Context(), v.ID)
+	if err != nil || !maps.Equal(got.PerLegPorts, v.PerLegPorts) {
+		t.Fatalf("disabled edit corrupted allocation: %v", err)
+	}
+}
+
+func TestBackupWatTunnelPortConflicts(t *testing.T) {
+	p, _ := openTestPanel(t)
+	ctx := t.Context()
+	for _, v := range []store.WatTunnel{
+		{Name: "first", Carrier: "tcp+tls", EntryNodeID: 1, ExitNodeID: 2, TransportPort: 4800, PerLegPorts: map[string]int{"tls": 4801}},
+		{Name: "second", Carrier: "tcp+tls", EntryNodeID: 1, ExitNodeID: 2, MetricsPort: 4802},
+	} {
+		if _, err := p.DB.SaveWatTunnel(ctx, &v); err != nil {
+			t.Fatal(err)
+		}
+	}
+	snap, err := p.exportSnapshot(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, ports := range []map[string]int{{"tcp": 4800}, {"tcp": 4801}, {"tcp": 4802}, {"tcp": 4803, "tls": 4803}, {"udp": 4804}} {
+		snap.WatTunnels[1].PerLegPorts = ports
+		if err := p.importSnapshot(ctx, snap); err == nil {
+			t.Errorf("imported conflicting backup %v", ports)
+		}
+		got, err := p.DB.GetWatTunnelByName(ctx, "second")
+		if err != nil || len(got.PerLegPorts) != 0 {
+			t.Errorf("restore changed live rows: %v", err)
+		}
+	}
+	snap.WatTunnels[1].PerLegPorts = map[string]int{}
+	if err := p.importSnapshot(ctx, snap); err != nil {
+		t.Fatalf("empty leg map: %v", err)
+	}
+}
+
+func TestBackupWatTunnelNodeLegConflicts(t *testing.T) {
+	p, _ := openTestPanel(t)
+	n := &store.Node{Name: "managed"}
+	if err := p.DB.SaveNode(n); err != nil {
+		t.Fatal(err)
+	}
+	row := store.WatTunnel{Name: "bond", EntryNodeID: 1, ExitNodeID: 2, Carrier: "tcp+tls", PerLegPorts: map[string]int{"tls": 4510}}
+	if _, err := p.DB.SaveWatTunnel(t.Context(), &row); err != nil {
+		t.Fatal(err)
+	}
+	mgmt := store.WatTunnel{Name: "mgmt", Purpose: wattunnel.PurposeMgmt, ExitNodeID: n.ID, Carrier: "tcp+tls", PerLegPorts: map[string]int{"tls": 4511}}
+	if _, err := p.DB.SaveWatTunnel(t.Context(), &mgmt); err != nil {
+		t.Fatal(err)
+	}
+	snap, err := p.exportSnapshot(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, raw := range []string{`{"carrier":"tcp+tls","per_leg_ports":{"udp":4500}}`, `{"carrier":"tcp+tls","per_leg_ports":{"tls":4510}}`} {
+		snap.Nodes[0].MgmtWT = json.RawMessage(raw)
+		if err := p.importSnapshot(t.Context(), snap); err == nil {
+			t.Errorf("accepted invalid management fallback %s", raw)
+		}
+	}
+	n.MgmtWT = wtMgmtConfig(&mgmt, "direct")
+	snap.Nodes[0].MgmtWT, err = json.Marshal(n.MgmtWT)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := p.importSnapshot(t.Context(), snap); err != nil {
+		t.Fatalf("rejected management mirror: %v", err)
+	}
+	n.MgmtWT.PerLegPorts["tls"] = 4510
+	snap.Nodes[0].MgmtWT, err = json.Marshal(n.MgmtWT)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := p.importSnapshot(t.Context(), snap); err == nil {
+		t.Error("management mirror collides with another tunnel")
+	}
+}
+
+func TestWatTunnelEditCarrierMembership(t *testing.T) {
+	old := store.WatTunnel{ID: 1, Name: "test", EntryNodeID: 1, ExitNodeID: 2, Carrier: "tcp+tls", PerLegPorts: map[string]int{"tcp": 4710, "tls": 4711}}
+	for _, tc := range []struct {
+		body string
+		want map[string]int
+	}{
+		{`{"carrier":"tls+wss"}`, map[string]int{"tls": 4711}},
+		{`{"carrier":"tls+wss","per_leg_ports":{"wss":4712}}`, map[string]int{"tls": 4711, "wss": 4712}},
+		{`{"carrier":"udp"}`, nil},
+	} {
+		v := old
+		_, err := wtEdit(httptest.NewRequest("PUT", "/", strings.NewReader(tc.body)), &v)
+		if err != nil || !maps.Equal(v.PerLegPorts, tc.want) {
+			t.Errorf("%s: got %v, %v", tc.body, v.PerLegPorts, err)
+		}
+	}
+	v := old
+	if _, err := wtEdit(httptest.NewRequest("PUT", "/", strings.NewReader(`{"carrier":"tls+wss","per_leg_ports":{"tcp":4710}}`)), &v); err == nil {
+		t.Error("accepted explicitly requested port for a removed leg")
 	}
 }

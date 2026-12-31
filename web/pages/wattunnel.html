@@ -96,6 +96,20 @@
 .wt-lchip.ok{ background:var(--ok-weak); color:var(--ok-text); }
 .wt-lchip.warn{ background:var(--warn-weak); color:var(--warn-text); }
 .wt-lchip.info{ background:var(--info-weak); color:var(--info-text); }
+.wt-legs{ display:flex; flex-direction:column; gap:6px; }
+.wt-legs-head{ display:flex; align-items:center; justify-content:space-between; gap:8px; font-size:calc(12px*var(--fs)); color:var(--text-3); }
+.wt-legs-row{ display:flex; align-items:center; gap:6px; flex-wrap:wrap; }
+.wt-leg-chip{ display:inline-flex; align-items:center; gap:6px; padding:4px 6px 4px 10px; border-radius:999px; background:var(--surface-2); color:var(--text); font-size:calc(11.5px*var(--fs)); }
+.wt-leg-chip.is-active{ background:var(--ok-weak); color:var(--ok-text); }
+.wt-leg-chip.is-muted{ background:var(--warn-weak); color:var(--warn-text); }
+.wt-leg-chip.is-unknown{ background:var(--surface-2); color:var(--text-2); }
+.wt-leg-id{ font-family:var(--font-mono); font-weight:500; direction:ltr; unicode-bidi:isolate; }
+.wt-leg-state{ font-size:calc(10.5px*var(--fs)); opacity:.85; }
+.wt-leg-btn{ border:0; border-radius:999px; background:var(--surface); color:var(--text-2); padding:2px 8px; font-size:calc(11px*var(--fs)); font-weight:500; cursor:pointer; transition:background var(--dur-fast),color var(--dur-fast); }
+.wt-leg-btn:hover:not(:disabled){ background:var(--text); color:var(--bg); }
+.wt-leg-btn:disabled{ opacity:.45; cursor:default; }
+.wt-bench-meta{ display:flex; align-items:center; gap:8px; flex-wrap:wrap; font-size:calc(12px*var(--fs)); color:var(--text-3); margin-bottom:10px; }
+.wt-bench-scope{ font-size:calc(11px*var(--fs)); color:var(--text-3); font-family:var(--font-sans,inherit); }
 .wt-groups-lbl{ font-size:calc(12px*var(--fs)); color:var(--text-3); }
 .wt-gchip.off{ color:var(--text-3); text-decoration:line-through; }
 .wt-gchip small{ font-family:var(--font-mono); opacity:.8; }
@@ -453,6 +467,39 @@
             </div>
             <div id="d-speed-body" style="margin-top:12px">
               <div class="empty" data-i18n="wt.diag.speed_empty">Choose direction and payload size, then click "Run Speedtest".</div>
+            </div>
+          </div>
+        </section>
+
+        <!-- Built-in Transport Benchmark (Direct vs Xray vs WatTunnel) -->
+        <section class="c-card flush wt-sec" id="d-bench-sec">
+          <div class="wt-card-head">
+            <div>
+              <h2><svg class="icon icon-16"><use href="#i-gauge"></use></svg><span data-i18n="wt.diag.bench_title">Transport Benchmark (Direct vs Xray vs WatTunnel)</span></h2>
+              <div class="c-sub" data-i18n="wt.diag.bench_subtitle">Compare live latency across Direct HTTPS, Xray outbound, and WatTunnel WireGuard from an Edge node (Direct and Xray measure latency only; WatTunnel throughput measures the engine stream speedtest).</div>
+            </div>
+            <span id="d-bench-pill"></span>
+          </div>
+          <div class="wt-card-body">
+            <div class="wt-form-grid">
+              <div class="field">
+                <label for="d-bench-node" data-i18n="wt.diag.bench_node">Edge Node</label>
+                <select class="select" id="d-bench-node"></select>
+              </div>
+              <div class="field">
+                <label for="d-bench-tunnel" data-i18n="wt.diag.bench_tunnel">WatTunnel (optional)</label>
+                <select class="select" id="d-bench-tunnel"></select>
+              </div>
+              <div class="field">
+                <label for="d-bench-mb" data-i18n="wt.diag.bench_mb">Download Size (MiB)</label>
+                <input class="input mono" dir="ltr" type="number" id="d-bench-mb" min="1" max="256" value="8">
+              </div>
+              <div class="field" style="display:flex;align-items:flex-end">
+                <button type="button" class="btn btn--primary" id="d-bench-run"><svg class="icon icon-14"><use href="#i-zap"></use></svg><span data-i18n="wt.diag.bench_run">Run Benchmark</span></button>
+              </div>
+            </div>
+            <div id="d-bench-body" style="margin-top:12px">
+              <div class="empty" data-i18n="wt.diag.bench_empty">Select an Edge node and click "Run Benchmark" to compare live transport paths.</div>
             </div>
           </div>
         </section>

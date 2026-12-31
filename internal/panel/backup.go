@@ -152,6 +152,7 @@ type snapWatTunnel struct {
 	BondMode        string          `json:"bond_mode"`
 	Advanced        json.RawMessage `json:"advanced"`
 	TransportPort   int             `json:"transport_port"`
+	PerLegPorts     map[string]int  `json:"per_leg_ports"`
 	LocalBindPort   int             `json:"local_bind_port"`
 	MetricsPort     int             `json:"metrics_port"`
 	PSK             string          `json:"psk"`
@@ -825,16 +826,60 @@ func importSnapshotTx(ctx context.Context, tx pgx.Tx, snap *backupSnapshot) erro
 			}
 		}
 	}
-	var hasWT bool
+	var hasWT, hasWTLegPorts bool
 	if err := tx.QueryRow(ctx, `SELECT to_regclass('wattunnel_tunnels') IS NOT NULL AND to_regclass('wattunnel_events') IS NOT NULL
 		AND (SELECT count(*) = 4 FROM pg_attribute WHERE attrelid = 'nodes'::regclass
 			AND attname IN ('wt_entry','wt_exit','mgmt_wt','mgmt_wt_state') AND NOT attisdropped)
 		AND (SELECT count(*) = 2 FROM pg_attribute WHERE attrelid = 'groups'::regclass
-			AND attname IN ('wt_tunnel_id','wt_fail_open') AND NOT attisdropped)`).Scan(&hasWT); err != nil {
+			AND attname IN ('wt_tunnel_id','wt_fail_open') AND NOT attisdropped),
+		EXISTS (SELECT 1 FROM pg_attribute WHERE attrelid = to_regclass('wattunnel_tunnels')
+			AND attname = 'per_leg_ports' AND NOT attisdropped)`).Scan(&hasWT, &hasWTLegPorts); err != nil {
 		return err
 	}
 	if !hasWT && snap.hasWatTunnelData() {
 		return errors.New("restoring WatTunnel data requires migration 21")
+	}
+	reserved := make(map[int]bool)
+	management := make(map[int64]*snapWatTunnel)
+	for i := range snap.WatTunnels {
+		t := &snap.WatTunnels[i]
+		if !hasWTLegPorts && len(t.PerLegPorts) > 0 {
+			return errors.New("restoring WatTunnel leg ports requires migration 22")
+		}
+		allocation := store.WatTunnel{Carrier: t.Carrier, TransportPort: t.TransportPort, LocalBindPort: t.LocalBindPort, MetricsPort: t.MetricsPort, WGListenPort: t.WGListenPort, PerLegPorts: t.PerLegPorts}
+		if err := allocation.ReservePorts(reserved); err != nil {
+			return fmt.Errorf("restore WatTunnel %d: %w", t.ID, err)
+		}
+		if t.Purpose == "mgmt" {
+			management[t.ID] = t
+		}
+		// jsonb_populate_recordset uses NULL for missing fields, bypassing column defaults.
+		if t.PerLegPorts == nil {
+			t.PerLegPorts = map[string]int{}
+		}
+	}
+	for _, n := range snap.Nodes {
+		var c store.NodeWTMgmtConfig
+		if err := json.Unmarshal([]byte(wtBackupObject(n.MgmtWT)), &c); err != nil {
+			return fmt.Errorf("invalid management WatTunnel for node %d", n.ID)
+		}
+		if len(c.PerLegPorts) != 0 && !hasWTLegPorts {
+			return errors.New("restoring WatTunnel leg ports requires migration 22")
+		}
+		// Linked management settings mirror the row. Standalone fallback
+		// configurations must reserve their own ports.
+		if row := management[c.TunnelID]; row != nil && row.ExitNodeID == n.ID {
+			if err := c.Validate(); err != nil {
+				return err
+			}
+			for leg, port := range c.PerLegPorts {
+				if port != row.PerLegPorts[leg] && reserved[port] {
+					return fmt.Errorf("management WatTunnel port %d already allocated", port)
+				}
+			}
+		} else if err := c.PortConfig().ReservePorts(reserved); err != nil {
+			return fmt.Errorf("restore management WatTunnel for node %d: %w", n.ID, err)
+		}
 	}
 	tables := `TRUNCATE abuse_actions, settings, admins, sessions, api_tokens, nodes, groups, templates, webhooks, clients, public_usage, audit, roll_dns, roll_traffic, roll_outbound_traffic, roll_domain_traffic, node_sys_stats, domain_probes`
 	if hasWT {

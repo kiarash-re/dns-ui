@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"maps"
 	"time"
 
 	"github.com/Sir-MmD/dns-ui/internal/node"
@@ -14,11 +15,22 @@ import (
 func mgmtTunnel(n *store.Node) store.WatTunnel {
 	c := n.MgmtWT
 	return store.WatTunnel{ID: c.TunnelID, Name: fmt.Sprintf("mgmt-%d", n.ID), ExitNodeID: n.ID, Purpose: wattunnel.PurposeMgmt, Enabled: c.Enabled,
-		Carrier: c.Carrier, ReverseMode: c.Reverse, TransportPort: c.TransportPort, LocalBindPort: c.LocalBindPort, MetricsPort: c.MetricsPort, PSK: c.PSK, Advanced: c.Advanced}
+		PerLegPorts: maps.Clone(c.PerLegPorts), Carrier: c.Carrier, ReverseMode: c.Reverse, TransportPort: c.TransportPort, LocalBindPort: c.LocalBindPort, MetricsPort: c.MetricsPort, PSK: c.PSK, Advanced: c.Advanced}
+}
+
+// Older node snapshots lack bonded ports. Prefer the matching tunnel row
+// but never use a stale reference to another node's provisioning credentials.
+func (p *Panel) committedMgmtTunnel(ctx context.Context, n *store.Node) store.WatTunnel {
+	if id := n.MgmtWT.TunnelID; id > 0 {
+		if t, err := p.DB.GetWatTunnel(ctx, id); err == nil && t.Purpose == wattunnel.PurposeMgmt && t.ExitNodeID == n.ID {
+			return *t
+		}
+	}
+	return mgmtTunnel(n)
 }
 
 func wtMgmtConfig(t *store.WatTunnel, fallback string) store.NodeWTMgmtConfig {
-	return store.NodeWTMgmtConfig{TunnelID: t.ID, Enabled: t.Enabled, Carrier: t.Carrier, Reverse: t.ReverseMode, TransportPort: t.TransportPort,
+	return store.NodeWTMgmtConfig{TunnelID: t.ID, PerLegPorts: maps.Clone(t.PerLegPorts), Enabled: t.Enabled, Carrier: t.Carrier, Reverse: t.ReverseMode, TransportPort: t.TransportPort,
 		LocalBindPort: t.LocalBindPort, MetricsPort: t.MetricsPort, PSK: t.PSK, Advanced: t.Advanced, FallbackMode: fallback}
 }
 
@@ -71,6 +83,9 @@ func (p *Panel) ApplyNodeMgmtWatTunnel(ctx context.Context, id int64, c store.No
 	t := mgmtTunnel(&store.Node{ID: id, MgmtWT: c})
 	if old != nil {
 		t.ID, t.PSK, t.Name, t.DesiredRev = old.ID, old.PSK, old.Name, old.DesiredRev+1
+		if t.PerLegPorts == nil && t.Carrier == old.Carrier {
+			t.PerLegPorts = maps.Clone(old.PerLegPorts)
+		}
 		if t.LocalBindPort == 0 {
 			t.LocalBindPort = old.LocalBindPort
 		}
@@ -201,7 +216,7 @@ func (p *Panel) applyMgmtWT(ctx context.Context, t, old *store.WatTunnel, fallba
 			// Replacing listeners can interrupt the current path. Verify a separate
 			// control connection before touching either end of an active tunnel.
 			mode = fallback
-			prev := mgmtTunnel(n)
+			prev := p.committedMgmtTunnel(ctx, n)
 			a, e := wtConfig(&prev, true, n.Addr, n.APIPort)
 			if e != nil {
 				return e
@@ -229,6 +244,11 @@ func (p *Panel) applyMgmtWT(ctx context.Context, t, old *store.WatTunnel, fallba
 		}
 		if e = p.allocateWTPorts(ctx, t); e != nil {
 			return e
+		}
+		for _, port := range t.PerLegPorts {
+			if port == n.APIPort {
+				return errors.New("management tunnel port conflicts with node API port")
+			}
 		}
 		if t.LocalBindPort == n.APIPort || t.MetricsPort == n.APIPort || t.TransportPort == n.APIPort {
 			return errors.New("management tunnel port conflicts with node API port")

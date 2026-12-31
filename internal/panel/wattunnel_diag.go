@@ -13,9 +13,12 @@ import (
 	"strings"
 	"time"
 
+	"github.com/Sir-MmD/dns-ui/internal/config"
 	"github.com/Sir-MmD/dns-ui/internal/node"
+	"github.com/Sir-MmD/dns-ui/internal/probe"
 	"github.com/Sir-MmD/dns-ui/internal/store"
 	"github.com/Sir-MmD/dns-ui/internal/wattunnel"
+	"github.com/Sir-MmD/dns-ui/internal/xray"
 )
 
 type wtHealth struct {
@@ -33,6 +36,73 @@ func wtName(t *store.WatTunnel) string {
 		return fmt.Sprintf("mgmt-%d", t.ExitNodeID)
 	}
 	return t.WGIface
+}
+
+func (p *Panel) wtRuntimeHost(t *store.WatTunnel, side string) (wtHost, error) {
+	id := t.EntryNodeID
+	if side == "exit" {
+		id = t.ExitNodeID
+	} else if t.Purpose == wattunnel.PurposeMgmt {
+		id = 0
+	}
+	return p.wtHost(id)
+}
+
+// Node errors may contain arbitrary response bodies. Expose only known
+// categories to REST, MCP and the persistent event log.
+func wtRemoteDiagnosticError(action string, err error) error {
+	switch {
+	case err == nil:
+		return nil
+	case errors.Is(err, context.DeadlineExceeded):
+		return context.DeadlineExceeded
+	case errors.Is(err, node.ErrUnsupported):
+		return fmt.Errorf("node does not support WatTunnel %s", action)
+	default:
+		return fmt.Errorf("remote WatTunnel %s failed", action)
+	}
+}
+
+func (p *Panel) wtHistory(ctx context.Context, t *store.WatTunnel, side string) (any, error) {
+	h, err := p.wtRuntimeHost(t, side)
+	if err != nil {
+		return nil, err
+	}
+	var samples []wattunnel.HistorySample
+	if h.n.Local {
+		samples, err = p.WatTunnel.ScrapeHistory(ctx, wtName(t))
+	} else {
+		samples, err = h.client.WatTunnelHistory(ctx, wtName(t))
+		err = wtRemoteDiagnosticError("history", err)
+	}
+	if err != nil {
+		return nil, err
+	}
+	if samples == nil {
+		samples = []wattunnel.HistorySample{}
+	}
+	return map[string]any{"tunnel_id": t.ID, "name": wtName(t), "samples": samples}, nil
+}
+
+func (p *Panel) wtToggleCarrier(ctx context.Context, t *store.WatTunnel, side, carrier string) (any, error) {
+	h, err := p.wtRuntimeHost(t, side)
+	var result wattunnel.CarrierToggleResult
+	if err == nil {
+		if h.n.Local {
+			result, err = p.WatTunnel.ToggleCarrier(ctx, wtName(t), carrier)
+		} else {
+			result, err = h.client.ToggleWatTunnelCarrier(ctx, wtName(t), carrier)
+			err = wtRemoteDiagnosticError("carrier toggle", err)
+		}
+	}
+	p.wtEvent(ctx, t, "carrier_toggle", err)
+	if err != nil {
+		return nil, err
+	}
+	return struct {
+		TunnelID int64 `json:"tunnel_id"`
+		wattunnel.CarrierToggleResult
+	}{t.ID, result}, nil
 }
 
 func (h wtHost) status(ctx context.Context) (node.WatTunnelStatusResponse, error) {
@@ -236,7 +306,7 @@ func (p *Panel) refreshWT(ctx context.Context) {
 			if n.Local || !n.Enabled || !n.MgmtWT.Enabled || n.EffectiveMgmtMode() != store.MgmtModeWatTunnel {
 				continue
 			}
-			t := mgmtTunnel(n)
+			t := p.committedMgmtTunnel(ctx, n)
 			cfg, e := wtConfig(&t, true, n.Addr, n.APIPort)
 			if e == nil {
 				e = p.WatTunnel.EnsureTunnel(ctx, cfg)
@@ -315,6 +385,13 @@ type wtDiagnostic struct {
 	MB       int    `json:"mb"`
 }
 
+func (h wtHost) wtSpeedtest(ctx context.Context, name, dir string, mb int) (map[string]any, error) {
+	if h.n.Local {
+		return h.p.WatTunnel.SpeedTest(ctx, name, dir, mb)
+	}
+	return h.client.DiagWatTunnelSpeedtest(ctx, node.WatTunnelSpeedtestRequest{Name: name, Dir: dir, MB: mb})
+}
+
 func (p *Panel) diagnoseWT(ctx context.Context, q wtDiagnostic) (any, error) {
 	t, err := p.DB.GetWatTunnel(ctx, q.TunnelID)
 	if err != nil {
@@ -339,10 +416,7 @@ func (p *Panel) diagnoseWT(ctx context.Context, q wtDiagnostic) (any, error) {
 		if q.MB == 0 {
 			q.MB = 8
 		}
-		if a.n.Local {
-			return p.WatTunnel.SpeedTest(ctx, wtName(t), q.Dir, q.MB)
-		}
-		return a.client.DiagWatTunnelSpeedtest(ctx, node.WatTunnelSpeedtestRequest{Name: wtName(t), Dir: q.Dir, MB: q.MB})
+		return a.wtSpeedtest(ctx, wtName(t), q.Dir, q.MB)
 	case "connectivity", "carrier", "mtu", "wg_handshake", "routing", "exit_ip", "firewall", "test":
 	default:
 		return nil, errors.New("unknown WatTunnel diagnostic")
@@ -758,4 +832,184 @@ func (p *Panel) wtFullCheck(ctx context.Context, t *store.WatTunnel) wtCheckRepo
 	}
 	report.TotalMS = time.Since(start).Milliseconds()
 	return report
+}
+
+type wtBenchmarkRequest struct {
+	EdgeNodeID int64  `json:"edge_node_id"`
+	TunnelID   int64  `json:"tunnel_id"`
+	XrayTag    string `json:"xray_tag"`
+	TargetURL  string `json:"target_url"`
+	Bytes      int64  `json:"bytes"`
+}
+
+type wtBenchmarkResult struct {
+	EdgeNodeID   int64             `json:"edge_node_id"`
+	EdgeNodeName string            `json:"edge_node_name"`
+	TunnelID     int64             `json:"tunnel_id,omitempty"`
+	TunnelName   string            `json:"tunnel_name,omitempty"`
+	MeasuredAt   int64             `json:"measured_at"`
+	Paths        []wtBenchmarkPath `json:"paths"`
+}
+
+type wtBenchmarkPath struct {
+	Transport       string  `json:"transport"`
+	Label           string  `json:"label"`
+	Available       bool    `json:"available"`
+	LatencyMS       *int64  `json:"latency_ms,omitempty"`
+	ThroughputScope string  `json:"throughput_scope,omitempty"`
+	ThroughputMbps  float64 `json:"throughput_mbps,omitempty"`
+	ExitIP          string  `json:"exit_ip,omitempty"`
+	Error           string  `json:"error,omitempty"`
+	Reason          string  `json:"reason,omitempty"`
+}
+
+func (p *Panel) benchmarkWT(ctx context.Context, req wtBenchmarkRequest) (wtBenchmarkResult, error) {
+	var out wtBenchmarkResult
+	if req.EdgeNodeID < 0 || req.TunnelID < 0 || req.EdgeNodeID == 0 && req.TunnelID == 0 {
+		return out, errors.New("provide a positive edge_node_id or tunnel_id")
+	}
+	if req.Bytes == 0 {
+		req.Bytes = 8 << 20
+	}
+	if req.Bytes < 1<<20 || req.Bytes > 256<<20 {
+		return out, errors.New("bytes must be between 1 and 256 MiB")
+	}
+	if req.TargetURL == "" {
+		req.TargetURL = "https://www.gstatic.com/generate_204"
+	}
+	target, err := probe.HTTPSURL(req.TargetURL)
+	if err != nil {
+		return out, err
+	}
+	var tun *store.WatTunnel
+	if req.TunnelID != 0 {
+		tun, err = p.DB.GetWatTunnel(ctx, req.TunnelID)
+		if err != nil {
+			return out, err
+		}
+		if tun.Purpose != wattunnel.PurposeEdgeTraffic || req.EdgeNodeID != 0 && tun.EntryNodeID != req.EdgeNodeID {
+			return out, errors.New("select an edge_traffic tunnel on the requested Edge")
+		}
+		req.EdgeNodeID = tun.EntryNodeID
+	} else {
+		tunnels, err := p.DB.ListWatTunnels(ctx)
+		if err != nil {
+			return out, err
+		}
+		for i := range tunnels {
+			t := &tunnels[i]
+			if t.EntryNodeID == req.EdgeNodeID && t.Purpose == wattunnel.PurposeEdgeTraffic && t.Enabled {
+				tun = t
+				break
+			}
+		}
+	}
+	edge, err := p.DB.Node(req.EdgeNodeID)
+	if err != nil {
+		return out, err
+	}
+	out.EdgeNodeID, out.EdgeNodeName, out.MeasuredAt = edge.ID, edge.Name, time.Now().Unix()
+	if tun != nil {
+		out.TunnelID, out.TunnelName = tun.ID, wtDiagnosticText(tun.Name, tun)
+	}
+	out.Paths = []wtBenchmarkPath{
+		{Transport: "direct", Label: "Direct"},
+		{Transport: "xray", Label: "Xray"},
+		{Transport: "wattunnel", Label: "WatTunnel (WireGuard egress, engine throughput)"},
+	}
+	h := wtHost{p: p, n: edge}
+	if edge.Enabled && !edge.Local && edge.Joined && p.nodes != nil {
+		h.client, _ = p.nodes.clientFor(edge.ID)
+	}
+	if !edge.Enabled || !edge.Local && h.client == nil {
+		for i := range out.Paths {
+			out.Paths[i].Reason = "edge node disabled or not connected"
+		}
+		return out, nil
+	}
+	// The existing HTTPS and Xray probes measure latency only. Run them
+	// before the download so its traffic cannot distort either measurement.
+	h.benchmarkDirect(ctx, target.String(), &out.Paths[0])
+	h.benchmarkXray(ctx, req.XrayTag, &out.Paths[1])
+	h.benchmarkTunnel(ctx, tun, int(req.Bytes>>20), &out.Paths[2])
+	return out, nil
+}
+
+func (h wtHost) benchmarkDirect(ctx context.Context, target string, path *wtBenchmarkPath) {
+	var res probe.ServiceResult
+	var err error
+	if h.n.Local {
+		res = probe.Service(ctx, target)
+	} else {
+		res, err = h.client.ServiceProbe(ctx, target)
+	}
+	if err != nil || res.Status != probe.Healthy || res.MS <= 0 {
+		path.Error = "direct HTTPS probe failed or returned no latency"
+		return
+	}
+	path.Reason = "latency only, throughput not measured"
+	path.Available, path.LatencyMS = true, &res.MS
+}
+
+func (h wtHost) benchmarkXray(ctx context.Context, tag string, path *wtBenchmarkPath) {
+	path.Reason = "no xray outbound configured on edge node"
+	if !h.n.Xray {
+		return
+	}
+	cfg, err := config.ReadXray(h.p.DB)
+	if err != nil {
+		path.Reason = "cannot read Xray configuration"
+		return
+	}
+	if !cfg.Enabled {
+		return
+	}
+	idx := slices.IndexFunc(cfg.Outbounds, func(o xray.Outbound) bool {
+		return o.Enabled && o.Tag != "" && (tag == "" || o.Tag == tag)
+	})
+	if idx < 0 {
+		if tag != "" {
+			path.Reason = "requested Xray outbound is not enabled on edge node"
+		}
+		return
+	}
+	tag = cfg.Outbounds[idx].Tag
+	path.Reason = ""
+	var results []xray.TestResult
+	if h.n.Local {
+		if h.p.Xray == nil {
+			path.Reason = "Xray manager unavailable"
+			return
+		}
+		results = []xray.TestResult{h.p.Xray.TestOutbound(ctx, tag)}
+	} else {
+		results, err = h.client.XrayTest(ctx, tag)
+	}
+	if err != nil || len(results) != 1 || results[0].Tag != tag || !results[0].OK || results[0].DelayMS <= 0 {
+		path.Error = "Xray outbound delay test failed or returned no latency"
+		return
+	}
+	ms := int64(results[0].DelayMS)
+	path.Reason = "latency only, throughput not measured"
+	path.Available, path.LatencyMS = true, &ms
+}
+
+func (h wtHost) benchmarkTunnel(ctx context.Context, t *store.WatTunnel, mb int, path *wtBenchmarkPath) {
+	if t == nil || !t.Enabled {
+		path.Reason = "no enabled edge_traffic tunnel on edge node"
+		return
+	}
+	exit, err := h.entryProbe(ctx, t)
+	if err != nil || exit.LatencyMS == nil || *exit.LatencyMS < 0 || net.ParseIP(exit.ExitIP) == nil {
+		path.Error = "WireGuard exit IP probe failed or returned incomplete measurements"
+		return
+	}
+	speed, err := h.wtSpeedtest(ctx, wtName(t), "down", mb)
+	mbps, _ := speed["mbit_per_s"].(float64)
+	if err != nil || mbps <= 0 || speed["error"] != nil && speed["error"] != "" || speed["ok"] == false {
+		path.Error = "WatTunnel download failed or returned no throughput"
+		return
+	}
+	path.ThroughputScope = "wattunnel_engine"
+	path.Available, path.LatencyMS, path.ExitIP, path.ThroughputMbps = true, exit.LatencyMS, exit.ExitIP, mbps
 }

@@ -11,6 +11,7 @@ import (
 	"net"
 	"net/http"
 	"net/netip"
+	"net/url"
 	"os"
 	"path/filepath"
 	"slices"
@@ -945,6 +946,25 @@ func (s *watTunnelService) register(mux *http.ServeMux) {
 		limit, _ := strconv.Atoi(r.URL.Query().Get("limit"))
 		writeJSON(w, WatTunnelLogsResponse{Lines: s.core.Logs(r.PathValue("name"), limit)})
 	})
+	mux.HandleFunc("GET /v1/wattunnel/tunnels/{name}/history", func(w http.ResponseWriter, r *http.Request) {
+		samples, err := s.core.ScrapeHistory(r.Context(), r.PathValue("name"))
+		if samples == nil {
+			samples = []wattunnel.HistorySample{}
+		}
+		wtRespond(w, WatTunnelHistoryResponse{Samples: samples}, err)
+	})
+	mux.HandleFunc("POST /v1/wattunnel/tunnels/{name}/carrier-toggle", func(w http.ResponseWriter, r *http.Request) {
+		var req WatTunnelCarrierToggleRequest
+		if !wtRead(w, r, &req) {
+			return
+		}
+		if err := wattunnel.ValidateCarrierID(req.Carrier); err != nil {
+			wtFailure(w, http.StatusBadRequest, err)
+			return
+		}
+		out, err := s.core.ToggleCarrier(r.Context(), r.PathValue("name"), req.Carrier)
+		wtRespond(w, out, err)
+	})
 	mux.HandleFunc("POST /v1/wattunnel/wg/keygen", func(w http.ResponseWriter, r *http.Request) {
 		var req WGKeyRequest
 		if !wtRead(w, r, &req) {
@@ -1014,4 +1034,35 @@ func (s *watTunnelService) register(mux *http.ServeMux) {
 		out, err := s.mgmt.Delete()
 		wtRespond(w, out, err)
 	})
+}
+
+type WatTunnelHistoryResponse struct {
+	Samples []wattunnel.HistorySample `json:"samples"`
+}
+
+type WatTunnelCarrierToggleRequest struct {
+	Carrier string `json:"carrier"`
+}
+
+func (c *Client) WatTunnelHistory(ctx context.Context, name string) ([]wattunnel.HistorySample, error) {
+	var out WatTunnelHistoryResponse
+	err := c.do(ctx, http.MethodGet, "/v1/wattunnel/tunnels/"+url.PathEscape(name)+"/history", nil, &out)
+	if err != nil {
+		return nil, err
+	}
+	if out.Samples == nil {
+		return []wattunnel.HistorySample{}, nil
+	}
+	return out.Samples, nil
+}
+
+func (c *Client) ToggleWatTunnelCarrier(ctx context.Context, name, carrier string) (wattunnel.CarrierToggleResult, error) {
+	if err := wattunnel.ValidateCarrierID(carrier); err != nil {
+		return wattunnel.CarrierToggleResult{}, err
+	}
+	var out json.RawMessage
+	if err := c.do(ctx, http.MethodPost, "/v1/wattunnel/tunnels/"+url.PathEscape(name)+"/carrier-toggle", WatTunnelCarrierToggleRequest{Carrier: carrier}, &out); err != nil {
+		return wattunnel.CarrierToggleResult{}, err
+	}
+	return wattunnel.ParseCarrierToggle(carrier, out)
 }

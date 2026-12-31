@@ -15,9 +15,11 @@ func TestMCPWatTunnelAccess(t *testing.T) {
 	reads := []string{
 		"wattunnel_overview", "wattunnel_capabilities", "list_wattunnel_tunnels", "get_wattunnel_tunnel",
 		"list_wattunnel_exits", "get_wattunnel_core_status", "get_node_wattunnel_mgmt", "run_wattunnel_diagnostics",
+		"get_wattunnel_history", "benchmark_wattunnel",
 	}
 	writes := []string{
 		"save_wattunnel_tunnel", "delete_wattunnel_tunnel", "toggle_wattunnel_tunnel", "restart_wattunnel_tunnel",
+		"toggle_wattunnel_carrier",
 		"apply_node_wattunnel_mgmt", "disconnect_node_wattunnel_mgmt", "delete_node_wattunnel_mgmt",
 		"install_wattunnel_core", "rollback_wattunnel_core",
 	}

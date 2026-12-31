@@ -2260,6 +2260,9 @@ func NewClientWithOptions(id int64, host string, port int, ca *pki.CA, accept fu
 	} else {
 		c.mode = "xray"
 	}
+	if label := strings.TrimSpace(opts.ModeLabel); label != "" {
+		c.mode = label
+	}
 	tr := &http.Transport{
 		TLSClientConfig:     tc,
 		ForceAttemptHTTP2:   opts.Protocol != "http1",

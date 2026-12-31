@@ -545,3 +545,111 @@ func TestWatTunnelRenamedManagementReusesListener(t *testing.T) {
 		t.Fatal("renamed commit failed", err)
 	}
 }
+
+func TestWatTunnelHistoryAndCarrierToggleMTLS(t *testing.T) {
+	s, _ := wtFixture(t)
+	c := wtClient(t, s)
+	ctx := t.Context()
+
+	var emptyHistory bool
+	var mu sync.Mutex
+	var toggleCalls int
+	metrics := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.Method == http.MethodGet && r.URL.Path == "/stats/history":
+			mu.Lock()
+			empty := emptyHistory
+			mu.Unlock()
+			if empty {
+				fmt.Fprint(w, `[]`)
+				return
+			}
+			fmt.Fprint(w, `[{"ts":1700000100,"alive":true,"srtt_ms":15.5,"min_rtt_ms":10.2,"rate_bps":500000,"loss_pct":0.5,"retrans":2,"bytes_in":1234,"bytes_out":5678,"sessions_up":3}]`)
+		case r.Method == http.MethodPost && r.URL.Path == "/carrier/toggle":
+			mu.Lock()
+			toggleCalls++
+			mu.Unlock()
+			carrier := r.URL.Query().Get("carrier")
+			fmt.Fprintf(w, `{"carrier":%q,"muted":true,"status":"muted","password":"other-secret"}`, carrier)
+		default:
+			http.Error(w, "unexpected", http.StatusNotFound)
+		}
+	}))
+	defer metrics.Close()
+
+	req := wtTrafficSpec(t)
+	req.WGConfig, req.EdgeRouting = nil, nil
+	req.Config.MetricsAddr = metrics.Listener.Addr().String()
+	if _, err := c.EnsureWatTunnel(ctx, "edge", req); err != nil {
+		t.Fatal(err)
+	}
+
+	// History over mTLS via Client
+	samples, err := c.WatTunnelHistory(ctx, "edge")
+	if err != nil || len(samples) != 1 {
+		t.Fatalf("WatTunnelHistory failed: samples=%+v err=%v", samples, err)
+	}
+	if samples[0].TS != 1700000100 || !samples[0].Alive || samples[0].SRTTMs != 15.5 || samples[0].MinRTTMs == nil || *samples[0].MinRTTMs != 10.2 ||
+		samples[0].RateBps != 500000 || samples[0].LossPct == nil || *samples[0].LossPct != 0.5 || samples[0].Retrans != 2 ||
+		samples[0].BytesIn != 1234 || samples[0].BytesOut != 5678 || samples[0].SessionsUp != 3 {
+		t.Fatalf("unexpected history sample: %+v", samples[0])
+	}
+
+	// Empty history returns JSON {"samples":[]}
+	mu.Lock()
+	emptyHistory = true
+	mu.Unlock()
+	var rawHistory json.RawMessage
+	if err := c.do(ctx, http.MethodGet, "/v1/wattunnel/tunnels/edge/history", nil, &rawHistory); err != nil {
+		t.Fatalf("raw history request failed: %v", err)
+	}
+	if strings.TrimSpace(string(rawHistory)) != `{"samples":[]}` {
+		t.Fatalf("expected empty samples JSON array, got %s", rawHistory)
+	}
+	emptySamples, err := c.WatTunnelHistory(ctx, "edge")
+	if err != nil || emptySamples == nil || len(emptySamples) != 0 {
+		t.Fatalf("expected non-nil empty slice, got %#v err=%v", emptySamples, err)
+	}
+
+	// Carrier toggle over mTLS via Client
+	res, err := c.ToggleWatTunnelCarrier(ctx, "edge", "tls-rev")
+	if err != nil {
+		t.Fatalf("ToggleWatTunnelCarrier failed: %v", err)
+	}
+	if res.Carrier != "tls-rev" || !res.Muted || res.Status != "muted" {
+		t.Fatalf("unexpected toggle result: %+v", res)
+	}
+
+	var wire json.RawMessage
+	if err := c.do(ctx, http.MethodPost, "/v1/wattunnel/tunnels/edge/carrier-toggle", WatTunnelCarrierToggleRequest{Carrier: "tcp"}, &wire); err != nil || strings.Contains(string(wire), `"raw"`) || strings.Contains(string(wire), "other-secret") {
+		t.Fatalf("unsafe toggle mTLS response %s: %v", wire, err)
+	}
+
+	// Invalid carriers rejected before touching metrics endpoint
+	mu.Lock()
+	callsBefore := toggleCalls
+	mu.Unlock()
+	for _, bad := range []string{"", "tcp&foo=1", "tcp/bar", "bad carrier"} {
+		if _, err := c.ToggleWatTunnelCarrier(ctx, "edge", bad); err == nil {
+			t.Fatalf("accepted invalid carrier %q", bad)
+		}
+	}
+	// Unknown JSON fields rejected by wtRead
+	if err := c.do(ctx, http.MethodPost, "/v1/wattunnel/tunnels/edge/carrier-toggle", rawBody{data: []byte(`{"carrier":"tcp","extra":true}`)}, nil); err == nil {
+		t.Fatal("accepted unknown JSON field in carrier-toggle")
+	}
+	mu.Lock()
+	callsAfter := toggleCalls
+	mu.Unlock()
+	if callsAfter != callsBefore {
+		t.Fatalf("invalid toggle requests reached metrics server: before=%d after=%d", callsBefore, callsAfter)
+	}
+
+	// Unknown tunnel returns error on both endpoints
+	if _, err := c.WatTunnelHistory(ctx, "nonexistent"); err == nil {
+		t.Fatal("history succeeded for unknown tunnel")
+	}
+	if _, err := c.ToggleWatTunnelCarrier(ctx, "nonexistent", "tcp"); err == nil {
+		t.Fatal("carrier toggle succeeded for unknown tunnel")
+	}
+}

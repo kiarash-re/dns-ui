@@ -1,6 +1,12 @@
 // Package wattunnel manages DNS-UI's private WatTunnel binary and foreground tunnels.
 package wattunnel
 
+import (
+	"bytes"
+	"encoding/json"
+	"time"
+)
+
 const (
 	DefaultRepo          = "JohnWatsoon/WatTunnel"
 	DefaultPinnedVersion = "v5.0.2"
@@ -54,6 +60,22 @@ const (
 	ModeClient TunnelMode = "client"
 	ModeServer TunnelMode = "server"
 )
+
+// BondPortIDs returns the override keys for legs that use transport ports.
+// Single carriers use the global transport port, and raw legs have no port.
+func BondPortIDs(expr string) []string {
+	legs, err := parseLegs(expr, false)
+	if err != nil || len(legs) < 2 {
+		return nil
+	}
+	var ids []string
+	for _, leg := range legs {
+		if leg.DefaultPort != 0 {
+			ids = append(ids, leg.id)
+		}
+	}
+	return ids
+}
 
 // TunnelConfig holds engine options. Callers must supply the key separately from JSON.
 type TunnelConfig struct {
@@ -116,6 +138,7 @@ type TunnelRuntimeStatus struct {
 }
 
 type LiveStats struct {
+	MutedCarriers []string      `json:"muted_carriers,omitempty"`
 	Alive         bool          `json:"alive"`
 	LastRxAgeMs   int64         `json:"last_rx_age_ms"`
 	SRTTMs        float64       `json:"srtt_ms"`
@@ -148,4 +171,74 @@ type LogLine struct {
 	TS     int64  `json:"ts"`
 	Tunnel string `json:"tunnel"`
 	Line   string `json:"line"`
+}
+
+// HistorySample represents one point from WatTunnel's loopback /stats/history ring buffer.
+type HistorySample struct {
+	TS            int64    `json:"ts"`
+	Alive         bool     `json:"alive"`
+	SRTTMs        float64  `json:"srtt_ms"`
+	MinRTTMs      *float64 `json:"min_rtt_ms,omitempty"`
+	RateBps       float64  `json:"rate_bps"`
+	LossPct       *float64 `json:"loss_pct,omitempty"`
+	PktsOut       uint64   `json:"pkts_out,omitempty"`
+	Retrans       uint64   `json:"retrans"`
+	SendErrors    uint64   `json:"send_errors,omitempty"`
+	BytesIn       uint64   `json:"bytes_in"`
+	BytesOut      uint64   `json:"bytes_out"`
+	BytesInTotal  uint64   `json:"bytes_in_total,omitempty"`
+	BytesOutTotal uint64   `json:"bytes_out_total,omitempty"`
+	Streams       int      `json:"streams,omitempty"`
+	Sessions      int      `json:"sessions,omitempty"`
+	SessionsUp    int      `json:"sessions_up"`
+}
+
+func (h *HistorySample) UnmarshalJSON(data []byte) error {
+	type alias HistorySample
+	var aux struct {
+		alias
+		TS        json.RawMessage `json:"ts"`
+		Timestamp json.RawMessage `json:"timestamp"`
+		T         json.RawMessage `json:"t"`
+	}
+	if err := json.Unmarshal(data, &aux); err != nil {
+		return err
+	}
+	*h = HistorySample(aux.alias)
+	for _, raw := range []json.RawMessage{aux.TS, aux.Timestamp, aux.T} {
+		if ts, ok := parseFlexibleTS(raw); ok {
+			h.TS = ts
+			break
+		}
+	}
+	return nil
+}
+
+func parseFlexibleTS(raw json.RawMessage) (int64, bool) {
+	raw = bytes.TrimSpace(raw)
+	if len(raw) == 0 || bytes.Equal(raw, []byte("null")) {
+		return 0, false
+	}
+	var n int64
+	if json.Unmarshal(raw, &n) == nil {
+		return n, true
+	}
+	var f float64
+	if json.Unmarshal(raw, &f) == nil {
+		return int64(f), true
+	}
+	var s string
+	if json.Unmarshal(raw, &s) == nil {
+		if t, err := time.Parse(time.RFC3339Nano, s); err == nil {
+			return t.Unix(), true
+		}
+	}
+	return 0, false
+}
+
+// CarrierToggleResult reports the outcome of WatTunnel's loopback /carrier/toggle endpoint.
+type CarrierToggleResult struct {
+	Carrier string `json:"carrier"`
+	Muted   bool   `json:"muted"`
+	Status  string `json:"status,omitempty"`
 }

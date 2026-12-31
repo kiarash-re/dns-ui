@@ -32,7 +32,7 @@ func (w *webServer) registerWatTunnelMCP(s *mcp.Server, admin *store.Admin) {
 	target := map[string]any{"type": "string", "enum": []string{"panel", "node"}, "description": "Defaults to panel unless node_id is supplied"}
 
 	register := func(name, description, method, action string, props map[string]any, required ...string) {
-		readOnly := method == http.MethodGet || action == "diagnostics"
+		readOnly := method == http.MethodGet || action == "diagnostics" || action == "benchmark"
 		input := schema(props, required...)
 		input["additionalProperties"] = false
 		s.RegisterTool(mcp.Tool{
@@ -60,6 +60,7 @@ func (w *webServer) registerWatTunnelMCP(s *mcp.Server, admin *store.Admin) {
 		})
 	}
 
+	registerWTDiagnosticsMCP(register)
 	empty := map[string]any{}
 	register("wattunnel_overview", "Read core status, tunnel counts, throughput, latency, loss and recent events.", "GET", "overview", empty)
 	register("wattunnel_capabilities", "Read verified upstream carriers, presets and the DNS-UI capability matrix.", "GET", "capabilities", empty)

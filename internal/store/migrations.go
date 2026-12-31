@@ -424,6 +424,12 @@ var schemaMigrations = []migration{
 			`CREATE INDEX IF NOT EXISTS idx_wattunnel_events_tunnel_ts ON wattunnel_events(tunnel_id, ts DESC)`,
 		},
 	},
+	{
+		version: 22,
+		stmts: []string{
+			`ALTER TABLE wattunnel_tunnels ADD COLUMN IF NOT EXISTS per_leg_ports JSONB NOT NULL DEFAULT '{}'::jsonb`,
+		},
+	},
 }
 
 // Non-blocking indexes on standard relational tables (executed outside any transaction).

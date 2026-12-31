@@ -373,3 +373,493 @@ test('WatTunnel route, navigation, HTML structure, and build output are wired pr
   const distHtml = readFileSync(distHtmlPath, 'utf8');
   assert.match(distHtml, /type="module" src="assets\/versioned\/wattunnel-[^"]+\.js"/);
 });
+
+test('i18n defines EN and FA keys for history sparkline, bonded leg toggle, and transport benchmark', () => {
+  const requiredKeys = [
+    'wt.card.spark_unavailable',
+    'wt.legs.title',
+    'wt.legs.ports_label',
+    'wt.legs.active',
+    'wt.legs.muted',
+    'wt.legs.mute',
+    'wt.legs.unmute',
+    'wt.legs.toast_muted',
+    'wt.legs.toast_unmuted',
+    'wt.diag.bench_title',
+    'wt.diag.bench_subtitle',
+    'wt.diag.bench_node',
+    'wt.diag.bench_tunnel',
+    'wt.diag.bench_tunnel_auto',
+    'wt.diag.bench_mb',
+    'wt.diag.bench_run',
+    'wt.diag.bench_running',
+    'wt.diag.bench_empty',
+    'wt.diag.bench_no_nodes',
+    'wt.diag.bench_col_transport',
+    'wt.diag.bench_col_status',
+    'wt.diag.bench_col_rtt',
+    'wt.diag.bench_col_throughput',
+    'wt.diag.bench_col_exit_ip',
+    'wt.diag.bench_col_notes',
+    'wt.diag.bench_available',
+    'wt.diag.bench_unavailable',
+    'wt.diag.bench_meta',
+  ];
+  for (const k of requiredKeys) {
+    assert.ok(Object.prototype.hasOwnProperty.call(wt.wattunnelEn, k), `missing EN key ${k}`);
+    assert.ok(Object.prototype.hasOwnProperty.call(wt.wattunnelFa, k), `missing FA key ${k}`);
+  }
+});
+
+test('Diagnostics tab HTML includes Transport Benchmark section and controls', () => {
+  const html = read('../pages/wattunnel.html');
+  const diagStart = html.indexOf('data-pane="diagnostics"');
+  const coreStart = html.indexOf('data-pane="core"');
+  assert.ok(diagStart > 0 && coreStart > diagStart, 'diagnostics pane should precede core pane');
+  const diagHtml = html.slice(diagStart, coreStart);
+  for (const id of [
+    'd-bench-sec',
+    'd-bench-node',
+    'd-bench-tunnel',
+    'd-bench-mb',
+    'd-bench-run',
+    'd-bench-pill',
+    'd-bench-body',
+  ]) {
+    assert.ok(diagHtml.includes(`id="${id}"`), `Diagnostics tab must contain #${id}`);
+  }
+});
+
+test('history sparkline seeding uses real /history samples and never fabricates points', () => {
+  assert.equal(typeof wt.extractHistoryRttSamples, 'function');
+  assert.equal(typeof wt.mergeHistorySamples, 'function');
+
+  // Empty or invalid responses produce zero points (never synthetic placeholders)
+  assert.deepEqual(wt.extractHistoryRttSamples(null), []);
+  assert.deepEqual(wt.extractHistoryRttSamples(undefined), []);
+  assert.deepEqual(wt.extractHistoryRttSamples({ tunnel_id: 1, name: 'dnswt1', samples: [] }), []);
+  assert.deepEqual(
+    wt.extractHistoryRttSamples({
+      tunnel_id: 1,
+      name: 'dnswt1',
+      samples: [
+        { ts: 1700000000, alive: false, srtt_ms: 15.2 },
+        { ts: 1700000005, alive: true, srtt_ms: 0 },
+        { ts: 1700000010, alive: true, srtt_ms: -4 },
+      ],
+    }),
+    [],
+  );
+
+  // Real samples are extracted in order and render a real SVG path
+  const extracted = wt.extractHistoryRttSamples({
+    tunnel_id: 1,
+    name: 'dnswt1',
+    samples: [
+      { ts: 1700000000, alive: true, srtt_ms: 12.5, min_rtt_ms: 9.1, rate_bps: 1048576, loss_pct: 0.25 },
+      { ts: 1700000005, alive: true, srtt_ms: 18.0, min_rtt_ms: 9.1, rate_bps: 2097152, loss_pct: 0.1 },
+      { ts: 1700000010, alive: false, srtt_ms: 999 },
+      { ts: 1700000015, alive: true, srtt_ms: 14.2 },
+    ],
+  });
+  assert.deepEqual(extracted, [12.5, 18.0, 14.2]);
+
+  const seededSvg = wt.renderSparklineSVG(extracted);
+  assert.match(seededSvg, /data-spark-points="3"/);
+  assert.match(seededSvg, /<path /);
+
+  // Empty history renders honest empty sparkline
+  const emptyMerged = wt.mergeHistorySamples([], []);
+  assert.deepEqual(emptyMerged, []);
+  const emptySvg = wt.renderSparklineSVG(emptyMerged);
+  assert.match(emptySvg, /data-spark-empty="1"/);
+  assert.doesNotMatch(emptySvg, /<path /);
+
+  // Merging caps to maxSamples preserving most recent points
+  const capped = wt.mergeHistorySamples([10, 20, 30, 40], [50], 3);
+  assert.deepEqual(capped, [30, 40, 50]);
+
+  // Verify wattunnel.ts wires GET wattunnel/tunnels/${id}/history
+  const src = read('../src/pages/wattunnel.ts');
+  assert.match(src, /wattunnel\/tunnels\/\$\{[^}]+\}\/history/);
+});
+
+test('bonded carrier leg extraction, per_leg_ports formatting, and carrier-toggle rendering', () => {
+  wt.setLang('en');
+  assert.equal(typeof wt.extractBondedLegs, 'function');
+  assert.equal(typeof wt.formatPerLegPorts, 'function');
+  assert.equal(typeof wt.renderBondedLegsHTML, 'function');
+
+  // Single carriers are not bonded
+  assert.deepEqual(wt.extractBondedLegs(''), []);
+  assert.deepEqual(wt.extractBondedLegs('auto'), []);
+  assert.deepEqual(wt.extractBondedLegs('tls'), []);
+
+  // Bonded expressions expand cleanly
+  assert.deepEqual(wt.extractBondedLegs('fortress'), ['icmp', 'tcp', 'tls', 'wss', 'udp']);
+  assert.deepEqual(wt.extractBondedLegs('tcp+tls'), ['tcp', 'tls']);
+  assert.deepEqual(wt.extractBondedLegs('tls+wss'), ['tls', 'wss']);
+  assert.deepEqual(wt.extractBondedLegs('tcp:up+udp:down'), ['tcp:up', 'udp:down']);
+
+  // per_leg_ports filters invalid ports and keeps valid numeric ports
+  assert.deepEqual(
+    wt.formatPerLegPorts({ tcp: 24001, tls: 24002, zero: 0, bad: -5 }),
+    [
+      { carrier: 'tcp', port: 24001 },
+      { carrier: 'tls', port: 24002 },
+    ],
+  );
+
+  // Render bonded legs with unknown mute state: must show neutral Toggle, NOT false Active/Mute
+  const unknownHtml = wt.renderBondedLegsHTML({
+    tunnelId: 7,
+    carrier: 'tcp+tls',
+    enabled: true,
+    perLegPorts: { tcp: 24001, tls: 24002 },
+    togglingLegs: new Set(['7:tcp']),
+  });
+  assert.match(unknownHtml, /dir="ltr"/);
+  assert.match(unknownHtml, /tcp:24001/);
+  assert.match(unknownHtml, /tls:24002/);
+  assert.match(unknownHtml, /data-wt-leg-toggle="7"/);
+  assert.match(unknownHtml, /data-leg-carrier="tcp"/);
+  assert.match(unknownHtml, /data-leg-carrier="tls"/);
+  assert.match(unknownHtml, /data-leg-state="unknown"/);
+  assert.match(unknownHtml, />Toggle</);
+  assert.doesNotMatch(unknownHtml, />Mute</);
+  assert.doesNotMatch(unknownHtml, />Unmute</);
+  assert.doesNotMatch(unknownHtml, /data-leg-state="active"/);
+  // In-flight tcp leg button is disabled
+  assert.match(unknownHtml, /data-leg-carrier="tcp"[^>]*disabled/);
+
+  // Non-bonded tunnel renders empty string
+  assert.equal(
+    wt.renderBondedLegsHTML({ tunnelId: 8, carrier: 'tls', enabled: true }),
+    '',
+  );
+
+  // Verify wattunnel.ts wires POST wattunnel/tunnels/${id}/carrier-toggle
+  const src = read('../src/pages/wattunnel.ts');
+  assert.match(src, /wattunnel\/tunnels\/\$\{[^}]+\}\/carrier-toggle/);
+});
+
+test('I4: sparkline store deduplicates repeated snapshots, enforces 5-minute window, and handles nullable metrics', () => {
+  assert.equal(typeof wt.createSparklineStore, 'function');
+  assert.equal(typeof wt.extractHistorySparklineSamples, 'function');
+  assert.equal(wt.SPARKLINE_WINDOW_SEC, 300);
+
+  let now = 1700001000;
+  const store = wt.createSparklineStore({ nowSec: () => now });
+
+  // History outside 5-minute window (300s) is dropped; duplicate timestamps are deduplicated;
+  // nullable min_rtt_ms and loss_pct are handled gracefully.
+  store.applyHistorySuccess(1, {
+    tunnel_id: 1,
+    name: 'dnswt1',
+    samples: [
+      { ts: now - 400, alive: true, srtt_ms: 99, min_rtt_ms: null, loss_pct: null },
+      { ts: now - 200, alive: true, srtt_ms: 20, min_rtt_ms: null, loss_pct: null },
+      { ts: now - 200, alive: true, srtt_ms: 21, min_rtt_ms: undefined, loss_pct: undefined },
+      { ts: now - 60, alive: true, srtt_ms: 25, min_rtt_ms: 15, loss_pct: 0.2 },
+    ],
+  });
+  assert.deepEqual(store.getSamples(1), [
+    { ts: now - 200, rtt: 21 },
+    { ts: now - 60, rtt: 25 },
+  ]);
+
+  const snapshotAt = new Date((now - 10) * 1000).toISOString();
+  const tunnel = {
+    id: 1,
+    enabled: true,
+    updated_at: snapshotAt,
+    health_state: { connected: true, latency_ms: 42 },
+    stats_snapshot: { alive: true, srtt_ms: 30, min_rtt_ms: null, loss_pct: null },
+  };
+
+  // First new observation timestamp appends once
+  assert.equal(store.recordSnapshot(tunnel), true);
+  assert.deepEqual(store.getRttValues(1), [21, 25, 30]);
+
+  // Repeated 10s polls with unchanged updated_at MUST NOT append duplicate points
+  now += 10;
+  assert.equal(store.recordSnapshot(tunnel), false);
+  now += 10;
+  assert.equal(store.recordSnapshot(tunnel), false);
+  assert.deepEqual(store.getRttValues(1), [21, 25, 30]);
+
+  // Snapshot without updated_at MUST NOT manufacture points
+  assert.equal(
+    store.recordSnapshot({ ...tunnel, updated_at: '' }),
+    false,
+  );
+  assert.deepEqual(store.getRttValues(1), [21, 25, 30]);
+
+  // Snapshot without live srtt_ms (only cached health_state.latency_ms) MUST NOT append
+  now += 60;
+  assert.equal(
+    store.recordSnapshot({
+      ...tunnel,
+      updated_at: new Date(now * 1000).toISOString(),
+      stats_snapshot: { alive: true, srtt_ms: null, min_rtt_ms: null, loss_pct: null },
+    }),
+    false,
+  );
+  assert.deepEqual(store.getRttValues(1), [21, 25, 30]);
+
+  // Advancing past 5 minutes prunes old points and accepts genuinely newer live snapshot
+  now += 200; // now = 1700001280; old point at 1700000800 is 480s old (> 300s)
+  assert.equal(
+    store.recordSnapshot({
+      ...tunnel,
+      updated_at: new Date(now * 1000).toISOString(),
+      stats_snapshot: { alive: true, srtt_ms: 34, min_rtt_ms: null, loss_pct: null },
+    }),
+    true,
+  );
+  assert.deepEqual(store.getSamples(1), [
+    { ts: 1700000990, rtt: 30 },
+    { ts: now, rtt: 34 },
+  ]);
+});
+
+test('I4: failed /history stays retryable and empty /history clears stale points', () => {
+  let now = 1700002000;
+  const store = wt.createSparklineStore({ nowSec: () => now });
+  const tun = {
+    id: 9,
+    enabled: true,
+    updated_at: new Date(now * 1000).toISOString(),
+    health_state: { connected: true, latency_ms: 50 },
+    stats_snapshot: { alive: true, srtt_ms: 48 },
+  };
+
+  assert.equal(store.needsHistorySeed(9), true);
+
+  // Failed /history MUST NOT mark tunnel as seeded and MUST NOT allow synthetic snapshot points
+  store.applyHistoryFailure(9);
+  assert.equal(store.needsHistorySeed(9), true, 'failed /history fetch must remain retryable');
+  assert.equal(store.hasHistoryFailed(9), true);
+  assert.equal(store.recordSnapshot(tun), false);
+  assert.deepEqual(store.getRttValues(9), []);
+
+  // Retry succeeds with real samples
+  store.applyHistorySuccess(9, {
+    tunnel_id: 9,
+    name: 'dnswt9',
+    samples: [
+      { ts: now - 20, alive: true, srtt_ms: 40 },
+      { ts: now - 10, alive: true, srtt_ms: 45 },
+    ],
+  });
+  assert.equal(store.needsHistorySeed(9), false);
+  assert.equal(store.hasHistoryFailed(9), false);
+  assert.deepEqual(store.getRttValues(9), [40, 45]);
+
+  // Empty /history on refresh/restart clears stale points instead of leaving outdated ones
+  store.applyHistorySuccess(9, { tunnel_id: 9, name: 'dnswt9', samples: [] }, { force: true });
+  assert.equal(store.hasHistoryFailed(9), false);
+  assert.deepEqual(store.getRttValues(9), []);
+
+  // Repeated poll with the same unchanged snapshot stays empty
+  assert.equal(store.recordSnapshot(tun), false);
+  assert.deepEqual(store.getRttValues(9), []);
+
+  // Non-forced empty /history also clears stale points
+  store.applyHistorySuccess(9, {
+    tunnel_id: 9,
+    name: 'dnswt9',
+    samples: [
+      { ts: now - 15, alive: true, srtt_ms: 31 },
+      { ts: now - 5, alive: true, srtt_ms: 33 },
+    ],
+  });
+  assert.deepEqual(store.getRttValues(9), [31, 33]);
+  store.applyHistorySuccess(9, { tunnel_id: 9, name: 'dnswt9', samples: [] });
+  assert.deepEqual(store.getRttValues(9), []);
+});
+
+test('I5: bonded leg mute controls respect live stats, confirmed toggles, and stay neutral when unknown', () => {
+  try {
+    wt.setLang('en');
+    assert.equal(typeof wt.resolveLegMuteState, 'function');
+
+    // Unknown when neither live stats nor session toggle state exists
+    assert.equal(wt.resolveLegMuteState('tcp', {}), 'unknown');
+    assert.equal(wt.resolveLegMuteState('tls', { liveStats: { alive: true } }), 'unknown');
+
+    // Live stats muted_carriers reports exact muted/active states
+    const statsWithMutedList = { alive: true, muted_carriers: ['tls'] };
+    assert.equal(wt.resolveLegMuteState('tls', { liveStats: statsWithMutedList }), 'muted');
+    assert.equal(wt.resolveLegMuteState('tcp', { liveStats: statsWithMutedList }), 'active');
+
+    const liveHtml = wt.renderBondedLegsHTML({
+      tunnelId: 3,
+      carrier: 'tcp+tls',
+      enabled: true,
+      liveStats: statsWithMutedList,
+    });
+    assert.match(liveHtml, /data-leg-state="muted"[^>]*>.*Muted.*Unmute/s);
+    assert.match(liveHtml, /data-leg-state="active"[^>]*>.*Active.*Mute/s);
+
+    // Live stats carrier_states supports string and object shapes
+    assert.equal(
+      wt.resolveLegMuteState('tls', { liveStats: { carrier_states: { tls: 'muted', tcp: 'active' } } }),
+      'muted',
+    );
+    assert.equal(
+      wt.resolveLegMuteState('tcp', { liveStats: { carrier_states: { tls: { muted: true }, tcp: { muted: false } } } }),
+      'active',
+    );
+
+    // Partial session toggle: toggled leg shows exact state, untouched leg stays neutral Toggle
+    const partialHtml = wt.renderBondedLegsHTML({
+      tunnelId: 4,
+      carrier: 'tcp+tls',
+      enabled: true,
+      legStates: new Map([['tls', true]]),
+    });
+    assert.match(partialHtml, /data-leg-state="muted"/);
+    assert.match(partialHtml, />Unmute</);
+    assert.match(partialHtml, /data-leg-state="unknown"/);
+    assert.match(partialHtml, />Toggle</);
+    assert.doesNotMatch(partialHtml, /data-leg-state="active"/);
+
+    // Confirmed active after unmute toggle shows Active + Mute
+    const confirmedHtml = wt.renderBondedLegsHTML({
+      tunnelId: 4,
+      carrier: 'tcp+tls',
+      enabled: true,
+      legStates: new Map([['tls', false]]),
+    });
+    assert.match(confirmedHtml, /data-leg-state="active"/);
+    assert.match(confirmedHtml, />Active</);
+    assert.match(confirmedHtml, />Mute</);
+
+    // Persian localization uses neutral تغییر وضعیت when unknown
+    wt.setLang('fa');
+    const faUnknownHtml = wt.renderBondedLegsHTML({
+      tunnelId: 5,
+      carrier: 'tcp+tls',
+      enabled: true,
+    });
+    assert.match(faUnknownHtml, /تغییر وضعیت/);
+    assert.equal(wt.wattunnelEn['wt.legs.toggle'], 'Toggle');
+    assert.equal(wt.wattunnelFa['wt.legs.toggle'], 'تغییر وضعیت');
+  } finally {
+    wt.setLang('en');
+  }
+});
+
+test('I6: benchmark renderer labels WatTunnel engine throughput and latency-only paths honestly', () => {
+  try {
+    wt.setLang('en');
+    const sample = {
+      edge_node_id: 3,
+      edge_node_name: 'edge-pars-01',
+      tunnel_id: 1,
+      tunnel_name: 'pars-to-gcore-tr',
+      measured_at: 1700000000,
+      paths: [
+        { transport: 'direct', label: 'Direct', available: true, latency_ms: 42, throughput_scope: 'latency_only' },
+        { transport: 'xray', label: 'Xray', available: true, latency_ms: 51 },
+        {
+          transport: 'wattunnel',
+          label: 'WatTunnel (WG)',
+          available: true,
+          latency_ms: 58,
+          throughput_mbps: 95.2,
+          throughput_scope: 'wattunnel_engine',
+          exit_ip: '95.85.76.14',
+        },
+      ],
+    };
+
+    const enHtml = wt.renderBenchmarkResultHTML(sample);
+    assert.match(enHtml, /data-throughput-scope="wattunnel_engine"/);
+    assert.match(enHtml, /95\.2 Mbps/);
+    assert.match(enHtml, /\(Engine\)/);
+    assert.match(enHtml, /data-throughput-scope="latency_only"/);
+    assert.match(enHtml, /— \(latency only\)/);
+
+    wt.setLang('fa');
+    const faHtml = wt.renderBenchmarkResultHTML(sample);
+    assert.match(faHtml, /95\.2 Mbps/);
+    assert.match(faHtml, /\(موتور\)/);
+    assert.match(faHtml, /— \(فقط تأخیر\)/);
+
+    // Benchmark subtitle must not misleadingly claim Direct/Xray measure throughput equally
+    assert.match(wt.wattunnelEn['wt.diag.bench_subtitle'], /latency only/i);
+    assert.match(wt.wattunnelEn['wt.diag.bench_subtitle'], /engine/i);
+    assert.ok(wt.wattunnelEn['wt.diag.bench_scope_engine']);
+    assert.ok(wt.wattunnelFa['wt.diag.bench_scope_engine']);
+    assert.ok(wt.wattunnelEn['wt.diag.bench_latency_only']);
+    assert.ok(wt.wattunnelFa['wt.diag.bench_latency_only']);
+
+    const html = read('../pages/wattunnel.html');
+    assert.match(html, /latency only/i);
+  } finally {
+    wt.setLang('en');
+  }
+});
+
+test('transport benchmark request builder and result renderer handle available and unavailable paths honestly', () => {
+  wt.setLang('en');
+  assert.equal(typeof wt.buildBenchmarkRequest, 'function');
+  assert.equal(typeof wt.renderBenchmarkResultHTML, 'function');
+
+  assert.deepEqual(
+    wt.buildBenchmarkRequest({ edgeNodeId: 3, tunnelId: 1, mb: 8 }),
+    { edge_node_id: 3, tunnel_id: 1, bytes: 8 * 1024 * 1024 },
+  );
+  assert.deepEqual(
+    wt.buildBenchmarkRequest({ edgeNodeId: 3, tunnelId: 0, mb: 500 }),
+    { edge_node_id: 3, bytes: 256 * 1024 * 1024 },
+  );
+  assert.deepEqual(
+    wt.buildBenchmarkRequest({ edgeNodeId: 3, mb: 0 }),
+    { edge_node_id: 3, bytes: 1 * 1024 * 1024 },
+  );
+
+  const html = wt.renderBenchmarkResultHTML({
+    edge_node_id: 3,
+    edge_node_name: 'edge-pars-01',
+    tunnel_id: 1,
+    tunnel_name: 'pars-to-gcore-tr',
+    measured_at: 1700000000,
+    paths: [
+      { transport: 'direct', label: 'Direct', available: true, latency_ms: 42 },
+      { transport: 'xray', label: 'Xray', available: false, reason: 'no xray outbound configured <edge>' },
+      {
+        transport: 'wattunnel',
+        label: 'WatTunnel (WG)',
+        available: true,
+        latency_ms: 58,
+        throughput_mbps: 95.2,
+        exit_ip: '95.85.76.14',
+      },
+    ],
+  });
+
+  assert.match(html, /edge-pars-01/);
+  assert.match(html, /pars-to-gcore-tr/);
+  assert.match(html, /Direct/);
+  assert.match(html, /42 ms/);
+  assert.match(html, /Xray/);
+  assert.match(html, /Unavailable/);
+  assert.match(html, /no xray outbound configured &lt;edge&gt;/);
+  assert.doesNotMatch(html, /<edge>/);
+  assert.match(html, /WatTunnel \(WG\)/);
+  assert.match(html, /58 ms/);
+  assert.match(html, /95\.2 Mbps/);
+  assert.match(html, /95\.85\.76\.14/);
+
+  // Error rendering escapes HTML and does not fabricate rows
+  const errHtml = wt.renderBenchmarkResultHTML(null, 'benchmark <failed>');
+  assert.match(errHtml, /benchmark &lt;failed&gt;/);
+  assert.doesNotMatch(errHtml, /<failed>/);
+
+  // Verify wattunnel.ts wires POST wattunnel/benchmark
+  const src = read('../src/pages/wattunnel.ts');
+  assert.match(src, /wattunnel\/benchmark/);
+});

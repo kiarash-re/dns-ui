@@ -2,12 +2,15 @@ package panel
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"net/http"
 	"net/url"
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 
@@ -77,6 +80,8 @@ func (w *webServer) wtRoutes() []route {
 	add("POST", "/wattunnel/tunnels", "Create and provision WatTunnel", "create")
 	add("GET", "/wattunnel/tunnels/{id}", "Read WatTunnel", "get")
 	add("GET", "/wattunnel/tunnels/{id}/inspect", "Inspect WatTunnel runtime and configuration", "inspect")
+	add("GET", "/wattunnel/tunnels/{id}/history", "Read WatTunnel runtime history", "history")
+	add("POST", "/wattunnel/tunnels/{id}/carrier-toggle", "Toggle a WatTunnel carrier", "carrier-toggle")
 	add("POST", "/wattunnel/tunnels/{id}/full-check", "Run all WatTunnel health checks", "full-check")
 	add("PUT", "/wattunnel/tunnels/{id}", "Update and provision WatTunnel", "edit")
 	add("DELETE", "/wattunnel/tunnels/{id}", "Remove WatTunnel", "delete")
@@ -87,12 +92,31 @@ func (w *webServer) wtRoutes() []route {
 	add("GET", "/wattunnel/tunnels/{id}/logs", "Read WatTunnel logs", "logs")
 	add("GET", "/wattunnel/exits", "List managed Exits and authorized Entries", "exits")
 	add("POST", "/wattunnel/diagnostics", "Run WatTunnel diagnostics", "diagnostics")
+	add("POST", "/wattunnel/benchmark", "Benchmark Edge transports", "benchmark")
 	add("GET", "/nodes/{id}/wattunnel", "Read management WatTunnel", "mgmt")
 	add("POST", "/nodes/{id}/wattunnel/apply", "Stage and verify management WatTunnel", "apply")
 	add("POST", "/nodes/{id}/wattunnel/reconnect", "Reconnect management WatTunnel", "reconnect")
 	add("POST", "/nodes/{id}/wattunnel/disconnect", "Switch to fallback and disconnect WatTunnel", "disconnect")
 	add("DELETE", "/nodes/{id}/wattunnel", "Remove management WatTunnel", "remove")
 	return routes
+}
+
+// Registered through the same superadmin-only dispatcher as the lifecycle tools.
+func registerWTDiagnosticsMCP(register func(string, string, string, string, map[string]any, ...string)) {
+	id := map[string]any{"type": "integer", "minimum": 1}
+	side := map[string]any{"type": "string", "enum": []string{"entry", "exit"}, "default": "entry"}
+	register("get_wattunnel_history", "Read the runtime history ring on Entry (panel for management) or Exit.", "GET", "history", map[string]any{
+		"tunnel_id": id, "side": side,
+	}, "tunnel_id")
+	register("toggle_wattunnel_carrier", "Mute or unmute one carrier on a running tunnel.", "POST", "carrier-toggle", map[string]any{
+		"tunnel_id": id, "side": side, "carrier": map[string]any{"type": "string", "minLength": 1, "maxLength": 64},
+	}, "tunnel_id", "carrier")
+	register("benchmark_wattunnel", "Probe Direct and Xray latency and run a WatTunnel exit probe and download on one Edge. Transfers traffic.", "POST", "benchmark", map[string]any{
+		"edge_node_id": id, "tunnel_id": id,
+		"xray_tag":   map[string]any{"type": "string", "description": "Enabled outbound tag. Defaults to the first enabled outbound."},
+		"target_url": map[string]any{"type": "string", "description": "Public HTTPS URL for the Direct probe only, without credentials, query, or fragment."},
+		"bytes":      map[string]any{"type": "integer", "minimum": 1 << 20, "maximum": 256 << 20, "default": 8 << 20, "description": "WatTunnel download budget, rounded down to whole MiB."},
+	}, "edge_node_id")
 }
 
 func (w *webServer) wtAPI(rw http.ResponseWriter, r *http.Request, action string) (any, error) {
@@ -136,6 +160,42 @@ func (w *webServer) wtAPI(rw http.ResponseWriter, r *http.Request, action string
 		return p.DB.ListWatTunnels(ctx)
 	case "get":
 		return p.DB.GetWatTunnel(ctx, id)
+	case "history", "carrier-toggle":
+		var req struct {
+			Side    string `json:"side"`
+			Carrier string `json:"carrier"`
+		}
+		// MCP forwards even GET arguments as a JSON body.
+		if action == "carrier-toggle" || r.ContentLength > 0 {
+			if err := readJSON(r, &req); err != nil {
+				return nil, err
+			}
+		}
+		if action == "history" && r.URL.Query().Has("side") {
+			req.Side = r.URL.Query().Get("side")
+		}
+		if req.Side != "" && req.Side != "entry" && req.Side != "exit" {
+			return nil, errors.New("side must be entry or exit")
+		}
+		if action == "carrier-toggle" {
+			if err := wattunnel.ValidateCarrierID(req.Carrier); err != nil {
+				return nil, err
+			}
+		}
+		t, err := p.DB.GetWatTunnel(ctx, id)
+		if err != nil {
+			return nil, err
+		}
+		if action == "history" {
+			return p.wtHistory(ctx, t, req.Side)
+		}
+		return p.wtToggleCarrier(ctx, t, req.Side, req.Carrier)
+	case "benchmark":
+		var req wtBenchmarkRequest
+		if err := readJSON(r, &req); err != nil {
+			return nil, err
+		}
+		return p.benchmarkWT(ctx, req)
 	case "inspect", "full-check":
 		t, err := p.DB.GetWatTunnel(ctx, id)
 		if err != nil {
@@ -287,11 +347,25 @@ func (p *Panel) wtCoreAction(rw http.ResponseWriter, r *http.Request, action str
 func wtEdit(r *http.Request, t *store.WatTunnel) (bool, error) {
 	in := struct {
 		store.WatTunnel
-		AutoEnable      bool `json:"auto_enable"`
-		AutoEnableRoles bool `json:"auto_enable_roles"`
+		LegOverrides    json.RawMessage `json:"per_leg_ports"`
+		AutoEnable      bool            `json:"auto_enable"`
+		AutoEnableRoles bool            `json:"auto_enable_roles"`
 	}{WatTunnel: *t}
+	// encoding/json merges objects into existing maps, even on a failed decode.
+	in.PerLegPorts = maps.Clone(t.PerLegPorts)
 	if err := readJSON(r, &in); err != nil {
 		return false, err
+	}
+	// Drop inherited ports for removed legs before applying explicit overrides.
+	// An override for an absent leg must still fail validation.
+	if in.Carrier != t.Carrier {
+		ids := wattunnel.BondPortIDs(in.Carrier)
+		maps.DeleteFunc(in.PerLegPorts, func(id string, _ int) bool { return !slices.Contains(ids, id) })
+	}
+	if len(in.LegOverrides) != 0 {
+		if err := json.Unmarshal(in.LegOverrides, &in.PerLegPorts); err != nil {
+			return false, errors.New("invalid WatTunnel leg ports")
+		}
 	}
 	if t.ID != 0 && (t.Purpose != in.Purpose || t.EntryNodeID != in.EntryNodeID || t.ExitNodeID != in.ExitNodeID) {
 		return false, errors.New("changing tunnel purpose or endpoints requires a new tunnel")
@@ -299,6 +373,7 @@ func wtEdit(r *http.Request, t *store.WatTunnel) (bool, error) {
 	t.Name, t.Enabled, t.Purpose, t.EntryNodeID, t.ExitNodeID = in.Name, in.Enabled, in.Purpose, in.EntryNodeID, in.ExitNodeID
 	t.Carrier, t.ReverseMode, t.BondMode, t.Advanced = in.Carrier, in.ReverseMode, in.BondMode, in.Advanced
 	t.LocalBindPort, t.MetricsPort, t.TransportPort = in.LocalBindPort, in.MetricsPort, in.TransportPort
+	t.PerLegPorts = in.PerLegPorts
 	if t.Purpose == wattunnel.PurposeEdgeTraffic {
 		t.WGMTU, t.WGListenPort = in.WGMTU, in.WGListenPort
 		if t.WGMTU != 0 && (t.WGMTU < 1280 || t.WGMTU > 1420) {
@@ -378,6 +453,16 @@ func (p *Panel) mutateWT(r *http.Request, id int64, action string) (*store.WatTu
 			return nil, fmt.Errorf("%w: tunnel name in use", errWTConflict)
 		} else if !errors.Is(e, store.ErrNotFound) {
 			return nil, e
+		}
+	}
+	// Validate before disconnecting a working tunnel on a disabling edit.
+	if !t.Enabled && old != nil && old.Enabled {
+		used, err := p.DB.ReservedWTPorts(ctx, t.ID)
+		if err != nil {
+			return nil, err
+		}
+		if err := t.ReservePorts(used); err != nil {
+			return nil, err
 		}
 	}
 	t.DesiredRev++

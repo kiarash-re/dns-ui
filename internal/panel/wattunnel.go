@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 	"net"
 	"os"
 	"path/filepath"
@@ -21,7 +22,7 @@ import (
 	"github.com/Sir-MmD/dns-ui/internal/wattunnel"
 )
 
-var errWTConflict = errors.New("WatTunnel conflict")
+var errWTConflict = store.ErrWTConflict
 
 func (p *Panel) wtSettings() (wattunnel.CoreSettings, error) {
 	s := config.ReadWatTunnel("")
@@ -59,61 +60,100 @@ func wtStage(t *store.WatTunnel, name string, run func() error) error {
 	if err != nil {
 		s.Status = "failed"
 		s.Message = wtRedact(err.Error(), t.PSK)
-		err = fmt.Errorf("%s: %s", name, s.Message)
+		if s.Message != err.Error() {
+			err = errors.New(s.Message)
+		}
+		err = fmt.Errorf("%s: %w", name, err)
 	}
 	t.DeployStages = append(t.DeployStages, s)
 	return err
 }
 
+type wtLeg struct {
+	id      string
+	hasPort bool
+	reverse bool
+}
+
+// Use the same override IDs as wattunnel.ValidateTunnelConfig. Direction
+// suffixes are routing hints, while "-rev" is part of the leg ID.
+func wtLegs(expr string) []wtLeg {
+	if expr == "fortress" {
+		expr = "icmp+tcp+tls+wss+udp"
+	}
+	carriers := wattunnel.Carriers()
+	var legs []wtLeg
+	for _, part := range strings.Split(expr, "+") {
+		id, _, _ := strings.Cut(part, ":")
+		base, rev := strings.CutSuffix(id, "-rev")
+		for _, cap := range carriers {
+			if cap.Name == base {
+				legs = append(legs, wtLeg{id: id, hasPort: cap.DefaultPort != 0, reverse: rev})
+				break
+			}
+		}
+	}
+	return legs
+}
+
 // Allocate each port once, including explicit overrides and disabled rows.
 func (p *Panel) allocateWTPorts(ctx context.Context, t *store.WatTunnel) error {
-	tunnels, err := p.DB.ListWatTunnels(ctx)
+	used, err := p.DB.ReservedWTPorts(ctx, t.ID)
 	if err != nil {
 		return err
 	}
-	used := map[int]bool{}
-	for _, other := range tunnels {
-		if other.ID == t.ID {
-			continue
-		}
-		for _, port := range []int{other.TransportPort, other.MetricsPort, other.LocalBindPort, other.WGListenPort} {
-			used[port] = true
-		}
+	if err := t.ReservePorts(used); err != nil {
+		return err
 	}
-	fields := []*int{&t.TransportPort, &t.LocalBindPort, &t.MetricsPort}
-	if t.Purpose == wattunnel.PurposeEdgeTraffic {
-		fields = append(fields, &t.WGListenPort)
+
+	// Stage all allocations separately until every port has been reserved.
+	next := *t
+	next.PerLegPorts = maps.Clone(t.PerLegPorts)
+	fields := []*int{&next.TransportPort, &next.LocalBindPort, &next.MetricsPort}
+	if t.Purpose != wattunnel.PurposeMgmt || t.WGListenPort != 0 {
+		fields = append(fields, &next.WGListenPort)
 	}
-	for _, port := range fields {
-		if *port != 0 {
-			if used[*port] {
-				return fmt.Errorf("%w: port %d already allocated", errWTConflict, *port)
+	free := func(base int) (int, error) {
+		for {
+			port, err := p.DB.NextFreeLocalPort(ctx, base)
+			if err != nil {
+				return 0, err
 			}
-			used[*port] = true
+			if !used[port] {
+				used[port] = true
+				return port, nil
+			}
+			base = port + 1
 		}
 	}
 	for i, port := range fields {
-		if *port != 0 {
+		if *port == 0 {
+			*port, err = free(24000 + 2000*i)
+			if err != nil {
+				return err
+			}
+		}
+	}
+	base := 24000
+	for _, id := range wattunnel.BondPortIDs(t.Carrier) {
+		if next.PerLegPorts[id] != 0 {
 			continue
 		}
-		base := 24000 + 2000*i
-		for {
-			next, e := p.DB.NextFreeLocalPort(ctx, base)
-			if e != nil {
-				return e
-			}
-			if !used[next] {
-				*port = next
-				used[next] = true
-				break
-			}
-			base = next + 1
+		port, err := free(base)
+		if err != nil {
+			return err
 		}
+		if next.PerLegPorts == nil {
+			next.PerLegPorts = make(map[string]int)
+		}
+		next.PerLegPorts[id] = port
+		base = port + 1
 	}
-	if t.PSK == "" {
-		t.PSK = wtPSK()
+	if next.PSK == "" {
+		next.PSK = wtPSK()
 	}
-	t.HasPSK = true
+	next.HasPSK = true
+	*t = next
 	return nil
 }
 
@@ -170,34 +210,38 @@ func wtConfig(t *store.WatTunnel, client bool, peer string, target int) (wattunn
 		c.Mode = wattunnel.ModeClient
 		c.Ports = []string{fmt.Sprintf("%d:%d/%s", t.LocalBindPort, target, proto)}
 	}
-	expr := c.Carrier
-	if expr == "fortress" {
-		expr = "icmp+tcp+tls+wss+udp"
+	legs := wtLegs(c.Carrier)
+	bond := len(legs) > 1
+	if bond {
+		c.PerLegPeers = make(map[string]string)
+		c.PerLegListens = make(map[string]string)
 	}
-	legs := strings.Split(expr, "+")
 	for _, leg := range legs {
-		id, _, _ := strings.Cut(leg, ":")
-		base, rev := strings.CutSuffix(id, "-rev")
-		for _, cap := range wattunnel.Carriers() {
-			if cap.Name != base {
-				continue
+		port := t.TransportPort
+		// Pre-migration tunnels retain their original endpoints until reprovisioned.
+		if bond && t.PerLegPorts[leg.id] != 0 {
+			port = t.PerLegPorts[leg.id]
+		}
+		dial := client != (leg.reverse || c.Reverse)
+		if dial || client && leg.id == "icmp" {
+			addr := peer
+			if leg.hasPort {
+				addr = net.JoinHostPort(peer, strconv.Itoa(port))
 			}
-			dial := client != (rev || c.Reverse)
-			if dial || client && base == "icmp" {
-				addr := peer
-				if cap.DefaultPort != 0 {
-					addr = net.JoinHostPort(peer, strconv.Itoa(t.TransportPort))
-				}
-				if len(legs) == 1 {
-					c.Peer = addr
-				} else {
-					if c.PerLegPeers == nil {
-						c.PerLegPeers = map[string]string{}
-					}
-					c.PerLegPeers[id] = addr
-				}
-			} else if cap.DefaultPort != 0 {
-				c.Listen = fmt.Sprintf(":%d", t.TransportPort)
+			if bond {
+				c.PerLegPeers[leg.id] = addr
+			} else {
+				c.Peer = addr
+			}
+		}
+		// Reverse UDP still binds a socket on the dialing server. Without
+		// an explicit listener every Exit would use the engine default.
+		if leg.hasPort && (!dial || !client && (leg.id == "udp" || leg.id == "udp-rev")) {
+			addr := fmt.Sprintf(":%d", port)
+			if bond {
+				c.PerLegListens[leg.id] = addr
+			} else {
+				c.Listen = addr
 			}
 		}
 	}
@@ -406,6 +450,7 @@ func (p *Panel) wtFailure(ctx context.Context, t, old *store.WatTunnel, err erro
 	stages := t.DeployStages
 	if old != nil {
 		*t = *old
+		t.PerLegPorts = maps.Clone(old.PerLegPorts)
 	} else {
 		t.Enabled = false
 		t.DeployStatus = "failed"
@@ -414,7 +459,10 @@ func (p *Panel) wtFailure(ctx context.Context, t, old *store.WatTunnel, err erro
 	t.LastError, t.DeployStages = msg, stages
 	if t.ID != 0 {
 		_, e := p.DB.SaveWatTunnel(ctx, t)
-		err = errors.Join(errors.New(msg), e)
+		if msg != err.Error() {
+			err = errors.New(msg)
+		}
+		err = errors.Join(err, e)
 	}
 	p.wtEvent(ctx, t, "provision_failed", err)
 	return err
@@ -655,7 +703,7 @@ func (p *Panel) restoreLocalWatTunnels(ctx context.Context) {
 			if n.Local || !n.Enabled || !n.MgmtWT.Enabled || n.EffectiveMgmtMode() != store.MgmtModeWatTunnel {
 				continue
 			}
-			t := mgmtTunnel(n)
+			t := p.committedMgmtTunnel(ctx, n)
 			cfg, e := wtConfig(&t, true, n.Addr, n.APIPort)
 			if e == nil {
 				e = p.WatTunnel.EnsureTunnel(ctx, cfg)

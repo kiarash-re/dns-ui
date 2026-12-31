@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"net"
+	"slices"
 	"strings"
 	"time"
 
@@ -20,6 +21,7 @@ type NodeWTMgmtConfig struct {
 	Carrier       string          `json:"carrier,omitempty"`
 	Reverse       bool            `json:"reverse,omitempty"`
 	TransportPort int             `json:"transport_port,omitempty"`
+	PerLegPorts   map[string]int  `json:"per_leg_ports,omitempty"`
 	LocalBindPort int             `json:"local_bind_port,omitempty"`
 	MetricsPort   int             `json:"metrics_port,omitempty"`
 	FallbackMode  string          `json:"fallback_mode,omitempty"`
@@ -62,6 +64,7 @@ type WatTunnel struct {
 	BondMode        string                  `json:"bond_mode"`
 	Advanced        json.RawMessage         `json:"advanced"`
 	TransportPort   int                     `json:"transport_port"`
+	PerLegPorts     map[string]int          `json:"per_leg_ports,omitempty"`
 	LocalBindPort   int                     `json:"local_bind_port"`
 	MetricsPort     int                     `json:"metrics_port"`
 	PSK             string                  `json:"-"`
@@ -141,7 +144,14 @@ func (c NodeWTMgmtConfig) Validate() error {
 	default:
 		return errors.New("invalid WatTunnel fallback mode")
 	}
+	if err := c.PortConfig().ReservePorts(map[int]bool{}); err != nil {
+		return err
+	}
 	return validateWTOptions(c.Carrier, c.Reverse, c.Advanced, c.TransportPort, c.LocalBindPort, c.MetricsPort)
+}
+
+func (c NodeWTMgmtConfig) PortConfig() WatTunnel {
+	return WatTunnel{Carrier: c.Carrier, TransportPort: c.TransportPort, LocalBindPort: c.LocalBindPort, MetricsPort: c.MetricsPort, PerLegPorts: c.PerLegPorts}
 }
 
 func (t *WatTunnel) normalize() {
@@ -164,9 +174,54 @@ func (t *WatTunnel) normalize() {
 	if t.DeployStages == nil {
 		t.DeployStages = []WTStageResult{}
 	}
+	if t.PerLegPorts == nil {
+		t.PerLegPorts = map[string]int{}
+	}
 	t.Advanced = wtObject(t.Advanced)
 	t.HealthState = wtObject(t.HealthState)
 	t.StatsSnapshot = wtObject(t.StatsSnapshot)
+}
+
+func ValidateWTLegPorts(ports map[string]int) error {
+	for id, port := range ports {
+		if strings.TrimSpace(id) == "" || port < 1 || port > 65535 {
+			return errors.New("WatTunnel leg ports require a leg name and a port between 1 and 65535")
+		}
+	}
+	return nil
+}
+
+var ErrWTConflict = errors.New("WatTunnel conflict")
+
+// ReservePorts validates an allocation against earlier rows in the same set.
+// Unallocated scalar fields and legacy empty leg maps reserve nothing.
+func (t WatTunnel) ReservePorts(used map[int]bool) error {
+	if err := ValidateWTLegPorts(t.PerLegPorts); err != nil {
+		return err
+	}
+	ports := []int{t.TransportPort, t.LocalBindPort, t.MetricsPort, t.WGListenPort}
+	if len(t.PerLegPorts) != 0 {
+		ids := wattunnel.BondPortIDs(t.Carrier)
+		for id, port := range t.PerLegPorts {
+			if !slices.Contains(ids, id) {
+				return errors.New("WatTunnel leg port requires a port-bearing leg in the selected bond")
+			}
+			ports = append(ports, port)
+		}
+	}
+	for _, port := range ports {
+		if port == 0 {
+			continue
+		}
+		if port < 0 || port > 65535 {
+			return errors.New("invalid WatTunnel port")
+		}
+		if used[port] {
+			return fmt.Errorf("%w: port %d already allocated", ErrWTConflict, port)
+		}
+		used[port] = true
+	}
+	return nil
 }
 
 func (t WatTunnel) Validate() error {
@@ -192,13 +247,16 @@ func (t WatTunnel) Validate() error {
 	if t.WGMTU < 0 || t.WGMTU > 65535 || t.DesiredRev < 0 || t.AppliedEntryRev < 0 || t.AppliedExitRev < 0 {
 		return errors.New("invalid WatTunnel MTU or revision")
 	}
+	if err := t.ReservePorts(map[int]bool{}); err != nil {
+		return err
+	}
 	return validateWTOptions(t.Carrier, t.ReverseMode, t.Advanced, t.TransportPort, t.LocalBindPort, t.MetricsPort, t.WGListenPort)
 }
 
 const wtFields = `name,purpose,enabled,entry_node_id,exit_node_id,carrier,reverse_mode,bond_mode,advanced,
 	transport_port,local_bind_port,metrics_port,psk,wg_enabled,wg_iface,wg_subnet,wg_entry_ip,wg_exit_ip,
 	wg_entry_pub,wg_exit_pub,wg_listen_port,wg_mtu,route_table,fwmark,route_slot,desired_rev,
-	applied_entry_rev,applied_exit_rev,deploy_status,deploy_stages,last_error,health_state,stats_snapshot`
+	applied_entry_rev,applied_exit_rev,deploy_status,deploy_stages,last_error,health_state,stats_snapshot,per_leg_ports`
 
 const wtSelect = `SELECT id,` + wtFields + `,created_at,updated_at FROM wattunnel_tunnels`
 
@@ -208,7 +266,7 @@ func scanWatTunnel(row pgx.Row) (*WatTunnel, error) {
 		&t.TransportPort, &t.LocalBindPort, &t.MetricsPort, &t.PSK, &t.WGEnabled, &t.WGIface, &t.WGSubnet, &t.WGEntryIP, &t.WGExitIP,
 		&t.WGEntryPub, &t.WGExitPub, &t.WGListenPort, &t.WGMTU, &t.RouteTable, &t.FWMark, &t.RouteSlot, &t.DesiredRev,
 		&t.AppliedEntryRev, &t.AppliedExitRev, &t.DeployStatus, &t.DeployStages, &t.LastError, &t.HealthState, &t.StatsSnapshot,
-		&t.CreatedAt, &t.UpdatedAt)
+		&t.PerLegPorts, &t.CreatedAt, &t.UpdatedAt)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return nil, ErrNotFound
 	}
@@ -255,21 +313,41 @@ func (d *DB) SaveWatTunnel(ctx context.Context, t *WatTunnel) (int64, error) {
 	args := []any{t.Name, string(t.Purpose), t.Enabled, t.EntryNodeID, t.ExitNodeID, t.Carrier, t.ReverseMode, t.BondMode, string(t.Advanced),
 		t.TransportPort, t.LocalBindPort, t.MetricsPort, t.PSK, t.WGEnabled, t.WGIface, t.WGSubnet, t.WGEntryIP, t.WGExitIP,
 		t.WGEntryPub, t.WGExitPub, t.WGListenPort, t.WGMTU, t.RouteTable, t.FWMark, t.RouteSlot, t.DesiredRev,
-		t.AppliedEntryRev, t.AppliedExitRev, t.DeployStatus, marshalJSON(t.DeployStages), t.LastError, string(t.HealthState), string(t.StatsSnapshot)}
+		t.AppliedEntryRev, t.AppliedExitRev, t.DeployStatus, marshalJSON(t.DeployStages), t.LastError, string(t.HealthState), string(t.StatsSnapshot), marshalJSON(t.PerLegPorts)}
 	const beforeKey = `($1,$2,$3,$4,$5,$6,$7,$8,$9::jsonb,$10,$11,$12,`
-	const afterKey = `,$14,$15,$16,$17,$18,$19,$20,$21,$22,$23,$24,$25,$26,$27,$28,$29,$30::jsonb,$31,$32::jsonb,$33::jsonb)`
+	const afterKey = `,$14,$15,$16,$17,$18,$19,$20,$21,$22,$23,$24,$25,$26,$27,$28,$29,$30::jsonb,$31,$32::jsonb,$33::jsonb,$34::jsonb)`
 	query := `INSERT INTO wattunnel_tunnels (` + wtFields + `) VALUES ` + beforeKey + `$13` + afterKey
 	if t.ID != 0 {
 		// A redacted API round trip must not clear an existing key.
-		query = `UPDATE wattunnel_tunnels SET (` + wtFields + `)=` + beforeKey + `COALESCE(NULLIF($13,''),psk)` + afterKey + `,updated_at=now() WHERE id=$34`
+		query = `UPDATE wattunnel_tunnels SET (` + wtFields + `)=` + beforeKey + `COALESCE(NULLIF($13,''),psk)` + afterKey + `,updated_at=now() WHERE id=$35`
 		args = append(args, t.ID)
 	}
-	err := d.Pool.QueryRow(ctx, query+` RETURNING id,created_at,updated_at,psk`, args...).Scan(&t.ID, &t.CreatedAt, &t.UpdatedAt, &t.PSK)
+	// Serialize the check and write so concurrent disabled edits cannot claim
+	// the same port. Runtime reads can continue during this short transaction.
+	tx, err := d.Pool.Begin(ctx)
+	if err != nil {
+		return 0, err
+	}
+	defer tx.Rollback(ctx)
+	if _, err = tx.Exec(ctx, "LOCK TABLE wattunnel_tunnels IN SHARE ROW EXCLUSIVE MODE"); err != nil {
+		return 0, err
+	}
+	used, err := reservedWTPorts(ctx, tx, t.ID)
+	if err != nil {
+		return 0, err
+	}
+	if err = t.ReservePorts(used); err != nil {
+		return 0, err
+	}
+	err = tx.QueryRow(ctx, query+` RETURNING id,created_at,updated_at,psk`, args...).Scan(&t.ID, &t.CreatedAt, &t.UpdatedAt, &t.PSK)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return 0, ErrNotFound
 	}
 	if err != nil {
 		return 0, uniq(err, "a WatTunnel with this name exists")
+	}
+	if err = tx.Commit(ctx); err != nil {
+		return 0, err
 	}
 	t.HasPSK = t.PSK != ""
 	return t.ID, nil
@@ -348,24 +426,8 @@ func (d *DB) NextFreeLocalPort(ctx context.Context, basePort int) (int, error) {
 	if basePort < 1 || basePort > 65535 {
 		return 0, errors.New("invalid WatTunnel base port")
 	}
-	rows, err := d.Pool.Query(ctx, `SELECT port FROM (
-		SELECT unnest(ARRAY[local_bind_port,metrics_port,transport_port,wg_listen_port]) AS port FROM wattunnel_tunnels
-		UNION ALL SELECT unnest(ARRAY[(mgmt_wt->>'local_bind_port')::int,(mgmt_wt->>'metrics_port')::int,
-			(mgmt_wt->>'transport_port')::int]) FROM nodes WHERE mgmt_wt <> '{}'::jsonb
-	) allocations WHERE port >= $1`, basePort)
+	used, err := d.ReservedWTPorts(ctx, 0)
 	if err != nil {
-		return 0, err
-	}
-	defer rows.Close()
-	used := make(map[int]bool)
-	for rows.Next() {
-		var port int
-		if err := rows.Scan(&port); err != nil {
-			return 0, err
-		}
-		used[port] = true
-	}
-	if err := rows.Err(); err != nil {
 		return 0, err
 	}
 	for port := basePort; port <= 65535; port++ {
@@ -388,4 +450,43 @@ func (d *DB) NextFreeLocalPort(ctx context.Context, basePort int) (int, error) {
 		}
 	}
 	return 0, errors.New("no free WatTunnel loopback port")
+}
+
+// ReservedWTPorts excludes the candidate's previous revision. A management
+// node's cached settings are a fallback when its tunnel row is missing.
+func (d *DB) ReservedWTPorts(ctx context.Context, exceptID int64) (map[int]bool, error) {
+	return reservedWTPorts(ctx, d.Pool, exceptID)
+}
+
+func reservedWTPorts(ctx context.Context, q interface {
+	Query(context.Context, string, ...any) (pgx.Rows, error)
+}, exceptID int64) (map[int]bool, error) {
+	rows, err := q.Query(ctx, `WITH allocations AS (
+		SELECT transport_port, local_bind_port, metrics_port, wg_listen_port, per_leg_ports
+		FROM wattunnel_tunnels WHERE id <> $1
+		UNION ALL
+		SELECT (mgmt_wt->>'transport_port')::int, (mgmt_wt->>'local_bind_port')::int,
+			(mgmt_wt->>'metrics_port')::int, 0, mgmt_wt->'per_leg_ports'
+		FROM nodes n WHERE mgmt_wt <> '{}'::jsonb AND NOT EXISTS (
+			SELECT 1 FROM wattunnel_tunnels t WHERE t.id = (n.mgmt_wt->>'tunnel_id')::bigint
+				AND t.purpose='mgmt' AND t.exit_node_id=n.id)
+	)
+	SELECT unnest(ARRAY[transport_port,local_bind_port,metrics_port,wg_listen_port]) FROM allocations
+	UNION ALL SELECT leg.value::int FROM allocations
+		CROSS JOIN LATERAL jsonb_each_text(NULLIF(per_leg_ports, 'null'::jsonb)) leg`, exceptID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	used := make(map[int]bool)
+	for rows.Next() {
+		var port *int
+		if err := rows.Scan(&port); err != nil {
+			return nil, err
+		}
+		if port != nil && *port != 0 {
+			used[*port] = true
+		}
+	}
+	return used, rows.Err()
 }

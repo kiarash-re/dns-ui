@@ -137,7 +137,7 @@ Presets inject default engine parameters (any explicitly set tunnel field takes 
 | Bonding (`+`) | Supported | **Supported** | `balanced`, `active-backup`, `replicate`, `adaptive` |
 | Reconnection & Auto-Heal | Supported | **Supported** | Engine session recovery + supervised exponential backoff (`2s→5s→15s→30s`) + 30s watchdog |
 | Hardware Auto-Tuning | Supported | **Supported** | Automatic `conns`/`sessions`/window sizing when left `0` |
-| Health, Metrics & Speedtest | Supported | **Supported** | Loopback `127.0.0.1:<port>` `/stats` scraping & `/speedtest` (1–256 MiB) |
+| Health, Metrics, History & Controls | Supported | **Supported** | Loopback `127.0.0.1:<port>` `/stats`, 5-min `/stats/history` sparklines, `/carrier/toggle` per-leg controls, `/speedtest` (1–256 MiB), and `POST /api/v1/wattunnel/benchmark` |
 | Automatic Carrier Testing (`auto-test`) | Supported | **Deferred** | Belongs to upstream CLI manager; operators select carriers explicitly |
 | Scepter RPC / Pairing | Supported | **Disabled** | `pairing: false` forced; DNS-UI mTLS control plane manages both ends |
 | Latch Fallback Listener | Supported | **Disabled** | `latch-port: 0` forced |
@@ -255,7 +255,7 @@ Operators can also manually trigger rollback (`RollbackBinary` / `POST /v1/wattu
 
 ### Backup & Restore
 
-- **Included in PostgreSQL Snapshots (`backup.json`):** `wattunnel_tunnels`, `wattunnel_events`, node fields (`wt_entry`, `wt_exit`, `mgmt_wt`, `mgmt_wt_state`), and group fields (`wt_tunnel_id`, `wt_fail_open`) are backed up and restored atomically (backward-compatible with older snapshots).
+- **Included in PostgreSQL Snapshots (`backup.json`):** `wattunnel_tunnels` (including Migration 22 `per_leg_ports` with collision validation and backward compatibility for legacy empty maps), `wattunnel_events`, node fields (`wt_entry`, `wt_exit`, `mgmt_wt`, `mgmt_wt_state`), and group fields (`wt_tunnel_id`, `wt_fail_open`) are backed up and restored atomically.
 - **Local Node Key Material:** Curve25519 WireGuard private keys reside strictly on each node at `<dataDir>/wattunnel/wg/<iface>.key` (`0600`) and are never exported in API responses or panel backups. Re-provisioning a rebuilt node generates a fresh key pair and syncs the new public key to its peer automatically.
 
 ---
@@ -271,6 +271,14 @@ Operators can also manually trigger rollback (`RollbackBinary` / `POST /v1/wattu
 | **Low throughput / stalled TLS uploads** | Check `ip -d link show dev dnswt<id>` (MTU) and `ethtool -k dnswt<id> \| grep -E 'generic-segmentation\|generic-receive\|tcp-segmentation'` | Verify `gso`/`gro`/`tso` are `off` on `dnswt*` (install `ethtool` if missing), confirm `mss` chain exists in `dns_ui_wt_edge` and `dns_ui_wt_exit`, or lower WG MTU within `1280–1360` |
 | **Foreign `wattun-panel.service` running on host** | `systemctl status wattun-panel` | Stop/disable standalone WatTunnel services if they bind conflicting transport ports; DNS-UI uses only `<dataDir>/wattunnel/bin/wattun` |
 | **Management cutover fails at Stage 4 (Verify)** | Review per-stage report returned by apply (`GET /v1/hello` vs 4 KB `/v1/diag/echo`) | Existing Direct/Xray path stays active automatically; fix carrier firewall/MTU and retry |
+
+---
+
+## Phase 1 (`v1.12.0`) Enhancements
+
+- **Per-Leg Port Allocation (Migration 22):** `wattunnel_tunnels.per_leg_ports JSONB` allocates distinct listening ports for multi-TCP bonded carriers (`fortress`, `tcp+tls`, `tls+wss`, `tls+wss+udp`) and reserves explicit reverse-UDP listeners on shared Exits, preserving allocations across management recovery, restart, rollback, and v2 backups (`Tested`).
+- **Live 5-Minute History & Per-Leg Controls:** Node mTLS (`GET /v1/wattunnel/tunnels/{name}/history`, `POST /v1/wattunnel/tunnels/{name}/carrier-toggle`), Panel REST (`GET /api/v1/wattunnel/tunnels/{id}/history`, `POST /api/v1/wattunnel/tunnels/{id}/carrier-toggle`), and superadmin MCP tools (`get_wattunnel_history`, `toggle_wattunnel_carrier`) power timestamped sparklines and per-leg Mute/Unmute/Toggle controls on `/wattunnel` (`Tested`).
+- **Accurate Management Diagnostics Mode & Transport Benchmark:** `ClientOptions.ModeLabel` reports `"wattunnel"` / `"gre4"` / `"gre6"` in diagnostics traces instead of `"direct"`, and `POST /api/v1/wattunnel/benchmark` (`benchmark_wattunnel` MCP tool + Diagnostics tab UI) compares real Direct/Xray latency against WatTunnel WG egress latency/exit IP and labeled engine stream throughput without fabricating unavailable paths (`Tested`; live Linux field benchmark `Unverified`).
 
 ---
 

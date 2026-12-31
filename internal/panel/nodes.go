@@ -437,7 +437,8 @@ func (p *Panel) managementClient(n *store.Node, mode string) *node.Client {
 	var dial node.DialFunc
 	var host string
 	port := n.EffectiveMgmtPort()
-	switch strings.ToLower(strings.TrimSpace(mode)) {
+	mode = strings.ToLower(strings.TrimSpace(mode))
+	switch mode {
 	case store.MgmtModeWatTunnel:
 		// Only the socket address changes. TLS still pins node-<id> and its current serial.
 		host, port = "127.0.0.1", n.MgmtWT.LocalBindPort
@@ -468,6 +469,7 @@ func (p *Panel) managementClient(n *store.Node, mode string) *node.Client {
 	return node.NewClientWithOptions(id, host, port, p.CA, func(serial string) bool {
 		return p.greCertOK(id, serial)
 	}, dial, node.ClientOptions{
+		ModeLabel:         mode,
 		Protocol:          o.Protocol,
 		ConnectTimeout:    time.Duration(o.ConnectTimeoutMS) * time.Millisecond,
 		RequestTimeout:    time.Duration(o.RequestTimeoutMS) * time.Millisecond,

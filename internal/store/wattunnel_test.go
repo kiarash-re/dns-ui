@@ -88,12 +88,54 @@ func TestWatTunnelValidation(t *testing.T) {
 	}
 }
 
+func TestWatTunnelPerLegPortValidation(t *testing.T) {
+	for _, ports := range []string{`{"":443}`, `{" ":443}`, `{"tcp":0}`, `{"tls":-1}`, `{"tcp":65536}`} {
+		w := store.WatTunnel{Name: "edge", EntryNodeID: 1, ExitNodeID: 2, Carrier: "tcp+tls"}
+		if err := json.Unmarshal([]byte(`{"per_leg_ports":`+ports+`}`), &w); err != nil {
+			t.Fatal(err)
+		}
+		if err := w.Validate(); err == nil {
+			t.Errorf("accepted invalid per_leg_ports %s", ports)
+		}
+	}
+}
+
+func TestWatTunnelPerLegPortPersistence(t *testing.T) {
+	db := store.OpenTestDB(t, func(c *store.Config) { c.ExecMode = "exec" })
+	ctx := t.Context()
+	w := store.WatTunnel{Name: "bond", EntryNodeID: 1, ExitNodeID: 2, Carrier: "tcp+tls"}
+	for _, ports := range []map[string]int{{"tcp": 1, "tls": 65535}, {"tcp": 8443, "tls": 443}, nil} {
+		w.PerLegPorts = ports
+		if _, err := db.SaveWatTunnel(ctx, &w); err != nil {
+			t.Fatal(err)
+		}
+		got, err := db.GetWatTunnel(ctx, w.ID)
+		if err != nil || !reflect.DeepEqual(*got, w) {
+			t.Fatalf("round trip %v: %v", ports, err)
+		}
+		if ports == nil {
+			var empty bool
+			if err := db.Pool.QueryRow(ctx, "SELECT per_leg_ports='{}'::jsonb FROM wattunnel_tunnels WHERE id=$1", w.ID).Scan(&empty); err != nil || !empty {
+				t.Fatalf("nil ports must be stored as an empty object: %v", err)
+			}
+		}
+		if ports["tls"] == 65535 {
+			if _, err := db.NextFreeLocalPort(ctx, 65535); err == nil {
+				t.Fatal("allocated a disabled tunnel's leg port")
+			}
+		}
+	}
+}
+
 func TestWatTunnelMigration(t *testing.T) {
 	ctx := t.Context()
 	db := store.OpenTestDB(t)
 	var migrated bool
 	if err := db.Pool.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM schema_migrations WHERE version=21)`).Scan(&migrated); err != nil || !migrated {
 		t.Fatalf("migration 21 missing: %v", err)
+	}
+	if err := db.Pool.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM schema_migrations WHERE version=22)`).Scan(&migrated); err != nil || !migrated {
+		t.Fatalf("migration 22 missing: %v", err)
 	}
 	var indexes int
 	if err := db.Pool.QueryRow(ctx, `SELECT count(*) FROM pg_indexes WHERE schemaname=current_schema()
@@ -313,6 +355,8 @@ func TestWatTunnelBackupRestore(t *testing.T) {
 		t.Fatal(err)
 	}
 	w := store.WatTunnel{Name: "edge", EntryNodeID: n.ID, ExitNodeID: n.ID + 1, PSK: "tunnel-key", DeployStages: []store.WTStageResult{{Stage: "verify", Status: "ok"}}}
+	w.Carrier = "tcp+tls"
+	w.PerLegPorts = map[string]int{"tcp": 443, "tls": 8443}
 	id, err := db.SaveWatTunnel(ctx, &w)
 	if err != nil {
 		t.Fatal(err)
@@ -350,6 +394,15 @@ func TestWatTunnelBackupRestore(t *testing.T) {
 	if _, err := db.Pool.Exec(ctx, `ALTER TABLE hidden_wt_events RENAME TO wattunnel_events`); err != nil {
 		t.Fatal(err)
 	}
+	if _, err := db.Pool.Exec(ctx, `ALTER TABLE wattunnel_tunnels RENAME COLUMN per_leg_ports TO hidden_ports`); err != nil {
+		t.Fatal(err)
+	}
+	if err := panel.ApplyStagedRestore(p.Dir); err == nil || !strings.Contains(err.Error(), "migration 22") {
+		t.Fatalf("expected migration 22 safeguard: %v", err)
+	}
+	if _, err := db.Pool.Exec(ctx, `ALTER TABLE wattunnel_tunnels RENAME COLUMN hidden_ports TO per_leg_ports`); err != nil {
+		t.Fatal(err)
+	}
 	if err := panel.ApplyStagedRestore(p.Dir); err != nil {
 		t.Fatal(err)
 	}
@@ -366,6 +419,10 @@ func TestWatTunnelBackupRestore(t *testing.T) {
 		t.Fatalf("restored group mismatch: %v", err)
 	}
 	w.ID, w.Name = 0, "next"
+	if _, err := db.SaveWatTunnel(ctx, &w); !errors.Is(err, store.ErrWTConflict) {
+		t.Fatalf("restored ports not reserved: %v", err)
+	}
+	w.PerLegPorts = map[string]int{"tcp": 444, "tls": 8444}
 	if next, err := db.SaveWatTunnel(ctx, &w); err != nil || next <= id {
 		t.Fatalf("tunnel sequence: %d, %v", next, err)
 	}
@@ -387,5 +444,49 @@ func TestWatTunnelBackupRestore(t *testing.T) {
 		AND EXISTS(SELECT 1 FROM nodes WHERE NOT wt_entry AND NOT wt_exit AND mgmt_wt='{}' AND mgmt_wt_state='{}')
 		AND EXISTS(SELECT 1 FROM groups WHERE wt_tunnel_id=0 AND NOT wt_fail_open)`).Scan(&clean); err != nil || !clean {
 		t.Fatalf("legacy snapshot retained WatTunnel data: %v", err)
+	}
+}
+
+func TestWatTunnelDisabledPortReservations(t *testing.T) {
+	db := store.OpenTestDB(t)
+	ctx := t.Context()
+	row := store.WatTunnel{Name: "reserved", Carrier: "tcp+tls", EntryNodeID: 1, ExitNodeID: 2, TransportPort: 4560, PerLegPorts: map[string]int{"tcp": 4561}}
+	if _, err := db.SaveWatTunnel(ctx, &row); err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		name, carrier string
+		ports         map[string]int
+		metrics       int
+	}{
+		{"duplicate", "tcp+tls", map[string]int{"tcp": 4570, "tls": 4570}, 0},
+		{"own scalar", "tcp+tls", map[string]int{"tcp": 4570}, 4570},
+		{"wrong leg", "tcp+tls", map[string]int{"udp": 4571}, 0},
+		{"portless", "fortress", map[string]int{"icmp": 4572}, 0},
+		{"non-bond", "udp", map[string]int{"udp": 4573}, 0},
+		{"other scalar", "tcp+tls", map[string]int{"tcp": 4560}, 0},
+		{"other leg", "tcp+tls", map[string]int{"tcp": 4561}, 0},
+		{"scalar over leg", "udp", nil, 4561},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			w := store.WatTunnel{Name: tc.name, Carrier: tc.carrier, EntryNodeID: 1, ExitNodeID: 2, MetricsPort: tc.metrics, PerLegPorts: tc.ports}
+			if _, err := db.SaveWatTunnel(ctx, &w); err == nil {
+				t.Errorf("saved invalid disabled row %s", tc.name)
+			}
+		})
+	}
+}
+
+func TestWatTunnelNodeLegFallbackReservation(t *testing.T) {
+	db := store.OpenTestDB(t)
+	var c store.NodeWTMgmtConfig
+	if err := json.Unmarshal([]byte(`{"carrier":"tcp+tls","per_leg_ports":{"tls":65535}}`), &c); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.SaveNode(&store.Node{Name: "fallback", MgmtWT: c}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.NextFreeLocalPort(t.Context(), 65535); err == nil {
+		t.Error("allocated fallback management leg port")
 	}
 }

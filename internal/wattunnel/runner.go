@@ -8,9 +8,11 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"net/url"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"regexp"
 	"runtime"
 	"slices"
 	"strconv"
@@ -21,6 +23,16 @@ import (
 )
 
 const maxLogLines = 500
+
+var carrierIDPattern = regexp.MustCompile(`^[a-zA-Z0-9][a-zA-Z0-9_:-]{0,63}$`)
+
+// ValidateCarrierID strictly validates a WatTunnel carrier or bonded leg identifier.
+func ValidateCarrierID(carrier string) error {
+	if !carrierIDPattern.MatchString(carrier) {
+		return errors.New("invalid WatTunnel carrier identifier")
+	}
+	return nil
+}
 
 // Manager serializes lifecycle changes, including binary replacement. mu
 // protects snapshots and process exits and is never held while waiting.
@@ -480,6 +492,7 @@ func (m *Manager) TunnelStatus(name string) (TunnelRuntimeStatus, bool) {
 		st.StartedAt, st.UptimeSec = t.started.Unix(), int64(time.Since(t.started).Seconds())
 		if t.stats != nil {
 			copy := *t.stats
+			copy.MutedCarriers = slices.Clone(t.stats.MutedCarriers)
 			st.Stats = &copy
 		}
 	} else if t.cancel != nil {
@@ -553,6 +566,17 @@ func (m *Manager) fetchMetrics(ctx context.Context, name, path string, dst any) 
 	if err != nil {
 		return err
 	}
+	var live struct {
+		*LiveStats
+		Carriers []struct {
+			Name  string `json:"name"`
+			Muted bool   `json:"muted"`
+		} `json:"carriers"`
+	}
+	if stats, ok := dst.(*LiveStats); ok {
+		live.LiveStats = stats
+		dst = &live
+	}
 	if len(data) > 4<<20 || !bytes.HasPrefix(bytes.TrimSpace(data), []byte("{")) || json.Unmarshal(data, dst) != nil {
 		return errors.New("invalid wattun metrics response")
 	}
@@ -561,11 +585,19 @@ func (m *Manager) fetchMetrics(ctx context.Context, name, path string, dst any) 
 	if t.cmd != cmd {
 		return errors.New("tunnel changed while reading metrics")
 	}
-	if stats, ok := dst.(*LiveStats); ok {
+	if stats := live.LiveStats; stats != nil {
+		stats.MutedCarriers = nil
+		for _, leg := range live.Carriers {
+			id, dir, suffix := strings.Cut(leg.Name, ":")
+			if leg.Muted && (!suffix || dir == "up" || dir == "down") && !strings.Contains(id, "+") && ValidateCarrierExpr(id, false) == nil {
+				stats.MutedCarriers = append(stats.MutedCarriers, leg.Name)
+			}
+		}
 		for _, s := range []*string{&stats.Version, &stats.FilterProfile.Mode, &stats.FilterProfile.Verdict} {
 			*s = strings.ReplaceAll(*s, key, "[redacted]")
 		}
 		copy := *stats
+		copy.MutedCarriers = slices.Clone(stats.MutedCarriers)
 		t.stats = &copy
 	}
 	return nil
@@ -592,4 +624,195 @@ func (m *Manager) SpeedTest(ctx context.Context, name, dir string, mb int) (map[
 		return nil, err
 	}
 	return result, nil
+}
+
+func decodeHistoryPayload(data []byte) ([]HistorySample, error) {
+	trimmed := bytes.TrimSpace(data)
+	switch {
+	case bytes.HasPrefix(trimmed, []byte("[")):
+		var samples []HistorySample
+		if err := json.Unmarshal(trimmed, &samples); err != nil {
+			return nil, errors.New("invalid wattunnel history response")
+		}
+		if samples == nil {
+			return []HistorySample{}, nil
+		}
+		return samples, nil
+	case bytes.HasPrefix(trimmed, []byte("{")):
+		var wrapped struct {
+			Samples *json.RawMessage `json:"samples"`
+			History *json.RawMessage `json:"history"`
+		}
+		if err := json.Unmarshal(trimmed, &wrapped); err != nil {
+			return nil, errors.New("invalid wattunnel history response")
+		}
+		raw := wrapped.Samples
+		if raw == nil {
+			raw = wrapped.History
+		}
+		if raw == nil {
+			return nil, errors.New("invalid wattunnel history response")
+		}
+		rawBytes := bytes.TrimSpace(*raw)
+		if bytes.Equal(rawBytes, []byte("null")) {
+			return []HistorySample{}, nil
+		}
+		if !bytes.HasPrefix(rawBytes, []byte("[")) {
+			return nil, errors.New("invalid wattunnel history response")
+		}
+		var samples []HistorySample
+		if err := json.Unmarshal(rawBytes, &samples); err != nil {
+			return nil, errors.New("invalid wattunnel history response")
+		}
+		if samples == nil {
+			return []HistorySample{}, nil
+		}
+		return samples, nil
+	default:
+		return nil, errors.New("invalid wattunnel history response")
+	}
+}
+
+func (m *Manager) ScrapeHistory(ctx context.Context, name string) ([]HistorySample, error) {
+	ctx, cancel := context.WithTimeout(ctx, 2*time.Second)
+	defer cancel()
+	m.mu.Lock()
+	t := m.tunnels[name]
+	if t == nil || t.cmd == nil || !validMetrics(t.metrics) {
+		m.mu.Unlock()
+		return nil, errors.New("no running tunnel with loopback metrics")
+	}
+	addr, cmd := t.metrics, t.cmd
+	m.mu.Unlock()
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, "http://"+addr+"/stats/history", nil)
+	if err != nil {
+		return nil, errors.New("wattunnel history request failed")
+	}
+	res, err := m.client.Do(req)
+	if err != nil {
+		return nil, errors.New("wattunnel history request failed")
+	}
+	defer res.Body.Close()
+	if res.StatusCode != http.StatusOK {
+		return nil, fmt.Errorf("wattunnel history returned HTTP %d", res.StatusCode)
+	}
+	data, err := io.ReadAll(io.LimitReader(res.Body, (4<<20)+1))
+	if err != nil {
+		return nil, errors.New("wattunnel history request failed")
+	}
+	if len(data) > 4<<20 {
+		return nil, errors.New("invalid wattunnel history response")
+	}
+	samples, err := decodeHistoryPayload(data)
+	if err != nil {
+		return nil, err
+	}
+	m.mu.Lock()
+	changed := t.cmd != cmd
+	m.mu.Unlock()
+	if changed {
+		return nil, errors.New("tunnel changed while reading metrics")
+	}
+	return samples, nil
+}
+
+func (m *Manager) ToggleCarrier(ctx context.Context, name, carrier string) (CarrierToggleResult, error) {
+	if err := ValidateCarrierID(carrier); err != nil {
+		return CarrierToggleResult{}, err
+	}
+	ctx, cancel := context.WithTimeout(ctx, 2*time.Second)
+	defer cancel()
+	m.mu.Lock()
+	t := m.tunnels[name]
+	if t == nil || t.cmd == nil || !validMetrics(t.metrics) {
+		m.mu.Unlock()
+		return CarrierToggleResult{}, errors.New("no running tunnel with loopback metrics")
+	}
+	addr, cmd := t.metrics, t.cmd
+	m.mu.Unlock()
+	endpoint := "http://" + addr + "/carrier/toggle?carrier=" + url.QueryEscape(carrier)
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, nil)
+	if err != nil {
+		return CarrierToggleResult{}, errors.New("wattunnel carrier toggle request failed")
+	}
+	res, err := m.client.Do(req)
+	if err != nil {
+		return CarrierToggleResult{}, errors.New("wattunnel carrier toggle request failed")
+	}
+	defer res.Body.Close()
+	if res.StatusCode != http.StatusOK {
+		return CarrierToggleResult{}, fmt.Errorf("wattunnel carrier toggle returned HTTP %d", res.StatusCode)
+	}
+	data, err := io.ReadAll(io.LimitReader(res.Body, (1<<20)+1))
+	if err != nil {
+		return CarrierToggleResult{}, errors.New("wattunnel carrier toggle request failed")
+	}
+	if len(data) > 1<<20 {
+		return CarrierToggleResult{}, errToggleResponse
+	}
+	m.mu.Lock()
+	changed := t.cmd != cmd
+	m.mu.Unlock()
+	if changed {
+		return CarrierToggleResult{}, errors.New("tunnel changed while toggling carrier")
+	}
+	return ParseCarrierToggle(carrier, data)
+}
+
+var errToggleResponse = errors.New("invalid wattunnel carrier toggle response")
+
+// ParseCarrierToggle accepts only explicit, consistent outcomes from the engine
+// or a remote node. Never forward their carrier, free-form status or extensions.
+func ParseCarrierToggle(carrier string, data []byte) (CarrierToggleResult, error) {
+	if err := ValidateCarrierID(carrier); err != nil {
+		return CarrierToggleResult{}, err
+	}
+	// Decode fields individually so duplicate keys cannot hide a contradictory
+	// state behind encoding/json's normal last-value-wins behavior.
+	dec := json.NewDecoder(bytes.NewReader(data))
+	if start, err := dec.Token(); err != nil || start != json.Delim('{') {
+		return CarrierToggleResult{}, errToggleResponse
+	}
+	var muted, active bool
+	for dec.More() {
+		field, err := dec.Token()
+		var value json.RawMessage
+		if err != nil || dec.Decode(&value) != nil {
+			return CarrierToggleResult{}, errToggleResponse
+		}
+		switch field {
+		case "muted", "disabled", "active", "enabled":
+			var flag *bool
+			if json.Unmarshal(value, &flag) != nil {
+				return CarrierToggleResult{}, errToggleResponse
+			}
+			if flag == nil {
+				continue
+			}
+			isMuted := *flag == (field == "muted" || field == "disabled")
+			muted, active = muted || isMuted, active || !isMuted
+		case "status", "state":
+			var status string
+			if json.Unmarshal(value, &status) != nil {
+				return CarrierToggleResult{}, errToggleResponse
+			}
+			switch strings.ToLower(status) {
+			case "muted", "disabled":
+				muted = true
+			case "active", "enabled":
+				active = true
+			}
+		}
+	}
+	if end, err := dec.Token(); err != nil || end != json.Delim('}') || len(bytes.TrimSpace(data[dec.InputOffset():])) != 0 {
+		return CarrierToggleResult{}, errToggleResponse
+	}
+	if muted == active {
+		return CarrierToggleResult{}, errToggleResponse
+	}
+	out := CarrierToggleResult{Carrier: carrier, Muted: muted, Status: "active"}
+	if muted {
+		out.Status = "muted"
+	}
+	return out, nil
 }
