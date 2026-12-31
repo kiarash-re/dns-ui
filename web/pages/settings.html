@@ -35,6 +35,15 @@
 .upd-steps li.done{ color:var(--text-2); } .upd-steps li.done::before{ background:var(--text-2); border-color:var(--text-2); }
 .ro{ display:flex; gap:6px; width:100%; }
 .ro .input{ color:var(--text-2); }
+#schedule-fields{ border:0; margin:0; padding:0; min-width:0; }
+.schedule-grid{ display:grid; grid-template-columns:repeat(auto-fit,minmax(min(230px,100%),1fr)); gap:14px; padding-block:4px 16px; }
+.schedule-grid label{ display:flex; flex-direction:column; gap:6px; min-width:0; font-size:var(--fs-sm); }
+.schedule-grid .badge{ margin-inline-start:6px; }
+.schedule-wide{ grid-column:1/-1; }
+.schedule-meta{ display:flex; align-items:center; flex-wrap:wrap; gap:8px; overflow-wrap:anywhere; font-size:var(--fs-sm); }
+.schedule-meta .callout{ width:100%; }
+#schedule-fields .hint{ margin-block:6px 12px; }
+#schedule-fields .btn-row{ padding-bottom:10px; }
 [data-when]{ }
 </style>
 <link rel="stylesheet" href="assets/workspace.css">
@@ -183,6 +192,72 @@
             <div class="set-card">
               <div class="set-row"><div><b>Backup</b><small>One compressed file (.tar.zst) with everything: database, logs, node certificates and settings.</small></div><div class="ctl"><a class="btn btn--primary" href="api/v1/backup" download style="text-decoration:none"><svg class="icon icon-14"><use href="#i-download"></use></svg>Download</a></div></div>
               <div class="set-row"><div><b>Restore</b><small>Replaces everything with the file's contents, then restarts the panel. For a backup sent in parts, choose all parts together.</small></div><div class="ctl"><input type="file" id="rs-file" multiple hidden><button class="btn" id="rs-pick"><svg class="icon icon-14"><use href="#i-upload"></use></svg>Choose files</button></div></div>
+            </div>
+            <div class="set-card">
+              <fieldset id="schedule-fields" disabled aria-labelledby="schedule-title">
+                <div class="set-row">
+                  <div><b id="schedule-title" data-i18n="settings.schedule.title">Scheduled Off-Site Backups</b>
+                    <small><bdi class="mono" dir="ltr">DNSUIENC1</bdi> · <span data-i18n="settings.schedule.recovery"></span></small>
+                  </div>
+                  <label class="switch"><input type="checkbox" id="schedule-enabled" data-i18n-aria="settings.schedule.enable"><i></i></label>
+                </div>
+                <div class="schedule-grid">
+                  <label><span data-i18n="settings.schedule.cadence"></span>
+                    <select class="select" id="schedule-cadence">
+                      <option value="daily" data-i18n="settings.schedule.daily">Daily</option>
+                      <option value="weekly" data-i18n="settings.schedule.weekly">Weekly</option>
+                    </select>
+                  </label>
+                  <label><span data-i18n="settings.schedule.retention">S3 Retention (keep last N)</span>
+                    <input class="input" type="number" dir="ltr" id="schedule-retention" min="1" max="90" required>
+                  </label>
+                  <label class="schedule-wide">
+                    <span><span data-i18n="settings.schedule.passphrase"></span><span class="badge ok" id="schedule-passphrase-set" data-i18n="settings.schedule.configured" hidden></span></span>
+                    <input class="input" type="password" dir="ltr" id="schedule-passphrase" autocomplete="new-password">
+                  </label>
+                </div>
+                <div class="set-row">
+                  <div><b id="schedule-s3-title" data-i18n="settings.schedule.s3"></b></div>
+                  <label class="switch"><input type="checkbox" id="schedule-s3" aria-labelledby="schedule-s3-title" aria-controls="schedule-storage"><i></i></label>
+                </div>
+                <div id="schedule-storage" hidden>
+                  <div class="schedule-grid">
+                    <label><span data-i18n="settings.schedule.endpoint"></span><input class="input mono" dir="ltr" id="schedule-endpoint" type="url" placeholder="https://s3.example.com"></label>
+                    <label><span data-i18n="settings.schedule.region"></span><input class="input mono" dir="ltr" id="schedule-region"></label>
+                    <label><span data-i18n="settings.schedule.bucket"></span><input class="input mono" dir="ltr" id="schedule-bucket"></label>
+                    <label><span data-i18n="settings.schedule.prefix"></span><input class="input mono" dir="ltr" id="schedule-prefix"></label>
+                    <label>
+                      <span><span data-i18n="settings.schedule.access"></span><span class="badge ok" id="schedule-access-set" data-i18n="settings.schedule.configured" hidden></span></span>
+                      <input class="input" dir="ltr" type="password" id="schedule-access" autocomplete="new-password">
+                    </label>
+                    <label>
+                      <span><span data-i18n="settings.schedule.secret"></span><span class="badge ok" id="schedule-secret-set" data-i18n="settings.schedule.configured" hidden></span></span>
+                      <input class="input" dir="ltr" type="password" id="schedule-secret" autocomplete="new-password">
+                    </label>
+                  </div>
+                  <div class="set-row">
+                    <div><span id="schedule-path-label" data-i18n="settings.schedule.pathStyle"></span></div>
+                    <label class="switch"><input type="checkbox" id="schedule-path" aria-labelledby="schedule-path-label"><i></i></label>
+                  </div>
+                </div>
+                <div class="set-row">
+                  <div><b id="schedule-telegram-title" data-i18n="settings.schedule.telegram"></b></div>
+                  <label class="switch"><input type="checkbox" id="schedule-telegram" aria-labelledby="schedule-telegram-title" aria-controls="schedule-chat-row"><i></i></label>
+                </div>
+                <div class="schedule-grid" id="schedule-chat-row" hidden>
+                  <label><span data-i18n="settings.schedule.chat"></span><input class="input mono" dir="ltr" id="schedule-chat"></label>
+                </div>
+                <div class="set-row">
+                  <div><b data-i18n="settings.schedule.last"></b><div class="schedule-meta" role="status" id="schedule-last"></div></div>
+                </div>
+                <div class="btn-row">
+                  <button type="button" class="btn btn--primary" id="schedule-save" data-i18n="settings.schedule.save">Save Schedule</button>
+                  <button type="button" class="btn" id="schedule-test" data-i18n="settings.schedule.test">Test Destination</button>
+                  <button type="button" class="btn" id="schedule-run" data-i18n="settings.schedule.run">Run Backup Now</button>
+                </div>
+                <div class="hint" data-i18n="settings.schedule.savedOnly"></div>
+              </fieldset>
+              <button class="btn" id="schedule-retry" type="button" data-i18n="settings.schedule.retry" hidden></button>
             </div>
           </section>
 

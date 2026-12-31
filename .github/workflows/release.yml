@@ -10,8 +10,7 @@ name: Release
         type: string
         required: true
 
-permissions:
-  contents: write
+permissions: {}
 
 concurrency:
   group: release-${{ inputs.tag || github.ref_name }}
@@ -19,6 +18,11 @@ concurrency:
 
 jobs:
   release:
+    permissions:
+      contents: write
+    outputs:
+      tag: ${{ steps.version.outputs.tag }}
+      latest: ${{ steps.version.outputs.latest }}
     if: github.event_name == 'workflow_dispatch' || !github.event.deleted
     runs-on: ubuntu-latest
     defaults:
@@ -29,11 +33,15 @@ jobs:
 
     steps:
       - name: Validate version as in build.sh
+        id: version
         run: |
           if [[ ! "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.]+)?$ ]]; then
             echo "::error::Expected a version like v1.11.1 or v1.11.1-beta1"
             exit 1
           fi
+          latest=true
+          if [[ "$TAG" == *-* ]]; then latest=false; fi
+          printf 'tag=%s\nlatest=%s\n' "$TAG" "$latest" >> "$GITHUB_OUTPUT"
 
       - uses: actions/checkout@v4
         with:
@@ -103,14 +111,25 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           assets=(dist/dns-ui-linux-amd64 dist/dns-ui-linux-arm64 dist/sha256sums.txt)
+          flags=()
+          if [[ "$TAG" == *-* ]]; then flags+=(--prerelease); fi
           if draft=$(gh release view "$TAG" --json isDraft --jq .isDraft); then
             gh release upload "$TAG" "${assets[@]}" --clobber
             if [[ "$draft" == true ]]; then
-              gh release edit "$TAG" --draft=false
+              gh release edit "$TAG" --draft=false "${flags[@]}"
             fi
           else
-            gh release create "$TAG" "${assets[@]}" --verify-tag --generate-notes
+            gh release create "$TAG" "${assets[@]}" --verify-tag --generate-notes "${flags[@]}"
           fi
 
-          # GITHUB_TOKEN does not trigger docker.yml via release.published.
-          echo "To publish the Docker image, run \`gh workflow run docker.yml -f tag=$TAG -f latest=true\`." >> "$GITHUB_STEP_SUMMARY"
+          echo "The docker job automatically builds and publishes the multi-architecture image for $TAG." >> "$GITHUB_STEP_SUMMARY"
+
+  docker:
+    needs: release
+    permissions:
+      contents: read
+      packages: write
+    uses: ./.github/workflows/docker.yml
+    with:
+      tag: ${{ needs.release.outputs.tag }}
+      latest: ${{ fromJSON(needs.release.outputs.latest) }}

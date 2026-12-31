@@ -325,6 +325,11 @@ func (p *Panel) Run(ctx context.Context) error {
 		defer workersWG.Done()
 		p.runMonitoring(workersCtx)
 	}()
+	workersWG.Add(1)
+	go func() {
+		defer workersWG.Done()
+		p.startBackupScheduler(workersCtx)
+	}()
 	p.DB.DeleteSetting("pending_node_update") // the old one-shot node update
 	p.Log.Info("panel started", "comp", "panel", "port", config.LoadGeneral(p.DB).Port)
 	<-ctx.Done()

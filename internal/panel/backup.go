@@ -19,6 +19,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/Sir-MmD/dns-ui/internal/config"
 	"github.com/Sir-MmD/dns-ui/internal/store"
 	"github.com/jackc/pgx/v5"
 	"github.com/klauspost/compress/zstd"
@@ -1171,6 +1172,9 @@ func (p *Panel) WriteBackup(w io.Writer, password string) error {
 	if err != nil {
 		return fmt.Errorf("database snapshot: %w", err)
 	}
+	if err := prepareBackupSnapshot(snap, password); err != nil {
+		return fmt.Errorf("sanitize snapshot: %w", err)
+	}
 	snapBytes, err := json.Marshal(snap)
 	if err != nil {
 		return fmt.Errorf("encode snapshot: %w", err)
@@ -1255,6 +1259,43 @@ func (p *Panel) WriteBackup(w io.Writer, password string) error {
 	}
 	if enc != nil {
 		return enc.Close()
+	}
+	return nil
+}
+
+// prepareBackupSnapshot strips off-site backup secrets from plaintext (unencrypted)
+// snapshots while preserving them in encrypted DNSUIENC1 backups.
+func prepareBackupSnapshot(snap *backupSnapshot, password string) error {
+	if password != "" || snap == nil {
+		return nil
+	}
+	for i := range snap.Settings {
+		if snap.Settings[i].Key != config.KeyBackupSchedule {
+			continue
+		}
+		trimmed := bytes.TrimSpace(snap.Settings[i].Value)
+		if len(trimmed) == 0 || bytes.Equal(trimmed, []byte("null")) {
+			continue
+		}
+		var obj map[string]any
+		if err := json.Unmarshal(trimmed, &obj); err != nil {
+			return fmt.Errorf("decode %s setting: %w", config.KeyBackupSchedule, err)
+		}
+		delete(obj, "passphrase")
+		if rawS3, ok := obj["s3"]; ok && rawS3 != nil {
+			s3Obj, ok := rawS3.(map[string]any)
+			if !ok {
+				return fmt.Errorf("invalid %s.s3 setting", config.KeyBackupSchedule)
+			}
+			delete(s3Obj, "access_key")
+			delete(s3Obj, "secret_key")
+			obj["s3"] = s3Obj
+		}
+		cleaned, err := json.Marshal(obj)
+		if err != nil {
+			return fmt.Errorf("encode %s setting: %w", config.KeyBackupSchedule, err)
+		}
+		snap.Settings[i].Value = cleaned
 	}
 	return nil
 }

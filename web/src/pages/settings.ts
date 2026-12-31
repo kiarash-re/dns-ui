@@ -1,6 +1,6 @@
 import { runPolicyReviewFlow } from '../policy-review';
 import { alertSummary } from '../alert-summary';
-import { renderRail, $, ago, busy, bytes, closeModals, confirmBox, copyText, currentUser, dateOnly, del, esc, fail, get, icon, openModal, post, put, refreshStatus, start, toast } from '../common';
+import { renderRail, $, ago, busy, bytes, closeModals, confirmBox, copyText, currentUser, dateOnly, dateTime, del, esc, fail, get, icon, openModal, post, put, refreshStatus, start, toast } from '../common';
 import { mountEncryptedDns } from '../encrypted-dns';
 import { mountDNSOverview } from '../node-dns-upstreams';
 import { getLang, t } from '../i18n';
@@ -28,6 +28,153 @@ const inp = (id: string) => $<HTMLInputElement>(id);
 const sel = (id: string) => $<HTMLSelectElement>(id);
 const NAMES: Record<string, [string, string]> = { udp: ['UDP', 'Plain DNS'], tcp: ['TCP', 'Plain DNS'], dot: ['DoT', 'DNS over TLS'], doh: ['DoH', 'DNS over HTTPS'], doq: ['DoQ', 'DNS over QUIC'] };
 
+interface ScheduleFields {
+  enabled: boolean;
+  cadence: string;
+  retention: number;
+  s3: {
+    enabled: boolean; endpoint: string; region: string; bucket: string; prefix: string; path_style: boolean;
+  };
+  telegram: { enabled: boolean; chat_id: string };
+}
+interface ScheduleDraft extends ScheduleFields {
+  passphrase: string;
+  s3: ScheduleFields['s3'] & { access_key: string; secret_key: string };
+}
+interface BackupLastRun {
+  last_run_at?: number; last_status?: string; last_error?: string; last_size_bytes?: number; last_archive_name?: string;
+}
+interface BackupSchedule extends ScheduleFields, BackupLastRun {
+  has_passphrase: boolean;
+  s3: ScheduleFields['s3'] & { has_access_key: boolean; has_secret_key: boolean };
+}
+
+function backupDestinations({ s3, telegram }: ScheduleDraft) {
+  const { access_key, secret_key, ...storage } = s3;
+  return {
+    s3: { ...storage, ...(access_key.trim() && { access_key }), ...(secret_key.trim() && { secret_key }) },
+    telegram,
+  };
+}
+
+export function buildBackupSchedule(draft: ScheduleDraft, hasPassphrase: boolean) {
+  const { passphrase, enabled, cadence, retention } = draft;
+  if (enabled && !hasPassphrase && !passphrase.trim()) throw new Error(t('settings.schedule.required'));
+  if (!Number.isInteger(retention) || retention < 1 || retention > 90) {
+    throw new Error(t('settings.schedule.range'));
+  }
+  // Missing fields preserve stored secrets. Never send a placeholder as a replacement.
+  return {
+    enabled, cadence, retention,
+    ...(passphrase.trim() && { passphrase }),
+    ...backupDestinations(draft),
+  };
+}
+
+export function renderBackupLastRun(run: BackupLastRun): string {
+  const state = run.last_status === 'ok' ? 'ok' : run.last_status === 'failed' || run.last_status === 'error' ? 'failed' : 'never';
+  const tone = { ok: 'ok', failed: 'error', never: 'off' }[state];
+  const mono = (value: string) => '<bdi class="mono" dir="ltr">' + esc(value) + '</bdi>';
+  return '<span class="pill pill--' + tone + '">' + esc(t('settings.schedule.' + state)) + '</span>'
+    + (run.last_run_at ? mono(dateTime(run.last_run_at * 1000)) : '')
+    + (run.last_archive_name ? mono(run.last_archive_name) : '')
+    + (run.last_size_bytes ? mono(bytes(run.last_size_bytes)) : '')
+    + (run.last_error ? '<div class="callout err" dir="auto">' + esc(run.last_error) + '</div>' : '');
+}
+
+export async function mountBackupSchedule() {
+  const path = 'backup/schedule';
+  const fields = $<HTMLFieldSetElement>('schedule-fields');
+  const retry = $('schedule-retry');
+  const input = (key: string) => inp('schedule-' + key);
+  let saved: BackupSchedule | undefined;
+
+  function destinations() {
+    $('schedule-storage').hidden = !input('s3').checked;
+    $('schedule-chat-row').hidden = !input('telegram').checked;
+  }
+  function renderStatus() {
+    if (!saved) return;
+    $('schedule-last').innerHTML = renderBackupLastRun(saved);
+    const configured = { passphrase: saved.has_passphrase, access: saved.s3.has_access_key, secret: saved.s3.has_secret_key };
+    for (const [key, set] of Object.entries(configured)) {
+      $('schedule-' + key + '-set').hidden = !set;
+      input(key).placeholder = set ? t('settings.schedule.keep') : '';
+    }
+  }
+  async function load() {
+    fields.disabled = true;
+    retry.hidden = true;
+    try {
+      saved = await get<BackupSchedule>(path);
+      input('enabled').checked = saved.enabled;
+      sel('schedule-cadence').value = saved.cadence || 'daily';
+      input('retention').value = String(saved.retention || 7);
+      input('s3').checked = saved.s3.enabled;
+      input('path').checked = saved.s3.path_style;
+      for (const key of ['endpoint', 'region', 'bucket', 'prefix'] as const) input(key).value = saved.s3[key] || '';
+      input('telegram').checked = saved.telegram.enabled;
+      input('chat').value = saved.telegram.chat_id || '';
+      destinations();
+      renderStatus();
+      fields.disabled = false;
+    } catch (e) {
+      saved = undefined;
+      retry.hidden = false;
+      fail(e);
+    }
+  }
+  function readDraft(): ScheduleDraft {
+    return {
+      enabled: input('enabled').checked, cadence: sel('schedule-cadence').value,
+      retention: input('retention').valueAsNumber, passphrase: input('passphrase').value,
+      s3: {
+        enabled: input('s3').checked, endpoint: input('endpoint').value.trim(), region: input('region').value.trim(),
+        bucket: input('bucket').value.trim(), prefix: input('prefix').value.trim(), path_style: input('path').checked,
+        access_key: input('access').value, secret_key: input('secret').value,
+      },
+      telegram: { enabled: input('telegram').checked, chat_id: input('chat').value.trim() },
+    };
+  }
+  async function perform(action: 'save' | 'test' | 'run') {
+    if (fields.disabled || !saved) return;
+    fields.disabled = true;
+    const button = $('schedule-' + action);
+    button.classList.toggle('busy', true);
+    try {
+      if (action === 'save') {
+        await put(path, buildBackupSchedule(readDraft(), saved.has_passphrase));
+        for (const key of ['passphrase', 'access', 'secret']) input(key).value = '';
+        toast(t('settings.schedule.saved'));
+        await load();
+      } else {
+        await post(path + '/' + action, action === 'test' ? backupDestinations(readDraft()) : undefined);
+        toast(t(action === 'test' ? 'settings.schedule.tested' : 'settings.schedule.ran'));
+      }
+    } catch (e) {
+      fail(e);
+    } finally {
+      // A failed delivery also changes last-run details. Preserve any unsaved edits.
+      if (action === 'run') {
+        try {
+          saved = await get<BackupSchedule>(path);
+          renderStatus();
+        } catch (e) { fail(e); }
+      }
+      fields.disabled = !saved;
+      button.classList.toggle('busy', false);
+    }
+  }
+  for (const action of ['save', 'test', 'run'] as const) {
+    $('schedule-' + action).addEventListener('click', () => perform(action));
+  }
+  input('s3').addEventListener('change', destinations);
+  input('telegram').addEventListener('change', destinations);
+  retry.addEventListener('click', load);
+  window.addEventListener('dns-ui:lang', renderStatus);
+  await load();
+}
+
 start(async () => {
   // Check role first so resellers only see API tokens + Account without hitting superadmin-only endpoints
   let meObj = currentUser();
@@ -43,9 +190,14 @@ start(async () => {
     });
     document.querySelectorAll<HTMLElement>('[data-super-only]').forEach(el => { el.hidden = true; });
   }
+  let scheduleMounted = false;
   function go(tab: string) {
     if (!superAdmin && tab !== 'api' && tab !== 'account') tab = 'api';
     if (!Array.from(panes).some(p => p.dataset.pane === tab)) tab = superAdmin ? 'general' : 'api';
+    if (tab === 'backup' && !scheduleMounted) {
+      scheduleMounted = true;
+      void mountBackupSchedule();
+    }
     tabs.forEach(b => b.classList.toggle('on', b.getAttribute('data-tab') === tab));
     panes.forEach(p => p.classList.toggle('on', p.getAttribute('data-pane') === tab));
     if (location.hash !== '#' + tab) history.replaceState(null, '', '#' + tab);

@@ -1,14 +1,24 @@
 # Builds the Docker image of a release from its own files (checked against sha256sums.txt)
-# and pushes it to ghcr.io/kiarash-re/dns-ui as the release tag and latest.
+# and pushes it to ghcr.io/kiarash-re/dns-ui as the release tag and optionally latest.
 name: Docker image
 
-on:
+'on':
+  workflow_call:
+    inputs:
+      tag:
+        type: string
+        required: true
+      latest:
+        type: boolean
+        required: false
+        default: false
   release:
     types: [published]
   workflow_dispatch:
     inputs:
       tag:
         description: Release tag, like v0.2.0
+        type: string
         required: true
       latest:
         description: Also tag it latest
@@ -24,12 +34,21 @@ jobs:
     runs-on: ubuntu-latest
     env:
       TAG: ${{ github.event.release.tag_name || inputs.tag }}
-      LATEST: ${{ github.event_name == 'release' || inputs.latest }}
+      LATEST: ${{ (github.event_name == 'release' && !github.event.release.prerelease) || inputs.latest }}
       IMAGE: ghcr.io/kiarash-re/dns-ui
     steps:
+      - name: Validate release tag
+        shell: bash
+        run: |
+          if [[ ! "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.]+)?$ ]]; then
+            echo "::error::Expected a version like v1.11.1 or v1.11.1-beta1"
+            exit 1
+          fi
+
       - uses: actions/checkout@v4
         with:
-          ref: ${{ env.TAG }}
+          ref: refs/tags/${{ env.TAG }}
+          persist-credentials: false
 
       - name: Release files
         env:
@@ -66,9 +85,10 @@ jobs:
 
       - name: Tags
         id: tags
+        shell: bash
         run: |
           tags="$IMAGE:$TAG"
-          if [ "$LATEST" = true ]; then tags="$tags,$IMAGE:latest"; fi
+          if [[ "$LATEST" == true && "$TAG" != *-* ]]; then tags="$tags,$IMAGE:latest"; fi
           echo "tags=$tags" >> "$GITHUB_OUTPUT"
 
       - uses: docker/setup-qemu-action@v3

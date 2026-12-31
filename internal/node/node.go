@@ -22,7 +22,6 @@ import (
 	"net/netip"
 	"net/url"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"runtime"
 	"strconv"
@@ -149,12 +148,15 @@ type ConfigStatus struct {
 
 // Hello is a node's description of itself.
 type Hello struct {
-	WatTunnel         *WatTunnelHelloStatus  `json:"wattunnel,omitempty"`
-	Incidents         []abuse.Decision       `json:"incidents,omitempty"`
-	Admission         []dnssrv.AdmissionStat `json:"admission,omitempty"`
-	L4Standby         bool                   `json:"l4_standby,omitempty"`
-	ListenerTelemetry bool                   `json:"listener_telemetry,omitempty"`
-	DNSBound          []string               `json:"dns_bound,omitempty"`
+	RolledBack         bool                   `json:"rolled_back,omitempty"`
+	LastRollbackReason string                 `json:"last_rollback_reason,omitempty"`
+	RolledBackAt       int64                  `json:"rolled_back_at,omitempty"`
+	WatTunnel          *WatTunnelHelloStatus  `json:"wattunnel,omitempty"`
+	Incidents          []abuse.Decision       `json:"incidents,omitempty"`
+	Admission          []dnssrv.AdmissionStat `json:"admission,omitempty"`
+	L4Standby          bool                   `json:"l4_standby,omitempty"`
+	ListenerTelemetry  bool                   `json:"listener_telemetry,omitempty"`
+	DNSBound           []string               `json:"dns_bound,omitempty"`
 
 	DNSDiagnosticsSupported bool     `json:"dns_diagnostics_supported,omitempty"`
 	AppliedDNSUpstreams     []string `json:"applied_dns_upstreams,omitempty"`
@@ -282,6 +284,8 @@ func Join(dir, token string, port int, insecure bool) (*State, error) {
 
 // Server is a running node.
 type Server struct {
+	updateGate     *updateGate
+	updating       atomic.Bool
 	dir            string
 	state          State
 	log            *slog.Logger
@@ -341,7 +345,24 @@ type Server struct {
 }
 
 // Run starts the node: engine with the last saved config, then the mTLS API.
-func Run(ctx context.Context, dir string, log *slog.Logger) error {
+func Run(ctx context.Context, dir string, log *slog.Logger) (runErr error) {
+	exe, err := os.Executable()
+	if err != nil {
+		return err
+	}
+	gate := &updateGate{dir: dir, exe: exe, running: version.Version, restart: func() { os.Exit(3) }}
+	if err := gate.start(); err != nil {
+		return err
+	}
+	defer func() {
+		reason := "node stopped before startup health check"
+		if runErr != nil {
+			reason = runErr.Error()
+		}
+		if gate.fail(reason) && runErr == nil {
+			runErr = errors.New(reason)
+		}
+	}()
 	nd := filepath.Join(dir, "node")
 	sb, err := os.ReadFile(filepath.Join(nd, "node.json"))
 	if err != nil {
@@ -349,7 +370,7 @@ func Run(ctx context.Context, dir string, log *slog.Logger) error {
 	}
 	logBuf := NewLogBuffer(log.Handler(), defaultLogBufCap)
 	log = slog.New(logBuf)
-	s := &Server{dir: nd, log: log, logBuf: logBuf, started: time.Now()}
+	s := &Server{dir: nd, updateGate: gate, log: log, logBuf: logBuf, started: time.Now()}
 	if err := json.Unmarshal(sb, &s.state); err != nil {
 		return err
 	}
@@ -415,7 +436,14 @@ func Run(ctx context.Context, dir string, log *slog.Logger) error {
 		},
 	}
 	mux := http.NewServeMux()
-	mux.HandleFunc("GET /v1/hello", func(w http.ResponseWriter, r *http.Request) { writeJSON(w, s.hello()) })
+	mux.HandleFunc("GET /v1/hello", func(w http.ResponseWriter, r *http.Request) {
+		h := s.hello()
+		if err := s.updateGate.confirm(h); err != nil {
+			http.Error(w, err.Error(), http.StatusServiceUnavailable)
+			return
+		}
+		writeJSON(w, h)
+	})
 	mux.HandleFunc("PUT /v1/config", s.putConfig)
 	mux.HandleFunc("POST /v1/diag/echo", diagEcho)
 	mux.HandleFunc("POST /v1/diag/config-dryrun", diagConfig)
@@ -657,7 +685,14 @@ func (s *Server) hello() Hello {
 		ApplyErr: applyErr,
 		SaveErr:  saveErr,
 	}
+	var status rollbackStatus
+	if s.updateGate != nil {
+		s.updateGate.mu.Lock()
+		status = s.updateGate.status
+		s.updateGate.mu.Unlock()
+	}
 	return Hello{
+		RolledBack: status.RolledBack, LastRollbackReason: status.LastRollbackReason, RolledBackAt: status.RolledBackAt,
 		L4Standby: true, ListenerTelemetry: true, DNSBound: resolvers.bound,
 		DNSDiagnosticsSupported: true,
 		AppliedDNSUpstreams:     resolvers.dns,
@@ -1759,6 +1794,10 @@ func (s *Server) poll(w http.ResponseWriter, r *http.Request) {
 	var after int64
 	fmt.Sscan(r.URL.Query().Get("after"), &after)
 	p := Poll{Hello: s.hello(), Stats: s.eng.Stats()}
+	if err := s.updateGate.confirm(p.Hello); err != nil {
+		http.Error(w, err.Error(), http.StatusServiceUnavailable)
+		return
+	}
 	if s.dns != nil {
 		p.Leases = s.dns.Affinity.Snapshot(0, true, time.Now())
 	}
@@ -1829,6 +1868,11 @@ func (s *Server) update(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, version.DockerUpdate, 409)
 		return
 	}
+	if !s.updating.CompareAndSwap(false, true) {
+		http.Error(w, "update already running", 409)
+		return
+	}
+	defer s.updating.Store(false)
 	exe, err := os.Executable()
 	if err != nil {
 		http.Error(w, err.Error(), 500)
@@ -1846,32 +1890,8 @@ func (s *Server) update(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, resp.Status, 502)
 		return
 	}
-	tmp := exe + ".new"
-	f, err := os.OpenFile(tmp, os.O_CREATE|os.O_TRUNC|os.O_WRONLY, 0o755)
-	if err != nil {
-		http.Error(w, err.Error(), 500)
-		return
-	}
-	h := sha256.New()
-	if _, err := io.Copy(io.MultiWriter(f, h), resp.Body); err != nil {
-		f.Close()
-		os.Remove(tmp)
+	if err := applySelfUpdate(r.Context(), filepath.Dir(s.dir), exe, resp.Body, want); err != nil {
 		http.Error(w, err.Error(), 502)
-		return
-	}
-	f.Close()
-	if !hmac.Equal(h.Sum(nil), want) {
-		os.Remove(tmp)
-		http.Error(w, "the download does not match the SHA-256 the panel sent", 502)
-		return
-	}
-	if out, err := exec.Command(tmp, "version").CombinedOutput(); err != nil {
-		os.Remove(tmp)
-		http.Error(w, "the new binary does not run: "+strings.TrimSpace(string(out)), 502)
-		return
-	}
-	if err := os.Rename(tmp, exe); err != nil {
-		http.Error(w, err.Error(), 500)
 		return
 	}
 	writeJSON(w, map[string]bool{"ok": true})

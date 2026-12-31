@@ -8,6 +8,15 @@
 <link rel="stylesheet" href="assets/console.css">
 <link rel="stylesheet" href="assets/app.css">
 <style>
+#rolling-status{ margin-bottom:18px; padding:16px 18px; overflow-wrap:anywhere; }
+#rolling-status .callout{ margin-block:8px; }
+.rolling-row{ display:flex; align-items:center; flex-wrap:wrap; gap:8px; font-size:var(--fs-sm); }
+.rolling-row strong{ font-size:var(--fs-base); font-weight:500; }
+.rolling-row .pill{ margin-inline-start:auto; }
+.rolling-list{ max-height:18rem; overflow:auto; padding:0; margin:10px 0 0; list-style:none; }
+.rolling-list li{ border-top:1px solid var(--border); padding-block:9px; }
+.rolling-reason{ color:var(--text-2); flex-basis:100%; }
+.rolling-alert{ border-inline-start:3px solid var(--error); }
 /* Node groups and filters */
 .section{ margin-bottom:24px; }
 .section-head{ display:flex; align-items:baseline; justify-content:space-between; flex-wrap:wrap; gap:10px; margin-bottom:12px; }
@@ -185,11 +194,13 @@
       <div class="head">
         <h1 data-i18n="nodes.title">Nodes</h1>
         <div class="btn-row">
+          <button type="button" class="btn" id="btn-rolling" hidden disabled><svg class="icon icon-14"><use href="#i-download"></use></svg><span data-i18n="nodes.rolling.title">Rolling Fleet Update</span></button>
           <button class="btn" id="btn-update-all" hidden><svg class="icon icon-14"><use href="#i-download"></use></svg><span id="btn-update-all-t">Update all outdated</span></button>
           <button class="btn btn--primary" data-modal="m-node" data-new><svg class="icon icon-14"><use href="#i-plus"></use></svg><span data-i18n="nodes.add_node">Add node</span></button>
         </div>
       </div>
 
+      <section class="set-card" id="rolling-status" aria-live="polite" data-i18n-aria="nodes.rolling.title" hidden></section>
       <div class="toolbar n-toolbar">
         <label class="search"><svg class="icon icon-16"><use href="#i-search"></use></svg><input id="n-q" placeholder="Filter by name or IP" aria-label="Filter nodes" data-i18n-placeholder="nodes.search_placeholder"></label>
         <div class="n-chips" id="n-role-chips">
