@@ -29,6 +29,15 @@ export function tunnelStatusPill(tun: WatTunnel): string {
   return `<span class="pill pill--warn"><span class="dot dot--warn"></span>${esc(t('wt.status.disconnected'))}</span>`;
 }
 
+export function renderNetworkDetails(tun: WatTunnel): string {
+  const endpoint = tun.exit_mode === 'external'
+    ? `<span class="pill pill--accent">${esc(t('wt.external'))}</span><bdi dir="ltr">${esc(tun.external_endpoint || '—')}</bdi>` : '';
+  const subnet = tun.ipv6_enabled
+    ? `<span class="pill pill--off" dir="ltr">IPv6</span><bdi dir="ltr">${esc(tun.ipv6_subnet || '—')}</bdi>`
+      + `<bdi dir="ltr">${esc(tun.wg_entry_ip6 || '—')} → ${esc(tun.wg_exit_ip6 || '—')}</bdi>` : '';
+  return endpoint || subnet ? `<div class="wt-addresses">${endpoint}${subnet}</div>` : '';
+}
+
 export function renderTunnelCards(state: TunnelState) {
   const edgeCount = state.tunnels.filter(x => x.purpose === 'edge_traffic').length;
   const mgmtCount = state.tunnels.filter(x => x.purpose === 'mgmt').length;
@@ -204,9 +213,12 @@ export function renderTunnelCards(state: TunnelState) {
       + `<div class="wt-path ${pathStateCls}">`
       + `<span class="wt-path-node" title="${esc(state.nodeName(tun.entry_node_id))}">${entryFlag}<span>${esc(state.nodeShortName(tun.entry_node_id))}</span></span>`
       + `<span class="wt-path-track"><span class="wt-path-line"></span><span class="wt-path-mid">${midParts}</span><span class="wt-path-line"></span><span class="wt-path-arrow">▶</span></span>`
-      + `<span class="wt-path-node" title="${esc(state.nodeName(tun.exit_node_id))}">${exitFlag}<span>${esc(state.nodeShortName(tun.exit_node_id))}</span></span>`
+      + (tun.exit_mode === 'external'
+        ? `<span class="wt-path-node"><span>${esc(t('wt.external'))}</span></span>`
+        : `<span class="wt-path-node" title="${esc(state.nodeName(tun.exit_node_id))}">${exitFlag}<span>${esc(state.nodeShortName(tun.exit_node_id))}</span></span>`)
       + exitIPHtml
       + `</div>`
+      + renderNetworkDetails(tun)
       + `<div class="wt-layers">${layerStripHtml}</div>`
       + bondedLegsHtml
       + `<div class="wt-telemetry">`
@@ -343,7 +355,7 @@ export function renderTunnels(state: TunnelState) {
     const routeHtml = `<span dir="ltr" style="display:inline-flex;align-items:center;gap:5px;flex-wrap:wrap">`
       + `<span>${esc(state.nodeName(tun.entry_node_id))}</span>`
       + `<span class="muted">→</span>`
-      + `<span>${esc(state.nodeName(tun.exit_node_id))}</span>`
+      + `<span>${esc(tun.exit_mode === 'external' ? t('wt.external') : state.nodeName(tun.exit_node_id))}</span>`
       + `</span>`;
     const carrierExtra = [
       tun.reverse_mode ? 'rev' : '',
@@ -368,7 +380,7 @@ export function renderTunnels(state: TunnelState) {
     return `<tr class="${tun.enabled ? '' : 'off'}">`
       + `<td data-label="${esc(t('wt.tunnels.col_name'))}"><b>${esc(tun.name)}</b>${errLine ? `<div class="wt-err-line" dir="ltr" title="${esc(errLine)}">${esc(errLine)}</div>` : ''}</td>`
       + `<td data-label="${esc(t('wt.tunnels.col_purpose'))}">${purposeTag}</td>`
-      + `<td data-label="${esc(t('wt.tunnels.col_route'))}">${routeHtml}</td>`
+      + `<td data-label="${esc(t('wt.tunnels.col_route'))}">${routeHtml}${renderNetworkDetails(tun)}</td>`
       + `<td data-label="${esc(t('wt.tunnels.col_carrier'))}"><div class="mono" dir="ltr">${esc(tun.carrier || 'auto')}</div>${carrierExtra ? `<div class="muted" style="font-size:calc(11px*var(--fs))">${esc(carrierExtra)}</div>` : ''}</td>`
       + `<td data-label="${esc(t('wt.tunnels.col_wg'))}">${wgCell}</td>`
       + `<td data-label="${esc(t('wt.tunnels.col_status'))}">${tunnelStatusPill(tun)}</td>`

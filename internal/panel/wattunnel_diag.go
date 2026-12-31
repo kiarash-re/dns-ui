@@ -40,6 +40,9 @@ func wtName(t *store.WatTunnel) string {
 }
 
 func (p *Panel) wtRuntimeHost(t *store.WatTunnel, side string) (wtHost, error) {
+	if side == "exit" && t.IsExternalExit() {
+		return wtHost{}, errors.New("external exit is unmanaged; use entry side")
+	}
 	id := t.EntryNodeID
 	if side == "exit" {
 		id = t.ExitNodeID
@@ -156,12 +159,16 @@ func wtConnectivity(ctx context.Context, t *store.WatTunnel, hosts ...wtHost) er
 const wtHandshakeStaleSec = 180
 
 func wtHandshake(st node.WatTunnelStatusResponse, t *store.WatTunnel) bool {
+	exitPub := t.EffectiveExitWGPub()
+	if exitPub == "" {
+		return false
+	}
 	for _, wg := range st.WGInterfaces {
 		if wg.Interface != t.WGIface || !wg.Up {
 			continue
 		}
 		for _, peer := range wg.Peers {
-			if peer.PublicKey == t.WGExitPub && peer.LatestHandshakeUnix > 0 && peer.HandshakeAgeSec >= 0 && peer.HandshakeAgeSec <= wtHandshakeStaleSec {
+			if peer.PublicKey == exitPub && peer.LatestHandshakeUnix > 0 && peer.HandshakeAgeSec >= 0 && peer.HandshakeAgeSec <= wtHandshakeStaleSec {
 				return true
 			}
 		}
@@ -359,16 +366,21 @@ func (p *Panel) refreshWT(ctx context.Context) {
 		if !t.Enabled || t.AppliedEntryRev == 0 || ctx.Err() != nil {
 			continue
 		}
-		a, b := fetch(t.EntryNodeID), fetch(t.ExitNodeID)
+		a := fetch(t.EntryNodeID)
 		runtime, e := wtRuntime(a.st, &t)
-		_, f := wtRuntime(b.st, &t)
+		var bErr, f error
+		if !t.IsExternalExit() {
+			b := fetch(t.ExitNodeID)
+			bErr = b.err
+			_, f = wtRuntime(b.st, &t)
+		}
 		var health wtHealth
 		_ = json.Unmarshal(t.HealthState, &health)
 		prev := health
 		health.Handshake = t.WGEnabled && wtHandshake(a.st, &t)
-		health.Connected = a.err == nil && b.err == nil && e == nil && f == nil && (!t.WGEnabled || health.Handshake)
+		health.Connected = a.err == nil && bErr == nil && e == nil && f == nil && (!t.WGEnabled || health.Handshake)
 		health.Error = ""
-		if issue := errors.Join(a.err, b.err, e, f); issue != nil {
+		if issue := errors.Join(a.err, bErr, e, f); issue != nil {
 			health.Error = wtRedact(issue.Error(), t.PSK)
 		}
 		if health == prev && time.Since(t.UpdatedAt) < 60*time.Second {
@@ -411,6 +423,9 @@ func (p *Panel) diagnoseWT(ctx context.Context, q wtDiagnostic) (any, error) {
 	t, err := p.DB.GetWatTunnel(ctx, q.TunnelID)
 	if err != nil {
 		return nil, err
+	}
+	if t.IsExternalExit() {
+		return p.diagnoseExternalWT(ctx, t, q)
 	}
 	if !t.Enabled {
 		return nil, errors.New("WatTunnel is disabled")
@@ -666,6 +681,9 @@ func wtRedactedConfig(t *store.WatTunnel, entry bool, peer string, target int) (
 }
 
 func (p *Panel) wtInspect(ctx context.Context, t *store.WatTunnel) (map[string]any, error) {
+	if t.IsExternalExit() {
+		return p.wtInspectExternal(ctx, t)
+	}
 	byTunnel, err := p.wtGroupsByTunnel()
 	if err != nil {
 		return nil, err
@@ -764,6 +782,9 @@ type wtCheckReport struct {
 }
 
 func (p *Panel) wtFullCheck(ctx context.Context, t *store.WatTunnel) wtCheckReport {
+	if t.IsExternalExit() {
+		return p.wtFullCheckExternal(ctx, t)
+	}
 	start := time.Now()
 	report := wtCheckReport{OK: true}
 	check := func(name, summary string, run func() (any, error)) {

@@ -1,5 +1,21 @@
 import type { TunnelFormInput, WatTunnel } from './types';
 
+// Only the editor supplies secrets. Preserve the existing key on a blank edit or quick switch.
+function edgeOptions(input: TunnelFormInput | WatTunnel) {
+  const options: Record<string, unknown> = {};
+  if (input.exit_mode) options.exit_mode = input.exit_mode;
+  if (input.exit_mode === 'external') {
+    options.exit_node_id = 0;
+    options.external_endpoint = input.external_endpoint?.trim() || '';
+    options.external_wg_pub = input.external_wg_pub?.trim() || '';
+  }
+  if (input.ipv6_enabled !== undefined) {
+    options.ipv6_enabled = input.ipv6_enabled;
+    if (input.ipv6_enabled) options.ipv6_subnet = input.ipv6_subnet?.trim() || '';
+  }
+  return options;
+}
+
 export function buildTunnelPayload(input: TunnelFormInput, existingAdvanced?: Record<string, any>): Record<string, any> {
   const advanced: Record<string, any> = {};
   if (existingAdvanced && typeof existingAdvanced === 'object') {
@@ -33,6 +49,15 @@ export function buildTunnelPayload(input: TunnelFormInput, existingAdvanced?: Re
     advanced,
   };
   if (!isMgmt) {
+    Object.assign(payload, edgeOptions(input));
+    if (input.exit_mode === 'external') {
+      if (input.wat1_uri?.trim()) payload.wat1_uri = input.wat1_uri.trim();
+      else if (input.psk?.trim()) {
+        // wtEdit accepts credentials only through its validated wat1_uri parser.
+        const params = new URLSearchParams({ endpoint: payload.external_endpoint, psk: input.psk.trim() });
+        payload.wat1_uri = 'wat1:' + params.toString();
+      }
+    }
     payload.wg_mtu = Math.floor(Number(input.wg_mtu) || 1360);
     if (input.auto_enable_roles) payload.auto_enable_roles = true;
   }
@@ -74,6 +99,7 @@ export function buildQuickSwitchPayload(
     advanced,
   };
   if (!isMgmt) {
+    Object.assign(payload, edgeOptions(tun));
     payload.wg_mtu = tun.wg_mtu || 1360;
     if (tun.wg_listen_port) payload.wg_listen_port = tun.wg_listen_port;
   }

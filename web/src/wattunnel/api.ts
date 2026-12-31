@@ -1,4 +1,4 @@
-import { $, get } from '../common';
+import { $, get, post } from '../common';
 import { t } from '../i18n';
 import { renderExits, renderOverview, renderTunnelCards, renderTunnels } from './cards';
 import { hasLiveCarrierMuteState } from './carriers';
@@ -123,4 +123,16 @@ export function startRefreshLoop(state: TunnelState) {
   if (state.refreshTimer) window.clearInterval(state.refreshTimer);
   state.refreshTimer = window.setInterval(() => { void smartTick(state); }, 10000);
   updateRefreshIndicator();
+}
+
+export function parseWatURI(uri: string) {
+  return post<{
+    external_endpoint?: string; endpoint?: string; carrier?: string; reverse_mode?: boolean;
+    transport_port?: number; external_wg_pub?: string; wg_pub?: string; reverse?: boolean;
+    sni?: string; host?: string; path?: string; fingerprint?: string; fake_sni?: string;
+  }>('wattunnel/parse-uri', { uri });
+}
+
+export function externalSnippet(id: number) {
+  return get<{ wattunnel_command: string; wireguard_config: string }>(`wattunnel/tunnels/${id}/external-snippet`);
 }

@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"maps"
 	"net"
+	"net/netip"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -167,7 +168,33 @@ func wtAddress(t *store.WatTunnel) error {
 	t.WGIface = fmt.Sprintf("dnswt%d", t.ID)
 	t.WGEnabled = true
 	t.WGSubnet, t.WGEntryIP, t.WGExitIP, err = wattunnel.AllocateTunnelSubnet(t.ID)
+	if err != nil {
+		return err
+	}
+	if t.IPv6Enabled {
+		if t.IPv6Subnet == "" {
+			t.IPv6Subnet, t.WGEntryIP6, t.WGExitIP6, err = store.AllocateTunnelSubnetIPv6(t.ID)
+		} else {
+			t.IPv6Subnet, t.WGEntryIP6, t.WGExitIP6, err = store.ValidateTunnelSubnetIPv6(t.IPv6Subnet, t.WGEntryIP6, t.WGExitIP6)
+		}
+	}
 	return err
+}
+
+// wtIPv6SpecParams returns normalized IPv6 local/peer addresses and prefix length
+// for a dual-stack tunnel so WGSpec IPv6 fields can be wired without duplicating parsing.
+func wtIPv6SpecParams(t *store.WatTunnel, entry bool) (localIP6, peerIP6 string, prefixLen6 int, enabled bool) {
+	if t == nil || !t.IPv6Enabled || t.IPv6Subnet == "" || t.WGEntryIP6 == "" || t.WGExitIP6 == "" {
+		return "", "", 0, false
+	}
+	p, err := netip.ParsePrefix(t.IPv6Subnet)
+	if err != nil || !p.Addr().Is6() {
+		return "", "", 0, false
+	}
+	if entry {
+		return t.WGEntryIP6, t.WGExitIP6, p.Bits(), true
+	}
+	return t.WGExitIP6, t.WGEntryIP6, p.Bits(), true
 }
 
 // Only tuning options come from advanced. Never accept a replacement
@@ -216,6 +243,15 @@ func wtConfig(t *store.WatTunnel, client bool, peer string, target int) (wattunn
 		c.PerLegPeers = make(map[string]string)
 		c.PerLegListens = make(map[string]string)
 	}
+	external := t.IsExternalExit() && client
+	var extHost, extPort string
+	if external {
+		var splitErr error
+		extHost, extPort, splitErr = net.SplitHostPort(t.ExternalEndpoint)
+		if splitErr != nil || extHost == "" || extPort == "" {
+			return c, errors.New("external WatTunnel endpoint must be host:port")
+		}
+	}
 	for _, leg := range legs {
 		port := t.TransportPort
 		// Pre-migration tunnels retain their original endpoints until reprovisioned.
@@ -224,9 +260,21 @@ func wtConfig(t *store.WatTunnel, client bool, peer string, target int) (wattunn
 		}
 		dial := client != (leg.reverse || c.Reverse)
 		if dial || client && leg.id == "icmp" {
-			addr := peer
-			if leg.hasPort {
-				addr = net.JoinHostPort(peer, strconv.Itoa(port))
+			var addr string
+			if external {
+				addr = extHost
+				if leg.hasPort {
+					if bond && t.PerLegPorts[leg.id] != 0 {
+						addr = net.JoinHostPort(extHost, strconv.Itoa(t.PerLegPorts[leg.id]))
+					} else {
+						addr = net.JoinHostPort(extHost, extPort)
+					}
+				}
+			} else {
+				addr = peer
+				if leg.hasPort {
+					addr = net.JoinHostPort(peer, strconv.Itoa(port))
+				}
 			}
 			if bond {
 				c.PerLegPeers[leg.id] = addr
@@ -257,11 +305,21 @@ func wtRequest(t *store.WatTunnel, entry bool, peer string) (node.WatTunnelEnsur
 	req := node.WatTunnelEnsureRequest{Config: c, Key: t.PSK, WGConfig: &spec}
 	if entry {
 		spec.Role, spec.LocalIP, spec.PeerIP = "entry", t.WGEntryIP, t.WGExitIP
-		spec.Peers = []wattunnel.WGPeerSpec{{PublicKey: t.WGExitPub, Endpoint: fmt.Sprintf("127.0.0.1:%d", t.LocalBindPort), AllowedIPs: []string{"0.0.0.0/0"}, PersistentKeepalive: 25}}
+		allowed := []string{"0.0.0.0/0"}
+		if local6, peer6, bits6, ok := wtIPv6SpecParams(t, true); ok {
+			spec.LocalIP6, spec.PeerIP6, spec.PrefixLen6 = local6, peer6, bits6
+			allowed = append(allowed, "::/0")
+		}
+		spec.Peers = []wattunnel.WGPeerSpec{{PublicKey: t.EffectiveExitWGPub(), Endpoint: fmt.Sprintf("127.0.0.1:%d", t.LocalBindPort), AllowedIPs: allowed, PersistentKeepalive: 25}}
 		req.EdgeRouting = &node.WatTunnelEdgeRouting{Slot: t.RouteSlot, ExitWGIP: t.WGExitIP}
 	} else {
 		spec.Role, spec.LocalIP, spec.PeerIP, spec.ListenPort = "exit", t.WGExitIP, t.WGEntryIP, t.WGListenPort
-		spec.Peers = []wattunnel.WGPeerSpec{{PublicKey: t.WGEntryPub, AllowedIPs: []string{t.WGEntryIP + "/32"}}}
+		allowed := []string{t.WGEntryIP + "/32"}
+		if local6, peer6, bits6, ok := wtIPv6SpecParams(t, false); ok {
+			spec.LocalIP6, spec.PeerIP6, spec.PrefixLen6 = local6, peer6, bits6
+			allowed = append(allowed, t.WGEntryIP6+"/128")
+		}
+		spec.Peers = []wattunnel.WGPeerSpec{{PublicKey: t.WGEntryPub, AllowedIPs: allowed}}
 		req.ExitNetworking = &node.WatTunnelExitNetworking{Enabled: true, EdgeInnerIPs: []string{t.WGEntryIP}}
 	}
 	return req, spec.Validate()
@@ -350,7 +408,11 @@ func (h wtHost) key(ctx context.Context, iface string) (string, error) {
 }
 
 func (h wtHost) ensure(ctx context.Context, t *store.WatTunnel, other wtHost) error {
-	req, err := wtRequest(t, h.n.ID == t.EntryNodeID, other.n.Addr)
+	peer := ""
+	if other.n != nil {
+		peer = other.n.Addr
+	}
+	req, err := wtRequest(t, h.n.ID == t.EntryNodeID, peer)
 	if err != nil {
 		return err
 	}
@@ -371,9 +433,21 @@ func (h wtHost) ensure(ctx context.Context, t *store.WatTunnel, other wtHost) er
 		return err
 	}
 	if req.EdgeRouting != nil {
-		return h.p.WG.ApplyEdgeRouting(ctx, t.RouteSlot, t.WGIface, t.WGExitIP)
+		if err = h.p.WG.ApplyEdgeRouting(ctx, t.RouteSlot, t.WGIface, t.WGExitIP); err != nil {
+			return err
+		}
+		if req.WGConfig != nil && req.WGConfig.LocalIP6 != "" {
+			return h.p.WG.ApplyEdgeRoutingV6(ctx, t.RouteSlot, t.WGIface, t.WGExitIP6)
+		}
+		return nil
 	}
-	return h.p.WG.ApplyExitNetworking(ctx)
+	if err = h.p.WG.ApplyExitNetworking(ctx); err != nil {
+		return err
+	}
+	if req.WGConfig != nil && req.WGConfig.LocalIP6 != "" {
+		return h.p.WG.ApplyExitNATV6(ctx, t.WGIface, t.IPv6Subnet)
+	}
+	return nil
 }
 
 func (h wtHost) remove(ctx context.Context, t *store.WatTunnel, removeKey bool) error {
@@ -390,9 +464,14 @@ func (h wtHost) remove(ctx context.Context, t *store.WatTunnel, removeKey bool) 
 	err := p.WatTunnel.RemoveTunnel(t.WGIface)
 	if h.n.ID == t.EntryNodeID {
 		err = errors.Join(err, p.WG.RemoveEdgeRouting(ctx, t.RouteSlot, t.WGIface))
+		err = errors.Join(err, p.WG.CleanupEdgeRoutingV6(ctx, t.RouteSlot, t.WGIface))
 	}
 	err = errors.Join(err, p.WG.RemoveWG(ctx, t.WGIface))
-	if h.n.ID == t.ExitNodeID && err == nil {
+	isExit := !t.IsExternalExit() && h.n.ID == t.ExitNodeID
+	if isExit {
+		err = errors.Join(err, p.WG.CleanupExitNATV6(ctx, t.WGIface))
+	}
+	if isExit && err == nil {
 		// WGManager regenerates the peer allowlist from the remaining WG specs.
 		all, e := p.DB.ListWatTunnels(ctx)
 		if e != nil {
@@ -427,16 +506,87 @@ func wtValidateNode(n *store.Node, entry, auto bool) error {
 	return nil
 }
 
+// bootstrapExternalWT allocates WGIface, ports, subnets, and the Entry node's
+// WireGuard keypair when saving a disabled external exit tunnel so the operator
+// can copy the real Entry WG public key before activating.
+func (p *Panel) bootstrapExternalWT(t *store.WatTunnel, entry wtHost) error {
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+	if t.WGMTU == 0 {
+		if settings, err := p.wtSettings(); err == nil && settings.DefaultMTU != 0 {
+			t.WGMTU = settings.DefaultMTU
+		} else {
+			t.WGMTU = 1360
+		}
+	}
+	if err := p.allocateWTPorts(ctx, t); err != nil {
+		return err
+	}
+	if t.RouteSlot == 0 {
+		slot, err := p.DB.NextFreeRouteSlot(ctx, t.EntryNodeID)
+		if err != nil {
+			return err
+		}
+		t.RouteSlot = slot
+	}
+	wasNew := t.ID == 0
+	if wasNew {
+		t.DeployStatus = "disabled"
+		if t.EffectiveExitWGPub() == "" {
+			t.WGEnabled = false
+		}
+		if _, err := p.DB.SaveWatTunnel(ctx, t); err != nil {
+			return err
+		}
+	}
+	cleanupNew := func() {
+		if wasNew && t.ID != 0 {
+			_ = p.DB.DeleteWatTunnel(ctx, t.ID)
+			t.ID = 0
+		}
+	}
+	if err := wtAddress(t); err != nil {
+		cleanupNew()
+		return err
+	}
+	if pub := t.EffectiveExitWGPub(); pub != "" {
+		t.WGExitPub = pub
+		t.ExternalWGPub = pub
+	} else {
+		t.WGEnabled = false
+	}
+	if t.WGEntryPub == "" {
+		pub, err := entry.key(ctx, t.WGIface)
+		if err != nil {
+			cleanupNew()
+			return fmt.Errorf("generate Entry WireGuard key: %w", err)
+		}
+		t.WGEntryPub = pub
+	}
+	return nil
+}
+
 func (p *Panel) wtEndpoints(t *store.WatTunnel, auto bool) (wtHost, wtHost, error) {
 	a, err := p.wtHost(t.EntryNodeID)
 	if err != nil {
 		return a, wtHost{}, err
 	}
+	if err = wtValidateNode(a.n, true, auto); err != nil {
+		return a, wtHost{}, err
+	}
+	if t.IsExternalExit() {
+		if err = store.ValidateExternalEndpoint(t.ExternalEndpoint); err != nil {
+			return a, wtHost{}, err
+		}
+		if !t.Enabled && p != nil && p.DB != nil {
+			if err = p.bootstrapExternalWT(t, a); err != nil {
+				return a, wtHost{}, err
+			}
+		}
+		return a, wtHost{}, nil
+	}
 	b, err := p.wtHost(t.ExitNodeID)
 	if err != nil {
-		return a, b, err
-	}
-	if err = wtValidateNode(a.n, true, auto); err != nil {
 		return a, b, err
 	}
 	if err = wtValidateNode(b.n, false, auto); err != nil {
@@ -449,8 +599,13 @@ func (p *Panel) wtFailure(ctx context.Context, t, old *store.WatTunnel, err erro
 	msg := wtRedact(err.Error(), t.PSK)
 	stages := t.DeployStages
 	if old != nil {
+		keepPub := t.IsExternalExit() && old.WGEntryPub == "" && t.WGEntryPub != ""
+		pub := t.WGEntryPub
 		*t = *old
 		t.PerLegPorts = maps.Clone(old.PerLegPorts)
+		if keepPub {
+			t.WGEntryPub = pub
+		}
 	} else {
 		t.Enabled = false
 		t.DeployStatus = "failed"
@@ -469,12 +624,13 @@ func (p *Panel) wtFailure(ctx context.Context, t, old *store.WatTunnel, err erro
 }
 
 // Caller holds wtMu. A replacement keeps the old applied revision and keys
-// until both endpoints and the marked egress probe have succeeded.
+// until both endpoints (or Entry only for external exits) and the marked egress probe have succeeded.
 func (p *Panel) provisionWT(ctx context.Context, t, old *store.WatTunnel, auto bool) (err error) {
 	var entry, exit wtHost
 	var settings wattunnel.CoreSettings
 	var touchedEntry, touchedExit bool
 	var health wtHealth
+	external := t.IsExternalExit()
 	t.DeployStages = nil
 	t.LastError = ""
 	defer func() {
@@ -486,13 +642,18 @@ func (p *Panel) provisionWT(ctx context.Context, t, old *store.WatTunnel, auto b
 		if touchedEntry || touchedExit {
 			rb := wtStage(t, "rollback", func() error {
 				if old != nil && old.Enabled && old.AppliedEntryRev > 0 {
+					if external {
+						return entry.ensure(clean, old, wtHost{})
+					}
 					return errors.Join(exit.ensure(clean, old, entry), entry.ensure(clean, old, exit))
 				}
 				var e error
 				if touchedEntry {
-					e = entry.remove(clean, t, old == nil || old.WGEntryPub == "")
+					// Preserve Entry WG identity across unsuccessful activation attempts
+					// for external exits so the operator can finish remote exit setup.
+					e = entry.remove(clean, t, !external && (old == nil || old.WGEntryPub == ""))
 				}
-				if touchedExit {
+				if touchedExit && !external {
 					e = errors.Join(e, exit.remove(clean, t, old == nil || old.WGExitPub == ""))
 				}
 				return e
@@ -501,101 +662,197 @@ func (p *Panel) provisionWT(ctx context.Context, t, old *store.WatTunnel, auto b
 		}
 		err = p.wtFailure(clean, t, old, err)
 	}()
-	steps := []struct {
+	type wtStep struct {
 		name string
 		run  func() error
-	}{
-		{"validate_nodes", func() error {
-			var e error
-			entry, exit, e = p.wtEndpoints(t, auto)
-			if e != nil {
-				return e
-			}
-			settings, e = p.wtSettings()
-			if e != nil {
-				return e
-			}
-			if !entry.n.WTEntry {
-				entry.n.WTEntry = true
-				if e = p.DB.SaveNode(entry.n); e != nil {
-					return e
-				}
-			}
-			if !exit.n.WTExit {
-				exit.n.WTExit = true
-				if e = p.DB.SaveNode(exit.n); e != nil {
-					return e
-				}
-			}
-			return nil
-		}},
-		{"preflight", func() error { return errors.Join(entry.check(ctx, true), exit.check(ctx, true)) }},
-		{"entry_core", func() error { return entry.ensureCore(ctx, settings) }},
-		{"exit_core", func() error { return exit.ensureCore(ctx, settings) }},
-		{"allocate", func() error {
-			if t.WGMTU == 0 {
-				t.WGMTU = settings.DefaultMTU
-			}
-			if e := p.allocateWTPorts(ctx, t); e != nil {
-				return e
-			}
-			if t.RouteSlot == 0 {
-				slot, e := p.DB.NextFreeRouteSlot(ctx, t.EntryNodeID)
+	}
+	var steps []wtStep
+	if external {
+		steps = []wtStep{
+			{"validate_nodes", func() error {
+				var e error
+				entry, _, e = p.wtEndpoints(t, auto)
 				if e != nil {
 					return e
 				}
-				t.RouteSlot = slot
-			}
-			if t.ID == 0 {
-				t.DeployStatus = "provisioning"
-				if _, e := p.DB.SaveWatTunnel(ctx, t); e != nil {
+				pub := t.EffectiveExitWGPub()
+				if pub == "" {
+					return errors.New("external WireGuard public key is required to deploy an external exit tunnel")
+				}
+				if e = wattunnel.ValidateWGKey(pub); e != nil {
+					return fmt.Errorf("invalid external WireGuard public key: %w", e)
+				}
+				settings, e = p.wtSettings()
+				if e != nil {
 					return e
 				}
-			}
-			if e := wtAddress(t); e != nil {
-				return e
-			}
-			if _, e := wtConfig(t, true, exit.n.Addr, t.WGListenPort); e != nil {
-				return e
-			}
-			if _, e := wtConfig(t, false, entry.n.Addr, t.WGListenPort); e != nil {
-				return e
-			}
-			if old == nil {
-				_, e := p.DB.SaveWatTunnel(ctx, t)
-				return e
-			}
-			return nil
-		}},
-		{"entry_key", func() error { touchedEntry = true; var e error; t.WGEntryPub, e = entry.key(ctx, t.WGIface); return e }},
-		{"exit_key", func() error { touchedExit = true; var e error; t.WGExitPub, e = exit.key(ctx, t.WGIface); return e }},
-		{"exit_server_wireguard_firewall", func() error { return exit.ensure(ctx, t, entry) }},
-		{"entry_client_wireguard_routing", func() error { return entry.ensure(ctx, t, exit) }},
-		{"connectivity", func() error {
-			return wtWait(ctx, 15*time.Second, func(c context.Context) error { return wtConnectivity(c, t, entry, exit) })
-		}},
-		{"wg_handshake", func() error {
-			return wtWait(ctx, 25*time.Second, func(c context.Context) error { return entry.handshake(c, t) })
-		}},
-		{"routing_firewall", func() error {
-			out, e := wtProbe(ctx, t, entry, exit)
-			health = out
-			if e != nil && !out.RoutingOK || !out.FirewallOK {
-				return errors.Join(e, errors.New("verify Edge policy routing and both nftables tables"))
-			}
-			return nil
-		}},
-		{"exit_ip", func() error {
-			if health.ExitIP == "" {
-				return fmt.Errorf("marked exit IP verification failed: %s", health.Error)
-			}
-			return nil
-		}},
-		{"activate", func() error {
-			t.AppliedEntryRev, t.AppliedExitRev, t.DeployStatus = t.DesiredRev, t.DesiredRev, "active"
-			t.HealthState, _ = json.Marshal(health)
-			return nil
-		}},
+				if !entry.n.WTEntry {
+					entry.n.WTEntry = true
+					if e = p.DB.SaveNode(entry.n); e != nil {
+						return e
+					}
+				}
+				return nil
+			}},
+			{"preflight", func() error { return entry.check(ctx, true) }},
+			{"entry_core", func() error { return entry.ensureCore(ctx, settings) }},
+			{"exit_external_skipped", func() error { return nil }},
+			{"allocate", func() error {
+				if t.WGMTU == 0 {
+					t.WGMTU = settings.DefaultMTU
+				}
+				if e := p.allocateWTPorts(ctx, t); e != nil {
+					return e
+				}
+				if t.RouteSlot == 0 {
+					slot, e := p.DB.NextFreeRouteSlot(ctx, t.EntryNodeID)
+					if e != nil {
+						return e
+					}
+					t.RouteSlot = slot
+				}
+				if t.ID == 0 {
+					t.DeployStatus = "provisioning"
+					if _, e := p.DB.SaveWatTunnel(ctx, t); e != nil {
+						return e
+					}
+				}
+				if e := wtAddress(t); e != nil {
+					return e
+				}
+				t.WGExitPub = t.EffectiveExitWGPub()
+				t.ExternalWGPub = t.WGExitPub
+				if _, e := wtConfig(t, true, "", t.WGListenPort); e != nil {
+					return e
+				}
+				if old == nil {
+					_, e := p.DB.SaveWatTunnel(ctx, t)
+					return e
+				}
+				return nil
+			}},
+			{"entry_key", func() error { touchedEntry = true; var e error; t.WGEntryPub, e = entry.key(ctx, t.WGIface); return e }},
+			{"entry_client_wireguard_routing", func() error { return entry.ensure(ctx, t, wtHost{}) }},
+			{"connectivity", func() error {
+				return wtWait(ctx, 15*time.Second, func(c context.Context) error { return wtConnectivity(c, t, entry) })
+			}},
+			{"wg_handshake", func() error {
+				return wtWait(ctx, 25*time.Second, func(c context.Context) error { return entry.handshake(c, t) })
+			}},
+			{"routing_firewall", func() error {
+				out, e := wtProbeEntryOnly(ctx, t, entry)
+				health = out
+				if e != nil && !out.RoutingOK || !out.FirewallOK {
+					return errors.Join(e, errors.New("verify Edge policy routing and edge kill-switch firewall"))
+				}
+				return nil
+			}},
+			{"exit_ip", func() error {
+				if health.ExitIP == "" {
+					return fmt.Errorf("marked exit IP verification failed: %s", health.Error)
+				}
+				return nil
+			}},
+			{"activate", func() error {
+				t.AppliedEntryRev, t.AppliedExitRev, t.DeployStatus = t.DesiredRev, t.DesiredRev, "active"
+				t.HealthState, _ = json.Marshal(health)
+				return nil
+			}},
+		}
+	} else {
+		steps = []wtStep{
+			{"validate_nodes", func() error {
+				var e error
+				entry, exit, e = p.wtEndpoints(t, auto)
+				if e != nil {
+					return e
+				}
+				settings, e = p.wtSettings()
+				if e != nil {
+					return e
+				}
+				if !entry.n.WTEntry {
+					entry.n.WTEntry = true
+					if e = p.DB.SaveNode(entry.n); e != nil {
+						return e
+					}
+				}
+				if !exit.n.WTExit {
+					exit.n.WTExit = true
+					if e = p.DB.SaveNode(exit.n); e != nil {
+						return e
+					}
+				}
+				return nil
+			}},
+			{"preflight", func() error { return errors.Join(entry.check(ctx, true), exit.check(ctx, true)) }},
+			{"entry_core", func() error { return entry.ensureCore(ctx, settings) }},
+			{"exit_core", func() error { return exit.ensureCore(ctx, settings) }},
+			{"allocate", func() error {
+				if t.WGMTU == 0 {
+					t.WGMTU = settings.DefaultMTU
+				}
+				if e := p.allocateWTPorts(ctx, t); e != nil {
+					return e
+				}
+				if t.RouteSlot == 0 {
+					slot, e := p.DB.NextFreeRouteSlot(ctx, t.EntryNodeID)
+					if e != nil {
+						return e
+					}
+					t.RouteSlot = slot
+				}
+				if t.ID == 0 {
+					t.DeployStatus = "provisioning"
+					if _, e := p.DB.SaveWatTunnel(ctx, t); e != nil {
+						return e
+					}
+				}
+				if e := wtAddress(t); e != nil {
+					return e
+				}
+				if _, e := wtConfig(t, true, exit.n.Addr, t.WGListenPort); e != nil {
+					return e
+				}
+				if _, e := wtConfig(t, false, entry.n.Addr, t.WGListenPort); e != nil {
+					return e
+				}
+				if old == nil {
+					_, e := p.DB.SaveWatTunnel(ctx, t)
+					return e
+				}
+				return nil
+			}},
+			{"entry_key", func() error { touchedEntry = true; var e error; t.WGEntryPub, e = entry.key(ctx, t.WGIface); return e }},
+			{"exit_key", func() error { touchedExit = true; var e error; t.WGExitPub, e = exit.key(ctx, t.WGIface); return e }},
+			{"exit_server_wireguard_firewall", func() error { return exit.ensure(ctx, t, entry) }},
+			{"entry_client_wireguard_routing", func() error { return entry.ensure(ctx, t, exit) }},
+			{"connectivity", func() error {
+				return wtWait(ctx, 15*time.Second, func(c context.Context) error { return wtConnectivity(c, t, entry, exit) })
+			}},
+			{"wg_handshake", func() error {
+				return wtWait(ctx, 25*time.Second, func(c context.Context) error { return entry.handshake(c, t) })
+			}},
+			{"routing_firewall", func() error {
+				out, e := wtProbe(ctx, t, entry, exit)
+				health = out
+				if e != nil && !out.RoutingOK || !out.FirewallOK {
+					return errors.Join(e, errors.New("verify Edge policy routing and both nftables tables"))
+				}
+				return nil
+			}},
+			{"exit_ip", func() error {
+				if health.ExitIP == "" {
+					return fmt.Errorf("marked exit IP verification failed: %s", health.Error)
+				}
+				return nil
+			}},
+			{"activate", func() error {
+				t.AppliedEntryRev, t.AppliedExitRev, t.DeployStatus = t.DesiredRev, t.DesiredRev, "active"
+				t.HealthState, _ = json.Marshal(health)
+				return nil
+			}},
+		}
 	}
 	for _, s := range steps {
 		if err = wtStage(t, s.name, s.run); err != nil {
@@ -634,12 +891,15 @@ func (p *Panel) stopWT(ctx context.Context, t *store.WatTunnel, remove bool) err
 	if err != nil {
 		return err
 	}
+	if err = entry.remove(ctx, t, remove); err != nil {
+		return fmt.Errorf("Entry cleanup: %w", err)
+	}
+	if t.IsExternalExit() {
+		return nil
+	}
 	exit, err := p.wtHost(t.ExitNodeID)
 	if err != nil {
 		return err
-	}
-	if err = entry.remove(ctx, t, remove); err != nil {
-		return fmt.Errorf("Entry cleanup: %w", err)
 	}
 	if err = exit.remove(ctx, t, remove); err != nil {
 		return fmt.Errorf("Exit cleanup: %w", err)
@@ -725,6 +985,15 @@ func (p *Panel) restoreLocalWatTunnels(ctx context.Context) {
 		}
 		a, e := p.DB.Node(t.EntryNodeID)
 		if e != nil {
+			continue
+		}
+		if t.IsExternalExit() {
+			if !a.Local {
+				continue
+			}
+			if e = (wtHost{p: p, n: a}).ensure(ctx, t, wtHost{}); e != nil {
+				p.Log.Warn("restore local WatTunnel", "id", t.ID, "err", e)
+			}
 			continue
 		}
 		b, e := p.DB.Node(t.ExitNodeID)

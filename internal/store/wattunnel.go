@@ -7,7 +7,10 @@ import (
 	"errors"
 	"fmt"
 	"net"
+	"net/netip"
+	"regexp"
 	"slices"
+	"strconv"
 	"strings"
 	"time"
 
@@ -52,45 +55,140 @@ type WTStageResult struct {
 	DurationMs int64  `json:"duration_ms,omitempty"`
 }
 
+const (
+	WTExitModeManaged  = "managed"
+	WTExitModeExternal = "external"
+)
+
+var wtHostLabel = regexp.MustCompile(`^[a-zA-Z0-9]([a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?$`)
+
 type WatTunnel struct {
-	ID              int64                   `json:"id"`
-	Name            string                  `json:"name"`
-	Purpose         wattunnel.TunnelPurpose `json:"purpose"`
-	Enabled         bool                    `json:"enabled"`
-	EntryNodeID     int64                   `json:"entry_node_id"`
-	ExitNodeID      int64                   `json:"exit_node_id"`
-	Carrier         string                  `json:"carrier"`
-	ReverseMode     bool                    `json:"reverse_mode"`
-	BondMode        string                  `json:"bond_mode"`
-	Advanced        json.RawMessage         `json:"advanced"`
-	TransportPort   int                     `json:"transport_port"`
-	PerLegPorts     map[string]int          `json:"per_leg_ports,omitempty"`
-	LocalBindPort   int                     `json:"local_bind_port"`
-	MetricsPort     int                     `json:"metrics_port"`
-	PSK             string                  `json:"-"`
-	HasPSK          bool                    `json:"has_psk"`
-	WGEnabled       bool                    `json:"wg_enabled"`
-	WGIface         string                  `json:"wg_iface"`
-	WGSubnet        string                  `json:"wg_subnet"`
-	WGEntryIP       string                  `json:"wg_entry_ip"`
-	WGExitIP        string                  `json:"wg_exit_ip"`
-	WGEntryPub      string                  `json:"wg_entry_pub"`
-	WGExitPub       string                  `json:"wg_exit_pub"`
-	WGListenPort    int                     `json:"wg_listen_port"`
-	WGMTU           int                     `json:"wg_mtu"`
-	RouteTable      int                     `json:"route_table"`
-	FWMark          uint32                  `json:"fwmark"`
-	RouteSlot       int                     `json:"route_slot"`
-	DesiredRev      int64                   `json:"desired_rev"`
-	AppliedEntryRev int64                   `json:"applied_entry_rev"`
-	AppliedExitRev  int64                   `json:"applied_exit_rev"`
-	DeployStatus    string                  `json:"deploy_status"`
-	DeployStages    []WTStageResult         `json:"deploy_stages"`
-	LastError       string                  `json:"last_error"`
-	HealthState     json.RawMessage         `json:"health_state"`
-	StatsSnapshot   json.RawMessage         `json:"stats_snapshot"`
-	CreatedAt       time.Time               `json:"created_at"`
-	UpdatedAt       time.Time               `json:"updated_at"`
+	ID               int64                   `json:"id"`
+	Name             string                  `json:"name"`
+	Purpose          wattunnel.TunnelPurpose `json:"purpose"`
+	Enabled          bool                    `json:"enabled"`
+	EntryNodeID      int64                   `json:"entry_node_id"`
+	ExitNodeID       int64                   `json:"exit_node_id"`
+	ExitMode         string                  `json:"exit_mode"`
+	ExternalEndpoint string                  `json:"external_endpoint,omitempty"`
+	ExternalWGPub    string                  `json:"external_wg_pub,omitempty"`
+	Carrier          string                  `json:"carrier"`
+	ReverseMode      bool                    `json:"reverse_mode"`
+	BondMode         string                  `json:"bond_mode"`
+	Advanced         json.RawMessage         `json:"advanced"`
+	TransportPort    int                     `json:"transport_port"`
+	PerLegPorts      map[string]int          `json:"per_leg_ports,omitempty"`
+	LocalBindPort    int                     `json:"local_bind_port"`
+	MetricsPort      int                     `json:"metrics_port"`
+	PSK              string                  `json:"-"`
+	HasPSK           bool                    `json:"has_psk"`
+	WGEnabled        bool                    `json:"wg_enabled"`
+	WGIface          string                  `json:"wg_iface"`
+	WGSubnet         string                  `json:"wg_subnet"`
+	WGEntryIP        string                  `json:"wg_entry_ip"`
+	WGExitIP         string                  `json:"wg_exit_ip"`
+	IPv6Enabled      bool                    `json:"ipv6_enabled"`
+	IPv6Subnet       string                  `json:"ipv6_subnet,omitempty"`
+	WGEntryIP6       string                  `json:"wg_entry_ip6,omitempty"`
+	WGExitIP6        string                  `json:"wg_exit_ip6,omitempty"`
+	WGEntryPub       string                  `json:"wg_entry_pub"`
+	WGExitPub        string                  `json:"wg_exit_pub"`
+	WGListenPort     int                     `json:"wg_listen_port"`
+	WGMTU            int                     `json:"wg_mtu"`
+	RouteTable       int                     `json:"route_table"`
+	FWMark           uint32                  `json:"fwmark"`
+	RouteSlot        int                     `json:"route_slot"`
+	DesiredRev       int64                   `json:"desired_rev"`
+	AppliedEntryRev  int64                   `json:"applied_entry_rev"`
+	AppliedExitRev   int64                   `json:"applied_exit_rev"`
+	DeployStatus     string                  `json:"deploy_status"`
+	DeployStages     []WTStageResult         `json:"deploy_stages"`
+	LastError        string                  `json:"last_error"`
+	HealthState      json.RawMessage         `json:"health_state"`
+	StatsSnapshot    json.RawMessage         `json:"stats_snapshot"`
+	CreatedAt        time.Time               `json:"created_at"`
+	UpdatedAt        time.Time               `json:"updated_at"`
+}
+
+func (t WatTunnel) IsExternalExit() bool {
+	return strings.EqualFold(strings.TrimSpace(t.ExitMode), WTExitModeExternal)
+}
+
+func (t WatTunnel) EffectiveExitWGPub() string {
+	if t.IsExternalExit() && strings.TrimSpace(t.ExternalWGPub) != "" {
+		return strings.TrimSpace(t.ExternalWGPub)
+	}
+	return strings.TrimSpace(t.WGExitPub)
+}
+
+// ValidateExternalEndpoint validates an external WatTunnel host:port endpoint
+// without spaces, control characters, or unsafe config scalars.
+func ValidateExternalEndpoint(endpoint string) error {
+	if endpoint == "" {
+		return errors.New("external WatTunnel endpoint is required")
+	}
+	if err := wattunnel.SanitizeScalar(endpoint); err != nil {
+		return errors.New("external WatTunnel endpoint contains unsafe characters")
+	}
+	host, portStr, err := net.SplitHostPort(endpoint)
+	if err != nil || host == "" || portStr == "" || portStr[0] == '0' {
+		return errors.New("external WatTunnel endpoint must be host:port")
+	}
+	port, err := strconv.ParseUint(portStr, 10, 16)
+	if err != nil || port == 0 {
+		return errors.New("external WatTunnel endpoint port must be between 1 and 65535")
+	}
+	if net.ParseIP(host) == nil {
+		if len(host) > 253 || strings.Trim(host, ".0123456789") == "" {
+			return errors.New("external WatTunnel endpoint host is invalid")
+		}
+		for _, label := range strings.Split(strings.TrimSuffix(host, "."), ".") {
+			if !wtHostLabel.MatchString(label) {
+				return errors.New("external WatTunnel endpoint host is invalid")
+			}
+		}
+	}
+	return nil
+}
+
+// AllocateTunnelSubnetIPv6 derives a deterministic ULA /126 subnet from tunnel ID:
+// fd14:214:<hex-id>::/126 with exit ::1 and entry ::2.
+func AllocateTunnelSubnetIPv6(tunnelID int64) (cidr, entryIP6, exitIP6 string, err error) {
+	if tunnelID < 1 || tunnelID > 65535 {
+		return "", "", "", errors.New("WatTunnel tunnel ID must be 1..65535 for automatic IPv6 addressing")
+	}
+	var raw [16]byte
+	raw[0], raw[1], raw[2], raw[3] = 0xfd, 0x14, 0x02, 0x14
+	raw[4], raw[5] = byte(tunnelID>>8), byte(tunnelID)
+	base := netip.AddrFrom16(raw)
+	return netip.PrefixFrom(base, 126).String(), base.Next().Next().String(), base.Next().String(), nil
+}
+
+// ValidateTunnelSubnetIPv6 validates an explicit ULA IPv6 subnet and optional entry/exit endpoints.
+// When entryIP6 and exitIP6 are both empty, ::2 (entry) and ::1 (exit) are derived from the prefix.
+func ValidateTunnelSubnetIPv6(cidr, entryIP6, exitIP6 string) (normCIDR, normEntry, normExit string, err error) {
+	p, err := netip.ParsePrefix(strings.TrimSpace(cidr))
+	if err != nil || !p.Addr().Is6() || p.Addr().Is4In6() || p != p.Masked() {
+		return "", "", "", errors.New("IPv6 tunnel subnet must be a canonical IPv6 CIDR")
+	}
+	raw := p.Addr().As16()
+	if raw[0]&0xfe != 0xfc {
+		return "", "", "", errors.New("IPv6 tunnel subnet must be within ULA fc00::/7")
+	}
+	if p.Bits() < 112 || p.Bits() > 126 {
+		return "", "", "", errors.New("IPv6 tunnel subnet prefix length must be between /112 and /126")
+	}
+	entryStr, exitStr := strings.TrimSpace(entryIP6), strings.TrimSpace(exitIP6)
+	if entryStr == "" && exitStr == "" {
+		return p.String(), p.Addr().Next().Next().String(), p.Addr().Next().String(), nil
+	}
+	entry, e1 := netip.ParseAddr(entryStr)
+	exit, e2 := netip.ParseAddr(exitStr)
+	if e1 != nil || e2 != nil || !entry.Is6() || entry.Is4In6() || entry.Zone() != "" || !exit.Is6() || exit.Is4In6() || exit.Zone() != "" ||
+		entry == exit || !p.Contains(entry) || !p.Contains(exit) || entry == p.Addr() || exit == p.Addr() {
+		return "", "", "", errors.New("IPv6 tunnel endpoints must be distinct host addresses within the specified ULA subnet")
+	}
+	return p.String(), entry.String(), exit.String(), nil
 }
 
 type WatTunnelEvent struct {
@@ -158,6 +256,28 @@ func (t *WatTunnel) normalize() {
 	t.Name = strings.TrimSpace(t.Name)
 	if t.Purpose == "" {
 		t.Purpose = wattunnel.PurposeEdgeTraffic
+	}
+	t.ExitMode = strings.ToLower(strings.TrimSpace(t.ExitMode))
+	if t.ExitMode == "" {
+		t.ExitMode = WTExitModeManaged
+	}
+	t.ExternalEndpoint = strings.TrimSpace(t.ExternalEndpoint)
+	t.ExternalWGPub = strings.TrimSpace(t.ExternalWGPub)
+	t.WGExitPub = strings.TrimSpace(t.WGExitPub)
+	if t.ExitMode == WTExitModeExternal {
+		if t.ExternalWGPub != "" && t.WGExitPub == "" {
+			t.WGExitPub = t.ExternalWGPub
+		} else if t.WGExitPub != "" && t.ExternalWGPub == "" {
+			t.ExternalWGPub = t.WGExitPub
+		}
+	}
+	t.IPv6Subnet = strings.TrimSpace(t.IPv6Subnet)
+	t.WGEntryIP6 = strings.TrimSpace(t.WGEntryIP6)
+	t.WGExitIP6 = strings.TrimSpace(t.WGExitIP6)
+	if t.IPv6Subnet != "" {
+		if c, en, ex, err := ValidateTunnelSubnetIPv6(t.IPv6Subnet, t.WGEntryIP6, t.WGExitIP6); err == nil {
+			t.IPv6Subnet, t.WGEntryIP6, t.WGExitIP6 = c, en, ex
+		}
 	}
 	if t.Carrier == "" {
 		t.Carrier = "auto"
@@ -228,18 +348,66 @@ func (t WatTunnel) Validate() error {
 	if strings.TrimSpace(t.Name) == "" {
 		return errors.New("WatTunnel name is required")
 	}
+	mode := strings.ToLower(strings.TrimSpace(t.ExitMode))
+	if mode == "" {
+		mode = WTExitModeManaged
+	}
+	switch mode {
+	case WTExitModeManaged, WTExitModeExternal:
+	default:
+		return errors.New("WatTunnel exit_mode must be managed or external")
+	}
 	switch t.Purpose {
 	case "", wattunnel.PurposeEdgeTraffic:
-		if t.EntryNodeID <= 0 || t.ExitNodeID <= 0 || t.EntryNodeID == t.ExitNodeID {
-			return errors.New("edge tunnel requires distinct entry and exit nodes")
+		if mode == WTExitModeExternal {
+			if t.EntryNodeID <= 0 {
+				return errors.New("external edge tunnel requires a positive entry node ID")
+			}
+			if t.ExitNodeID != 0 {
+				return errors.New("external edge tunnel must have exit_node_id = 0")
+			}
+			if err := ValidateExternalEndpoint(t.ExternalEndpoint); err != nil {
+				return err
+			}
+			extPub := strings.TrimSpace(t.ExternalWGPub)
+			exitPub := strings.TrimSpace(t.WGExitPub)
+			if extPub != "" && exitPub != "" && extPub != exitPub {
+				return errors.New("external_wg_pub and wg_exit_pub must match")
+			}
+			pub := extPub
+			if pub == "" {
+				pub = exitPub
+			}
+			if pub != "" {
+				if err := wattunnel.ValidateWGKey(pub); err != nil {
+					return fmt.Errorf("invalid external WireGuard public key: %w", err)
+				}
+			} else if t.WGEnabled {
+				return errors.New("external edge tunnel with WireGuard requires external_wg_pub")
+			}
+		} else {
+			if t.EntryNodeID <= 0 || t.ExitNodeID <= 0 || t.EntryNodeID == t.ExitNodeID {
+				return errors.New("edge tunnel requires distinct entry and exit nodes")
+			}
 		}
 	case wattunnel.PurposeMgmt:
+		if mode == WTExitModeExternal {
+			return errors.New("management tunnels do not support external exit mode")
+		}
 		// The panel endpoint may be represented by node ID zero.
 		if t.EntryNodeID < 0 || t.ExitNodeID < 0 || t.EntryNodeID == t.ExitNodeID {
 			return errors.New("invalid management tunnel endpoints")
 		}
 	default:
 		return errors.New("invalid WatTunnel purpose")
+	}
+	if strings.TrimSpace(t.IPv6Subnet) != "" || strings.TrimSpace(t.WGEntryIP6) != "" || strings.TrimSpace(t.WGExitIP6) != "" {
+		if strings.TrimSpace(t.IPv6Subnet) == "" {
+			return errors.New("IPv6 tunnel endpoints require ipv6_subnet")
+		}
+		if _, _, _, err := ValidateTunnelSubnetIPv6(t.IPv6Subnet, t.WGEntryIP6, t.WGExitIP6); err != nil {
+			return err
+		}
 	}
 	if t.RouteSlot < 0 || t.RouteSlot > wattunnel.MaxTunnelSlots {
 		return errors.New("invalid WatTunnel route slot")
@@ -256,7 +424,8 @@ func (t WatTunnel) Validate() error {
 const wtFields = `name,purpose,enabled,entry_node_id,exit_node_id,carrier,reverse_mode,bond_mode,advanced,
 	transport_port,local_bind_port,metrics_port,psk,wg_enabled,wg_iface,wg_subnet,wg_entry_ip,wg_exit_ip,
 	wg_entry_pub,wg_exit_pub,wg_listen_port,wg_mtu,route_table,fwmark,route_slot,desired_rev,
-	applied_entry_rev,applied_exit_rev,deploy_status,deploy_stages,last_error,health_state,stats_snapshot,per_leg_ports`
+	applied_entry_rev,applied_exit_rev,deploy_status,deploy_stages,last_error,health_state,stats_snapshot,per_leg_ports,
+	exit_mode,external_endpoint,external_wg_pub,ipv6_enabled,ipv6_subnet,wg_entry_ip6,wg_exit_ip6`
 
 const wtSelect = `SELECT id,` + wtFields + `,created_at,updated_at FROM wattunnel_tunnels`
 
@@ -266,12 +435,16 @@ func scanWatTunnel(row pgx.Row) (*WatTunnel, error) {
 		&t.TransportPort, &t.LocalBindPort, &t.MetricsPort, &t.PSK, &t.WGEnabled, &t.WGIface, &t.WGSubnet, &t.WGEntryIP, &t.WGExitIP,
 		&t.WGEntryPub, &t.WGExitPub, &t.WGListenPort, &t.WGMTU, &t.RouteTable, &t.FWMark, &t.RouteSlot, &t.DesiredRev,
 		&t.AppliedEntryRev, &t.AppliedExitRev, &t.DeployStatus, &t.DeployStages, &t.LastError, &t.HealthState, &t.StatsSnapshot,
-		&t.PerLegPorts, &t.CreatedAt, &t.UpdatedAt)
+		&t.PerLegPorts, &t.ExitMode, &t.ExternalEndpoint, &t.ExternalWGPub, &t.IPv6Enabled, &t.IPv6Subnet, &t.WGEntryIP6, &t.WGExitIP6,
+		&t.CreatedAt, &t.UpdatedAt)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return nil, ErrNotFound
 	}
 	if err != nil {
 		return nil, err
+	}
+	if t.ExitMode == "" {
+		t.ExitMode = WTExitModeManaged
 	}
 	t.HasPSK = t.PSK != ""
 	return &t, nil
@@ -310,16 +483,24 @@ func (d *DB) SaveWatTunnel(ctx context.Context, t *WatTunnel) (int64, error) {
 	if err := t.Validate(); err != nil {
 		return 0, err
 	}
+	if t.ID != 0 && t.IPv6Enabled && t.IPv6Subnet == "" {
+		cidr, entry6, exit6, err := AllocateTunnelSubnetIPv6(t.ID)
+		if err != nil {
+			return 0, err
+		}
+		t.IPv6Subnet, t.WGEntryIP6, t.WGExitIP6 = cidr, entry6, exit6
+	}
 	args := []any{t.Name, string(t.Purpose), t.Enabled, t.EntryNodeID, t.ExitNodeID, t.Carrier, t.ReverseMode, t.BondMode, string(t.Advanced),
 		t.TransportPort, t.LocalBindPort, t.MetricsPort, t.PSK, t.WGEnabled, t.WGIface, t.WGSubnet, t.WGEntryIP, t.WGExitIP,
 		t.WGEntryPub, t.WGExitPub, t.WGListenPort, t.WGMTU, t.RouteTable, t.FWMark, t.RouteSlot, t.DesiredRev,
-		t.AppliedEntryRev, t.AppliedExitRev, t.DeployStatus, marshalJSON(t.DeployStages), t.LastError, string(t.HealthState), string(t.StatsSnapshot), marshalJSON(t.PerLegPorts)}
+		t.AppliedEntryRev, t.AppliedExitRev, t.DeployStatus, marshalJSON(t.DeployStages), t.LastError, string(t.HealthState), string(t.StatsSnapshot), marshalJSON(t.PerLegPorts),
+		t.ExitMode, t.ExternalEndpoint, t.ExternalWGPub, t.IPv6Enabled, t.IPv6Subnet, t.WGEntryIP6, t.WGExitIP6}
 	const beforeKey = `($1,$2,$3,$4,$5,$6,$7,$8,$9::jsonb,$10,$11,$12,`
-	const afterKey = `,$14,$15,$16,$17,$18,$19,$20,$21,$22,$23,$24,$25,$26,$27,$28,$29,$30::jsonb,$31,$32::jsonb,$33::jsonb,$34::jsonb)`
+	const afterKey = `,$14,$15,$16,$17,$18,$19,$20,$21,$22,$23,$24,$25,$26,$27,$28,$29,$30::jsonb,$31,$32::jsonb,$33::jsonb,$34::jsonb,$35,$36,$37,$38,$39,$40,$41)`
 	query := `INSERT INTO wattunnel_tunnels (` + wtFields + `) VALUES ` + beforeKey + `$13` + afterKey
 	if t.ID != 0 {
 		// A redacted API round trip must not clear an existing key.
-		query = `UPDATE wattunnel_tunnels SET (` + wtFields + `)=` + beforeKey + `COALESCE(NULLIF($13,''),psk)` + afterKey + `,updated_at=now() WHERE id=$35`
+		query = `UPDATE wattunnel_tunnels SET (` + wtFields + `)=` + beforeKey + `COALESCE(NULLIF($13,''),psk)` + afterKey + `,updated_at=now() WHERE id=$42`
 		args = append(args, t.ID)
 	}
 	// Serialize the check and write so concurrent disabled edits cannot claim
@@ -345,6 +526,16 @@ func (d *DB) SaveWatTunnel(ctx context.Context, t *WatTunnel) (int64, error) {
 	}
 	if err != nil {
 		return 0, uniq(err, "a WatTunnel with this name exists")
+	}
+	if t.IPv6Enabled && t.IPv6Subnet == "" {
+		cidr, entry6, exit6, err := AllocateTunnelSubnetIPv6(t.ID)
+		if err != nil {
+			return 0, err
+		}
+		if _, err := tx.Exec(ctx, `UPDATE wattunnel_tunnels SET ipv6_subnet=$2, wg_entry_ip6=$3, wg_exit_ip6=$4 WHERE id=$1`, t.ID, cidr, entry6, exit6); err != nil {
+			return 0, err
+		}
+		t.IPv6Subnet, t.WGEntryIP6, t.WGExitIP6 = cidr, entry6, exit6
 	}
 	if err = tx.Commit(ctx); err != nil {
 		return 0, err

@@ -158,6 +158,7 @@ const NAV = [
   ]],
   ['operations', [
     ['automation', 'i-activity', 'automation'],
+    ['federation', 'i-server', 'federation'],
     ['alerts', 'i-send', 'settings#alerts'],
     ['settings', 'i-sliders', 'settings'],
     ['api', 'i-terminal', 'api-docs'],

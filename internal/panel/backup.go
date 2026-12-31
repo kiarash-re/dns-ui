@@ -44,8 +44,10 @@ func BackupName(encrypted bool) string {
 // ---- v2 PostgreSQL snapshot schema ----
 
 type backupSnapshot struct {
-	WatTunnels      []snapWatTunnel      `json:"wattunnel_tunnels,omitempty"`
-	WatTunnelEvents []snapWatTunnelEvent `json:"wattunnel_events,omitempty"`
+	WatTunnels        []snapWatTunnel        `json:"wattunnel_tunnels,omitempty"`
+	WatTunnelEvents   []snapWatTunnelEvent   `json:"wattunnel_events,omitempty"`
+	FederationShards  []snapFederationShard  `json:"federation_shards,omitempty"`
+	FederationClients []snapFederationClient `json:"federation_clients,omitempty"`
 
 	Packetway              packetwayBackup   `json:"packetway,omitempty"`
 	Version                int               `json:"version"`
@@ -142,43 +144,99 @@ type snapWebhook struct {
 
 // Backups must retain provisioning keys. API models deliberately omit them.
 type snapWatTunnel struct {
-	ID              int64           `json:"id"`
-	Name            string          `json:"name"`
-	Purpose         string          `json:"purpose"`
-	Enabled         bool            `json:"enabled"`
-	EntryNodeID     int64           `json:"entry_node_id"`
-	ExitNodeID      int64           `json:"exit_node_id"`
-	Carrier         string          `json:"carrier"`
-	ReverseMode     bool            `json:"reverse_mode"`
-	BondMode        string          `json:"bond_mode"`
-	Advanced        json.RawMessage `json:"advanced"`
-	TransportPort   int             `json:"transport_port"`
-	PerLegPorts     map[string]int  `json:"per_leg_ports"`
-	LocalBindPort   int             `json:"local_bind_port"`
-	MetricsPort     int             `json:"metrics_port"`
-	PSK             string          `json:"psk"`
-	WGEnabled       bool            `json:"wg_enabled"`
-	WGIface         string          `json:"wg_iface"`
-	WGSubnet        string          `json:"wg_subnet"`
-	WGEntryIP       string          `json:"wg_entry_ip"`
-	WGExitIP        string          `json:"wg_exit_ip"`
-	WGEntryPub      string          `json:"wg_entry_pub"`
-	WGExitPub       string          `json:"wg_exit_pub"`
-	WGListenPort    int             `json:"wg_listen_port"`
-	WGMTU           int             `json:"wg_mtu"`
-	RouteTable      int             `json:"route_table"`
-	FWMark          uint32          `json:"fwmark"`
-	RouteSlot       int             `json:"route_slot"`
-	DesiredRev      int64           `json:"desired_rev"`
-	AppliedEntryRev int64           `json:"applied_entry_rev"`
-	AppliedExitRev  int64           `json:"applied_exit_rev"`
-	DeployStatus    string          `json:"deploy_status"`
-	DeployStages    json.RawMessage `json:"deploy_stages"`
-	LastError       string          `json:"last_error"`
-	HealthState     json.RawMessage `json:"health_state"`
-	StatsSnapshot   json.RawMessage `json:"stats_snapshot"`
-	CreatedAt       time.Time       `json:"created_at"`
-	UpdatedAt       time.Time       `json:"updated_at"`
+	ID               int64           `json:"id"`
+	Name             string          `json:"name"`
+	Purpose          string          `json:"purpose"`
+	Enabled          bool            `json:"enabled"`
+	EntryNodeID      int64           `json:"entry_node_id"`
+	ExitNodeID       int64           `json:"exit_node_id"`
+	ExitMode         string          `json:"exit_mode,omitempty"`
+	ExternalEndpoint string          `json:"external_endpoint,omitempty"`
+	ExternalWGPub    string          `json:"external_wg_pub,omitempty"`
+	Carrier          string          `json:"carrier"`
+	ReverseMode      bool            `json:"reverse_mode"`
+	BondMode         string          `json:"bond_mode"`
+	Advanced         json.RawMessage `json:"advanced"`
+	TransportPort    int             `json:"transport_port"`
+	PerLegPorts      map[string]int  `json:"per_leg_ports"`
+	LocalBindPort    int             `json:"local_bind_port"`
+	MetricsPort      int             `json:"metrics_port"`
+	PSK              string          `json:"psk"`
+	WGEnabled        bool            `json:"wg_enabled"`
+	WGIface          string          `json:"wg_iface"`
+	WGSubnet         string          `json:"wg_subnet"`
+	WGEntryIP        string          `json:"wg_entry_ip"`
+	WGExitIP         string          `json:"wg_exit_ip"`
+	IPv6Enabled      bool            `json:"ipv6_enabled,omitempty"`
+	IPv6Subnet       string          `json:"ipv6_subnet,omitempty"`
+	WGEntryIP6       string          `json:"wg_entry_ip6,omitempty"`
+	WGExitIP6        string          `json:"wg_exit_ip6,omitempty"`
+	WGEntryPub       string          `json:"wg_entry_pub"`
+	WGExitPub        string          `json:"wg_exit_pub"`
+	WGListenPort     int             `json:"wg_listen_port"`
+	WGMTU            int             `json:"wg_mtu"`
+	RouteTable       int             `json:"route_table"`
+	FWMark           uint32          `json:"fwmark"`
+	RouteSlot        int             `json:"route_slot"`
+	DesiredRev       int64           `json:"desired_rev"`
+	AppliedEntryRev  int64           `json:"applied_entry_rev"`
+	AppliedExitRev   int64           `json:"applied_exit_rev"`
+	DeployStatus     string          `json:"deploy_status"`
+	DeployStages     json.RawMessage `json:"deploy_stages"`
+	LastError        string          `json:"last_error"`
+	HealthState      json.RawMessage `json:"health_state"`
+	StatsSnapshot    json.RawMessage `json:"stats_snapshot"`
+	CreatedAt        time.Time       `json:"created_at"`
+	UpdatedAt        time.Time       `json:"updated_at"`
+}
+
+// snapWatTunnelRestore serializes all NOT NULL columns explicitly for jsonb_populate_recordset
+// so pre-v2.0 snapshots (where migration 23 fields are omitted) never insert NULLs.
+type snapWatTunnelRestore struct {
+	ID               int64           `json:"id"`
+	Name             string          `json:"name"`
+	Purpose          string          `json:"purpose"`
+	Enabled          bool            `json:"enabled"`
+	EntryNodeID      int64           `json:"entry_node_id"`
+	ExitNodeID       int64           `json:"exit_node_id"`
+	ExitMode         string          `json:"exit_mode"`
+	ExternalEndpoint string          `json:"external_endpoint"`
+	ExternalWGPub    string          `json:"external_wg_pub"`
+	Carrier          string          `json:"carrier"`
+	ReverseMode      bool            `json:"reverse_mode"`
+	BondMode         string          `json:"bond_mode"`
+	Advanced         json.RawMessage `json:"advanced"`
+	TransportPort    int             `json:"transport_port"`
+	PerLegPorts      map[string]int  `json:"per_leg_ports"`
+	LocalBindPort    int             `json:"local_bind_port"`
+	MetricsPort      int             `json:"metrics_port"`
+	PSK              string          `json:"psk"`
+	WGEnabled        bool            `json:"wg_enabled"`
+	WGIface          string          `json:"wg_iface"`
+	WGSubnet         string          `json:"wg_subnet"`
+	WGEntryIP        string          `json:"wg_entry_ip"`
+	WGExitIP         string          `json:"wg_exit_ip"`
+	IPv6Enabled      bool            `json:"ipv6_enabled"`
+	IPv6Subnet       string          `json:"ipv6_subnet"`
+	WGEntryIP6       string          `json:"wg_entry_ip6"`
+	WGExitIP6        string          `json:"wg_exit_ip6"`
+	WGEntryPub       string          `json:"wg_entry_pub"`
+	WGExitPub        string          `json:"wg_exit_pub"`
+	WGListenPort     int             `json:"wg_listen_port"`
+	WGMTU            int             `json:"wg_mtu"`
+	RouteTable       int             `json:"route_table"`
+	FWMark           uint32          `json:"fwmark"`
+	RouteSlot        int             `json:"route_slot"`
+	DesiredRev       int64           `json:"desired_rev"`
+	AppliedEntryRev  int64           `json:"applied_entry_rev"`
+	AppliedExitRev   int64           `json:"applied_exit_rev"`
+	DeployStatus     string          `json:"deploy_status"`
+	DeployStages     json.RawMessage `json:"deploy_stages"`
+	LastError        string          `json:"last_error"`
+	HealthState      json.RawMessage `json:"health_state"`
+	StatsSnapshot    json.RawMessage `json:"stats_snapshot"`
+	CreatedAt        time.Time       `json:"created_at"`
+	UpdatedAt        time.Time       `json:"updated_at"`
 }
 
 type snapWatTunnelEvent struct {
@@ -189,6 +247,40 @@ type snapWatTunnelEvent struct {
 	Action   string          `json:"action"`
 	Message  string          `json:"message"`
 	Detail   json.RawMessage `json:"detail"`
+}
+
+type snapFederationShard struct {
+	ID                int64      `json:"id"`
+	Name              string     `json:"name"`
+	BaseURL           string     `json:"base_url"`
+	APITokenEnc       string     `json:"api_token_enc"`
+	Region            string     `json:"region"`
+	Enabled           bool       `json:"enabled"`
+	MaxClients        int        `json:"max_clients"`
+	Weight            int        `json:"weight"`
+	LastStatus        string     `json:"last_status"`
+	LastError         string     `json:"last_error"`
+	LastLatencyMS     float64    `json:"last_latency_ms"`
+	LastClients       int        `json:"last_clients"`
+	LastActiveClients int        `json:"last_active_clients"`
+	LastVersion       string     `json:"last_version"`
+	LastCheckedAt     *time.Time `json:"last_checked_at,omitempty"`
+	CreatedAt         time.Time  `json:"created_at"`
+	UpdatedAt         time.Time  `json:"updated_at"`
+}
+
+type snapFederationClient struct {
+	ID             int64     `json:"id"`
+	ExternalID     string    `json:"external_id"`
+	ShardID        int64     `json:"shard_id"`
+	RemoteClientID int64     `json:"remote_client_id"`
+	Username       string    `json:"username"`
+	PlanName       string    `json:"plan_name"`
+	Status         string    `json:"status"`
+	IdempotencyKey string    `json:"idempotency_key"`
+	RequestHash    string    `json:"request_hash"`
+	CreatedAt      time.Time `json:"created_at"`
+	UpdatedAt      time.Time `json:"updated_at"`
 }
 
 type snapNode struct {
@@ -494,6 +586,44 @@ func (p *Panel) exportSnapshot(ctx context.Context) (*backupSnapshot, error) {
 		return nil, fmt.Errorf("wattunnel_events: %w", err)
 	}
 
+	// federation_shards
+	rows, err = tx.Query(ctx, `SELECT id, name, base_url, api_token_enc, region, enabled, max_clients, weight, last_status, last_error, last_latency_ms, last_clients, last_active_clients, last_version, last_checked_at, created_at, updated_at FROM federation_shards ORDER BY id`)
+	if err != nil {
+		return nil, fmt.Errorf("federation_shards: %w", err)
+	}
+	for rows.Next() {
+		var r snapFederationShard
+		if err := rows.Scan(&r.ID, &r.Name, &r.BaseURL, &r.APITokenEnc, &r.Region, &r.Enabled, &r.MaxClients, &r.Weight, &r.LastStatus, &r.LastError, &r.LastLatencyMS, &r.LastClients, &r.LastActiveClients, &r.LastVersion, &r.LastCheckedAt, &r.CreatedAt, &r.UpdatedAt); err != nil {
+			rows.Close()
+			return nil, err
+		}
+		snap.FederationShards = append(snap.FederationShards, r)
+	}
+	if err := rows.Err(); err != nil {
+		rows.Close()
+		return nil, err
+	}
+	rows.Close()
+
+	// federation_clients
+	rows, err = tx.Query(ctx, `SELECT id, external_id, shard_id, remote_client_id, username, plan_name, status, idempotency_key, request_hash, created_at, updated_at FROM federation_clients ORDER BY id`)
+	if err != nil {
+		return nil, fmt.Errorf("federation_clients: %w", err)
+	}
+	for rows.Next() {
+		var r snapFederationClient
+		if err := rows.Scan(&r.ID, &r.ExternalID, &r.ShardID, &r.RemoteClientID, &r.Username, &r.PlanName, &r.Status, &r.IdempotencyKey, &r.RequestHash, &r.CreatedAt, &r.UpdatedAt); err != nil {
+			rows.Close()
+			return nil, err
+		}
+		snap.FederationClients = append(snap.FederationClients, r)
+	}
+	if err := rows.Err(); err != nil {
+		rows.Close()
+		return nil, err
+	}
+	rows.Close()
+
 	// templates
 	rows, err = tx.Query(ctx, `SELECT id, name, limit_gb, speed_mbps, duration_days, reset, all_groups, group_ids::text, max_devices, on_hold_default, created, updated FROM templates ORDER BY id`)
 	if err != nil {
@@ -719,6 +849,30 @@ func (p *Panel) importSnapshot(ctx context.Context, snap *backupSnapshot) error 
 		return err
 	}
 	p.invalidateLiveNodeCache()
+	for i := range snap.WatTunnels {
+		snap.WatTunnels[i].PSK = ""
+	}
+	for i := range snap.FederationShards {
+		snap.FederationShards[i].APITokenEnc = ""
+	}
+	for i := range snap.Nodes {
+		trimmed := bytes.TrimSpace(snap.Nodes[i].MgmtWT)
+		if len(trimmed) == 0 || bytes.Equal(trimmed, []byte("null")) || bytes.Equal(trimmed, []byte("{}")) {
+			continue
+		}
+		var obj map[string]any
+		if err := json.Unmarshal(trimmed, &obj); err != nil {
+			return fmt.Errorf("decode node %d mgmt_wt: %w", snap.Nodes[i].ID, err)
+		}
+		if _, has := obj["psk"]; has {
+			delete(obj, "psk")
+			cleaned, err := json.Marshal(obj)
+			if err != nil {
+				return fmt.Errorf("encode node %d mgmt_wt: %w", snap.Nodes[i].ID, err)
+			}
+			snap.Nodes[i].MgmtWT = cleaned
+		}
+	}
 	return nil
 }
 
@@ -827,14 +981,17 @@ func importSnapshotTx(ctx context.Context, tx pgx.Tx, snap *backupSnapshot) erro
 			}
 		}
 	}
-	var hasWT, hasWTLegPorts bool
+	var hasWT, hasWTLegPorts, hasWTv2Cols bool
 	if err := tx.QueryRow(ctx, `SELECT to_regclass('wattunnel_tunnels') IS NOT NULL AND to_regclass('wattunnel_events') IS NOT NULL
 		AND (SELECT count(*) = 4 FROM pg_attribute WHERE attrelid = 'nodes'::regclass
 			AND attname IN ('wt_entry','wt_exit','mgmt_wt','mgmt_wt_state') AND NOT attisdropped)
 		AND (SELECT count(*) = 2 FROM pg_attribute WHERE attrelid = 'groups'::regclass
 			AND attname IN ('wt_tunnel_id','wt_fail_open') AND NOT attisdropped),
 		EXISTS (SELECT 1 FROM pg_attribute WHERE attrelid = to_regclass('wattunnel_tunnels')
-			AND attname = 'per_leg_ports' AND NOT attisdropped)`).Scan(&hasWT, &hasWTLegPorts); err != nil {
+			AND attname = 'per_leg_ports' AND NOT attisdropped),
+		(SELECT count(*) = 7 FROM pg_attribute WHERE attrelid = to_regclass('wattunnel_tunnels')
+			AND attname IN ('exit_mode','external_endpoint','external_wg_pub','ipv6_enabled','ipv6_subnet','wg_entry_ip6','wg_exit_ip6')
+			AND NOT attisdropped)`).Scan(&hasWT, &hasWTLegPorts, &hasWTv2Cols); err != nil {
 		return err
 	}
 	if !hasWT && snap.hasWatTunnelData() {
@@ -846,6 +1003,15 @@ func importSnapshotTx(ctx context.Context, tx pgx.Tx, snap *backupSnapshot) erro
 		t := &snap.WatTunnels[i]
 		if !hasWTLegPorts && len(t.PerLegPorts) > 0 {
 			return errors.New("restoring WatTunnel leg ports requires migration 22")
+		}
+		mode := strings.ToLower(strings.TrimSpace(t.ExitMode))
+		if mode == "" {
+			mode = store.WTExitModeManaged
+		}
+		t.ExitMode = mode
+		usesWTv2 := mode != store.WTExitModeManaged || t.ExternalEndpoint != "" || t.ExternalWGPub != "" || t.IPv6Enabled || t.IPv6Subnet != "" || t.WGEntryIP6 != "" || t.WGExitIP6 != ""
+		if !hasWTv2Cols && usesWTv2 {
+			return errors.New("restoring WatTunnel external exits or IPv6 requires migration 23")
 		}
 		allocation := store.WatTunnel{Carrier: t.Carrier, TransportPort: t.TransportPort, LocalBindPort: t.LocalBindPort, MetricsPort: t.MetricsPort, WGListenPort: t.WGListenPort, PerLegPorts: t.PerLegPorts}
 		if err := allocation.ReservePorts(reserved); err != nil {
@@ -882,9 +1048,19 @@ func importSnapshotTx(ctx context.Context, tx pgx.Tx, snap *backupSnapshot) erro
 			return fmt.Errorf("restore management WatTunnel for node %d: %w", n.ID, err)
 		}
 	}
+	var hasFederation bool
+	if err := tx.QueryRow(ctx, `SELECT to_regclass('federation_shards') IS NOT NULL AND to_regclass('federation_clients') IS NOT NULL`).Scan(&hasFederation); err != nil {
+		return err
+	}
+	if !hasFederation && (len(snap.FederationShards) > 0 || len(snap.FederationClients) > 0) {
+		return errors.New("restoring federation data requires migration 23")
+	}
 	tables := `TRUNCATE abuse_actions, settings, admins, sessions, api_tokens, nodes, groups, templates, webhooks, clients, public_usage, audit, roll_dns, roll_traffic, roll_outbound_traffic, roll_domain_traffic, node_sys_stats, domain_probes`
 	if hasWT {
 		tables += ", wattunnel_tunnels, wattunnel_events"
+	}
+	if hasFederation {
+		tables += ", federation_shards, federation_clients"
 	}
 	if hasClientStatus {
 		tables += ", client_status_stats"
@@ -996,7 +1172,11 @@ func importSnapshotTx(ctx context.Context, tx pgx.Tx, snap *backupSnapshot) erro
 		}
 	}
 	if len(snap.WatTunnels) > 0 {
-		data, err := json.Marshal(snap.WatTunnels)
+		rows := make([]snapWatTunnelRestore, len(snap.WatTunnels))
+		for i, t := range snap.WatTunnels {
+			rows[i] = snapWatTunnelRestore(t)
+		}
+		data, err := json.Marshal(rows)
 		if err != nil {
 			return err
 		}
@@ -1011,6 +1191,30 @@ func importSnapshotTx(ctx context.Context, tx pgx.Tx, snap *backupSnapshot) erro
 		}
 		if _, err := tx.Exec(ctx, `INSERT INTO wattunnel_events SELECT * FROM jsonb_populate_recordset(NULL::wattunnel_events, $1::jsonb)`, string(data)); err != nil {
 			return fmt.Errorf("restore wattunnel_events: %w", err)
+		}
+	}
+	if hasFederation {
+		for _, r := range snap.FederationShards {
+			status := r.LastStatus
+			if status == "" {
+				status = "unknown"
+			}
+			if _, err := tx.Exec(ctx, `INSERT INTO federation_shards(id, name, base_url, api_token_enc, region, enabled, max_clients, weight, last_status, last_error, last_latency_ms, last_clients, last_active_clients, last_version, last_checked_at, created_at, updated_at)
+				VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17)`,
+				r.ID, r.Name, r.BaseURL, r.APITokenEnc, r.Region, r.Enabled, r.MaxClients, r.Weight, status, r.LastError, r.LastLatencyMS, r.LastClients, r.LastActiveClients, r.LastVersion, r.LastCheckedAt, r.CreatedAt, r.UpdatedAt); err != nil {
+				return fmt.Errorf("federation_shards %d: %w", r.ID, err)
+			}
+		}
+		for _, r := range snap.FederationClients {
+			status := r.Status
+			if status == "" {
+				status = "active"
+			}
+			if _, err := tx.Exec(ctx, `INSERT INTO federation_clients(id, external_id, shard_id, remote_client_id, username, plan_name, status, idempotency_key, request_hash, created_at, updated_at)
+				VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11)`,
+				r.ID, r.ExternalID, r.ShardID, r.RemoteClientID, r.Username, r.PlanName, status, r.IdempotencyKey, r.RequestHash, r.CreatedAt, r.UpdatedAt); err != nil {
+				return fmt.Errorf("federation_clients %d: %w", r.ID, err)
+			}
 		}
 	}
 	for _, r := range snap.Templates {
@@ -1145,6 +1349,9 @@ func importSnapshotTx(ctx context.Context, tx pgx.Tx, snap *backupSnapshot) erro
 	sequences := []string{"admins", "api_tokens", "nodes", "groups", "templates", "webhooks", "clients", "audit"}
 	if hasWT {
 		sequences = append(sequences, "wattunnel_tunnels", "wattunnel_events")
+	}
+	if hasFederation {
+		sequences = append(sequences, "federation_shards", "federation_clients")
 	}
 	for _, tbl := range sequences {
 		q := fmt.Sprintf(`SELECT setval(pg_get_serial_sequence('%s', 'id'), COALESCE((SELECT MAX(id) FROM %s), 1), (SELECT COUNT(*) > 0 FROM %s))`, tbl, tbl, tbl)
@@ -1296,6 +1503,30 @@ func prepareBackupSnapshot(snap *backupSnapshot, password string) error {
 			return fmt.Errorf("encode %s setting: %w", config.KeyBackupSchedule, err)
 		}
 		snap.Settings[i].Value = cleaned
+	}
+	for i := range snap.WatTunnels {
+		snap.WatTunnels[i].PSK = ""
+	}
+	for i := range snap.FederationShards {
+		snap.FederationShards[i].APITokenEnc = ""
+	}
+	for i := range snap.Nodes {
+		trimmed := bytes.TrimSpace(snap.Nodes[i].MgmtWT)
+		if len(trimmed) == 0 || bytes.Equal(trimmed, []byte("null")) || bytes.Equal(trimmed, []byte("{}")) {
+			continue
+		}
+		var obj map[string]any
+		if err := json.Unmarshal(trimmed, &obj); err != nil {
+			return fmt.Errorf("decode node %d mgmt_wt: %w", snap.Nodes[i].ID, err)
+		}
+		if _, has := obj["psk"]; has {
+			delete(obj, "psk")
+			cleaned, err := json.Marshal(obj)
+			if err != nil {
+				return fmt.Errorf("encode node %d mgmt_wt: %w", snap.Nodes[i].ID, err)
+			}
+			snap.Nodes[i].MgmtWT = cleaned
+		}
 	}
 	return nil
 }

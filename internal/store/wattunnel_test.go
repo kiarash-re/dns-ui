@@ -137,6 +137,9 @@ func TestWatTunnelMigration(t *testing.T) {
 	if err := db.Pool.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM schema_migrations WHERE version=22)`).Scan(&migrated); err != nil || !migrated {
 		t.Fatalf("migration 22 missing: %v", err)
 	}
+	if err := db.Pool.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM schema_migrations WHERE version=23)`).Scan(&migrated); err != nil || !migrated {
+		t.Fatalf("migration 23 missing: %v", err)
+	}
 	var indexes int
 	if err := db.Pool.QueryRow(ctx, `SELECT count(*) FROM pg_indexes WHERE schemaname=current_schema()
 		AND indexname IN ('idx_wattunnel_tunnels_entry','idx_wattunnel_tunnels_exit','idx_wattunnel_tunnels_purpose','idx_wattunnel_events_tunnel_ts')`).Scan(&indexes); err != nil || indexes != 4 {
@@ -147,7 +150,7 @@ func TestWatTunnelMigration(t *testing.T) {
 		t.Fatal(err)
 	}
 	w, err := db.GetWatTunnel(ctx, id)
-	if err != nil || !w.Enabled || w.Purpose != wattunnel.PurposeEdgeTraffic || w.Carrier != "auto" || w.WGMTU != 1360 || w.DesiredRev != 1 || w.DeployStatus != "pending" || w.HasPSK || w.DeployStages == nil || string(w.Advanced) != "{}" || string(w.HealthState) != "{}" || string(w.StatsSnapshot) != "{}" {
+	if err != nil || !w.Enabled || w.Purpose != wattunnel.PurposeEdgeTraffic || w.ExitMode != store.WTExitModeManaged || w.ExternalEndpoint != "" || w.ExternalWGPub != "" || w.IPv6Enabled || w.IPv6Subnet != "" || w.WGEntryIP6 != "" || w.WGExitIP6 != "" || w.Carrier != "auto" || w.WGMTU != 1360 || w.DesiredRev != 1 || w.DeployStatus != "pending" || w.HasPSK || w.DeployStages == nil || string(w.Advanced) != "{}" || string(w.HealthState) != "{}" || string(w.StatsSnapshot) != "{}" {
 		t.Fatalf("incorrect tunnel defaults: %+v, %v", w, err)
 	}
 	if _, err := db.Pool.Exec(ctx, `INSERT INTO nodes(name,created) VALUES('old',now());
@@ -488,5 +491,280 @@ func TestWatTunnelNodeLegFallbackReservation(t *testing.T) {
 	}
 	if _, err := db.NextFreeLocalPort(t.Context(), 65535); err == nil {
 		t.Error("allocated fallback management leg port")
+	}
+}
+
+func TestWatTunnelExternalExitValidation(t *testing.T) {
+	_, pub, err := wattunnel.GenerateWGKeyPair()
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, otherPub, err := wattunnel.GenerateWGKeyPair()
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	valid := store.WatTunnel{
+		Name:             "ext-edge",
+		Purpose:          wattunnel.PurposeEdgeTraffic,
+		EntryNodeID:      1,
+		ExitNodeID:       0,
+		ExitMode:         store.WTExitModeExternal,
+		ExternalEndpoint: "exit.example.com:443",
+		ExternalWGPub:    pub,
+		WGEnabled:        true,
+	}
+	if err := valid.Validate(); err != nil {
+		t.Fatalf("valid external tunnel rejected: %v", err)
+	}
+
+	// IPv6 literal endpoint and WGExitPub fallback are valid.
+	ipv6Ep := valid
+	ipv6Ep.ExternalEndpoint = "[2001:db8::1]:8443"
+	if err := ipv6Ep.Validate(); err != nil {
+		t.Fatalf("valid IPv6 literal endpoint rejected: %v", err)
+	}
+	wgPubFallback := valid
+	wgPubFallback.ExternalWGPub = ""
+	wgPubFallback.WGExitPub = pub
+	if err := wgPubFallback.Validate(); err != nil {
+		t.Fatalf("WGExitPub fallback rejected: %v", err)
+	}
+	draft := valid
+	draft.WGEnabled = false
+	draft.ExternalWGPub = ""
+	if err := draft.Validate(); err != nil {
+		t.Fatalf("draft external tunnel without WG rejected: %v", err)
+	}
+
+	for name, mutate := range map[string]func(*store.WatTunnel){
+		"bad_exit_mode":     func(w *store.WatTunnel) { w.ExitMode = "hybrid" },
+		"nonzero_exit_node": func(w *store.WatTunnel) { w.ExitNodeID = 2 },
+		"missing_entry":     func(w *store.WatTunnel) { w.EntryNodeID = 0 },
+		"mgmt_external":     func(w *store.WatTunnel) { w.Purpose = wattunnel.PurposeMgmt },
+		"empty_endpoint":    func(w *store.WatTunnel) { w.ExternalEndpoint = "" },
+		"no_port_endpoint":  func(w *store.WatTunnel) { w.ExternalEndpoint = "exit.example.com" },
+		"zero_port":         func(w *store.WatTunnel) { w.ExternalEndpoint = "exit.example.com:0" },
+		"high_port":         func(w *store.WatTunnel) { w.ExternalEndpoint = "exit.example.com:70000" },
+		"space_in_endpoint": func(w *store.WatTunnel) { w.ExternalEndpoint = "exit.example.com:443 extra" },
+		"ctrl_in_endpoint":  func(w *store.WatTunnel) { w.ExternalEndpoint = "exit.example.com\n:443" },
+		"hash_in_endpoint":  func(w *store.WatTunnel) { w.ExternalEndpoint = "exit#comment:443" },
+		"empty_host":        func(w *store.WatTunnel) { w.ExternalEndpoint = ":443" },
+		"missing_wg_pub":    func(w *store.WatTunnel) { w.ExternalWGPub = ""; w.WGExitPub = "" },
+		"bad_wg_pub":        func(w *store.WatTunnel) { w.ExternalWGPub = "not-a-valid-wg-key" },
+		"mismatch_wg_pub":   func(w *store.WatTunnel) { w.WGExitPub = otherPub },
+	} {
+		t.Run(name, func(t *testing.T) {
+			w := valid
+			mutate(&w)
+			if w.Validate() == nil {
+				t.Errorf("accepted invalid external tunnel case %s", name)
+			}
+		})
+	}
+}
+
+func TestWatTunnelIPv6ValidationAndDerivation(t *testing.T) {
+	cidr, entry, exit, err := store.AllocateTunnelSubnetIPv6(1)
+	if err != nil || cidr != "fd14:214:1::/126" || entry != "fd14:214:1::2" || exit != "fd14:214:1::1" {
+		t.Fatalf("id=1 allocation: %q %q %q %v", cidr, entry, exit, err)
+	}
+	cidr, entry, exit, err = store.AllocateTunnelSubnetIPv6(42)
+	if err != nil || cidr != "fd14:214:2a::/126" || entry != "fd14:214:2a::2" || exit != "fd14:214:2a::1" {
+		t.Fatalf("id=42 allocation: %q %q %q %v", cidr, entry, exit, err)
+	}
+	for _, badID := range []int64{0, -1, 65536} {
+		if _, _, _, err := store.AllocateTunnelSubnetIPv6(badID); err == nil {
+			t.Errorf("accepted bad tunnel ID %d", badID)
+		}
+	}
+
+	// Explicit ULA subnet auto-fills entry/exit when omitted (/112../126 allowed).
+	for _, validCIDR := range []string{
+		"fd00:1234:5678::/112",
+		"fd00:1234:5678::/120",
+		"fd00:1234:5678::/126",
+	} {
+		c, en, ex, err := store.ValidateTunnelSubnetIPv6(validCIDR, "", "")
+		if err != nil || c != validCIDR || en != "fd00:1234:5678::2" || ex != "fd00:1234:5678::1" {
+			t.Fatalf("explicit ULA validation (%s): %q %q %q %v", validCIDR, c, en, ex, err)
+		}
+	}
+
+	for name, tc := range map[string][3]string{
+		"global_unicast": {"2001:db8:1::/126", "", ""},
+		"link_local":     {"fe80::/126", "", ""},
+		"ipv4_cidr":      {"10.214.0.4/30", "", ""},
+		"unmasked":       {"fd14:214:1::1/126", "", ""},
+		"too_wide_7":     {"fc00::/7", "", ""},
+		"too_wide_48":    {"fd14:214:1::/48", "", ""},
+		"too_wide_64":    {"fd14:214:1::/64", "", ""},
+		"too_wide_111":   {"fd14:214:1::/111", "", ""},
+		"too_narrow_127": {"fd14:214:1::/127", "", ""},
+		"too_narrow_128": {"fd14:214:1::/128", "", ""},
+		"zone_endpoint":  {"fd14:214:1::/126", "fd14:214:1::2%eth0", "fd14:214:1::1"},
+		"same_endpoints": {"fd14:214:1::/126", "fd14:214:1::1", "fd14:214:1::1"},
+		"out_of_subnet":  {"fd14:214:1::/126", "fd14:214:2::2", "fd14:214:1::1"},
+		"network_addr":   {"fd14:214:1::/126", "fd14:214:1::", "fd14:214:1::1"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			if _, _, _, err := store.ValidateTunnelSubnetIPv6(tc[0], tc[1], tc[2]); err == nil {
+				t.Errorf("accepted invalid IPv6 subnet case %s: %v", name, tc)
+			}
+		})
+	}
+}
+
+func TestWatTunnelExternalExitAndIPv6CRUD(t *testing.T) {
+	ctx := t.Context()
+	db := store.OpenTestDB(t, func(c *store.Config) { c.ExecMode = "exec" })
+	_, pub, err := wattunnel.GenerateWGKeyPair()
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	w := store.WatTunnel{
+		Name:             "ext-v6",
+		EntryNodeID:      1,
+		ExitNodeID:       0,
+		ExitMode:         store.WTExitModeExternal,
+		ExternalEndpoint: "203.0.113.50:443",
+		ExternalWGPub:    pub,
+		Carrier:          "tls",
+		Enabled:          true,
+		PSK:              "ext-secret-psk",
+		WGEnabled:        true,
+		WGIface:          "dnswt1",
+		WGSubnet:         "10.214.0.4/30",
+		WGEntryIP:        "10.214.0.6",
+		WGExitIP:         "10.214.0.5",
+		WGListenPort:     51820,
+		IPv6Enabled:      true,
+	}
+	id, err := db.SaveWatTunnel(ctx, &w)
+	if err != nil || id == 0 {
+		t.Fatalf("save external IPv6 tunnel: %v", err)
+	}
+	wantCIDR, wantEntry6, wantExit6, err := store.AllocateTunnelSubnetIPv6(id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if w.IPv6Subnet != wantCIDR || w.WGEntryIP6 != wantEntry6 || w.WGExitIP6 != wantExit6 {
+		t.Fatalf("auto-derived IPv6 mismatch: got %q %q %q, want %q %q %q", w.IPv6Subnet, w.WGEntryIP6, w.WGExitIP6, wantCIDR, wantEntry6, wantExit6)
+	}
+	if w.WGExitPub != pub {
+		t.Fatalf("expected WGExitPub synced to ExternalWGPub, got %q", w.WGExitPub)
+	}
+
+	got, err := db.GetWatTunnel(ctx, id)
+	if err != nil || !reflect.DeepEqual(*got, w) {
+		t.Fatalf("round-trip mismatch: got %+v, want %+v, err=%v", got, w, err)
+	}
+
+	// Explicit ULA subnet update.
+	w.IPv6Subnet = "fd14:214:cafe::/126"
+	w.WGEntryIP6 = ""
+	w.WGExitIP6 = ""
+	if _, err := db.SaveWatTunnel(ctx, &w); err != nil {
+		t.Fatalf("update explicit ULA subnet: %v", err)
+	}
+	got, err = db.GetWatTunnel(ctx, id)
+	if err != nil || got.IPv6Subnet != "fd14:214:cafe::/126" || got.WGEntryIP6 != "fd14:214:cafe::2" || got.WGExitIP6 != "fd14:214:cafe::1" {
+		t.Fatalf("explicit ULA round-trip mismatch: %+v, err=%v", got, err)
+	}
+}
+
+func TestWatTunnelExternalBackupRestoreAndPreV2Compat(t *testing.T) {
+	ctx := t.Context()
+	cfg, _ := store.TestDBConfig(t)
+	p, err := panel.OpenWithConfig(t.TempDir(), cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(p.Close)
+	t.Setenv("DNS_UI_DATABASE_URL", cfg.URL)
+	if _, err := pki.LoadOrCreateCA(filepath.Join(p.Dir, "pki")); err != nil {
+		t.Fatal(err)
+	}
+	db := p.DB
+	if err := db.SetAdmin("admin", "test-password"); err != nil {
+		t.Fatal(err)
+	}
+	n := store.Node{Name: "entry"}
+	if err := db.SaveNode(&n); err != nil {
+		t.Fatal(err)
+	}
+	_, pub, err := wattunnel.GenerateWGKeyPair()
+	if err != nil {
+		t.Fatal(err)
+	}
+	const secretPSK = "super-secret-external-psk-123456"
+	ext := store.WatTunnel{
+		Name:             "ext-backup",
+		EntryNodeID:      n.ID,
+		ExitNodeID:       0,
+		ExitMode:         store.WTExitModeExternal,
+		ExternalEndpoint: "ext.example.net:8443",
+		ExternalWGPub:    pub,
+		Carrier:          "tls",
+		Enabled:          true,
+		PSK:              secretPSK,
+		WGEnabled:        true,
+		IPv6Enabled:      true,
+	}
+	id, err := db.SaveWatTunnel(ctx, &ext)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Plaintext backup must strip WatTunnel PSK.
+	var plainArchive bytes.Buffer
+	if err := p.WriteBackup(&plainArchive, ""); err != nil {
+		t.Fatal(err)
+	}
+	if bytes.Contains(plainArchive.Bytes(), []byte(secretPSK)) {
+		t.Fatal("plaintext backup leaked WatTunnel PSK")
+	}
+
+	// Encrypted backup must preserve external fields, IPv6 fields, and PSK.
+	const password = "v2-backup-password"
+	var encArchive bytes.Buffer
+	if err := p.WriteBackup(&encArchive, password); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.DeleteWatTunnel(ctx, id); err != nil {
+		t.Fatal(err)
+	}
+	if err := p.Restore(&encArchive, password); err != nil {
+		t.Fatal(err)
+	}
+	// Safeguard: missing migration 23 column must fail clearly when restoring v2 data.
+	if _, err := db.Pool.Exec(ctx, `ALTER TABLE wattunnel_tunnels RENAME COLUMN exit_mode TO hidden_exit_mode`); err != nil {
+		t.Fatal(err)
+	}
+	if err := panel.ApplyStagedRestore(p.Dir); err == nil || !strings.Contains(err.Error(), "migration 23") {
+		t.Fatalf("expected migration 23 safeguard: %v", err)
+	}
+	if _, err := db.Pool.Exec(ctx, `ALTER TABLE wattunnel_tunnels RENAME COLUMN hidden_exit_mode TO exit_mode`); err != nil {
+		t.Fatal(err)
+	}
+	if err := panel.ApplyStagedRestore(p.Dir); err != nil {
+		t.Fatal(err)
+	}
+	got, err := db.GetWatTunnel(ctx, id)
+	if err != nil || !reflect.DeepEqual(*got, ext) {
+		t.Fatalf("restored external tunnel mismatch: got %+v, want %+v, err=%v", got, ext, err)
+	}
+
+	// Restoring plaintext backup succeeds and clears PSK while keeping external/IPv6 fields.
+	if err := p.Restore(&plainArchive, ""); err != nil {
+		t.Fatal(err)
+	}
+	if err := panel.ApplyStagedRestore(p.Dir); err != nil {
+		t.Fatal(err)
+	}
+	gotPlain, err := db.GetWatTunnel(ctx, id)
+	if err != nil || gotPlain.PSK != "" || gotPlain.HasPSK || gotPlain.ExitMode != store.WTExitModeExternal || gotPlain.ExternalEndpoint != ext.ExternalEndpoint || gotPlain.ExternalWGPub != pub || !gotPlain.IPv6Enabled || gotPlain.IPv6Subnet != ext.IPv6Subnet {
+		t.Fatalf("restored plaintext tunnel mismatch: %+v, err=%v", gotPlain, err)
 	}
 }

@@ -419,6 +419,9 @@ func (r *WatTunnelEnsureRequest) validate(name string) error {
 		if wg == nil || wg.Role != "entry" || wg.PeerIP != edge.ExitWGIP {
 			return errors.New("edge routing requires an entry and its WireGuard peer IP")
 		}
+		if wg.LocalIP6 != "" && wg.PeerIP6 == "" {
+			return errors.New("dual-stack edge routing requires WireGuard peer IPv6 address")
+		}
 		if _, err := wattunnel.TunnelMarkForSlot(edge.Slot); err != nil {
 			return err
 		}
@@ -431,7 +434,11 @@ func (r *WatTunnelEnsureRequest) validate(name string) error {
 		if len(exit.EdgeInnerIPs) > 0 {
 			allowed := make(map[string]bool)
 			for _, p := range wg.Peers {
-				allowed[strings.TrimSuffix(p.AllowedIPs[0], "/32")] = true
+				for _, cidr := range p.AllowedIPs {
+					if ip4, ok := strings.CutSuffix(cidr, "/32"); ok {
+						allowed[ip4] = true
+					}
+				}
 			}
 			for _, ip := range exit.EdgeInnerIPs {
 				if !allowed[ip] {
@@ -485,7 +492,24 @@ func (s *watTunnelService) loadTraffic() error {
 		}
 		s.traffic[name] = req
 	}
+	s.syncRoutingV6Registry()
 	return nil
+}
+
+func (s *watTunnelService) syncRoutingV6Registry() {
+	for _, req := range s.traffic {
+		if req.WGConfig == nil || req.WGConfig.LocalIP6 == "" {
+			continue
+		}
+		if e := req.EdgeRouting; e != nil {
+			_ = s.wg.RegisterEdgeV6Slot(e.Slot, req.WGConfig.Interface)
+		}
+		if req.ExitNetworking != nil && req.ExitNetworking.Enabled {
+			if subnet6, err := wgSubnet6(req.WGConfig); err == nil && subnet6 != "" {
+				_ = s.wg.RegisterExitV6Subnet(req.WGConfig.Interface, subnet6)
+			}
+		}
+	}
 }
 
 func (s *watTunnelService) LoadAndEnsure(ctx context.Context) error {
@@ -529,6 +553,7 @@ func (s *watTunnelService) reconcileTraffic(ctx context.Context) error {
 	if s.loadErr != nil {
 		return s.loadErr
 	}
+	s.syncRoutingV6Registry()
 	var err error
 	for name, req := range s.traffic {
 		if e := s.core.EnsureTunnel(ctx, req.Config); e != nil {
@@ -569,31 +594,92 @@ func (s *watTunnelService) reconcileTraffic(ctx context.Context) error {
 	return err
 }
 
+func wgSubnet6(wg *wattunnel.WGSpec) (string, error) {
+	if wg == nil || wg.LocalIP6 == "" {
+		return "", nil
+	}
+	addr, err := netip.ParseAddr(wg.LocalIP6)
+	if err != nil {
+		return "", err
+	}
+	return netip.PrefixFrom(addr, wg.PrefixLen6).Masked().String(), nil
+}
+
 func (s *watTunnelService) applyRouting(ctx context.Context, req WatTunnelEnsureRequest, check bool) error {
 	if e := req.EdgeRouting; e != nil {
 		iface := req.WGConfig.Interface
+		needV4 := true
 		if check {
 			r, err := s.wg.VerifyEdgeRouting(ctx, e.Slot, iface)
 			if err != nil {
 				return err
 			}
 			if ok, _ := s.edgeFirewall(ctx); r.OK && ok {
-				return nil
+				needV4 = false
 			}
 		}
-		return s.wg.ApplyEdgeRouting(ctx, e.Slot, iface, e.ExitWGIP)
+		if needV4 {
+			if err := s.wg.ApplyEdgeRouting(ctx, e.Slot, iface, e.ExitWGIP); err != nil {
+				return err
+			}
+		}
+		if req.WGConfig.LocalIP6 != "" {
+			needV6 := true
+			if check {
+				r6, err := s.wg.VerifyEdgeRoutingV6(ctx, e.Slot, iface)
+				if err != nil {
+					return err
+				}
+				if r6.OK {
+					needV6 = false
+				}
+			}
+			if needV6 {
+				if err := s.wg.ApplyEdgeRoutingV6(ctx, e.Slot, iface, req.WGConfig.PeerIP6); err != nil {
+					return err
+				}
+			}
+		}
+		return nil
 	}
 	if req.ExitNetworking != nil && req.ExitNetworking.Enabled {
+		needV4 := true
 		if check {
 			st, err := s.wg.VerifyExitNetworking(ctx, []string{req.WGConfig.Interface})
 			if err != nil {
 				return err
 			}
 			if st.OK {
-				return nil
+				needV4 = false
 			}
 		}
-		return s.wg.ApplyExitNetworking(ctx)
+		if needV4 {
+			if err := s.wg.ApplyExitNetworking(ctx); err != nil {
+				return err
+			}
+		}
+		if req.WGConfig.LocalIP6 != "" {
+			subnet6, err := wgSubnet6(req.WGConfig)
+			if err != nil {
+				return err
+			}
+			needV6 := true
+			if check {
+				ok6, err := s.wg.VerifyExitNATV6(ctx, req.WGConfig.Interface)
+				if err != nil {
+					return err
+				}
+				if ok6 {
+					needV6 = false
+				}
+			}
+			if needV6 {
+				if err := s.wg.ApplyExitNATV6(ctx, req.WGConfig.Interface, subnet6); err != nil {
+					return err
+				}
+			}
+		}
+		return nil
 	}
 	return nil
 }
@@ -606,8 +692,22 @@ func (s *watTunnelService) retire(ctx context.Context, old, next WatTunnelEnsure
 		return nil
 	}
 	replaced := next.WGConfig == nil || wg.Interface != next.WGConfig.Interface
-	if e := old.EdgeRouting; e != nil && (replaced || next.EdgeRouting == nil || e.Slot != next.EdgeRouting.Slot) {
-		if err := s.wg.RemoveEdgeRouting(ctx, e.Slot, wg.Interface); err != nil {
+	v6Removed := wg.LocalIP6 != "" && (replaced || next.WGConfig.LocalIP6 == "")
+	if e := old.EdgeRouting; e != nil {
+		edgeChanged := replaced || next.EdgeRouting == nil || e.Slot != next.EdgeRouting.Slot
+		if wg.LocalIP6 != "" && (edgeChanged || v6Removed) {
+			if err := s.wg.CleanupEdgeRoutingV6(ctx, e.Slot, wg.Interface); err != nil {
+				return err
+			}
+		}
+		if edgeChanged {
+			if err := s.wg.RemoveEdgeRouting(ctx, e.Slot, wg.Interface); err != nil {
+				return err
+			}
+		}
+	}
+	if wg.Role == "exit" && wg.LocalIP6 != "" && (v6Removed || next.WGConfig.Role != "exit" || next.ExitNetworking == nil || !next.ExitNetworking.Enabled) {
+		if err := s.wg.CleanupExitNATV6(ctx, wg.Interface); err != nil {
 			return err
 		}
 	}

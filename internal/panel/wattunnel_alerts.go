@@ -20,13 +20,14 @@ func wtHealthJSON(health wtHealth, st node.WatTunnelStatusResponse, t *store.Wat
 		wtHealth
 		Age *int64 `json:"wg_handshake_age_sec,omitempty"`
 	}{wtHealth: health}
-	if t.Purpose == wattunnel.PurposeEdgeTraffic && t.WGEnabled && t.WGExitPub != "" {
+	exitPub := t.EffectiveExitWGPub()
+	if t.Purpose == wattunnel.PurposeEdgeTraffic && t.WGEnabled && exitPub != "" {
 		for _, wg := range st.WGInterfaces {
 			if wg.Interface != t.WGIface || !wg.Up {
 				continue
 			}
 			for _, peer := range wg.Peers {
-				if peer.PublicKey == t.WGExitPub && peer.LatestHandshakeUnix > 0 && peer.HandshakeAgeSec >= 0 {
+				if peer.PublicKey == exitPub && peer.LatestHandshakeUnix > 0 && peer.HandshakeAgeSec >= 0 {
 					out.Age = &peer.HandshakeAgeSec
 					break
 				}

@@ -1,6 +1,6 @@
 import { $, ApiError, busy, esc, fail, icon, openModal, post, put, toast } from '../common';
 import { t } from '../i18n';
-import { loadAll } from './api';
+import { loadAll, parseWatURI } from './api';
 import { renderTunnelCards } from './cards';
 import { QUICK_SWITCH_CARRIERS, QUICK_SWITCH_PRESETS } from './constants';
 import { renderDeployStagesHTML } from './format';
@@ -183,23 +183,94 @@ function populateNodeDropdowns(state: TunnelState, purpose: 'edge_traffic' | 'mg
   }
 }
 
+const field = (id: string) => $<HTMLInputElement>(id);
+
+function updateExitFields() {
+  const edge = $<HTMLSelectElement>('t-purpose').value === 'edge_traffic';
+  const external = edge && field('t-external').checked;
+  $('t-mode-row').hidden = !edge;
+  $('t-exit-row').hidden = external;
+  $('t-external-fields').hidden = !external;
+  $('t-ipv6-row').hidden = !edge;
+  $('t-subnet-row').hidden = !edge || !field('t-ipv6').checked;
+}
+
+function clearCredentials() {
+  field('t-uri').value = '';
+  delete field('t-uri').dataset.parsed;
+  field('t-psk').value = '';
+}
+
+async function parseImport(state: TunnelState) {
+  const uri = field('t-uri').value.trim();
+  if (!/^wat1:/i.test(uri)) throw new Error(t('wt.modal.invalid_uri'));
+  // An import error may contain a credential. Never echo the server response.
+  const parsed = await parseWatURI(uri).catch(() => { throw new Error(t('wt.modal.invalid_uri')); });
+  if (field('t-uri').value.trim() !== uri || $('t-external-fields').hidden) return;
+  const endpoint = parsed.external_endpoint || parsed.endpoint;
+  if (!endpoint) throw new Error(t('wt.modal.invalid_uri'));
+  field('t-endpoint').value = endpoint;
+  field('t-wg-pub').value = parsed.external_wg_pub || parsed.wg_pub || '';
+  field('t-sni').value = parsed.sni || '';
+  field('t-host').value = parsed.host || '';
+  field('t-path').value = parsed.path || '';
+  field('t-fp').value = parsed.fingerprint || '';
+  field('t-fakesni').value = parsed.fake_sni || '';
+  if (parsed.carrier) {
+    const select = $<HTMLSelectElement>('t-carrier');
+    if (!Array.from(select.options).some(o => o.value === parsed.carrier)) {
+      select.add(new Option(parsed.carrier, parsed.carrier));
+    }
+    select.value = parsed.carrier;
+  }
+  field('t-reverse').checked = !!(parsed.reverse_mode ?? parsed.reverse);
+  field('t-port').value = parsed.transport_port ? String(parsed.transport_port) : '';
+  updateCarrierHints(state);
+  $<HTMLDetailsElement>('t-adv-details').open = true;
+  field('t-uri').dataset.parsed = 'true';
+  toast(t('wt.modal.parsed'));
+}
+
+function setEditorMode(editing: boolean) {
+  for (const [id, key] of [
+    ['t-modal-title', editing ? 'wt.modal.edit_title' : 'wt.modal.create_title'],
+    ['t-save', editing ? 'wt.modal.save_edit' : 'wt.modal.save_create'],
+  ]) {
+    $(id).dataset.i18n = key;
+    $(id).textContent = t(key);
+  }
+  $('t-purpose-lock').hidden = !editing;
+  $<HTMLSelectElement>('t-purpose').disabled = editing;
+  field('t-external').disabled = editing;
+  field('t-managed').disabled = editing;
+  if (editing) {
+    $<HTMLSelectElement>('t-entry').disabled = true;
+    $<HTMLSelectElement>('t-exit').disabled = true;
+  }
+}
+
 export function openTunnelModal(state: TunnelState, tun: WatTunnel | null) {
   closeQuickSwitch(state);
   state.editingTunnel = tun;
   populateCarrierAndPresetOptions(state);
 
-  $('t-modal-title').textContent = t(tun ? 'wt.modal.edit_title' : 'wt.modal.create_title');
-  $('t-save').textContent = t(tun ? 'wt.modal.save_edit' : 'wt.modal.save_create');
+  setEditorMode(!!tun);
   $<HTMLInputElement>('t-enabled').checked = tun ? tun.enabled : true;
   $<HTMLInputElement>('t-name').value = tun ? tun.name : '';
 
   const purpose: 'edge_traffic' | 'mgmt' = tun ? tun.purpose : 'edge_traffic';
   const purposeSel = $<HTMLSelectElement>('t-purpose');
   purposeSel.value = purpose;
-  purposeSel.disabled = !!tun;
-  $('t-purpose-lock').hidden = !tun;
 
   populateNodeDropdowns(state, purpose, tun?.entry_node_id, tun?.exit_node_id);
+  field('t-external').checked = tun?.exit_mode === 'external';
+  field('t-managed').checked = !field('t-external').checked;
+  field('t-endpoint').value = tun?.external_endpoint || '';
+  field('t-wg-pub').value = tun?.external_wg_pub || (tun?.exit_mode === 'external' && tun.wg_exit_pub) || '';
+  field('t-ipv6').checked = !!tun?.ipv6_enabled;
+  field('t-subnet').value = tun?.ipv6_subnet || '';
+  clearCredentials();
+  updateExitFields();
 
   const carrierSel = $<HTMLSelectElement>('t-carrier');
   const cVal = tun?.carrier || 'auto';
@@ -262,10 +333,25 @@ export function bindQuickSwitch(state: TunnelState) {
 }
 
 export function bindEditor(state: TunnelState) {
-  // Create / Edit Modal wiring
+  const modal = $('m-tunnel');
+  new MutationObserver(() => {
+    if (modal.hidden) clearCredentials();
+  }).observe(modal, { attributes: true, attributeFilter: ['hidden'] });
   $<HTMLSelectElement>('t-purpose').addEventListener('change', e => {
     const p = (e.currentTarget as HTMLSelectElement).value as 'edge_traffic' | 'mgmt';
     populateNodeDropdowns(state, p);
+    updateExitFields();
+  });
+  for (const id of ['t-managed', 't-external', 't-ipv6']) {
+    $(id).addEventListener('change', updateExitFields);
+  }
+  $('t-uri').addEventListener('input', () => {
+    delete field('t-uri').dataset.parsed;
+    field('t-psk').value = '';
+  });
+  $('t-psk').addEventListener('input', () => { field('t-uri').value = ''; });
+  $('t-parse').addEventListener('click', e => {
+    void busy(e.currentTarget as HTMLElement, () => parseImport(state)).catch(fail);
   });
 
   $<HTMLSelectElement>('t-carrier').addEventListener('change', () => updateCarrierHints(state));
@@ -276,12 +362,22 @@ export function bindEditor(state: TunnelState) {
 
     const purpose = $<HTMLSelectElement>('t-purpose').value as 'edge_traffic' | 'mgmt';
     const entryId = purpose === 'mgmt' ? 0 : Number($<HTMLSelectElement>('t-entry').value);
-    const exitId = Number($<HTMLSelectElement>('t-exit').value);
+    const external = purpose === 'edge_traffic' && field('t-external').checked;
+    const exitId = external ? 0 : Number($<HTMLSelectElement>('t-exit').value);
+    if (external && field('t-uri').value.trim() && !field('t-uri').dataset.parsed) {
+      // Let the operator review imported overrides before provisioning.
+      await parseImport(state);
+      return;
+    }
+    if (external && !field('t-endpoint').value.trim()) throw new Error(t('wt.modal.endpoint_required'));
+    if (external && field('t-enabled').checked && !field('t-wg-pub').value.trim()) {
+      throw new Error(t('wt.modal.peer_required'));
+    }
 
     if (purpose === 'mgmt') {
       if (!exitId || exitId < 1) throw new Error(t('wt.modal.err_nodes_required'));
     } else {
-      if (!entryId || !exitId || entryId === exitId) throw new Error(t('wt.modal.err_nodes_required'));
+      if (!entryId || (!external && (!exitId || entryId === exitId))) throw new Error(t('wt.modal.err_nodes_required'));
     }
 
     const mtu = Number($<HTMLInputElement>('t-mtu').value || 1360);
@@ -291,7 +387,7 @@ export function bindEditor(state: TunnelState) {
 
     const nm = state.nodeMap();
     const entryNode = nm.get(entryId);
-    const exitNode = nm.get(exitId);
+    const exitNode = external ? undefined : nm.get(exitId);
     const needsAutoRole = purpose === 'edge_traffic' && !!(
       (entryNode && !entryNode.local && !entryNode.wt_entry) ||
       (exitNode && !exitNode.local && !exitNode.wt_exit)
@@ -303,6 +399,13 @@ export function bindEditor(state: TunnelState) {
       purpose,
       entry_node_id: entryId,
       exit_node_id: exitId,
+      exit_mode: external ? 'external' : 'managed',
+      external_endpoint: field('t-endpoint').value,
+      external_wg_pub: field('t-wg-pub').value,
+      wat1_uri: field('t-uri').value,
+      psk: field('t-psk').value,
+      ipv6_enabled: field('t-ipv6').checked,
+      ipv6_subnet: field('t-subnet').value,
       carrier: $<HTMLSelectElement>('t-carrier').value || 'auto',
       reverse_mode: $<HTMLInputElement>('t-reverse').checked,
       bond_mode: $<HTMLSelectElement>('t-bond').value,
@@ -332,8 +435,12 @@ export function bindEditor(state: TunnelState) {
       }
       toast(t(state.editingTunnel ? 'wt.modal.toast_updated' : 'wt.modal.toast_created', { name: res.name }));
       state.editingTunnel = res;
+      setEditorMode(true);
+      clearCredentials();
+      field('t-subnet').value = res.ipv6_subnet || '';
       await loadAll(state);
     } catch (err) {
+      if (payload.wat1_uri) err = new Error(t('wt.modal.import_failed'));
       if (err instanceof ApiError && Array.isArray(err.data?.deploy_stages) && err.data.deploy_stages.length > 0) {
         deployBox.innerHTML = renderDeployStagesHTML(err.data.deploy_stages, err.message);
       } else {
@@ -342,5 +449,5 @@ export function bindEditor(state: TunnelState) {
       fail(err);
       await loadAll(state).catch(() => {});
     }
-  }));
+  }).catch(fail));
 }

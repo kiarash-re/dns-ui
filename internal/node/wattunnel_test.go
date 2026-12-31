@@ -284,10 +284,12 @@ func TestWatTunnelWGKeyAndSecretRejection(t *testing.T) {
 // No host commands are executed. Fixture rows include both secret columns
 // of wg show dump so we can detect leaks on the wire, before client decoding.
 type wtRunner struct {
-	mu       sync.Mutex
-	links    map[string]bool
-	commands []string
-	fail     string
+	mu            sync.Mutex
+	links         map[string]bool
+	commands      []string
+	fail          string
+	route6Default string
+	outputs       map[string]string
 }
 
 func (r *wtRunner) LookPath(name string) (string, error) { return name, nil }
@@ -318,10 +320,18 @@ func (r *wtRunner) RunStdin(ctx context.Context, input, name string, args ...str
 		delete(r.links, args[3])
 	case strings.HasPrefix(cmd, "wg show ") && strings.HasSuffix(cmd, " dump"):
 		return []byte("dump-private\tpublic\t51820\toff\npeer-public\tdump-psk\t(none)\t0.0.0.0/0\t123\t12\t34\t25\n"), nil
+	case cmd == "ip -6 route show default":
+		if r.route6Default != "" {
+			return []byte(r.route6Default), nil
+		}
+		return nil, nil
 	case cmd == "sysctl -n net.ipv4.ip_forward":
 		return []byte("1"), nil
 	case cmd == "nft list table inet dns_ui_wt_exit":
 		return []byte("table inet dns_ui_wt_exit"), nil
+	}
+	if out, ok := r.outputs[cmd]; ok {
+		return []byte(out), nil
 	}
 	return nil, nil
 }
@@ -652,4 +662,339 @@ func TestWatTunnelHistoryAndCarrierToggleMTLS(t *testing.T) {
 	if _, err := c.ToggleWatTunnelCarrier(ctx, "nonexistent", "tcp"); err == nil {
 		t.Fatal("carrier toggle succeeded for unknown tunnel")
 	}
+}
+
+func TestWatTunnelDualStackIPv6EdgeExitAndRollback(t *testing.T) {
+	ctx := t.Context()
+
+	t.Run("dual-stack edge apply, downgrade to IPv4, and delete cleanup", func(t *testing.T) {
+		s, runner := wtFixture(t)
+		c := wtClient(t, s)
+		req := wtTrafficSpec(t)
+		req.WGConfig.LocalIP6 = "fd14:214:1::2"
+		req.WGConfig.PeerIP6 = "fd14:214:1::1"
+		req.WGConfig.PrefixLen6 = 126
+		req.WGConfig.Peers[0].AllowedIPs = []string{"0.0.0.0/0", "::/0"}
+
+		out, err := c.EnsureWatTunnel(ctx, "edge", req)
+		if err != nil || !out.OK {
+			t.Fatalf("dual-stack edge ensure failed: %+v err=%v", out, err)
+		}
+		for _, want := range []string{
+			"ip -6 addr replace fd14:214:1::2/126 dev dnswt1",
+			"ip -6 route replace unreachable default metric 4294967295 table 261 proto 147",
+			"ip -6 rule add fwmark 0x0d610000/0xffff0000 lookup 261 pref 1101",
+			"ip -6 route replace default dev dnswt1 table 261 proto 147",
+		} {
+			if !slices.Contains(runner.commands, want) {
+				t.Fatalf("missing expected command %q in %v", want, runner.commands)
+			}
+		}
+		hasEdge6NFT := false
+		for _, cmd := range runner.commands {
+			if strings.Contains(cmd, "table ip6 dns_ui_wt_edge6") &&
+				strings.Contains(cmd, `meta mark & 0xffff0000 == 0x0d610000 oifname != "dnswt1" drop`) {
+				hasEdge6NFT = true
+				break
+			}
+		}
+		if !hasEdge6NFT {
+			t.Fatalf("missing ip6 dns_ui_wt_edge6 kill-switch in %v", runner.commands)
+		}
+
+		// Downgrade to IPv4-only removes IPv6 address and IPv6 edge routing while keeping IPv4 intact.
+		runner.commands = nil
+		req.WGConfig.LocalIP6 = ""
+		req.WGConfig.PeerIP6 = ""
+		req.WGConfig.PrefixLen6 = 0
+		req.WGConfig.Peers[0].AllowedIPs = []string{"0.0.0.0/0"}
+		if _, err := c.EnsureWatTunnel(ctx, "edge", req); err != nil {
+			t.Fatalf("downgrade to IPv4-only failed: %v", err)
+		}
+		if !slices.Contains(runner.commands, "ip -6 addr del fd14:214:1::2/126 dev dnswt1") {
+			t.Fatalf("did not remove old IPv6 address on downgrade: %v", runner.commands)
+		}
+		if !slices.Contains(runner.commands, "table ip6 dns_ui_wt_edge6\ndelete table ip6 dns_ui_wt_edge6\n") {
+			t.Fatalf("did not clean up dns_ui_wt_edge6 on downgrade: %v", runner.commands)
+		}
+
+		// Re-enable dual-stack and verify delete cleans up IPv6 edge routing cleanly.
+		req.WGConfig.LocalIP6 = "fd14:214:1::2"
+		req.WGConfig.PeerIP6 = "fd14:214:1::1"
+		req.WGConfig.PrefixLen6 = 126
+		req.WGConfig.Peers[0].AllowedIPs = []string{"0.0.0.0/0", "::/0"}
+		if _, err := c.EnsureWatTunnel(ctx, "edge", req); err != nil {
+			t.Fatalf("re-enable dual-stack failed: %v", err)
+		}
+		runner.commands = nil
+		if err := c.DeleteWatTunnel(ctx, "edge", false); err != nil {
+			t.Fatalf("delete dual-stack edge failed: %v", err)
+		}
+		if !slices.Contains(runner.commands, "table ip6 dns_ui_wt_edge6\ndelete table ip6 dns_ui_wt_edge6\n") {
+			t.Fatalf("did not clean up dns_ui_wt_edge6 on delete: %v", runner.commands)
+		}
+	})
+
+	t.Run("dual-stack edge failure rolls back IPv4 and IPv6 resources", func(t *testing.T) {
+		s, runner := wtFixture(t)
+		c := wtClient(t, s)
+		req := wtTrafficSpec(t)
+		req.WGConfig.LocalIP6 = "fd14:214:1::2"
+		req.WGConfig.PeerIP6 = "fd14:214:1::1"
+		req.WGConfig.PrefixLen6 = 126
+		req.WGConfig.Peers[0].AllowedIPs = []string{"0.0.0.0/0", "::/0"}
+		runner.fail = "ip -6 route replace default dev dnswt1 table 261 proto 147"
+
+		if _, err := c.EnsureWatTunnel(ctx, "edge", req); err == nil {
+			t.Fatal("expected error when IPv6 edge route fails")
+		}
+		if len(runner.links) != 0 || s.core.CoreStatus().TotalTunnels != 0 {
+			t.Fatalf("failed dual-stack edge apply leaked resources: links=%v tunnels=%d", runner.links, s.core.CoreStatus().TotalTunnels)
+		}
+	})
+
+	t.Run("dual-stack exit applies RA-safe forwarding, NAT66, and cleans up", func(t *testing.T) {
+		s, runner := wtFixture(t)
+		runner.route6Default = "default via fe80::1 dev eth0 proto ra metric 1024 pref medium\n"
+		c := wtClient(t, s)
+		req := wtTrafficSpec(t)
+		req.Config.Name = "exit1"
+		req.EdgeRouting = nil
+		req.WGConfig.Role = "exit"
+		req.WGConfig.LocalIP6 = "fd14:214:1::1"
+		req.WGConfig.PeerIP6 = "fd14:214:1::2"
+		req.WGConfig.PrefixLen6 = 126
+		req.WGConfig.Peers[0].AllowedIPs = []string{"10.214.0.5/32", "fd14:214:1::2/128"}
+		req.ExitNetworking = &WatTunnelExitNetworking{Enabled: true, EdgeInnerIPs: []string{"10.214.0.5"}}
+
+		out, err := c.EnsureWatTunnel(ctx, "exit1", req)
+		if err != nil || !out.OK {
+			t.Fatalf("dual-stack exit ensure failed: %+v err=%v", out, err)
+		}
+
+		idxRA := slices.Index(runner.commands, "sysctl -w net.ipv6.conf.eth0.accept_ra=2")
+		idxDefRA := slices.Index(runner.commands, "sysctl -w net.ipv6.conf.default.accept_ra=2")
+		idxFwd := slices.Index(runner.commands, "sysctl -w net.ipv6.conf.all.forwarding=1")
+		if idxRA < 0 || idxDefRA < 0 || idxFwd < 0 || !(idxRA < idxDefRA && idxDefRA < idxFwd) {
+			t.Fatalf("wrong RA/forwarding ordering: ra=%d def=%d fwd=%d cmds=%v", idxRA, idxDefRA, idxFwd, runner.commands)
+		}
+		hasExit6NFT := false
+		for _, cmd := range runner.commands {
+			if strings.Contains(cmd, "table ip6 dns_ui_wt_exit6") &&
+				strings.Contains(cmd, `iifname "dnswt1" oifname != "dnswt*" ip6 saddr fd14:214:1::/126 masquerade`) {
+				hasExit6NFT = true
+				break
+			}
+		}
+		if !hasExit6NFT {
+			t.Fatalf("missing dns_ui_wt_exit6 NAT66 rules in %v", runner.commands)
+		}
+
+		// Delete cleans up dns_ui_wt_exit6 cleanly.
+		runner.commands = nil
+		if err := c.DeleteWatTunnel(ctx, "exit1", false); err != nil {
+			t.Fatalf("delete dual-stack exit failed: %v", err)
+		}
+		if !slices.Contains(runner.commands, "table ip6 dns_ui_wt_exit6\ndelete table ip6 dns_ui_wt_exit6\n") {
+			t.Fatalf("did not clean up dns_ui_wt_exit6 on delete: %v", runner.commands)
+		}
+	})
+
+	t.Run("dual-stack exit accept_ra=2 failure aborts forwarding and rolls back", func(t *testing.T) {
+		s, runner := wtFixture(t)
+		runner.route6Default = "default via fe80::1 dev eth0 proto ra metric 1024 pref medium\n"
+		runner.fail = "sysctl -w net.ipv6.conf.eth0.accept_ra=2"
+		c := wtClient(t, s)
+		req := wtTrafficSpec(t)
+		req.Config.Name = "exit1"
+		req.EdgeRouting = nil
+		req.WGConfig.Role = "exit"
+		req.WGConfig.LocalIP6 = "fd14:214:1::1"
+		req.WGConfig.PeerIP6 = "fd14:214:1::2"
+		req.WGConfig.PrefixLen6 = 126
+		req.WGConfig.Peers[0].AllowedIPs = []string{"10.214.0.5/32", "fd14:214:1::2/128"}
+		req.ExitNetworking = &WatTunnelExitNetworking{Enabled: true, EdgeInnerIPs: []string{"10.214.0.5"}}
+
+		_, err := c.EnsureWatTunnel(ctx, "exit1", req)
+		if err == nil || !strings.Contains(err.Error(), "accept_ra=2") {
+			t.Fatalf("expected accept_ra=2 error, got %v", err)
+		}
+		for _, cmd := range runner.commands {
+			if strings.Contains(cmd, "net.ipv6.conf.all.forwarding=1") {
+				t.Fatalf("CRITICAL: enabled IPv6 forwarding after accept_ra=2 failure: %v", runner.commands)
+			}
+		}
+		if len(runner.links) != 0 || s.core.CoreStatus().TotalTunnels != 0 {
+			t.Fatalf("failed exit apply leaked resources: links=%v tunnels=%d", runner.links, s.core.CoreStatus().TotalTunnels)
+		}
+	})
+
+	t.Run("IPv4-only tunnel never invokes any IPv6 commands", func(t *testing.T) {
+		s, runner := wtFixture(t)
+		c := wtClient(t, s)
+		req := wtTrafficSpec(t)
+		if _, err := c.EnsureWatTunnel(ctx, "edge", req); err != nil {
+			t.Fatal(err)
+		}
+		if err := c.DeleteWatTunnel(ctx, "edge", false); err != nil {
+			t.Fatal(err)
+		}
+		for _, cmd := range runner.commands {
+			if strings.Contains(cmd, "ip -6") || strings.Contains(cmd, "dns_ui_wt_edge6") || strings.Contains(cmd, "dns_ui_wt_exit6") || strings.Contains(cmd, "net.ipv6.") {
+				t.Fatalf("IPv4-only lifecycle executed IPv6 command: %s", cmd)
+			}
+		}
+	})
+
+	t.Run("restart reconciliation preserves multi-slot dns_ui_wt_edge6 rules across fresh RoutingManager", func(t *testing.T) {
+		s, runner := wtFixture(t)
+		c := wtClient(t, s)
+
+		req1 := wtTrafficSpec(t)
+		req1.Config.Name = "edge1"
+		req1.Config.MetricsAddr = "127.0.0.1:19811"
+		req1.WGConfig.Interface = "dnswt1"
+		req1.WGConfig.LocalIP6 = "fd14:214:1::2"
+		req1.WGConfig.PeerIP6 = "fd14:214:1::1"
+		req1.WGConfig.PrefixLen6 = 126
+		req1.WGConfig.Peers[0].AllowedIPs = []string{"0.0.0.0/0", "::/0"}
+		req1.EdgeRouting = &WatTunnelEdgeRouting{Slot: 1, ExitWGIP: "10.214.0.5"}
+		if _, err := c.EnsureWatTunnel(ctx, "edge1", req1); err != nil {
+			t.Fatalf("ensure edge1 failed: %v", err)
+		}
+
+		req2 := wtTrafficSpec(t)
+		req2.Config.Name = "edge2"
+		req2.Config.MetricsAddr = "127.0.0.1:19812"
+		req2.WGConfig.Interface = "dnswt2"
+		req2.WGConfig.LocalIP = "10.214.0.10"
+		req2.WGConfig.PeerIP = "10.214.0.9"
+		req2.WGConfig.LocalIP6 = "fd14:214:2::2"
+		req2.WGConfig.PeerIP6 = "fd14:214:2::1"
+		req2.WGConfig.PrefixLen6 = 126
+		req2.WGConfig.Peers[0].AllowedIPs = []string{"0.0.0.0/0", "::/0"}
+		req2.EdgeRouting = &WatTunnelEdgeRouting{Slot: 2, ExitWGIP: "10.214.0.9"}
+		if _, err := c.EnsureWatTunnel(ctx, "edge2", req2); err != nil {
+			t.Fatalf("ensure edge2 failed: %v", err)
+		}
+
+		if err := s.core.StopAll(); err != nil {
+			t.Fatal(err)
+		}
+
+		// Simulate node daemon restart with a fresh watTunnelService & RoutingManager.
+		// Kernel already has healthy IPv4+IPv6 state for edge1 (slot 1), while edge2 (slot 2)
+		// needs IPv6 edge routing re-applied. Applying slot 2 MUST preserve slot 1 in dns_ui_wt_edge6.
+		runner.commands = nil
+		runner.outputs = map[string]string{
+			"ip rule list":                "1101: from all fwmark 0xd610000/0xffff0000 lookup 261\n",
+			"ip route show table 261":     "default dev dnswt1 proto 147 scope link\nunreachable default proto 147 metric 4294967295\n",
+			"nft list table inet dns_ui_wt_edge": "table inet dns_ui_wt_edge {\n\tchain guard_forward {\n\t\tmeta mark & 0xfff00000 == 0x0d600000 oifname != \"dnswt*\" drop\n\t}\n\tchain guard_output {\n\t\tmeta mark & 0xfff00000 == 0x0d600000 oifname != \"dnswt*\" drop\n\t}\n\tchain postrouting {\n\t\toifname \"dnswt*\" masquerade\n\t}\n}\n",
+			"ip -6 rule list":             "1101: from all fwmark 0xd610000/0xffff0000 lookup 261\n",
+			"ip -6 route show table 261":  "default dev dnswt1 proto 147 metric 1024 pref medium\nunreachable default dev lo proto 147 metric 4294967295 pref medium\n",
+			"nft list table ip6 dns_ui_wt_edge6": `table ip6 dns_ui_wt_edge6 {
+	chain guard_forward {
+		type filter hook forward priority 0; policy accept;
+		meta mark & 0xffff0000 == 0x0d610000 oifname != "dnswt1" drop
+		meta mark & 0xfff00000 == 0x0d600000 oifname != "dnswt*" drop
+	}
+	chain guard_output {
+		type filter hook output priority 0; policy accept;
+		meta mark & 0xffff0000 == 0x0d610000 oifname != "dnswt1" drop
+		meta mark & 0xfff00000 == 0x0d600000 oifname != "dnswt*" drop
+	}
+	chain postrouting {
+		type nat hook postrouting priority srcnat; policy accept;
+		oifname "dnswt1" masquerade
+	}
+}
+`,
+		}
+
+		reloaded := newWatTunnelService(filepath.Dir(s.core.Dir()), 17443, slog.Default(), runner)
+		t.Cleanup(reloaded.close)
+		if err := reloaded.LoadAndEnsure(ctx); err != nil {
+			t.Fatalf("reloaded LoadAndEnsure failed: %v", err)
+		}
+
+		var lastEdge6NFT string
+		for _, cmd := range runner.commands {
+			if strings.Contains(cmd, "table ip6 dns_ui_wt_edge6 {") {
+				lastEdge6NFT = cmd
+			}
+		}
+		if lastEdge6NFT == "" {
+			t.Fatalf("expected dns_ui_wt_edge6 rebuild during reconciliation, cmds=%v", runner.commands)
+		}
+		for _, want := range []string{
+			`meta mark & 0xffff0000 == 0x0d610000 oifname != "dnswt1" drop`,
+			`meta mark & 0xffff0000 == 0x0d620000 oifname != "dnswt2" drop`,
+			`oifname "dnswt1" masquerade`,
+			`oifname "dnswt2" masquerade`,
+		} {
+			if !strings.Contains(lastEdge6NFT, want) {
+				t.Fatalf("reconciliation dropped multi-slot rule %q from dns_ui_wt_edge6:\n%s", want, lastEdge6NFT)
+			}
+		}
+
+		// Adding a 3rd dual-stack edge tunnel after restart must still preserve slots 1 and 2.
+		runner.commands = nil
+		rc := wtClient(t, reloaded)
+		req3 := wtTrafficSpec(t)
+		req3.Config.Name = "edge3"
+		req3.Config.MetricsAddr = "127.0.0.1:19813"
+		req3.WGConfig.Interface = "dnswt3"
+		req3.WGConfig.LocalIP = "10.214.0.14"
+		req3.WGConfig.PeerIP = "10.214.0.13"
+		req3.WGConfig.LocalIP6 = "fd14:214:3::2"
+		req3.WGConfig.PeerIP6 = "fd14:214:3::1"
+		req3.WGConfig.PrefixLen6 = 126
+		req3.WGConfig.Peers[0].AllowedIPs = []string{"0.0.0.0/0", "::/0"}
+		req3.EdgeRouting = &WatTunnelEdgeRouting{Slot: 3, ExitWGIP: "10.214.0.13"}
+		if _, err := rc.EnsureWatTunnel(ctx, "edge3", req3); err != nil {
+			t.Fatalf("ensure edge3 after restart failed: %v", err)
+		}
+		lastEdge6NFT = ""
+		for _, cmd := range runner.commands {
+			if strings.Contains(cmd, "table ip6 dns_ui_wt_edge6 {") {
+				lastEdge6NFT = cmd
+			}
+		}
+		for _, want := range []string{
+			`meta mark & 0xffff0000 == 0x0d610000 oifname != "dnswt1" drop`,
+			`meta mark & 0xffff0000 == 0x0d620000 oifname != "dnswt2" drop`,
+			`meta mark & 0xffff0000 == 0x0d630000 oifname != "dnswt3" drop`,
+		} {
+			if !strings.Contains(lastEdge6NFT, want) {
+				t.Fatalf("post-restart ensure dropped rule %q from dns_ui_wt_edge6:\n%s", want, lastEdge6NFT)
+			}
+		}
+
+		// Reconciliation must detect empty guard_forward/guard_output chains and re-apply rules.
+		runner.commands = nil
+		runner.outputs["ip -6 rule list"] = "1101: from all fwmark 0xd610000/0xffff0000 lookup 261\n1102: from all fwmark 0xd620000/0xffff0000 lookup 262\n1103: from all fwmark 0xd630000/0xffff0000 lookup 263\n"
+		runner.outputs["ip -6 route show table 262"] = "default dev dnswt2 proto 147 metric 1024 pref medium\nunreachable default dev lo proto 147 metric 4294967295 pref medium\n"
+		runner.outputs["ip -6 route show table 263"] = "default dev dnswt3 proto 147 metric 1024 pref medium\nunreachable default dev lo proto 147 metric 4294967295 pref medium\n"
+		runner.outputs["nft list table ip6 dns_ui_wt_edge6"] = `table ip6 dns_ui_wt_edge6 {
+	chain guard_forward {
+		type filter hook forward priority 0; policy accept;
+	}
+	chain guard_output {
+		type filter hook output priority 0; policy accept;
+	}
+}
+`
+		if err := reloaded.reconcile(ctx); err != nil {
+			t.Fatalf("reconcile after emptied guard chains failed: %v", err)
+		}
+		healedNFT := ""
+		for _, cmd := range runner.commands {
+			if strings.Contains(cmd, "table ip6 dns_ui_wt_edge6 {") {
+				healedNFT = cmd
+			}
+		}
+		if healedNFT == "" || !strings.Contains(healedNFT, `meta mark & 0xffff0000 == 0x0d610000 oifname != "dnswt1" drop`) {
+			t.Fatalf("reconcile failed to heal empty guard chains: %s", healedNFT)
+		}
+	})
 }

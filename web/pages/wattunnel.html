@@ -239,6 +239,18 @@
 [dir="rtl"] .wt-adv[open] > summary::after{ transform:rotate(-90deg); }
 [dir="rtl"] .lt th{ text-align:right; }
 [dir="rtl"] .lt .r{ text-align:left; }
+.wt-mode{ display:flex; background:var(--surface-2); padding:3px; border-radius:999px; gap:3px; }
+.wt-mode label{ position:relative; flex:1; display:flex; cursor:pointer; }
+.wt-mode input{ position:absolute; opacity:0; width:1px; }
+.wt-mode span{ width:100%; padding:8px; border-radius:999px; text-align:center; font-size:var(--fs-sm); color:var(--text-2); display:grid; place-items:center; }
+.wt-mode input:checked + span{ background:var(--segment-active); color:var(--text); box-shadow:var(--shadow-sm); }
+.wt-mode input:disabled + span{ cursor:default; opacity:.7; }
+.wt-mode input:focus-visible + span{ outline:2px solid var(--accent); }
+.wt-import{ display:grid; grid-template-columns:minmax(0,1fr) auto; gap:8px; }
+.wt-addresses{ display:flex; flex-wrap:wrap; align-items:center; gap:6px 10px; font-size:var(--fs-sm); color:var(--text-2); overflow-wrap:anywhere; }
+.wt-addresses bdi{ font-family:var(--font-mono); }
+#ins-snippet:not(:empty){ margin-block:12px; }
+#ins-snippet pre{ white-space:pre-wrap; overflow-wrap:anywhere; }
 </style>
 <link rel="stylesheet" href="assets/workspace.css">
 <link rel="stylesheet" href="assets/domain-detail.css">
@@ -724,19 +736,61 @@
             <option value="edge_traffic" data-i18n="wt.modal.purpose_edge">Edge Traffic (WireGuard over WatTunnel)</option>
             <option value="mgmt" data-i18n="wt.modal.purpose_mgmt">Node Management (mTLS over WatTunnel TCP)</option>
           </select>
-          <div class="hint" id="t-purpose-lock" hidden data-i18n="wt.modal.purpose_lock_hint">Purpose and endpoints cannot be changed after creation. Create a new tunnel instead.</div>
+          <div class="hint" id="t-purpose-lock" hidden data-i18n="wt.modal.purpose_lock_hint">Purpose, exit mode and managed nodes are fixed after creation.</div>
         </div>
       </div>
       <div class="frow">
         <label for="t-entry" data-i18n="wt.modal.entry_node">Entry Node</label>
         <div>
-          <select class="select" id="t-entry"></select>
+          <select class="select" id="t-entry" dir="ltr"></select>
           <div class="hint" id="t-mgmt-entry-hint" hidden data-i18n="wt.modal.mgmt_entry_hint">Management tunnels always originate from the Panel host.</div>
         </div>
       </div>
-      <div class="frow">
+      <div class="frow" id="t-mode-row">
+        <label id="t-mode-label" data-i18n="wt.modal.exit_mode">Exit Mode</label>
+        <div class="wt-mode" role="radiogroup" aria-labelledby="t-mode-label">
+          <label><input type="radio" name="exit_mode" value="managed" id="t-managed" checked><span data-i18n="wt.modal.managed">Managed Node</span></label>
+          <label><input type="radio" name="exit_mode" value="external" id="t-external"><span data-i18n="wt.modal.external">External Standalone Exit</span></label>
+        </div>
+      </div>
+      <div class="frow" id="t-exit-row">
         <label for="t-exit" data-i18n="wt.modal.exit_node">Exit Node</label>
-        <div><select class="select" id="t-exit"></select></div>
+        <div><select class="select" id="t-exit" dir="ltr"></select></div>
+      </div>
+      <div id="t-external-fields" hidden>
+        <div class="frow">
+          <label for="t-uri"><span data-i18n="wt.modal.import">Import URI</span> <bdi dir="ltr">wat1:</bdi></label>
+          <div class="wt-import">
+            <input id="t-uri" class="input mono" dir="ltr" type="password" placeholder="wat1:…" autocomplete="new-password" spellcheck="false">
+            <button type="button" class="btn" id="t-parse" data-i18n="wt.modal.parse">Parse</button>
+          </div>
+        </div>
+        <div class="frow">
+          <label for="t-endpoint" data-i18n="wt.modal.endpoint">External endpoint</label>
+          <input id="t-endpoint" class="input mono" dir="ltr" placeholder="host:port" spellcheck="false">
+        </div>
+        <div class="frow">
+          <label for="t-psk" data-i18n="wt.modal.psk">Pre-shared key</label>
+          <div>
+            <input id="t-psk" class="input mono" dir="ltr" type="password" autocomplete="new-password" spellcheck="false">
+            <div class="hint" data-i18n="wt.modal.psk_hint">Optional alternative to a URI. Leave both blank to keep the current key when editing.</div>
+          </div>
+        </div>
+        <div class="frow">
+          <label for="t-wg-pub" data-i18n="wt.modal.peer_key">WireGuard peer public key</label>
+          <input id="t-wg-pub" class="input mono" dir="ltr" autocomplete="off" spellcheck="false">
+        </div>
+      </div>
+      <div class="frow" id="t-ipv6-row">
+        <label class="mid" for="t-ipv6" data-i18n="wt.modal.ipv6">Dual-Stack IPv6</label>
+        <div><label class="switch"><input type="checkbox" id="t-ipv6"><i></i></label></div>
+      </div>
+      <div class="frow" id="t-subnet-row" hidden>
+        <label for="t-subnet" data-i18n="wt.modal.subnet">IPv6 ULA subnet</label>
+        <div>
+          <input id="t-subnet" class="input mono" dir="ltr" placeholder="fd14:214:1::/126" spellcheck="false">
+          <div class="hint" data-i18n="wt.modal.subnet_hint">Leave blank to assign a subnet automatically.</div>
+        </div>
       </div>
       <div class="frow">
         <label for="t-carrier" data-i18n="wt.modal.carrier">Carrier</label>

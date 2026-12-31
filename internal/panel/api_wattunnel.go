@@ -76,9 +76,11 @@ func (w *webServer) wtRoutes() []route {
 	add("POST", "/wattunnel/core/install", "Install WatTunnel core", "install")
 	add("POST", "/wattunnel/core/upload", "Upload WatTunnel core", "upload")
 	add("POST", "/wattunnel/core/rollback", "Roll back WatTunnel core", "rollback")
+	add("POST", "/wattunnel/parse-uri", "Parse external WatTunnel URI", "parse-uri")
 	add("GET", "/wattunnel/tunnels", "List managed tunnels", "list")
 	add("POST", "/wattunnel/tunnels", "Create and provision WatTunnel", "create")
 	add("GET", "/wattunnel/tunnels/{id}", "Read WatTunnel", "get")
+	add("GET", "/wattunnel/tunnels/{id}/external-snippet", "Generate external WatTunnel exit snippet", "external-snippet")
 	add("GET", "/wattunnel/tunnels/{id}/inspect", "Inspect WatTunnel runtime and configuration", "inspect")
 	add("GET", "/wattunnel/tunnels/{id}/history", "Read WatTunnel runtime history", "history")
 	add("POST", "/wattunnel/tunnels/{id}/carrier-toggle", "Toggle a WatTunnel carrier", "carrier-toggle")
@@ -156,10 +158,33 @@ func (w *webServer) wtAPI(rw http.ResponseWriter, r *http.Request, action string
 		return s, e
 	case "install", "upload", "rollback":
 		return p.wtCoreAction(rw, r, action)
+	case "parse-uri":
+		var req struct {
+			URI     string `json:"uri"`
+			Wat1URI string `json:"wat1_uri"`
+		}
+		if err := readJSON(r, &req); err != nil {
+			return nil, err
+		}
+		rawURI := req.URI
+		if rawURI == "" {
+			rawURI = req.Wat1URI
+		}
+		return ParseWat1URI(rawURI)
 	case "list":
 		return p.DB.ListWatTunnels(ctx)
 	case "get":
 		return p.DB.GetWatTunnel(ctx, id)
+	case "external-snippet":
+		t, err := p.DB.GetWatTunnel(ctx, id)
+		if err != nil {
+			return nil, err
+		}
+		if !t.IsExternalExit() {
+			return nil, errors.New("external setup snippet is only available for external exit tunnels")
+		}
+		entryNode, _ := p.DB.Node(t.EntryNodeID)
+		return BuildExternalExitSnippet(t, entryNode), nil
 	case "history", "carrier-toggle":
 		var req struct {
 			Side    string `json:"side"`
@@ -186,6 +211,9 @@ func (w *webServer) wtAPI(rw http.ResponseWriter, r *http.Request, action string
 		if err != nil {
 			return nil, err
 		}
+		if t.IsExternalExit() && req.Side == "exit" {
+			return nil, errors.New("external exit is unmanaged; use entry side")
+		}
 		if action == "history" {
 			return p.wtHistory(ctx, t, req.Side)
 		}
@@ -202,7 +230,13 @@ func (w *webServer) wtAPI(rw http.ResponseWriter, r *http.Request, action string
 			return nil, err
 		}
 		if action == "inspect" {
+			if t.IsExternalExit() {
+				return p.wtInspectExternal(ctx, t)
+			}
 			return p.wtInspect(ctx, t)
+		}
+		if t.IsExternalExit() {
+			return p.wtFullCheckExternal(ctx, t), nil
 		}
 		return p.wtFullCheck(ctx, t), nil
 	case "delete":
@@ -218,6 +252,11 @@ func (w *webServer) wtAPI(rw http.ResponseWriter, r *http.Request, action string
 		}
 		if action != "diagnostics" {
 			q.TunnelID, q.Type = id, action
+		}
+		if q.TunnelID > 0 {
+			if t, err := p.DB.GetWatTunnel(ctx, q.TunnelID); err == nil && t.IsExternalExit() {
+				return p.diagnoseExternalWT(ctx, t, q)
+			}
 		}
 		return p.diagnoseWT(ctx, q)
 	case "mgmt":
@@ -345,17 +384,71 @@ func (p *Panel) wtCoreAction(rw http.ResponseWriter, r *http.Request, action str
 // Copy only editable fields. API round trips cannot replace keys, slots,
 // runtime state, ownership or applied revisions.
 func wtEdit(r *http.Request, t *store.WatTunnel) (bool, error) {
+	bodyBytes, err := io.ReadAll(io.LimitReader(r.Body, (1<<20)+1))
+	if err != nil {
+		return false, err
+	}
+	if len(bodyBytes) > 1<<20 {
+		return false, errors.New("request body too large")
+	}
+	var rawKeys map[string]json.RawMessage
+	if err := json.Unmarshal(bodyBytes, &rawKeys); err != nil {
+		return false, errors.New("invalid JSON")
+	}
 	in := struct {
 		store.WatTunnel
 		LegOverrides    json.RawMessage `json:"per_leg_ports"`
 		AutoEnable      bool            `json:"auto_enable"`
 		AutoEnableRoles bool            `json:"auto_enable_roles"`
+		Wat1URI         string          `json:"wat1_uri"`
 	}{WatTunnel: *t}
 	// encoding/json merges objects into existing maps, even on a failed decode.
 	in.PerLegPorts = maps.Clone(t.PerLegPorts)
-	if err := readJSON(r, &in); err != nil {
-		return false, err
+	if err := json.Unmarshal(bodyBytes, &in); err != nil {
+		return false, errors.New("invalid JSON")
 	}
+
+	curExitMode := strings.ToLower(strings.TrimSpace(t.ExitMode))
+	if curExitMode == "" {
+		curExitMode = store.WTExitModeManaged
+	}
+	newExitMode := strings.ToLower(strings.TrimSpace(in.ExitMode))
+	if newExitMode == "" {
+		newExitMode = curExitMode
+	}
+
+	var parsedURI *ParsedWat1
+	if strings.TrimSpace(in.Wat1URI) != "" {
+		parsedURI, err = ParseWat1URI(in.Wat1URI)
+		if err != nil {
+			return false, err
+		}
+		if t.ID != 0 && curExitMode != store.WTExitModeExternal {
+			return false, errors.New("wat1_uri is only supported for external exit tunnels")
+		}
+		if rawKeys["exit_mode"] != nil && newExitMode != store.WTExitModeExternal {
+			return false, errors.New("wat1_uri requires external exit_mode")
+		}
+		newExitMode = store.WTExitModeExternal
+		in.ExitNodeID = 0
+		if rawKeys["external_endpoint"] == nil && parsedURI.Endpoint != "" {
+			in.ExternalEndpoint = parsedURI.Endpoint
+		}
+		if rawKeys["carrier"] == nil && parsedURI.Carrier != "" {
+			in.Carrier = parsedURI.Carrier
+		}
+		if rawKeys["reverse_mode"] == nil && parsedURI.Reverse {
+			in.ReverseMode = parsedURI.Reverse
+		}
+		if rawKeys["external_wg_pub"] == nil && parsedURI.WGPub != "" {
+			in.ExternalWGPub = parsedURI.WGPub
+		}
+		in.Advanced, err = wtMergeWat1Advanced(in.Advanced, parsedURI)
+		if err != nil {
+			return false, err
+		}
+	}
+
 	// Drop inherited ports for removed legs before applying explicit overrides.
 	// An override for an absent leg must still fail validation.
 	if in.Carrier != t.Carrier {
@@ -367,10 +460,33 @@ func wtEdit(r *http.Request, t *store.WatTunnel) (bool, error) {
 			return false, errors.New("invalid WatTunnel leg ports")
 		}
 	}
-	if t.ID != 0 && (t.Purpose != in.Purpose || t.EntryNodeID != in.EntryNodeID || t.ExitNodeID != in.ExitNodeID) {
-		return false, errors.New("changing tunnel purpose or endpoints requires a new tunnel")
+	if t.ID != 0 && (t.Purpose != in.Purpose || t.EntryNodeID != in.EntryNodeID || t.ExitNodeID != in.ExitNodeID || curExitMode != newExitMode) {
+		return false, errors.New("changing tunnel purpose, exit mode or endpoints requires a new tunnel")
 	}
 	t.Name, t.Enabled, t.Purpose, t.EntryNodeID, t.ExitNodeID = in.Name, in.Enabled, in.Purpose, in.EntryNodeID, in.ExitNodeID
+	t.ExitMode = newExitMode
+	t.ExternalEndpoint = strings.TrimSpace(in.ExternalEndpoint)
+	t.ExternalWGPub = strings.TrimSpace(in.ExternalWGPub)
+	if t.IsExternalExit() && t.ExternalWGPub != "" {
+		t.WGExitPub = t.ExternalWGPub
+	}
+	if parsedURI != nil && parsedURI.PSK != "" {
+		t.PSK = parsedURI.PSK
+		t.HasPSK = true
+	}
+	oldIPv6Subnet := t.IPv6Subnet
+	t.IPv6Enabled = in.IPv6Enabled
+	t.IPv6Subnet = strings.TrimSpace(in.IPv6Subnet)
+	if t.IPv6Subnet != oldIPv6Subnet {
+		t.WGEntryIP6, t.WGExitIP6 = "", ""
+	}
+	if t.IPv6Enabled && t.IPv6Subnet != "" {
+		c, en6, ex6, err := store.ValidateTunnelSubnetIPv6(t.IPv6Subnet, t.WGEntryIP6, t.WGExitIP6)
+		if err != nil {
+			return false, err
+		}
+		t.IPv6Subnet, t.WGEntryIP6, t.WGExitIP6 = c, en6, ex6
+	}
 	t.Carrier, t.ReverseMode, t.BondMode, t.Advanced = in.Carrier, in.ReverseMode, in.BondMode, in.Advanced
 	t.LocalBindPort, t.MetricsPort, t.TransportPort = in.LocalBindPort, in.MetricsPort, in.TransportPort
 	t.PerLegPorts = in.PerLegPorts
@@ -425,7 +541,11 @@ func (p *Panel) mutateWT(r *http.Request, id int64, action string) (*store.WatTu
 			return nil, errors.New("enable WatTunnel before restart")
 		}
 		if t.Purpose == wattunnel.PurposeEdgeTraffic {
-			for _, nodeID := range []int64{t.ExitNodeID, t.EntryNodeID} {
+			nodeIDs := []int64{t.ExitNodeID, t.EntryNodeID}
+			if t.IsExternalExit() {
+				nodeIDs = []int64{t.EntryNodeID}
+			}
+			for _, nodeID := range nodeIDs {
 				h, e := p.wtHost(nodeID)
 				if e != nil {
 					return nil, e
@@ -521,7 +641,12 @@ func (p *Panel) wtLogs(ctx context.Context, id int64, rawLimit string) (any, err
 		limit = 100
 	}
 	out := map[string]any{}
-	for role, nid := range map[string]int64{"entry": t.EntryNodeID, "exit": t.ExitNodeID} {
+	roles := map[string]int64{"entry": t.EntryNodeID, "exit": t.ExitNodeID}
+	if t.IsExternalExit() {
+		roles = map[string]int64{"entry": t.EntryNodeID}
+		out["exit"] = []wattunnel.LogLine{}
+	}
+	for role, nid := range roles {
 		h, e := p.wtHost(nid)
 		var lines []wattunnel.LogLine
 		if e == nil {

@@ -1,6 +1,7 @@
 import { $, ApiError, busy, bytes, copyText, duration, esc, fail, get, icon, openModal, post, toast } from '../common';
 import { t } from '../i18n';
-import { renderTunnelCards, tunnelStatusPill } from './cards';
+import { externalSnippet } from './api';
+import { renderNetworkDetails, renderTunnelCards, tunnelStatusPill } from './cards';
 import { formatPerLegPorts, hasLiveCarrierMuteState, renderBondedLegsHTML } from './carriers';
 import { closeQuickSwitch } from './editor';
 import { filterLogLines, formatHandshakeAge, formatLogLines } from './format';
@@ -53,12 +54,12 @@ function renderWGPanel(title: string, wg: WGStatus | null | undefined, fallbackP
       : `<span class="pill pill--error"><span class="dot dot--error"></span>DOWN</span>`)
     : `<span class="wt-unavail">${esc(t('wt.unavailable'))}</span>`;
   const keyRow = pub
-    ? `<div class="wt-key-row"><code title="${esc(pub)}">${esc(pub)}</code><button type="button" class="icon-btn" data-copy-val="${esc(pub)}" style="width:24px;height:24px" aria-label="Copy">${icon('i-copy', 'icon-14')}</button></div>`
+    ? `<div class="wt-key-row"><code dir="ltr" title="${esc(pub)}">${esc(pub)}</code><button type="button" class="icon-btn" data-copy-val="${esc(pub)}" style="width:24px;height:24px" aria-label="${esc(t('common.copy'))}">${icon('i-copy', 'icon-14')}</button></div>`
     : `<span class="wt-unavail">—</span>`;
   const peers = wg?.peers || [];
   const peersHtml = peers.length ? peers.map(p =>
     `<div style="border-top:1px solid var(--border);padding-top:8px;margin-top:4px;display:flex;flex-direction:column;gap:5px">`
-    + `<div class="wt-key-row"><code title="${esc(p.public_key)}">${esc(p.public_key)}</code><button type="button" class="icon-btn" data-copy-val="${esc(p.public_key)}" style="width:24px;height:24px" aria-label="Copy">${icon('i-copy', 'icon-14')}</button></div>`
+    + `<div class="wt-key-row"><code dir="ltr" title="${esc(p.public_key)}">${esc(p.public_key)}</code><button type="button" class="icon-btn" data-copy-val="${esc(p.public_key)}" style="width:24px;height:24px" aria-label="${esc(t('common.copy'))}">${icon('i-copy', 'icon-14')}</button></div>`
     + `<dl class="wt-ins-dl">`
     + `<dt>${esc(t('wt.inspect.wg_peer_endpoint'))}</dt><dd dir="ltr">${esc(p.endpoint || '—')}</dd>`
     + `<dt>${esc(t('wt.inspect.wg_allowed_ips'))}</dt><dd dir="ltr">${esc((p.allowed_ips || []).join(', ') || '—')}</dd>`
@@ -77,6 +78,16 @@ function renderWGPanel(title: string, wg: WGStatus | null | undefined, fallbackP
     + `<div><div style="font-size:calc(11px*var(--fs));color:var(--text-3);margin-bottom:3px">${esc(t('wt.inspect.wg_pubkey'))}</div>${keyRow}</div>`
     + peersHtml
     + `</div>`;
+}
+
+export function renderExternalSnippet(snippet: Awaited<ReturnType<typeof externalSnippet>>): string {
+  const block = (label: string, value: string, id: string) => value
+    ? `<div class="wt-ins-panel"><div class="wt-ins-panel-h"><span>${esc(label)}</span>`
+      + `<button type="button" class="btn wt-btn-xs" data-copy-cfg="${id}">${icon('i-copy', 'icon-14')}${esc(t('common.copy'))}</button></div>`
+      + `<pre class="wt-code-box" dir="ltr" id="${id}">${esc(value)}</pre></div>` : '';
+  const content = block(t('wt.command'), snippet.wattunnel_command, 'ins-command')
+    + block(t('wt.wg_config'), snippet.wireguard_config, 'ins-wg-config');
+  return content || `<div class="help">${esc(t('wt.unavailable'))}</div>`;
 }
 
 export function renderInspectBody(state: TunnelState) {
@@ -106,7 +117,9 @@ export function renderInspectBody(state: TunnelState) {
 
     const allocGrid = `<div class="wt-ins-grid">`
       + kv(t('wt.inspect.entry_node'), entryNode ? `${entryNode.name} (${entryNode.addr || 'local'})` : state.nodeName(tun.entry_node_id))
-      + kv(t('wt.inspect.exit_node'), exitNode ? `${exitNode.name} (${exitNode.addr || 'local'})` : state.nodeName(tun.exit_node_id))
+      + (tun.exit_mode === 'external'
+        ? kv(t('wt.modal.peer_key'), tun.external_wg_pub || '—')
+        : kv(t('wt.inspect.exit_node'), exitNode ? `${exitNode.name} (${exitNode.addr || 'local'})` : state.nodeName(tun.exit_node_id)))
       + kv(t('wt.inspect.transport_port'), tun.transport_port ? String(tun.transport_port) : 'auto')
       + kv(t('wt.inspect.local_bind_port'), tun.local_bind_port ? String(tun.local_bind_port) : '—')
       + kv(t('wt.inspect.wg_listen_port'), tun.wg_listen_port ? String(tun.wg_listen_port) : '—')
@@ -138,7 +151,7 @@ export function renderInspectBody(state: TunnelState) {
 
     const runtimeSplit = `<div class="wt-ins-split" style="margin-bottom:12px">`
       + renderRuntimePanel(t('wt.inspect.runtime_entry'), state.inspectData?.entry_runtime, state.inspectData?.entry_error)
-      + renderRuntimePanel(t('wt.inspect.runtime_exit'), state.inspectData?.exit_runtime, state.inspectData?.exit_error)
+      + (tun.exit_mode === 'external' ? '' : renderRuntimePanel(t('wt.inspect.runtime_exit'), state.inspectData?.exit_runtime, state.inspectData?.exit_error))
       + `</div>`;
 
     const groupsBlock = `<div class="wt-ins-panel">`
@@ -148,7 +161,12 @@ export function renderInspectBody(state: TunnelState) {
         : `<div class="help">${esc(t('wt.card.groups_none'))}</div>`)
       + `</div>`;
 
-    body.innerHTML = allocGrid + bondedBlock + runtimeSplit + groupsBlock;
+    const setup = tun.exit_mode === 'external'
+      ? `<button type="button" class="btn" data-external-snippet="${esc(tun.id)}">${esc(t('wt.snippet'))}</button>`
+        + '<div id="ins-snippet" class="wt-ins-split" aria-live="polite" style="width:100%"></div>' : '';
+    const details = renderNetworkDetails(tun);
+    body.innerHTML = (details ? `<div class="wt-ops-bar">${details}${setup}</div>` : '')
+      + allocGrid + bondedBlock + runtimeSplit + groupsBlock;
     return;
   }
 
@@ -159,7 +177,7 @@ export function renderInspectBody(state: TunnelState) {
     }
     body.innerHTML = `<div class="wt-ins-split">`
       + renderWGPanel(t('wt.inspect.wg_entry'), state.inspectData?.entry_wg, tun.wg_entry_pub, tun.wg_iface, tun.wg_mtu)
-      + renderWGPanel(t('wt.inspect.wg_exit'), state.inspectData?.exit_wg, tun.wg_exit_pub, tun.wg_iface, tun.wg_mtu)
+      + renderWGPanel(t('wt.inspect.wg_exit'), state.inspectData?.exit_wg, tun.external_wg_pub || tun.wg_exit_pub, tun.wg_iface, tun.wg_mtu)
       + `</div>`;
     return;
   }
@@ -173,7 +191,7 @@ export function renderInspectBody(state: TunnelState) {
       + (content ? `<button type="button" class="btn wt-btn-xs" data-copy-cfg="${id}">${icon('i-copy', 'icon-14')}<span>${esc(t('common.copy'))}</span></button>` : '')
       + `</div>`
       + (errMsg ? `<div class="wt-err-line" dir="ltr" title="${esc(errMsg)}">${esc(errMsg)}</div>` : '')
-      + `<pre class="wt-code-box" id="${id}">${esc(content || t('wt.inspect.cfg_empty'))}</pre>`
+      + `<pre class="wt-code-box" dir="ltr" id="${id}">${esc(content || t('wt.inspect.cfg_empty'))}</pre>`
       + `</div>`;
     body.innerHTML = `<div class="wt-ins-split">`
       + cfgCard(t('wt.inspect.cfg_entry'), entryCfg, 'ins-cfg-entry', state.inspectData?.entry_config_error)
@@ -231,9 +249,13 @@ async function fetchInspectLogs(state: TunnelState) {
 async function fetchInspectData(state: TunnelState) {
   if (!state.inspectTunnelId) return;
   state.inspectFallback = false;
+  const id = state.inspectTunnelId;
   try {
-    state.inspectData = await get<TunnelInspectResponse>(`wattunnel/tunnels/${state.inspectTunnelId}/inspect`);
+    const data = await get<TunnelInspectResponse>(`wattunnel/tunnels/${id}/inspect`);
+    if (state.inspectTunnelId !== id) return;
+    state.inspectData = data;
   } catch (err) {
+    if (state.inspectTunnelId !== id) return;
     if (err instanceof ApiError && (err.status === 404 || err.status === 405 || err.status === 501)) {
       const localTun = state.tunnels.find(x => x.id === state.inspectTunnelId);
       state.inspectFallback = true;
@@ -302,7 +324,11 @@ export async function handleCarrierToggle(state: TunnelState, tunnelId: number, 
 }
 
 export function bindInspect(state: TunnelState) {
-  // Inspect Modal interactions
+  // Don't retain a sensitive setup command after the drawer closes.
+  const drawer = $('m-inspect');
+  new MutationObserver(() => {
+    if (drawer.hidden) $('ins-snippet')?.replaceChildren();
+  }).observe(drawer, { attributes: true, attributeFilter: ['hidden'] });
   $('ins-tabs').addEventListener('click', e => {
     const b = (e.target as HTMLElement).closest<HTMLElement>('[data-itab]');
     if (!b) return;
@@ -320,6 +346,22 @@ export function bindInspect(state: TunnelState) {
   }).catch(fail));
   $('ins-body').addEventListener('click', async e => {
     const el = e.target as HTMLElement;
+    const setup = el.closest<HTMLButtonElement>('[data-external-snippet]');
+    if (setup) {
+      const target = $('ins-snippet');
+      if (target.childElementCount) {
+        target.replaceChildren();
+        setup.textContent = t('wt.snippet');
+        return;
+      }
+      await busy(setup, async () => {
+        const snippet = await externalSnippet(Number(setup.dataset.externalSnippet));
+        if (!target.isConnected || $('m-inspect').hidden) return;
+        target.innerHTML = renderExternalSnippet(snippet);
+        setup.textContent = t('wt.hide_snippet');
+      }).catch(fail);
+      return;
+    }
     const legBtn = el.closest<HTMLElement>('[data-wt-leg-toggle]');
     if (legBtn) {
       const id = Number(legBtn.getAttribute('data-wt-leg-toggle'));

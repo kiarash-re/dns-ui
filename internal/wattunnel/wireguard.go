@@ -89,6 +89,9 @@ type WGSpec struct {
 	LocalIP    string       `json:"local_ip"`
 	PeerIP     string       `json:"peer_ip,omitempty"`
 	PrefixLen  int          `json:"prefix_len"`
+	LocalIP6   string       `json:"local_ip6,omitempty"`
+	PeerIP6    string       `json:"peer_ip6,omitempty"`
+	PrefixLen6 int          `json:"prefix_len6,omitempty"`
 	ListenPort int          `json:"listen_port"`
 	MTU        int          `json:"mtu"`
 	Peers      []WGPeerSpec `json:"peers"`
@@ -123,6 +126,29 @@ func (s WGSpec) Validate() error {
 			return err
 		}
 	}
+	var (
+		hasV6   = s.LocalIP6 != ""
+		local6  netip.Addr
+		prefix6 netip.Prefix
+	)
+	if hasV6 {
+		var err6 error
+		local6, err6 = netip.ParseAddr(s.LocalIP6)
+		if err6 != nil || s.PrefixLen6 < 112 || s.PrefixLen6 > 126 {
+			return errors.New("invalid WireGuard local IPv6 or prefix")
+		}
+		prefix6 = netip.PrefixFrom(local6, s.PrefixLen6).Masked()
+		if !wgHost6(prefix6, local6) {
+			return errors.New("invalid WireGuard local IPv6 or prefix")
+		}
+		if s.PeerIP6 != "" {
+			if err := ValidateIPv6TunnelSubnet(prefix6.String(), s.LocalIP6, s.PeerIP6); err != nil {
+				return err
+			}
+		}
+	} else if s.PeerIP6 != "" || s.PrefixLen6 != 0 {
+		return errors.New("WireGuard IPv6 peer or prefix requires local_ip6")
+	}
 	if len(s.Peers) == 0 {
 		return errors.New("at least one WireGuard peer is required")
 	}
@@ -145,22 +171,53 @@ func (s WGSpec) Validate() error {
 				return errors.New("invalid WireGuard endpoint")
 			}
 		}
-		if len(p.AllowedIPs) == 0 || (s.Role == "exit" && len(p.AllowedIPs) != 1) {
+		if len(p.AllowedIPs) == 0 {
 			return errors.New("invalid WireGuard peer allowed IP count")
 		}
+		if s.Role == "exit" {
+			maxAllowed := 1
+			if hasV6 {
+				maxAllowed = 2
+			}
+			if len(p.AllowedIPs) > maxAllowed {
+				return errors.New("invalid WireGuard peer allowed IP count")
+			}
+		}
+		var v4Count, v6Count int
 		for _, cidr := range p.AllowedIPs {
 			allowed, err := netip.ParsePrefix(cidr)
-			if err != nil || allowed.Masked() != allowed || ips[allowed.String()] {
+			if err != nil || allowed.Masked() != allowed || allowed.Addr().Zone() != "" || allowed.Addr().Is4In6() || ips[allowed.String()] {
 				return errors.New("invalid or duplicate WireGuard allowed IP")
 			}
-			if s.Role == "exit" && (allowed.Bits() != 32 || !wgHost(prefix, allowed.Addr()) || allowed.Addr() == local) {
-				return errors.New("each exit peer requires a distinct inner IPv4 /32")
+			if s.Role == "exit" {
+				if allowed.Addr().Is4() {
+					if allowed.Bits() != 32 || !wgHost(prefix, allowed.Addr()) || allowed.Addr() == local {
+						return errors.New("each exit peer requires a distinct inner IPv4 /32")
+					}
+					v4Count++
+				} else if hasV6 && allowed.Addr().Is6() {
+					if allowed.Bits() != 128 || !wgHost6(prefix6, allowed.Addr()) || allowed.Addr() == local6 {
+						return errors.New("each dual-stack exit peer requires a distinct inner IPv6 /128")
+					}
+					v6Count++
+				} else {
+					return errors.New("each exit peer requires a distinct inner IPv4 /32")
+				}
 			}
 			ips[allowed.String()] = true
+		}
+		if s.Role == "exit" && (v4Count != 1 || v6Count > 1) {
+			return errors.New("each exit peer requires one inner IPv4 /32 and at most one inner IPv6 /128")
 		}
 	}
 	if s.Role == "exit" && s.PeerIP != "" && !ips[s.PeerIP+"/32"] {
 		return errors.New("WireGuard peer IP is not authorized")
+	}
+	if s.Role == "exit" && s.PeerIP6 != "" {
+		p6, _ := netip.ParseAddr(s.PeerIP6)
+		if !ips[p6.String()+"/128"] {
+			return errors.New("WireGuard peer IPv6 is not authorized")
+		}
 	}
 	return nil
 }
@@ -488,6 +545,19 @@ func (m *WGManager) applyWG(ctx context.Context, s WGSpec, state map[string]WGSp
 	}
 	if err = m.command(ctx, "ip", "addr", "replace", fmt.Sprintf("%s/%d", s.LocalIP, s.PrefixLen), "dev", iface); err != nil {
 		return err
+	}
+	if link != nil && managed && old.LocalIP6 != "" && (old.LocalIP6 != s.LocalIP6 || old.PrefixLen6 != s.PrefixLen6) {
+		oldAddr6, _ := netip.ParseAddr(old.LocalIP6)
+		out, e := m.runner.Run(ctx, "ip", "-6", "addr", "del", fmt.Sprintf("%s/%d", oldAddr6.String(), old.PrefixLen6), "dev", iface)
+		if e != nil && !wgMissing(out, e, "cannot assign requested address") {
+			return fmt.Errorf("remove old WireGuard IPv6 address: %w", e)
+		}
+	}
+	if s.LocalIP6 != "" {
+		addr6, _ := netip.ParseAddr(s.LocalIP6)
+		if err = m.command(ctx, "ip", "-6", "addr", "replace", fmt.Sprintf("%s/%d", addr6.String(), s.PrefixLen6), "dev", iface); err != nil {
+			return err
+		}
 	}
 	if err = m.command(ctx, "ip", "link", "set", "dev", iface, "up"); err != nil {
 		return err

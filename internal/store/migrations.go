@@ -430,6 +430,53 @@ var schemaMigrations = []migration{
 			`ALTER TABLE wattunnel_tunnels ADD COLUMN IF NOT EXISTS per_leg_ports JSONB NOT NULL DEFAULT '{}'::jsonb`,
 		},
 	},
+	{
+		version: 23,
+		stmts: []string{
+			`ALTER TABLE wattunnel_tunnels ADD COLUMN IF NOT EXISTS exit_mode TEXT NOT NULL DEFAULT 'managed'`,
+			`ALTER TABLE wattunnel_tunnels ADD COLUMN IF NOT EXISTS external_endpoint TEXT NOT NULL DEFAULT ''`,
+			`ALTER TABLE wattunnel_tunnels ADD COLUMN IF NOT EXISTS external_wg_pub TEXT NOT NULL DEFAULT ''`,
+			`ALTER TABLE wattunnel_tunnels ADD COLUMN IF NOT EXISTS ipv6_enabled BOOLEAN NOT NULL DEFAULT FALSE`,
+			`ALTER TABLE wattunnel_tunnels ADD COLUMN IF NOT EXISTS ipv6_subnet TEXT NOT NULL DEFAULT ''`,
+			`ALTER TABLE wattunnel_tunnels ADD COLUMN IF NOT EXISTS wg_entry_ip6 TEXT NOT NULL DEFAULT ''`,
+			`ALTER TABLE wattunnel_tunnels ADD COLUMN IF NOT EXISTS wg_exit_ip6 TEXT NOT NULL DEFAULT ''`,
+			`CREATE TABLE IF NOT EXISTS federation_shards (
+				id BIGSERIAL PRIMARY KEY,
+				name TEXT NOT NULL UNIQUE,
+				base_url TEXT NOT NULL,
+				api_token_enc TEXT NOT NULL DEFAULT '',
+				region TEXT NOT NULL DEFAULT '',
+				enabled BOOLEAN NOT NULL DEFAULT TRUE,
+				max_clients INT NOT NULL DEFAULT 10000,
+				weight INT NOT NULL DEFAULT 100,
+				last_status TEXT NOT NULL DEFAULT 'unknown',
+				last_error TEXT NOT NULL DEFAULT '',
+				last_latency_ms DOUBLE PRECISION NOT NULL DEFAULT 0,
+				last_clients INT NOT NULL DEFAULT 0,
+				last_active_clients INT NOT NULL DEFAULT 0,
+				last_version TEXT NOT NULL DEFAULT '',
+				last_checked_at TIMESTAMPTZ,
+				created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+				updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+			)`,
+			`CREATE TABLE IF NOT EXISTS federation_clients (
+				id BIGSERIAL PRIMARY KEY,
+				external_id TEXT NOT NULL UNIQUE,
+				shard_id BIGINT NOT NULL REFERENCES federation_shards(id) ON DELETE CASCADE,
+				remote_client_id BIGINT NOT NULL DEFAULT 0,
+				username TEXT NOT NULL DEFAULT '',
+				plan_name TEXT NOT NULL DEFAULT '',
+				status TEXT NOT NULL DEFAULT 'active',
+				idempotency_key TEXT NOT NULL DEFAULT '',
+				request_hash TEXT NOT NULL DEFAULT '',
+				created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+				updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+			)`,
+			`CREATE UNIQUE INDEX IF NOT EXISTS idx_federation_clients_idem ON federation_clients(idempotency_key) WHERE idempotency_key <> ''`,
+			`CREATE INDEX IF NOT EXISTS idx_federation_clients_shard ON federation_clients(shard_id)`,
+			`CREATE INDEX IF NOT EXISTS idx_federation_clients_username ON federation_clients(username) WHERE username <> ''`,
+		},
+	},
 }
 
 // Non-blocking indexes on standard relational tables (executed outside any transaction).

@@ -155,6 +155,11 @@ export interface WatTunnel {
   enabled: boolean;
   entry_node_id: number;
   exit_node_id: number;
+  exit_mode?: 'managed' | 'external';
+  external_endpoint?: string;
+  external_wg_pub?: string;
+  ipv6_enabled?: boolean;
+  ipv6_subnet?: string;
   carrier: string;
   reverse_mode: boolean;
   bond_mode: string;
@@ -168,6 +173,8 @@ export interface WatTunnel {
   wg_subnet: string;
   wg_entry_ip: string;
   wg_exit_ip: string;
+  wg_entry_ip6?: string;
+  wg_exit_ip6?: string;
   wg_entry_pub: string;
   wg_exit_pub: string;
   wg_listen_port: number;
@@ -380,11 +387,18 @@ export interface TunnelLogsResponse {
 }
 
 export interface TunnelFormInput {
+  wat1_uri?: string;
+  psk?: string;
   name: string;
   enabled: boolean;
   purpose: 'edge_traffic' | 'mgmt';
   entry_node_id: number;
   exit_node_id: number;
+  exit_mode?: 'managed' | 'external';
+  external_endpoint?: string;
+  external_wg_pub?: string;
+  ipv6_enabled?: boolean;
+  ipv6_subnet?: string;
   carrier: string;
   reverse_mode: boolean;
   bond_mode: string;
