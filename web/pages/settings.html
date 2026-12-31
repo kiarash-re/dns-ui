@@ -23,6 +23,17 @@
 .lsn td b{ display:block; font-size:calc(13px*var(--fs)); font-weight:600; } .lsn td small{ display:block; font-size:calc(11.5px*var(--fs)); color:var(--text-3); }
 .lsn .input{ min-height:32px; padding:5px 9px; }
 .lsn td:nth-child(2){ width:220px; } .lsn td:nth-child(3){ width:96px; } .lsn td:nth-child(4){ width:150px; }
+.lsn-h3,.lsn-line{ display:flex; align-items:center; gap:6px; flex-wrap:wrap; font-size:var(--fs-sm); color:var(--text-2); }
+.lsn-h3{ margin-block-start:6px; cursor:pointer; font-size:calc(11.5px*var(--fs)); }
+.lsn-h3 input{ accent-color:var(--accent); margin:0; }
+.lsn-line{ padding-block:6px; }
+.lsn-line > span:first-child{ min-inline-size:9em; color:var(--text-3); font-weight:500; }
+.lsn-line .mono{ overflow-wrap:anywhere; white-space:normal; }
+.lsn-line code{ color:var(--text); user-select:all; }
+.lsn-warning{ font-size:var(--fs-sm); color:var(--warn-text); white-space:pre-line; overflow-wrap:anywhere; }
+.lsn-warning:not(:empty){ padding:9px 12px; background:var(--warn-weak); border-inline-start:2px solid var(--warn); margin-block:8px; }
+#lsn-status{ border-top:1px solid var(--border); padding-block:6px; }
+#lsn td:nth-child(4)::before{ content:attr(data-label); }
 .upd{ display:flex; align-items:center; gap:18px; padding:16px 0; flex-wrap:wrap; }
 .upd small{ display:block; font-size:calc(10.5px*var(--fs)); font-weight:700; letter-spacing:.06em; text-transform:uppercase; color:var(--text-3); }
 .upd b{ display:block; font-size:calc(20px*var(--fs)); font-weight:600; margin:2px 0; }
@@ -135,10 +146,13 @@
             <div class="set-card">
               <div class="set-title" data-i18n="settings.listeners">Listeners</div>
               <table class="lt inset lsn">
-                <thead><tr><th>Protocol</th><th>Listen IP</th><th>Port</th><th></th><th class="r" data-i18n="common.enabled">Enabled</th></tr></thead>
+                <thead><tr><th data-i18n="settings.listener.protocol">Protocol</th><th data-i18n="settings.listener.ip">Listen IP</th><th data-i18n="settings.listener.port">Port</th><th data-i18n="settings.listener.path">DoH path</th><th class="r" data-i18n="common.enabled">Enabled</th></tr></thead>
                 <tbody id="lsn"></tbody>
               </table>
-              <p class="help" style="padding:4px 0 12px">0.0.0.0 listens on every address. DoT and DoH use the panel certificate; DoH port 0 shares the panel port.</p>
+              <div id="lsn-warnings" class="lsn-warning" role="alert"></div>
+              <div id="lsn-status" role="status"></div>
+              <div id="lsn-setup"></div>
+              <p class="help" style="padding:4px 0 12px" data-i18n="settings.listener.help">Use 0.0.0.0 for all addresses. DoT, DoH and DoQ use the panel certificate. DoH port 0 shares the panel port. HTTP/3 needs UDP on the DoH port. With port 0, edge nodes use UDP 443.</p>
             </div>
             <div class="set-card">
               <div class="set-title" data-i18n="settings.resolving">Resolving</div>

@@ -62,6 +62,7 @@ type Server struct {
 
 	mu         sync.Mutex
 	servers    map[string][]*dns.Server
+	doq        map[string]*doqListener
 	running    bool
 	started    time.Time
 	status     []ListenerStatus
@@ -74,6 +75,7 @@ type Server struct {
 	l4fail     atomic.Int64
 
 	inflight      chan struct{} // queries being answered, to drop floods instead of piling up
+	doqInflight   chan struct{} // dedicated sub-cap so stalled DoQ streams cannot starve UDP/TCP/DoT
 	mapSem        chan struct{} // Layer 4 mappings being installed
 	mapRate       rateGate      // new Layer 4 mappings per second
 	mapFlight     singleflight.Group
@@ -106,7 +108,7 @@ type ListenerStatus struct {
 func New(log *slog.Logger, lg *logs.Logs, country Country, mapper Mapper, certs func() *tls.Certificate) *Server {
 	s := &Server{log: log, logs: lg, country: country, mapper: mapper, certs: certs,
 		learned:  NewLearnStore(6 * time.Hour),
-		inflight: make(chan struct{}, 4096), mapSem: make(chan struct{}, 16),
+		inflight: make(chan struct{}, 4096), doqInflight: make(chan struct{}, 512), mapSem: make(chan struct{}, 16),
 		mapRate: rateGate{rate: 200, burst: 1000}}
 	s.policy.Store(NewPolicy())
 	r, _ := resolver.New(nil, 20000)
@@ -265,13 +267,22 @@ func (s *Server) Start(cfg config.DNS) error {
 func (s *Server) StartWithCommit(cfg config.DNS, commit func() error) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if err := config.ValidateQUICListeners(cfg.Listeners); err != nil {
+		return err
+	}
 	next := map[string][]*dns.Server{}
+	nextDoQ := map[string]*doqListener{}
 	var startupErrors []error
 	var status []ListenerStatus
 	var opened []*dns.Server
 	committed := false
 	defer func() {
 		if !committed {
+			for key, ln := range nextDoQ {
+				if s.doq[key] == nil {
+					ln.Close()
+				}
+			}
 			for _, srv := range opened {
 				srv.Shutdown()
 			}
@@ -281,34 +292,42 @@ func (s *Server) StartWithCommit(cfg config.DNS, commit func() error) error {
 		if !l.Enabled || l.Proto == "doh" {
 			continue
 		}
-		addr := hostPort(l.IP, l.Port)
-		if l.Proto == "doq" {
-			status = append(status, ListenerStatus{Proto: l.Proto, Addr: addr, Error: "DNS over QUIC is not available in this version"})
-			continue
-		}
-		if a, err := netip.ParseAddr(strings.TrimSpace(l.IP)); err == nil && a.Is6() {
-			continue
-		}
+		addr := hostPort(l.IP, l.EdgePort())
 		key := l.Proto + " " + addr
-		if next[key] != nil {
-			return fmt.Errorf("duplicate listener %s", key)
-		}
-		srvs := s.servers[key]
-		if srvs == nil {
-			var err error
-			srvs, err = s.listenAll(l.Proto, l.IP, l.Port)
-			if err != nil {
-				if len(s.servers) > 0 || commit != nil {
-					return fmt.Errorf("%s: %w", key, err)
-				}
-				// At initial startup keep available plain DNS even if a separate listener fails.
-				status = append(status, ListenerStatus{Proto: l.Proto, Addr: addr, Error: err.Error()})
-				startupErrors = append(startupErrors, fmt.Errorf("%s: %w", key, err))
+		var err error
+		if l.Proto == "doq" {
+			ln := s.doq[addr]
+			if ln == nil {
+				ln, err = s.listenDoQ(addr)
+			}
+			if err == nil {
+				nextDoQ[addr] = ln
+			}
+		} else {
+			if a, err := netip.ParseAddr(strings.TrimSpace(l.IP)); err == nil && a.Is6() {
 				continue
 			}
-			opened = append(opened, srvs...)
+			if next[key] != nil {
+				return fmt.Errorf("duplicate listener %s", key)
+			}
+			srvs := s.servers[key]
+			if srvs == nil {
+				srvs, err = s.listenAll(l.Proto, l.IP, l.Port)
+				opened = append(opened, srvs...)
+			}
+			if err == nil {
+				next[key] = srvs
+			}
 		}
-		next[key] = srvs
+		if err != nil {
+			if len(s.servers)+len(s.doq) > 0 || commit != nil {
+				return fmt.Errorf("%s: %w", key, err)
+			}
+			// At initial startup keep available plain DNS even if a separate listener fails.
+			status = append(status, ListenerStatus{Proto: l.Proto, Addr: addr, Error: err.Error()})
+			startupErrors = append(startupErrors, fmt.Errorf("%s: %w", key, err))
+			continue
+		}
 		status = append(status, ListenerStatus{Proto: l.Proto, Addr: addr, Up: true})
 	}
 	if commit != nil {
@@ -324,9 +343,14 @@ func (s *Server) StartWithCommit(cfg config.DNS, commit func() error) error {
 			}
 		}
 	}
-	s.servers, s.status = next, status
+	for addr, ln := range s.doq {
+		if nextDoQ[addr] == nil {
+			ln.Close()
+		}
+	}
+	s.servers, s.doq, s.status = next, nextDoQ, status
 	s.stopped.Store(false)
-	s.running = len(next) > 0
+	s.running = len(next)+len(nextDoQ) > 0
 	s.started = time.Now()
 	return errors.Join(startupErrors...)
 }
@@ -459,6 +483,10 @@ func (s *Server) Stop() {
 		}
 	}
 	s.servers = nil
+	for _, ln := range s.doq {
+		ln.Close()
+	}
+	s.doq = nil
 	s.running = false
 	for i := range s.status {
 		s.status[i].Up = false
@@ -793,6 +821,17 @@ func (s *Server) ServeDoH(w http.ResponseWriter, r *http.Request, client netip.A
 
 // ServeDoHWithToken handles DNS over HTTPS with an optional per-client auth token.
 func (s *Server) ServeDoHWithToken(w http.ResponseWriter, r *http.Request, client netip.Addr, token string) {
+	select {
+	case s.inflight <- struct{}{}:
+		defer func() { <-s.inflight }()
+	default:
+		http.Error(w, "service unavailable", http.StatusServiceUnavailable)
+		return
+	}
+	rc := http.NewResponseController(w)
+	_ = rc.SetReadDeadline(time.Now().Add(5 * time.Second))
+	_ = rc.SetWriteDeadline(time.Now().Add(10 * time.Second))
+
 	var raw []byte
 	var err error
 	switch r.Method {

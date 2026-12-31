@@ -3,6 +3,8 @@ package config
 
 import (
 	"encoding/json"
+	"errors"
+	"fmt"
 	"net/netip"
 	"regexp"
 	"strings"
@@ -43,7 +45,54 @@ type Listener struct {
 	IP      string `json:"ip"`
 	Port    int    `json:"port"`
 	Path    string `json:"path,omitempty"`
+	HTTP3   bool   `json:"http3,omitempty"`
 	Enabled bool   `json:"enabled"`
+}
+
+// ValidateQUICListeners checks proposed UDP bindings as a set, including
+// plain DNS sockets that may not yet be open during encrypted preflight.
+func ValidateQUICListeners(listeners []Listener) error {
+	ports := make(map[int]map[string]bool)
+	for _, l := range listeners {
+		if l.HTTP3 && l.Proto != "doh" {
+			return errors.New("HTTP/3 is only available for DoH")
+		}
+		if !l.Enabled || (l.Proto != "udp" && l.Proto != "doq" && !l.HTTP3) {
+			continue
+		}
+		port := l.EdgePort()
+		if l.Proto == "doq" && port == 53 {
+			return errors.New("DoQ cannot use UDP port 53")
+		}
+		ip := strings.TrimSpace(l.IP)
+		if ip == "" {
+			ip = "0.0.0.0"
+		}
+		ips := ports[port]
+		if ips[ip] || ips["0.0.0.0"] || (ip == "0.0.0.0" && len(ips) > 0) {
+			return fmt.Errorf("conflicting UDP listeners on port %d", port)
+		}
+		if ips == nil {
+			ips = make(map[string]bool)
+			ports[port] = ips
+		}
+		ips[ip] = true
+	}
+	return nil
+}
+
+// EdgePort resolves encrypted listener defaults on a DNS node. Panel DoH
+// uses the panel's own HTTPS port when its configured port is zero.
+func (l Listener) EdgePort() int {
+	if l.Port == 0 {
+		switch l.Proto {
+		case "doh":
+			return 443
+		case "doq":
+			return 853
+		}
+	}
+	return l.Port
 }
 
 // DNS is Settings > DNS Server.

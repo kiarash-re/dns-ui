@@ -14,7 +14,7 @@
 | **Phase 3** | `v1.14.0` | Smart DNS Intelligence & Anti-Abuse Rollout | Automatic L7 Blackhole (non-80/443) detection + 1-click Exclude/L4 move, PacketWay A1/A2 public rate-limit & abuse protection, B1/B2 service-aware edge & sticky exit country | Implemented (`Tested`; Live Field Test Pending) |
 | **Phase 4** | `v1.15.0` | Client Self-Service Portal (`/connect`), Public Status & Commercial API | Live "Am I Connected?" DNS check in `/connect`, 1-click setup guides (PS5/Xbox/Win/Mac/iOS/Android), usage/expiry view, user domain-issue reporting, `/public` status page, Telegram shop bot webhooks | Implemented (`Tested`; Live Field Test Pending) |
 | **Phase 5** | `v1.16.0` | Zero-SSH Fleet Operations & Disaster Recovery | Scheduled encrypted (`DNSUIENC1`) off-site backups to S3/Telegram, health-gated rolling node updates with automatic `.prev` rollback, `release.yml` → `docker.yml` auto-chain | Implemented (`Tested`; Live Field Test Pending) |
-| **Phase 6** | `v1.17.0` | Codebase Maintainability (M8), Scale & DoQ | Modularize oversized files (`mcp.go`, `api_xray.go`, `wattunnel.ts`, `nodes.ts`), PG/TimescaleDB 10k-client query-plan optimization, DNS-over-QUIC (DoQ) + HTTP/3 DoH | Planned |
+| **Phase 6** | `v1.17.0` | Codebase Maintainability (M8), Scale & DoQ | Modularize oversized files (`mcp.go`, `api_xray.go`, `wattunnel.ts`, `nodes.ts`), PG/TimescaleDB 10k-client query-plan audit + bounded sync fanout, DNS-over-QUIC (DoQ RFC 9250) + HTTP/3 DoH | Implemented (`Tested`; Live Field Test Pending) |
 | **Phase 7** | `v2.0.0` | Strategic Next-Gen Architecture | External Unmanaged WatTunnel Exits, dual-stack IPv6 WireGuard-over-WatTunnel (Linux-verified), multi-panel commercial federation (`100k+` clients) | Planned |
 
 ---
@@ -71,14 +71,15 @@
 ---
 
 ### Phase 6 (`v1.17.0`) — Codebase Maintainability (M8), Scale & Next-Gen DNS Protocols
-- [ ] **6.1 Modularize Oversized Monolith Files:**
-  - Split `internal/panel/mcp.go` (1,746 LOC) into `mcp.go`, `mcp_groups.go`, `mcp_nodes.go`, `mcp_clients.go`, `mcp_diagnostics.go`.
-  - Split `internal/panel/api_xray.go` (1,719 LOC) into focused core/outbounds/subs/runtime handlers.
-  - Split `web/src/pages/wattunnel.ts` (2,689 LOC) and `web/src/pages/nodes.ts` (2,166 LOC) into clean sub-modules.
-- [ ] **6.2 PostgreSQL / TimescaleDB 10k-Client Scale Audit (M8):** Capture `EXPLAIN ANALYZE` plans on `dns_logs` / `conn_logs` under representative load, bound sync fanout for slow/offline nodes, verify memory ceilings.
-- [ ] **6.3 DNS-over-QUIC (DoQ, RFC 9250) & HTTP/3 DoH:** Add UDP/QUIC encrypted DNS listeners for lower latency and higher resilience on Iranian mobile networks.
+- [x] **6.1 Modularize Oversized Monolith Files:** Pure structural refactor with zero behavior/API/DOM regressions (`Tested`):
+  - `internal/panel/mcp.go` (1,746 → 231 LOC) split into `mcp.go`, `mcp_groups.go`, `mcp_nodes.go`, `mcp_clients.go`, `mcp_diagnostics.go`.
+  - `internal/panel/api_xray.go` (1,719 → 388 LOC) split into `api_xray.go`, `api_xray_outbounds.go`, `api_xray_subs.go`, `api_xray_runtime.go`.
+  - `web/src/pages/wattunnel.ts` (3,461 → 20 LOC) split into 18 focused modules under `web/src/wattunnel/`.
+  - `web/src/pages/nodes.ts` (2,285 → 20 LOC) split into 11 focused modules under `web/src/nodes/`.
+- [x] **6.2 PostgreSQL / TimescaleDB 10k-Client Scale Audit & Bounded Sync Fanout (M8):** Captured reproducible `EXPLAIN (ANALYZE, BUFFERS, WAL)` plans on PostgreSQL 16 (`internal/store/m8_scale_benchmark_test.go`, documented in [docs/m8-scale-audit.md](m8-scale-audit.md)); confirmed keeping migration 22 (candidate DNS index saved 1.033 ms / 6.8% on periodic L7 evidence but added +6.37 MB / +8.9% WAL per 100k inserts). Bounded Panel→Node config sync fanout to an 8-worker pool with per-node deadlines, slow-node isolation, and clean shutdown/coalescing (`internal/panel/nodes.go`, `internal/panel/client_sync.go`, `internal/panel/sync_fanout_test.go`) (`Tested`; TimescaleDB chunk pruning/compression & live 10k-client production ingest `Unverified / Pending Live Field Test`).
+- [x] **6.3 DNS-over-QUIC (DoQ, RFC 9250) & HTTP/3 DoH:** Added `quic-go v0.67.0` UDP/QUIC DoQ (`internal/dnssrv/doq.go`, ALPN `"doq"`, 2-byte length-prefixed dynamic framing, RFC 9250 validation, TLS hot-reload, A1 rate limiting, bounded global/per-IP QUIC connection caps + dedicated `doqInflight` sub-cap) and HTTP/3 DoH (`internal/node/node.go`, `Alt-Svc`, `ResponseController` read/write deadlines, shared `s.inflight` guard, UDP preflight checks, rollback-safe reload), plus EN/FA RTL Settings UI (`web/pages/settings.html`, `web/src/pages/settings.ts`) (`Tested`; live Iranian mobile-network QUIC/HTTP3 field test `Unverified / Pending Live Production Field Test`).
 
-**Acceptance Gate:** Zero behavior regressions across full Go + Web suites; documented before/after query-plan and memory benchmarks.
+**Acceptance Gate:** Full `go vet ./...` (`PASS`), `go test -race -count=1 ./...` (`PASS`), PostgreSQL 16-backed `TestM8ScaleQueryPlans` (`PASS` in [docs/m8-scale-audit.md](m8-scale-audit.md)), `167/167` web tests (`PASS`), Linux `amd64`/`arm64` cross-compile (`PASS`), independent security, concurrency & regression review (`Tested`, both Criticals + Important + Minors resolved); live TimescaleDB & Iranian mobile-network QUIC/HTTP3 field test (`Unverified / Pending Live Production Field Test`).
 
 ---
 

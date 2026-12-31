@@ -5,11 +5,11 @@ import { mountEncryptedDns } from '../encrypted-dns';
 import { mountDNSOverview } from '../node-dns-upstreams';
 import { getLang, t } from '../i18n';
 import { renderPresetGroups, togglePresetDomains } from '../presets';
-import { bindSvc, refresh as refreshDns } from '../svc';
+import { bindSvc, onDnsStatus, refresh as refreshDns } from '../svc';
 import { applyPacketWayI18n } from '../i18n/packetway';
 import { mountPacketWaySettings } from '../packetway-settings';
 
-interface Listener { proto: string; ip: string; port: number; path?: string; enabled: boolean }
+interface Listener { proto: string; ip: string; port: number; path?: string; http3?: boolean; enabled: boolean }
 interface Settings {
   general_revision: string;
   general: { listen_ip: string; port: number; path: string; domain: string; whitelist: boolean; public_limit_gb: number; public_speed_mbps: number; retention: boolean; client_portal: boolean; portal_path: string };
@@ -26,7 +26,115 @@ interface Settings {
 
 const inp = (id: string) => $<HTMLInputElement>(id);
 const sel = (id: string) => $<HTMLSelectElement>(id);
-const NAMES: Record<string, [string, string]> = { udp: ['UDP', 'Plain DNS'], tcp: ['TCP', 'Plain DNS'], dot: ['DoT', 'DNS over TLS'], doh: ['DoH', 'DNS over HTTPS'], doq: ['DoQ', 'DNS over QUIC'] };
+const NAMES: Record<string, string> = { udp: 'UDP', tcp: 'TCP', dot: 'DoT', doh: 'DoH', doq: 'DoQ', h3: 'HTTP/3' };
+const listenerText = (key: string) => t('settings.listener.' + key);
+
+type ListenerInput = Omit<Listener, 'ip' | 'port'> & { ip?: string; port?: string | number };
+
+export function serializeListener(row: ListenerInput): Listener {
+  const { proto, enabled } = row;
+  const port = Number(row.port ?? 0);
+  return {
+    proto, ip: row.ip?.trim() ?? '0.0.0.0', port: proto === 'doq' && port === 0 ? 853 : port, enabled,
+    ...(proto === 'doh' ? { path: row.path?.trim() || '/dns-query', http3: !!row.http3 } : {}),
+  };
+}
+
+export function normalizeListeners(listeners: ListenerInput[]): Listener[] {
+  const rows = listeners.map(serializeListener);
+  if (!rows.some(row => row.proto === 'doq')) {
+    rows.push({ proto: 'doq', ip: '0.0.0.0', port: 853, enabled: false });
+  }
+  return rows;
+}
+
+export function renderListenerRows(listeners: Listener[]): string {
+  return listeners.map((row, i) => {
+    const name = esc(NAMES[row.proto] || row.proto);
+    const description = ['dot', 'doh', 'doq'].includes(row.proto) ? row.proto : 'plain';
+    const field = (key: string) => `data-l="${i}" data-k="${key}"`;
+    const label = (key: string) => `data-i18n-aria="settings.listener.${key}" aria-label="${esc(listenerText(key))}"`;
+    const options = row.proto === 'doh'
+      ? `<input class="input mono" dir="ltr" ${field('path')} value="${esc(row.path)}" ${label('path')}>
+         <label class="lsn-h3"><input type="checkbox" ${field('http3')}${row.http3 ? ' checked' : ''}>
+           <span data-i18n="settings.listener.http3">${esc(listenerText('http3'))}</span></label>`
+      : '';
+    return `<tr>
+      <td><b dir="ltr">${name}</b><small data-i18n="settings.listener.${description}">${esc(listenerText(description))}</small></td>
+      <td><input class="input mono" dir="ltr" ${field('ip')} value="${esc(row.ip)}" ${label('ip')}></td>
+      <td><input class="input mono" dir="ltr" type="number" min="${row.proto === 'doh' ? 0 : 1}" max="65535"
+        ${field('port')} value="${esc(row.port)}" ${row.proto === 'doq' ? 'placeholder="853"' : 'required'} ${label('port')}></td>
+      <td>${options}</td>
+      <td class="r"><label class="switch"><input type="checkbox" ${field('enabled')}${row.enabled ? ' checked' : ''} aria-label="${name}"><i></i></label></td>
+    </tr>`;
+  }).join('');
+}
+
+function hostPort(host: string, port: number): string {
+  return (host.includes(':') && !host.startsWith('[') ? '[' + host + ']' : host) + ':' + port;
+}
+
+export function renderDoqSetup(listeners: Listener[], domain: string): string {
+  if (!domain.trim()) return '';
+  return listeners.filter(row => row.enabled && row.proto === 'doq').map(row => {
+    const uri = esc('quic://' + hostPort(domain.trim(), row.port || 853));
+    return `<div class="lsn-line"><span>${esc(listenerText('setup'))}</span>
+      <code class="mono" dir="ltr">${uri}</code>
+      <button type="button" class="icon-btn" data-doq-copy="${uri}" aria-label="${esc(t('common.copy'))}">${icon('i-copy', 'icon-14')}</button></div>`;
+  }).join('');
+}
+
+function requestedSockets(listeners: Listener[], panelPort: number) {
+  return listeners.filter(row => row.enabled).flatMap(row => {
+    const ip = row.ip || '0.0.0.0';
+    const port = row.proto === 'doh' && !row.port ? panelPort || 443 : row.port;
+    const transport = row.proto === 'udp' || row.proto === 'doq' ? 'UDP' : 'TCP';
+    const sockets = [{ name: NAMES[row.proto] || row.proto, ip, port, transport }];
+    // Port zero shares TCP with the panel, but the edge HTTP/3 listener defaults to UDP 443.
+    if (row.proto === 'doh' && row.http3) sockets.push({ name: NAMES.h3, ip, port: row.port || 443, transport: 'UDP' });
+    return sockets;
+  });
+}
+
+export function listenerConflicts(listeners: Listener[], panelPort: number): string[] {
+  const sockets = requestedSockets(listeners, panelPort);
+  const warnings: string[] = [];
+  sockets.forEach((a, i) => {
+    if (a.name === 'DoQ' && a.port === 53) warnings.push(listenerText('reserved'));
+    for (const b of sockets.slice(i + 1)) {
+      if (a.transport !== b.transport || a.port !== b.port) continue;
+      if (a.ip !== b.ip && a.ip !== '0.0.0.0' && b.ip !== '0.0.0.0') continue;
+      warnings.push(t('settings.listener.conflict', { first: a.name, second: b.name, transport: a.transport, port: a.port }));
+    }
+  });
+  return warnings;
+}
+
+// dns returns configured ip/port on older panels and addr on raw listener status records.
+interface ListenerStatus {
+  proto: string; addr?: string; ip?: string; port?: number; up: boolean; error?: string;
+}
+
+export function renderListenerStatus(listeners: Listener[], status: ListenerStatus[] | undefined, panelPort: number): string {
+  const badge = (text: string, tone: string) => `<span class="pill mono pill--${tone}" dir="ltr">${esc(text)}</span>`;
+  const line = (key: string, body: string) => `<div class="lsn-line"><span>${esc(listenerText(key))}</span>${body || '—'}</div>`;
+  const bound = new Set<string>();
+  const errors: string[] = [];
+  for (const row of status || []) {
+    const address = row.addr || hostPort(row.ip || '0.0.0.0', row.port || panelPort);
+    const endpoint = (NAMES[row.proto] || row.proto) + ' ' + address;
+    if (row.up) bound.add(endpoint);
+    if (row.error) errors.push(`<div class="lsn-warning" dir="auto"><bdi dir="ltr">${esc(endpoint)}</bdi> · ${esc(row.error)}</div>`);
+  }
+  // An up DoH listener alone cannot establish that its UDP socket was bound.
+  const requested = requestedSockets(listeners, panelPort).map(socket => {
+    const endpoint = socket.name + ' ' + hostPort(socket.ip, socket.port);
+    return badge(endpoint, !status || socket.name === 'HTTP/3' || bound.has(endpoint) ? 'info' : 'warn');
+  });
+  return line('requested', requested.join('')) +
+    line('bound', status ? [...bound].map(endpoint => badge(endpoint, 'ok')).join('') : esc(listenerText('unknown'))) +
+    errors.join('');
+}
 
 interface ScheduleFields {
   enabled: boolean;
@@ -306,6 +414,7 @@ start(async () => {
       'settings/general', { ...patch, general_revision: S.general_revision });
     S.general = r.general;
     S.general_revision = r.general_revision;
+    showListeners();
     return r;
   }
   async function saveGeneral(retention?: boolean) {
@@ -467,13 +576,53 @@ start(async () => {
     $<HTMLTextAreaElement>('d-bypass').value = next.join('\n');
     syncBypassChips();
   });
+  let listenerRows: Listener[] = [];
+  let listenerStatus: ListenerStatus[] | undefined;
+  let listenerWarning = '';
+
+  function readListeners() {
+    return listenerRows.map((row, i) => {
+      const field = (key: string) => $('lsn').querySelector<HTMLInputElement>(`[data-l="${i}"][data-k="${key}"]`);
+      return serializeListener({
+        proto: row.proto, ip: field('ip')!.value, port: field('port')!.value, enabled: field('enabled')!.checked,
+        path: field('path')?.value, http3: field('http3')?.checked,
+      });
+    });
+  }
+
+  function showListeners() {
+    const draft = readListeners();
+    const port = inp('d-panel-dns').checked ? S.general.port : 443;
+    $('lsn-status').innerHTML = renderListenerStatus(draft, listenerStatus, port);
+    $('lsn-warnings').textContent = [...listenerConflicts(draft, port), listenerWarning].filter(Boolean).join('\n');
+    $('lsn-setup').innerHTML = renderDoqSetup(listenerRows, S.general.domain || S.cert?.domain || S.server_ip);
+  }
+
+  function fillListeners() {
+    listenerRows = normalizeListeners(S.dns.listeners || []);
+    $('lsn').innerHTML = renderListenerRows(listenerRows);
+    showListeners();
+  }
+
+  onDnsStatus(status => {
+    listenerStatus = status.listeners || [];
+    showListeners();
+  });
+  $('lsn').addEventListener('input', () => { listenerWarning = ''; showListeners(); });
+  inp('d-panel-dns').addEventListener('change', () => { listenerWarning = ''; showListeners(); });
+  window.addEventListener('dns-ui:lang', () => {
+    // Mobile table labels are cached separately from the translated headers.
+    $('lsn').querySelectorAll('td[data-label]').forEach(cell => cell.removeAttribute('data-label'));
+    showListeners();
+  });
+  $('lsn-setup').addEventListener('click', event => {
+    const uri = (event.target as Element).closest<HTMLElement>('[data-doq-copy]')?.dataset.doqCopy;
+    if (uri) copyText(uri).then(() => toast(t('common.copied'))).catch(fail);
+  });
+
   function fillDNS() {
     inp('d-panel-dns').checked = S.dns.panel_dns !== false;
-    $('lsn').innerHTML = S.dns.listeners.map((l, i) => '<tr><td><b>' + NAMES[l.proto][0] + '</b><small>' + NAMES[l.proto][1] + '</small></td>'
-      + '<td><input class="input mono" dir="ltr" data-l="' + i + '" data-k="ip" value="' + esc(l.ip) + '"></td>'
-      + '<td><input class="input mono" data-l="' + i + '" data-k="port" value="' + l.port + '"></td>'
-      + '<td>' + (l.proto === 'doh' ? '<input class="input mono" data-l="' + i + '" data-k="path" value="' + esc(l.path || '/dns-query') + '" aria-label="DoH path">' : '') + '</td>'
-      + '<td class="r"><label class="switch"><input type="checkbox" data-l="' + i + '" data-k="enabled"' + (l.enabled ? ' checked' : '') + (l.proto === 'doq' ? ' disabled title="Not available in this version"' : '') + ' aria-label="' + NAMES[l.proto][0] + '"><i></i></label></td></tr>').join('');
+    fillListeners();
     $<HTMLTextAreaElement>('d-ups').value = S.dns.upstreams.join('\n');
     inp('d-bypass-guard').checked = !!S.dns.bypass_guard_enabled;
     inp('d-cache').checked = S.dns.cache; inp('d-ttl').value = String(S.dns.ttl);
@@ -631,10 +780,10 @@ start(async () => {
       if (sec === 'general') await saveGeneral();
       else if (sec === 'ssl') { await saveAddress(); const r = await put<{ reload?: boolean }>('settings/ssl', sslBody()); toast('Saved'); if (r.reload) setTimeout(() => location.reload(), 1500); }
       else if (sec === 'dns') {
-        const ls = S.dns.listeners.map((l, i) => {
-          const q = (k: string) => document.querySelector<HTMLInputElement>('[data-l="' + i + '"][data-k="' + k + '"]');
-          return { proto: l.proto, ip: q('ip')!.value.trim(), port: +q('port')!.value, path: q('path') ? q('path')!.value.trim() : '', enabled: q('enabled')!.checked };
-        });
+        for (const port of $('lsn').querySelectorAll<HTMLInputElement>('[data-k="port"]')) {
+          if (!port.reportValidity()) return;
+        }
+        const ls = readListeners();
         const body = {
           panel_dns: inp('d-panel-dns').checked,
           listeners: ls,
@@ -648,16 +797,23 @@ start(async () => {
         };
         const r = await put<{ warning?: string; dns?: Settings['dns'] }>('settings/dns', body);
         S.dns = r.dns || Object.assign(S.dns, body);
+        listenerStatus = undefined;
+        listenerWarning = r.warning || '';
+        fillListeners();
         void refreshDNSOverview();
         inp('d-bypass-guard').checked = !!S.dns.bypass_guard_enabled;
         $<HTMLTextAreaElement>('d-bypass').value = (S.dns.global_bypass_domains || []).join('\n');
         syncBypassChips();
-        if (r.warning) toast(r.warning, 'err'); else toast('Saved, listeners restarted');
+        if (r.warning) toast(r.warning, 'err'); else toast(listenerText('saved'));
         setTimeout(() => { refreshDns(); void encryptedDns.refresh(); }, 800);
       } else if (sec === 'geo') { await put('settings/geo', { interval_h: +sel('geo-int').value }); toast('Saved'); }
       else if (sec === 'telegram') { await saveTelegram(); toast('Saved'); }
     } catch (er) {
-      if (sec === 'dns') void encryptedDns.refresh();
+      if (sec === 'dns') {
+        listenerWarning = er instanceof Error ? er.message : String(er);
+        showListeners();
+        void encryptedDns.refresh();
+      }
       fail(er);
     } finally { b.classList.remove('busy'); }
   });

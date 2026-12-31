@@ -302,11 +302,24 @@ func (s *sparkline) get() []int64 {
 	return append(out, s.cur)
 }
 
+type configSyncJob struct {
+	ctx  context.Context
+	node *remoteNode
+}
+
 type nodeManager struct {
 	p           *Panel
 	mu          sync.Mutex
 	remote      map[int64]*remoteNode
 	edgeQueries atomic.Int64
+	// Scheduled workers and manual requests share the same network budget.
+	syncSlots   chan struct{}
+	syncMu      sync.Mutex
+	syncQueue   []configSyncJob
+	syncWorkers int
+	syncWG      sync.WaitGroup
+	syncClosed  bool
+
 	// one node update at a time (nodeupdate.go)
 	updMu      sync.Mutex
 	updRunning bool
@@ -320,7 +333,7 @@ type nodeManager struct {
 }
 
 func newNodeManager(p *Panel) *nodeManager {
-	return &nodeManager{p: p, remote: map[int64]*remoteNode{}}
+	return &nodeManager{p: p, remote: map[int64]*remoteNode{}, syncSlots: make(chan struct{}, 8)}
 }
 
 // hasDNSNode checks whether a remote node is authorized for DNS relay from in-memory state.
@@ -574,6 +587,7 @@ func (m *nodeManager) transition(r *remoteNode) {
 
 func (m *nodeManager) run(ctx context.Context) {
 	defer m.sync(nil)
+	defer m.stopConfigSync()
 	t := time.NewTicker(time.Second)
 	local := time.NewTicker(3 * time.Second)
 	greReconcile := time.NewTicker(30 * time.Second)
@@ -661,12 +675,55 @@ func (m *nodeManager) tick(ctx context.Context, r *remoteNode, now time.Time) {
 		if r.syncPendingSince.IsZero() {
 			r.syncPendingSince = time.Now()
 		}
-		r.syncBusy = true
-		go func() {
-			defer func() { r.mu.Lock(); r.syncBusy = false; r.mu.Unlock() }()
-			_ = m.sendConfig(ctx, r, false)
-		}()
+		m.scheduleConfigSync(ctx, r)
 	}
+}
+
+// Called with r.mu held. Keep one reference per pending node, so later
+// deltas coalesce in r.cfg without copying configs or blocking the tick loop.
+func (m *nodeManager) scheduleConfigSync(ctx context.Context, r *remoteNode) {
+	m.syncMu.Lock()
+	defer m.syncMu.Unlock()
+	if m.syncClosed || ctx.Err() != nil {
+		return
+	}
+	r.syncBusy = true
+	m.syncQueue = append(m.syncQueue, configSyncJob{ctx, r})
+	if m.syncWorkers < cap(m.syncSlots) {
+		m.syncWorkers++
+		m.syncWG.Go(m.configSyncWorker)
+	}
+}
+
+func (m *nodeManager) configSyncWorker() {
+	for {
+		m.syncMu.Lock()
+		if len(m.syncQueue) == 0 {
+			m.syncWorkers--
+			m.syncMu.Unlock()
+			return
+		}
+		job := m.syncQueue[0]
+		m.syncQueue[0] = configSyncJob{}
+		m.syncQueue = m.syncQueue[1:]
+		m.syncMu.Unlock()
+
+		r := job.node
+		if job.ctx.Err() == nil {
+			_ = m.sendConfig(job.ctx, r, false)
+		}
+		r.mu.Lock()
+		r.syncBusy = false
+		r.mu.Unlock()
+	}
+}
+
+// A finishing health check can call tick concurrently with shutdown.
+func (m *nodeManager) stopConfigSync() {
+	m.syncMu.Lock()
+	m.syncClosed = true
+	m.syncMu.Unlock()
+	m.syncWG.Wait()
 }
 
 func (m *nodeManager) down(id int64, name, msg string) {
@@ -1098,11 +1155,26 @@ func (m *nodeManager) forceSync(ctx context.Context, id int64) error {
 	return m.sendConfig(ctx, r, true)
 }
 
-func (m *nodeManager) sendConfig(ctx context.Context, r *remoteNode, force bool) error {
+func (m *nodeManager) sendConfig(parent context.Context, r *remoteNode, force bool) error {
+	// One deadline covers serialization, hello, the write and any fallback.
+	r.mu.Lock()
+	timeout := time.Duration(r.settings.ConfigSyncTimeoutMS) * time.Millisecond
+	r.mu.Unlock()
+	ctx, cancel := context.WithTimeout(parent, timeout)
+	defer cancel()
 	if err := r.lockSync(ctx); err != nil {
 		return err
 	}
 	defer r.unlockSync()
+	select {
+	case m.syncSlots <- struct{}{}:
+		defer func() { <-m.syncSlots }()
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	r.mu.Lock()
 	if force {
 		r.resetRetry()
@@ -1146,6 +1218,9 @@ func (m *nodeManager) sendConfig(ctx context.Context, r *remoteNode, force bool)
 		return errors.New("node connection changed during sync")
 	}
 	if err != nil {
+		if parent.Err() != nil {
+			return parent.Err()
+		}
 		r.syncErr = failure(err)
 		if authError(err) {
 			r.authOK = false

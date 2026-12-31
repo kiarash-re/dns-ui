@@ -43,6 +43,9 @@ func (s *Server) preflightDNS(w http.ResponseWriter, r *http.Request) {
 	if s.dohSrv != nil {
 		current = s.dohSrv.Addr
 	}
+	if s.dohH3 != nil {
+		status = append(status, dnssrv.ListenerStatus{Proto: "h3", Addr: s.dohH3.server.Addr, Up: true})
+	}
 	s.mu.Unlock()
 	if err := checkEncryptedBindings(in.Listeners, s.eng.Config().L7, current, status); err != nil {
 		http.Error(w, err.Error(), 409)
@@ -52,37 +55,60 @@ func (s *Server) preflightDNS(w http.ResponseWriter, r *http.Request) {
 }
 
 func checkEncryptedBindings(listeners []config.Listener, l7 bool, doh string, status []dnssrv.ListenerStatus) error {
+	if err := config.ValidateQUICListeners(listeners); err != nil {
+		return err
+	}
+	owned := func(proto, addr string) bool {
+		if proto == "doh" && doh == addr {
+			return true
+		}
+		for _, st := range status {
+			if st.Up && st.Proto == proto && st.Addr == addr {
+				return true
+			}
+		}
+		return false
+	}
 	for _, l := range listeners {
-		if !l.Enabled || (l.Proto != "dot" && l.Proto != "doh") {
+		if !l.Enabled {
+			continue
+		}
+		if l.Proto != "dot" && l.Proto != "doh" && l.Proto != "doq" {
 			continue
 		}
 		if l.IP == "" {
 			l.IP = "0.0.0.0"
 		}
-		if l.Port == 0 && l.Proto == "doh" {
-			l.Port = 443
-		}
-		if ip, err := netip.ParseAddr(l.IP); err != nil || !ip.Is4() || l.Port < 1 || l.Port > 65535 {
+		port := l.EdgePort()
+		if ip, err := netip.ParseAddr(l.IP); err != nil || !ip.Is4() || port < 1 || port > 65535 {
 			return fmt.Errorf("invalid %s address", l.Proto)
 		}
-		if l7 && (l.Port == 443 || l.Port == 80) {
-			return fmt.Errorf("%s conflicts with L7", l.Proto)
-		}
-		addr := net.JoinHostPort(l.IP, strconv.Itoa(l.Port))
-		owned := l.Proto == "doh" && doh == addr
-		for _, st := range status {
-			if st.Up && st.Proto == l.Proto && st.Addr == addr {
-				owned = true
+		addr := net.JoinHostPort(l.IP, strconv.Itoa(port))
+		if l.Proto != "doq" {
+			if l7 && (port == 443 || port == 80) {
+				return fmt.Errorf("%s conflicts with L7", l.Proto)
+			}
+			if !owned(l.Proto, addr) {
+				ln, err := net.Listen("tcp4", addr)
+				if err != nil {
+					return fmt.Errorf("%s TCP %d unavailable", l.Proto, port)
+				}
+				defer ln.Close()
 			}
 		}
-		if owned {
-			continue
+		if l.Proto == "doq" || l.HTTP3 {
+			proto := l.Proto
+			if l.HTTP3 {
+				proto = "h3"
+			}
+			if !owned(proto, addr) {
+				pc, err := net.ListenPacket("udp4", addr)
+				if err != nil {
+					return fmt.Errorf("%s UDP %d unavailable", proto, port)
+				}
+				defer pc.Close()
+			}
 		}
-		ln, err := net.Listen("tcp4", addr)
-		if err != nil {
-			return fmt.Errorf("%s TCP %d unavailable", l.Proto, l.Port)
-		}
-		defer ln.Close()
 	}
 	return nil
 }

@@ -20,6 +20,7 @@ import (
 	"github.com/miekg/dns"
 
 	"github.com/Sir-MmD/dns-ui/internal/config"
+	"github.com/Sir-MmD/dns-ui/internal/dnssrv"
 	"github.com/Sir-MmD/dns-ui/internal/geo"
 	"github.com/Sir-MmD/dns-ui/internal/logs"
 	"github.com/Sir-MmD/dns-ui/internal/match"
@@ -135,11 +136,75 @@ func normalizeBypassDomains(in []string) ([]string, error) {
 	return out, nil
 }
 
+// preflightDoQOnly covers the case where neither DoT nor DoH triggers
+// preflightEncrypted. Mixed configurations already send all listeners.
+func (w *webServer) preflightDoQOnly(old, next config.DNS) error {
+	changed := !slices.Equal(old.Listeners, next.Listeners)
+	if !changed && old.PanelDNS == next.PanelDNS {
+		return nil
+	}
+	doq := false
+	for _, l := range next.Listeners {
+		if !l.Enabled {
+			continue
+		}
+		switch l.Proto {
+		case "doh", "dot":
+			return nil
+		case "doq":
+			doq = true
+		}
+	}
+	if !doq {
+		return nil
+	}
+	gen, err := config.ReadGeneral(w.p.DB)
+	if err != nil {
+		return err
+	}
+	pair := w.p.Cert()
+	if err := dnssrv.VerifyCertificate(pair, gen.Domain, nil, time.Now()); err != nil {
+		return fmt.Errorf("DoQ: %w", err)
+	}
+	if !changed {
+		return nil
+	}
+	nodes, err := w.p.DB.Nodes()
+	if err != nil {
+		return err
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	for _, n := range nodes {
+		if n.Local || !n.Enabled || !n.DNS {
+			continue
+		}
+		if w.p.nodes == nil {
+			return fmt.Errorf("%s: node manager unavailable", n.Name)
+		}
+		c, err := w.p.nodes.clientFor(n.ID)
+		if err != nil {
+			return fmt.Errorf("%s: DNS preflight unavailable", n.Name)
+		}
+		if err := c.PreflightDNS(ctx, node.DNSPreflight{Host: gen.Domain, Chain: pair.Certificate, Listeners: next.Listeners}); err != nil {
+			return fmt.Errorf("%s: DoQ preflight: %w", n.Name, err)
+		}
+	}
+	return nil
+}
+
 // applyDNSSettings validates, persists, and activates DNS server settings.
 // When restartListeners is false, listeners are only touched if PanelDNS or DoH changed.
 func (w *webServer) applyDNSSettings(old, v config.DNS, restartListeners bool) (config.DNS, string, error) {
 	oldDoH := dohListener(old)
+	if err := config.ValidateQUICListeners(v.Listeners); err != nil {
+		return config.DNS{}, "", err
+	}
 	for i, l := range v.Listeners {
+		if l.Proto == "doq" {
+			l.Port = l.EdgePort()
+			v.Listeners[i].Port = l.Port
+		}
 		if l.IP != "" {
 			parsed := net.ParseIP(l.IP)
 			if parsed == nil {
@@ -195,6 +260,9 @@ func (w *webServer) applyDNSSettings(old, v config.DNS, restartListeners bool) (
 		v.AutoLearnTTLH = 6
 	}
 	v.Stopped = old.Stopped
+	if err := w.preflightDoQOnly(old, v); err != nil {
+		return config.DNS{}, "", err
+	}
 	if err := w.preflightEncrypted(old, v); err != nil {
 		return config.DNS{}, "", err
 	}

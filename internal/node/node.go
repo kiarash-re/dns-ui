@@ -31,6 +31,7 @@ import (
 	"time"
 
 	"github.com/miekg/dns"
+	"github.com/quic-go/quic-go/http3"
 	"golang.org/x/sys/unix"
 
 	"github.com/Sir-MmD/dns-ui/internal/config"
@@ -291,7 +292,7 @@ type Server struct {
 	log            *slog.Logger
 	logBuf         *LogBuffer
 	cert           atomic.Pointer[tls.Certificate] // served to the panel; swapped when renewed
-	dnsCert        atomic.Pointer[tls.Certificate] // served for DoT/DoH on DNS edge nodes
+	dnsCert        atomic.Pointer[tls.Certificate] // served for DoT, DoQ and DoH on DNS edge nodes
 	caPool         *x509.CertPool
 	eng            *engine.Engine
 	dns            *dnssrv.Server
@@ -318,8 +319,8 @@ type Server struct {
 	dnsOn         bool
 	dnsResKey     string
 	dohSrv        *http.Server
-	dohSig        string
-	dohMux        atomic.Pointer[http.ServeMux]
+	dohH3         *dohHTTP3
+	dohRoutes     atomic.Pointer[dohRoutes]
 	seq           int64
 	desiredRev    ConfigRevision
 	appliedRev    ConfigRevision
@@ -1126,6 +1127,9 @@ func stageCandidateConfig(cfg engine.Config) ([]byte, error) {
 		return nil, errors.New("invalid config structure")
 	}
 	if cfg.DNS != nil && cfg.DNS.Enabled {
+		if err := config.ValidateQUICListeners(cfg.DNS.Listeners); err != nil {
+			return nil, err
+		}
 		for _, l := range cfg.DNS.Listeners {
 			if !l.Enabled {
 				continue
@@ -1486,6 +1490,9 @@ func (s *Server) applyDNS(cfg engine.Config) error {
 			{Proto: "tcp", IP: "0.0.0.0", Port: 53, Enabled: true},
 		}
 	}
+	if err := config.ValidateQUICListeners(listeners); err != nil {
+		return err
+	}
 	var dnsListeners []config.Listener
 	var dohListener *config.Listener
 	for i := range listeners {
@@ -1505,7 +1512,7 @@ func (s *Server) applyDNS(cfg engine.Config) error {
 
 	var pair *tls.Certificate
 	for _, l := range listeners {
-		if !l.Enabled || (l.Proto != "dot" && l.Proto != "doh") {
+		if !l.Enabled || (l.Proto != "dot" && l.Proto != "doh" && l.Proto != "doq") {
 			continue
 		}
 		parsed, err := tls.X509KeyPair([]byte(dc.TLSCertPEM), []byte(dc.TLSKeyPEM))
@@ -1518,8 +1525,26 @@ func (s *Server) applyDNS(cfg engine.Config) error {
 		pair = &parsed
 		break
 	}
+	cache := 0
+	if dc.Cache {
+		cache = 50000
+	}
+	resKey := fmt.Sprintf("%d|%s", cache, strings.Join(dc.Upstreams, "\x00"))
+	s.mu.Lock()
+	resChanged := s.dnsResKey != resKey
+	s.mu.Unlock()
+	var nextResolver *resolver.Resolver
+	if resChanged {
+		var err error
+		nextResolver, err = resolver.New(dc.Upstreams, cache)
+		if err != nil {
+			return fmt.Errorf("dns resolver: %w", err)
+		}
+	}
+	// Keep serving an existing certificate while replacement sockets are
+	// staged. Only the first encrypted listener needs a certificate up front.
 	old := s.dnsCert.Load()
-	if pair != nil {
+	if pair != nil && old == nil {
 		s.dnsCert.Store(pair)
 	}
 	err := s.dns.StartWithCommit(config.DNS{Listeners: dnsListeners}, func() error { return s.applyDoH(cfg.L7, dohListener) })
@@ -1543,26 +1568,39 @@ func (s *Server) applyDNS(cfg engine.Config) error {
 	}
 	s.setRelay(relayURL, dc.RelayToken, dc.TLSCertPEM)
 
-	cache := 0
-	if dc.Cache {
-		cache = 50000
-	}
-	resKey := fmt.Sprintf("%d|%s", cache, strings.Join(dc.Upstreams, "\x00"))
-	s.mu.Lock()
-	resChanged := s.dnsResKey != resKey
-	s.mu.Unlock()
-	if resChanged {
-		r, err := resolver.New(dc.Upstreams, cache)
-		if err != nil {
-			return fmt.Errorf("dns resolver: %w", err)
-		}
-		s.dns.SetResolver(r)
+	if nextResolver != nil {
+		s.dns.SetResolver(nextResolver)
 		s.mu.Lock()
 		s.dnsResKey = resKey
 		s.mu.Unlock()
 	}
 
 	return nil
+}
+
+type dohRoutes struct {
+	mux    *http.ServeMux
+	altSvc string
+}
+
+type dohHTTP3 struct {
+	server   *http3.Server
+	listener *dnssrv.QUICListener
+}
+
+func (h *dohHTTP3) close() {
+	if h != nil {
+		h.server.Close()
+		h.listener.Close()
+	}
+}
+
+func (s *Server) serveDoH(w http.ResponseWriter, r *http.Request) {
+	routes := s.dohRoutes.Load()
+	if r.ProtoMajor < 3 && routes.altSvc != "" {
+		w.Header().Set("Alt-Svc", routes.altSvc)
+	}
+	routes.mux.ServeHTTP(w, r)
 }
 
 func (s *Server) applyDoH(l7Enabled bool, l *config.Listener) error {
@@ -1573,19 +1611,15 @@ func (s *Server) applyDoH(l7Enabled bool, l *config.Listener) error {
 	if s.dnsCert.Load() == nil {
 		return errors.New("DoH requires a valid TLS certificate")
 	}
-	// Avoid port 443 collision with L7 SNI proxy on hybrid nodes.
-	if l7Enabled && (l.Port == 443 || l.Port == 0) {
-		return errors.New("DoH listener conflicts with L7 on port 443")
-	}
-	port := l.Port
-	if port == 0 {
-		port = 443
+	port := l.EdgePort()
+	if l7Enabled && (port == 443 || port == 80) {
+		return fmt.Errorf("DoH listener conflicts with L7 on port %d", port)
 	}
 	ip := strings.TrimSpace(l.IP)
 	if ip == "" {
 		ip = "0.0.0.0"
-	} else if a, err := netip.ParseAddr(ip); err == nil && a.Is6() {
-		return errors.New("IPv6 DoH listeners are disabled")
+	} else if a, err := netip.ParseAddr(ip); err != nil || !a.Is4() {
+		return errors.New("DoH requires an IPv4 listen address")
 	}
 	dohPath := strings.TrimSpace(l.Path)
 	if dohPath == "" {
@@ -1594,19 +1628,11 @@ func (s *Server) applyDoH(l7Enabled bool, l *config.Listener) error {
 	if !strings.HasPrefix(dohPath, "/") {
 		dohPath = "/" + dohPath
 	}
-	if len(dohPath) > 1 {
-		dohPath = strings.TrimRight(dohPath, "/")
+	dohPath = strings.TrimRight(dohPath, "/")
+	if !config.ValidPath(dohPath) || strings.Contains(dohPath, "//") {
+		return errors.New("invalid DoH path")
 	}
 	addr := net.JoinHostPort(ip, strconv.Itoa(port))
-	dohSig := addr + "|" + dohPath
-
-	s.mu.Lock()
-	same := s.dohSrv != nil && s.dohSig == dohSig
-	s.mu.Unlock()
-	if same {
-		return nil
-	}
-
 	mux := http.NewServeMux()
 	mux.HandleFunc(dohPath, func(w http.ResponseWriter, r *http.Request) {
 		s.dns.ServeDoHWithToken(w, r, remoteIPFromReq(r), "")
@@ -1614,14 +1640,10 @@ func (s *Server) applyDoH(l7Enabled bool, l *config.Listener) error {
 	mux.HandleFunc(dohPath+"/{token}", func(w http.ResponseWriter, r *http.Request) {
 		s.dns.ServeDoHWithToken(w, r, remoteIPFromReq(r), r.PathValue("token"))
 	})
-	s.mu.Lock()
-	if s.dohSrv != nil && s.dohSrv.Addr == addr {
-		s.dohMux.Store(mux)
-		s.dohSig = dohSig
-		s.mu.Unlock()
-		return nil
+	routes := &dohRoutes{mux: mux}
+	if l.HTTP3 {
+		routes.altSvc = fmt.Sprintf(`h3=":%d"; ma=86400`, port)
 	}
-	s.mu.Unlock()
 	tc := &tls.Config{
 		GetCertificate: func(*tls.ClientHelloInfo) (*tls.Certificate, error) {
 			c := s.dnsCert.Load()
@@ -1632,43 +1654,90 @@ func (s *Server) applyDoH(l7Enabled bool, l *config.Listener) error {
 		},
 		MinVersion: tls.VersionTLS12,
 	}
-	ln, err := net.Listen("tcp4", addr)
-	if err != nil {
-		return err
+	// Stage both sockets before changing the handler or retiring a listener.
+	s.mu.Lock()
+	old, oldH3 := s.dohSrv, s.dohH3
+	s.mu.Unlock()
+	srv := old
+	var ln net.Listener
+	if old == nil || old.Addr != addr {
+		var err error
+		ln, err = net.Listen("tcp4", addr)
+		if err != nil {
+			return err
+		}
+		srv = &http.Server{
+			Addr:              addr,
+			Handler:           http.HandlerFunc(s.serveDoH),
+			TLSConfig:         tc,
+			ReadHeaderTimeout: 10 * time.Second,
+			ReadTimeout:       10 * time.Second,
+			WriteTimeout:      15 * time.Second,
+			IdleTimeout:       30 * time.Second,
+		}
 	}
-	srv := &http.Server{
-		Addr:              addr,
-		Handler:           http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { s.dohMux.Load().ServeHTTP(w, r) }),
-		TLSConfig:         tc,
-		ReadHeaderTimeout: 10 * time.Second,
+	var h3 *dohHTTP3
+	if l.HTTP3 {
+		if oldH3 != nil && oldH3.server.Addr == addr {
+			h3 = oldH3
+		} else {
+			ql, err := dnssrv.ListenQUIC(addr, http3.ConfigureTLSConfig(tc.Clone()), 16)
+			if err != nil {
+				if ln != nil {
+					ln.Close()
+				}
+				return fmt.Errorf("DoH HTTP/3 UDP %s: %w", addr, err)
+			}
+			h3 = &dohHTTP3{
+				server: &http3.Server{
+					Addr:              addr,
+					Handler:           srv.Handler,
+					ReadHeaderTimeout: 10 * time.Second,
+					IdleTimeout:       30 * time.Second,
+				},
+				listener: ql,
+			}
+		}
 	}
 	s.mu.Lock()
-	old := s.dohSrv
-	s.dohMux.Store(mux)
-	s.dohSrv = srv
-	s.dohSig = dohSig
+	s.dohRoutes.Store(routes)
+	s.dohSrv, s.dohH3 = srv, h3
 	s.mu.Unlock()
-	if old != nil {
-		old.Close()
-	}
-	go func() {
-		if err := srv.ServeTLS(ln, "", ""); err != nil && !errors.Is(err, http.ErrServerClosed) {
-			s.log.Warn("node DoH server stopped", "addr", addr, "err", err)
+	if ln != nil {
+		go func() {
+			if err := srv.ServeTLS(ln, "", ""); err != nil && !errors.Is(err, http.ErrServerClosed) {
+				s.log.Warn("node DoH server stopped", "addr", addr, "err", err)
+			}
+		}()
+		if old != nil {
+			old.Close()
 		}
-	}()
-	s.log.Info("edge DoH server started", "addr", addr, "path", dohPath)
+	}
+	if oldH3 != h3 {
+		if h3 != nil {
+			go func() {
+				if err := h3.server.ServeListener(h3.listener); err != nil && !errors.Is(err, http.ErrServerClosed) {
+					s.log.Warn("node HTTP/3 server stopped", "addr", addr, "err", err)
+				}
+			}()
+		}
+		oldH3.close()
+	}
+	if ln != nil || oldH3 != h3 {
+		s.log.Info("edge DoH server started", "addr", addr, "path", dohPath, "http3", l.HTTP3)
+	}
 	return nil
 }
 
 func (s *Server) stopDoH() {
 	s.mu.Lock()
-	srv := s.dohSrv
-	s.dohSrv = nil
-	s.dohSig = ""
+	srv, h3 := s.dohSrv, s.dohH3
+	s.dohSrv, s.dohH3 = nil, nil
 	s.mu.Unlock()
 	if srv != nil {
 		srv.Close()
 	}
+	h3.close()
 }
 
 func remoteIPFromReq(r *http.Request) netip.Addr {

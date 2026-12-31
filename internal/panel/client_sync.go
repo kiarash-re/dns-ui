@@ -114,12 +114,21 @@ func (p *Panel) flushPortalClientSync() {
 		ids = append(ids, id)
 	}
 	p.portalSyncIDs = nil
-	p.portalSyncTimer = nil
+	// Keep the timer registered while syncClients waits for buildMu. New
+	// registrations then share one pending batch instead of queuing callbacks.
 	p.portalSyncMu.Unlock()
-	if p.ctx != nil && p.ctx.Err() != nil {
+	if p.ctx == nil || p.ctx.Err() == nil {
+		p.syncClients(ids...)
+	}
+
+	p.portalSyncMu.Lock()
+	defer p.portalSyncMu.Unlock()
+	if !p.portalSyncClosed && len(p.portalSyncIDs) > 0 && (p.ctx == nil || p.ctx.Err() == nil) {
+		p.portalSyncTimer.Reset(portalSyncCoalesce)
 		return
 	}
-	p.syncClients(ids...)
+	p.portalSyncTimer = nil
+	p.portalSyncIDs = nil
 }
 
 func (p *Panel) stopPortalClientSync() {
