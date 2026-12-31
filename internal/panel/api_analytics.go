@@ -96,6 +96,7 @@ type analyticsBypassCandidate struct {
 }
 type analyticsCostROI struct {
 	ExpensiveBytes              int64                      `json:"expensive_bytes"`
+	WatTunnelBytes              int64                      `json:"wattunnel_bytes"`
 	DirectForeignBytes          int64                      `json:"direct_foreign_bytes"`
 	OtherDirectBytes            int64                      `json:"other_direct_bytes"`
 	ExpensivePct                float64                    `json:"expensive_pct"`

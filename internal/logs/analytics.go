@@ -5,8 +5,56 @@ import (
 	"strings"
 	"time"
 
+	"github.com/Sir-MmD/dns-ui/internal/store"
 	"github.com/jackc/pgx/v5"
 )
+
+const (
+	TransportDirect    = store.TransportDirect
+	TransportXray      = store.TransportXray
+	TransportWatTunnel = store.TransportWatTunnel
+	WatTunnelTagPrefix = store.WatTunnelTagPrefix
+)
+
+// ClassifyTransport classifies a connection into "wattunnel", "xray", or "direct".
+// Any outboundTag prefixed with "wt:" is always classified as "wattunnel", even when viaXray is false.
+func ClassifyTransport(outboundTag string, viaXray bool) string {
+	return store.ClassifyTransport(outboundTag, viaXray)
+}
+
+// SummarizeTransports aggregates connections into a 3-way transport summary
+// using the same rollup eligibility rules as writeConnRollups.
+func SummarizeTransports(conns []Conn) store.AnalyticsTransportSummary {
+	var s store.AnalyticsTransportSummary
+	for _, c := range conns {
+		if c.Result != "closed" && c.Up == 0 && c.Down == 0 {
+			continue
+		}
+		var count int64
+		if c.Result == "closed" {
+			count = 1
+		}
+		total := c.Up + c.Down
+		switch ClassifyTransport(c.OutboundTag, c.ViaXray) {
+		case TransportWatTunnel:
+			s.WatTunnelUp += c.Up
+			s.WatTunnelDown += c.Down
+			s.WatTunnelBytes += total
+			s.WatTunnelConns += count
+		case TransportXray:
+			s.XrayUp += c.Up
+			s.XrayDown += c.Down
+			s.XrayBytes += total
+			s.XrayConns += count
+		default:
+			s.DirectUp += c.Up
+			s.DirectDown += c.Down
+			s.DirectBytes += total
+			s.DirectConns += count
+		}
+	}
+	return s
+}
 
 // writeConnRollups records completed L7 traffic and sampled L4 forwarding deltas in
 // the same transaction as the raw event. Long L7 connections account at completion.

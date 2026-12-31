@@ -1,5 +1,16 @@
 // English translation dictionary for DNS-UI.
 export const en: Record<string, string> = {
+  'analytics.transport_split': 'Transport split',
+  'analytics.connections': 'Connections',
+  'analytics.xray': 'Xray',
+  'analytics.wattunnel': 'WatTunnel',
+  'analytics.iran_tunnel': 'Iran and tunnel traffic',
+  'analytics.outbound_chart_type': 'Outbound chart type',
+  'analytics.outbound_group': 'Group outbound traffic by',
+  'analytics.outbound_transport': 'Transport',
+  'analytics.outbound_transport_hint': 'Direct / Xray / WatTunnel',
+  'analytics.outbound_tag': 'Outbound tag',
+  'analytics.outbound_tag_hint': 'Top 8 tags by traffic + Other',
   'nodes.waiting_join': 'Waiting to join',
   'nodes.runs_local': 'Runs on the panel server',
   'nodes.run_install': 'Run the install command on the server',

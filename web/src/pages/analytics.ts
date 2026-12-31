@@ -60,7 +60,11 @@ interface DomainsResponse {
   limit?: number;
 }
 interface History { ts: number; node_id: number; cpu_pct: number; mem_pct: number }
-interface OutboundPoint extends Volume { ts: number; label: string; via_xray: boolean }
+const transports = ['direct', 'xray', 'wattunnel'] as const;
+type Transport = typeof transports[number];
+type TransportSummary = Partial<Record<`${Transport}_${'bytes' | 'conns' | 'up' | 'down'}`, number | null>>;
+interface CostRow extends Volume { label: string; via_xray: boolean; transport?: Transport }
+type OutboundPoint = { ts: number } & Partial<CostRow> & Partial<Record<Transport, number | null>>;
 interface DomainBreakdownItem extends Volume { label: string; is_other: boolean }
 interface ClientRow extends Volume { client_id: number; name: string; queries?: number }
 interface ClientStatusPoint { ts: number; online: number; active: number; limited: number; expired: number }
@@ -69,6 +73,7 @@ interface BypassCandidate extends Volume, BypassCandidateMeta {
   via_xray: boolean; conns: number; cdn_suspect: boolean; probe_status?: string;
 }
 interface CostROI {
+  wattunnel_bytes?: number;
   expensive_bytes: number; direct_foreign_bytes: number; other_direct_bytes: number;
   expensive_pct: number; bypassed_domain_bytes: number;
   estimated_saved_bytes: number; measured_bypassed_bytes: number; potential_savings_bytes: number;
@@ -112,7 +117,8 @@ interface Comparison {
 interface Analytics extends Live {
   from: number; to: number; period: string; nodes: Node[];
   traffic: (Volume & { ts: number; node_id: number })[];
-  cost: (Volume & { label: string; via_xray: boolean })[];
+  cost: CostRow[];
+  transport_summary?: TransportSummary;
   domains: Domain[]; dns: DNS[];
   groups: (Volume & { group_id: number; name: string })[];
   clients: ClientRow[];
@@ -158,12 +164,157 @@ function rows<T>(entries: T[], extract: (entry: T) => { ts: number; index: numbe
   return [...points].sort(([a], [b]) => a - b).map(([ts, values]) => ({ ts, values }));
 }
 
-function bars(items: { label: string; value: number; hint?: string }[], format = bytes, denominator = 0): string {
+function bars(items: { label: string; tag?: string; value: number | null; hint?: string; color?: string }[], format = bytes, denominator?: number | null): string {
   if (!items.length) return empty();
-  const max = denominator || items.reduce((largest, item) => Math.max(largest, item.value), 0) || 1;
+  const max = denominator === undefined ? items.reduce((largest, item) => Math.max(largest, item.value ?? 0), 0) : denominator;
   return '<div class="analytics-bars">' + items.map((item, i) => `<div>
-    <div class="bar-label"><span>${esc(item.label)}</span><bdi class="mono bar-value" title="${esc(item.hint || '')}">${esc(format(item.value))}</bdi></div>
-    <div class="bar-rail" aria-hidden="true"><i style="width:${100 * item.value / max}%;background:${chartColors[i % chartColors.length]}"></i></div></div>`).join('') + '</div>';
+    <div class="bar-label"><span>${esc(item.label)}${item.tag ? ` · <bdi dir="ltr">${esc(item.tag)}</bdi>` : ''}</span>
+      <bdi dir="ltr" class="mono bar-value" title="${esc(item.hint || '')}">${item.value === null ? '—' : esc(format(item.value))}</bdi></div>
+    <div class="bar-rail" aria-hidden="true">${max && item.value !== null
+      ? `<i style="width:${100 * item.value / max}%;background:${esc(item.color || chartColors[i % chartColors.length])}"></i>` : ''}</div></div>`).join('') + '</div>';
+}
+
+// A single order and palette for the cards, canvas and cost rows.
+const transportColors = { direct: '#28b879', xray: '#e68b45', wattunnel: '#9181f5' };
+const directLabels = new Map([['Foreign Direct', 'foreign'], ['Iran Direct', 'iran_direct'], ['Other Direct', 'other_direct']]);
+const measured = (n?: number | null): n is number => typeof n === 'number' && Number.isFinite(n) && n >= 0;
+const measuredBytes = (n?: number | null) => measured(n) ? bytes(n) : '—';
+const addMeasured = (sum: number | null, n: number | null) => sum === null || n === null ? null : sum + n;
+function routeOf(row: Partial<CostRow>): Transport {
+  if (row.transport && transports.includes(row.transport)) return row.transport;
+  if (row.label === 'WatTunnel' || row.label?.startsWith('wt:')) return 'wattunnel';
+  return row.via_xray ? 'xray' : 'direct';
+}
+
+function transportVolume(summary: TransportSummary | undefined, cost: CostRow[], route: Transport) {
+  const count = summary?.[`${route}_bytes`];
+  if (measured(count)) return count;
+  // Never mix a partial or zero summary with a different set of legacy totals.
+  if (summary) return null;
+  const matching = cost.filter(item => routeOf(item) === route);
+  return matching.length && matching.every(item => measured(item.total))
+    ? matching.reduce((sum, item) => sum + item.total, 0) : null;
+}
+
+export function renderTransportCards({ transport_summary: summary, cost }: Pick<Analytics, 'transport_summary' | 'cost'>) {
+  const entries = transports.map(route => ({
+    route, volume: transportVolume(summary, cost || [], route), conns: summary?.[`${route}_conns`],
+  }));
+  const total = entries.reduce<number | null>((sum, { volume }) => addMeasured(sum, volume), 0);
+  return entries.map(({ route, volume, conns }) => {
+    const share = total && measured(volume) ? 100 * volume / total : null;
+    return `<article class="transport-card" style="--transport:${transportColors[route]}">
+      <div class="transport-row"><span class="transport-name">${esc(L(route))}</span>
+        <bdi class="transport-pill" dir="ltr">${share === null ? '—' : esc(pct1(share))}</bdi></div>
+      <bdi class="transport-value" dir="ltr">${esc(measuredBytes(volume))}</bdi>
+      <div class="transport-track" aria-hidden="true">${share === null ? '' : `<i style="width:${share}%"></i>`}</div>
+      <div class="transport-row">${esc(L('connections'))}<bdi class="mono" dir="ltr">${measured(conns) ? esc(num(conns, 0)) : '—'}</bdi></div>
+    </article>`;
+  }).join('');
+}
+
+export function transportPoints(list: OutboundPoint[]) {
+  const buckets = new Map<number, Partial<Record<Transport, number | null>>>();
+  for (const point of list) {
+    const bucket = buckets.get(point.ts) ?? {};
+    const split = transports.some(route => route in point);
+    for (const route of split ? transports : [routeOf(point)]) {
+      const value = split ? point[route] : point.total;
+      const previous = bucket[route];
+      // An incomplete split cannot be repaired by another row in the same bucket.
+      bucket[route] = previous === null || !measured(value) ? null : (previous ?? 0) + value;
+    }
+    buckets.set(point.ts, bucket);
+  }
+  return [...buckets].sort(([a], [b]) => a - b)
+    .map(([ts, bucket]) => ({ ts, values: transports.map(route => bucket[route] ?? null) }));
+}
+
+type OutboundView = 'transport' | 'tag';
+
+type TaggedPoint = OutboundPoint & { label: string; total: number };
+function tagTimeline(list: TaggedPoint[]) {
+  const totals = new Map<string, { label: string; ltr: boolean; total: number }>();
+  const entries = list.map(point => {
+    const route = routeOf(point);
+    const label = point.label;
+    const other = label === 'Other' || (route === 'wattunnel' && label === 'WatTunnel');
+    const key = other ? '' : `${route}:${label}`;
+    const direct = route === 'direct' && directLabels.get(label);
+    const tag = totals.get(key) ?? { label: direct ? L(direct) : label, ltr: !direct, total: 0 };
+    tag.total += point.total;
+    totals.set(key, tag);
+    return { ts: point.ts, key, total: point.total };
+  });
+  const ranked = [...totals].filter(([key]) => key).sort((a, b) => b[1].total - a[1].total).slice(0, 8);
+  const indices = new Map(ranked.map(([key], i) => [key, i]));
+  const tags: ChartSeries[] = ranked.map(([, tag], i) => ({ label: tag.label, ltr: tag.ltr, color: chartColors[i] }));
+  if (totals.size > ranked.length) tags.push({ label: L('other'), color: '#88939f' });
+  return {
+    series: tags,
+    points: rows(entries, p => ({ ts: p.ts, index: indices.get(p.key) ?? ranked.length, values: [p.total] }), tags.length),
+  };
+}
+
+export function outboundTimeline(list: OutboundPoint[], preferred?: OutboundView) {
+  const canTag = list.length > 0 && list.every((p): p is TaggedPoint => Boolean(p.label) && measured(p.total));
+  const complete = list.every(p => transports.every(route => measured(p[route])));
+  const view = canTag ? preferred ?? (complete ? 'transport' : 'tag') : 'transport';
+  if (canTag && view === 'tag') return { view, canTag, ...tagTimeline(list) };
+
+  const points = transportPoints(list);
+  const available = transports.filter((_, i) => points.some(p => p.values[i] !== null));
+  return {
+    view, canTag,
+    series: available.map(route => ({ label: L(route), color: transportColors[route] })),
+    points: available.length ? points.map(({ ts, values }) => ({
+      ts, values: available.map(route => values[transports.indexOf(route)]),
+    })) : [],
+  };
+}
+
+export function renderTransportROI({ cost_roi: roi, transport_summary: summary, cost }: Pick<Analytics, 'cost_roi' | 'transport_summary' | 'cost'>) {
+  if (!roi) return '';
+  const xray = transportVolume(summary, cost || [], 'xray');
+  const wat = measured(roi.wattunnel_bytes) ? roi.wattunnel_bytes : transportVolume(summary, cost || [], 'wattunnel');
+  // expensive_bytes already includes both tunnels. Only the remainder is Iran direct.
+  const explicitIran = cost?.find(item => routeOf(item) === 'direct' && item.label === 'Iran Direct')?.total;
+  const iran = measured(explicitIran) ? explicitIran
+    : measured(roi.expensive_bytes) && measured(xray) && measured(wat)
+      ? Math.max(0, roi.expensive_bytes - xray - wat) : null;
+  const items = [
+    { label: L('foreign'), rate: '0x', value: roi.direct_foreign_bytes, color: transportColors.direct },
+    { label: L('iran_direct'), rate: '1x', value: iran, color: 'var(--info)' },
+    { label: L('xray'), rate: '1x', value: xray, color: transportColors.xray },
+    { label: L('wattunnel'), rate: '1x', value: wat, color: transportColors.wattunnel },
+  ];
+  if (roi.other_direct_bytes > 0) items.push({ label: L('other_direct'), rate: '—', value: roi.other_direct_bytes, color: 'var(--text-3)' });
+  const segments = items.every(item => measured(item.value)) ? items.filter(item => item.value).map(item =>
+    `<i style="flex:${item.value};background:${item.color}"></i>`).join('') : '';
+  return `<div class="transport-roi">
+    ${segments ? `<div class="analytics-roi-bar" aria-hidden="true">${segments}</div>` : ''}
+    ${items.map(item => `<div class="transport-row" style="--transport:${item.color}">
+      <span class="transport-name">${esc(item.label)}</span><bdi class="transport-pill" dir="ltr">${esc(item.rate)}</bdi>
+      <bdi class="mono" dir="ltr">${esc(measuredBytes(item.value))}</bdi>
+    </div>`).join('')}
+    <div class="transport-row transport-total">${esc(L('iran_tunnel'))}<bdi class="transport-pill" dir="ltr">1x</bdi>
+      <bdi class="mono" dir="ltr">${measured(roi.expensive_bytes) ? esc(bytes(roi.expensive_bytes)) : '—'}${measured(roi.expensive_pct) ? ` (${esc(pct1(roi.expensive_pct))})` : ''}</bdi>
+    </div>
+  </div>`;
+}
+
+export function renderCostRows(cost: CostRow[]) {
+  const items = cost.map(item => {
+    const route = routeOf(item);
+    const label = route === 'direct' ? L(directLabels.get(item.label) || 'other_direct')
+      : item.label === 'Other' ? `${L(route)} · ${L('other')}` : L(route);
+    const tag = route !== 'direct' && item.label !== 'Other' && item.label !== label ? item.label : undefined;
+    return {
+      label, tag, value: measured(item.total) ? item.total : null, color: transportColors[route],
+      hint: `${L('up')} ${measuredBytes(item.up)} · ${L('down')} ${measuredBytes(item.down)}`,
+    };
+  });
+  return bars(items, bytes, items.reduce<number | null>((sum, item) => addMeasured(sum, item.value), 0));
 }
 
 // ---------- Jalali & Gregorian Date Helpers & Calendar Picker ----------
@@ -406,7 +557,7 @@ start(() => {
   const nodeBtn = (id: number, fallbackName?: string) => {
     const label = fallbackName || nodeName(id);
     if (!id || id <= 0) return esc(label);
-    return `<button type="button" class="analytics-node-btn" data-node-stats="${id}">${esc(label)}</button>`;
+    return `<button type="button" class="analytics-node-btn" data-node-stats="${esc(String(id))}">${esc(label)}</button>`;
   };
   const groupName = (id: number, fallback?: string) => {
     if (fallback) return fallback;
@@ -432,11 +583,6 @@ start(() => {
       : '';
     return `<span class="dom-b ${cls}"${title}>${esc(probeLabel(status))}</span>`;
   };
-  const costLabel = (label: string, viaXray: boolean) => {
-    const map: Record<string, string> = { 'Foreign Direct': 'foreign', 'Iran Direct': 'iran_direct', 'Other Direct': 'other_direct' };
-    return viaXray ? (label === 'Other' ? L('other') : label || L('tunnel')) : L(map[label] || 'other_direct');
-  };
-
   function drawGroupFilterOptions() {
     const sel = select('dom-group');
     const prev = sel.value;
@@ -478,7 +624,7 @@ start(() => {
             + `<button type="button" class="btn" data-recheck="${idx}" data-domain="${esc(dest)}">Re-check</button>`
             + (offerDirect ? '<details><summary>' + (getLang() === 'fa' ? 'بررسی دستی قانون' : 'Manual rule review') + '</summary>' : '')
             + (offerDirect ? `<button type="button" class="btn" data-bypass="${esc(dest)}"${row.bypassed ? ' disabled' : ''}>${esc(L(row.bypassed ? 'bypassed' : 'bypass'))}</button>` : '')
-            + (offerDirect && row.group_id > 0 ? `<button type="button" class="btn" data-exclude="${esc(dest)}" data-gid="${row.group_id}">Exclude</button>` : '')
+            + (offerDirect && row.group_id > 0 ? `<button type="button" class="btn" data-exclude="${esc(dest)}" data-gid="${esc(String(row.group_id))}">Exclude</button>` : '')
             + (offerDirect ? '</details>' : '') + `</div>`
           : '—';
         return `<tr>`
@@ -677,28 +823,21 @@ start(() => {
     }).join('') + '</div>';
   }
 
+  let outboundView: OutboundView | undefined;
+  const outboundButtons = elem('outbound-group').querySelectorAll<HTMLButtonElement>('[data-view]');
   function drawOutboundSeries() {
-    const list = current?.outbound_series || [];
-    if (!list.length) {
-      outboundChart.render({ title: L('outbound_series'), series: [], points: [], mode: 'area', format: bytes, time: formatTime, empty: L('empty') });
-      return;
-    }
-    const tagTotals = new Map<string, { label: string; via_xray: boolean; total: number }>();
-    for (const p of list) {
-      const key = `${p.via_xray ? 'x' : 'd'}:${p.label}`;
-      const cur = tagTotals.get(key) || { label: p.label, via_xray: p.via_xray, total: 0 };
-      cur.total += p.total;
-      tagTotals.set(key, cur);
-    }
-    const ordered = [...tagTotals.entries()].sort((a, b) => b[1].total - a[1].total);
-    const keys = ordered.map(([k]) => k);
-    const labels = ordered.map(([, v]) => costLabel(v.label, v.via_xray));
-    const mode = select('outbound-mode').value as 'area' | 'bar';
+    const timeline = outboundTimeline(current?.outbound_series || [], outboundView);
+    outboundButtons.forEach(button => {
+      const active = button.dataset.view === timeline.view;
+      button.classList.toggle('is-on', active);
+      button.setAttribute('aria-pressed', String(active));
+      button.disabled = button.dataset.view === 'tag' && !timeline.canTag;
+    });
     outboundChart.render({
       title: L('outbound_series'),
-      series: series(labels),
-      points: rows(list, r => ({ ts: r.ts, index: keys.indexOf(`${r.via_xray ? 'x' : 'd'}:${r.label}`), values: [r.total] }), keys.length),
-      mode,
+      series: timeline.series,
+      points: timeline.points,
+      mode: select('outbound-mode').value as 'area' | 'bar',
       stack: true,
       format: bytes,
       time: formatTime,
@@ -711,20 +850,9 @@ start(() => {
     if (!a) return;
     const roi = a.cost_roi;
     if (roi) {
-      const total = (roi.expensive_bytes || 0) + (roi.direct_foreign_bytes || 0) + (roi.other_direct_bytes || 0);
-      const expBar = total > 0 ? `<div class="analytics-roi-bar" aria-hidden="true">
-        ${roi.expensive_bytes > 0 ? `<i class="roi-exp" style="flex:${roi.expensive_bytes}"></i>` : ''}
-        ${roi.direct_foreign_bytes > 0 ? `<i class="roi-dir" style="flex:${roi.direct_foreign_bytes}"></i>` : ''}
-        ${roi.other_direct_bytes > 0 ? `<i class="roi-oth" style="flex:${roi.other_direct_bytes}"></i>` : ''}
-      </div>` : '';
-      const legend = `<div class="analytics-roi-legend">
-        <span><i style="background:#cf6f31"></i>${esc(L('expensive_tunnel'))}: <bdi class="mono">${esc(bytes(roi.expensive_bytes || 0))} (${esc(pct1(roi.expensive_pct || 0))})</bdi></span>
-        <span><i style="background:#4b9b5b"></i>${esc(L('direct_foreign'))}: <bdi class="mono">${esc(bytes(roi.direct_foreign_bytes || 0))}</bdi></span>
-        ${roi.other_direct_bytes > 0 ? `<span><i style="background:#6074af"></i>${esc(L('other_direct'))}: <bdi class="mono">${esc(bytes(roi.other_direct_bytes))}</bdi></span>` : ''}
-      </div>`;
       const metrics = `<div class="analytics-roi-metrics">
-        <div class="analytics-roi-box"><small>${esc(pwT('packetway_c.c1.bypassed'))} · ${esc(pwT('packetway_c.c1.measured_badge'))}</small><b class="mono"><bdi>${esc(bytes(roi.measured_bypassed_bytes || 0))}</bdi></b></div>
-        <div class="analytics-roi-box"><small>${esc(L('potential_savings'))} · ${esc(pwT('packetway_c.c1.forecast_badge'))}</small><b class="mono"><bdi>${esc(bytes(roi.potential_savings_bytes || 0))}</bdi></b></div>
+        <div class="analytics-roi-box"><small>${esc(pwT('packetway_c.c1.bypassed'))} · ${esc(pwT('packetway_c.c1.measured_badge'))}</small><b class="mono"><bdi dir="ltr">${esc(bytes(roi.measured_bypassed_bytes || 0))}</bdi></b></div>
+        <div class="analytics-roi-box"><small>${esc(L('potential_savings'))} · ${esc(pwT('packetway_c.c1.forecast_badge'))}</small><b class="mono"><bdi dir="ltr">${esc(bytes(roi.potential_savings_bytes || 0))}</bdi></b></div>
       </div>
       <p class="pw-c1-note">${esc(pwT('packetway_c.c1.forecast_note'))}</p>`;
       const appliedBanner = lastAppliedBypass
@@ -787,20 +915,12 @@ start(() => {
             }).join('')}</tbody>
           </table></div>`
         : '';
-      elem('roi').innerHTML = expBar + legend + metrics + appliedBanner + candHtml;
+      elem('roi').innerHTML = renderTransportROI(a) + metrics + appliedBanner + candHtml;
     } else {
       elem('roi').innerHTML = '';
     }
 
-    const cost = a.cost.map(item => ({
-      label: costLabel(item.label, item.via_xray),
-      value: item.total,
-      hint: `${L('up')} ${bytes(item.up)} · ${L('down')} ${bytes(item.down)}`,
-    }));
-    const costTotal = cost.reduce((sum, item) => sum + item.value, 0);
-    const costStrip = !roi && costTotal ? '<div class="analytics-cost-strip" aria-hidden="true">' + cost.map((item, i) =>
-      `<i style="flex:${item.value};background:${chartColors[i % chartColors.length]}"></i>`).join('') + '</div>' : '';
-    elem('cost').innerHTML = costStrip + bars(cost, bytes, costTotal);
+    elem('cost').innerHTML = renderCostRows(a.cost || []);
   }
 
   function drawDNSPies() {
@@ -1050,6 +1170,7 @@ start(() => {
         void load();
       },
     });
+    elem('transport').innerHTML = renderTransportCards(a);
     drawNodeSplit();
     drawOutboundSeries();
     drawCostAndROI();
@@ -1303,6 +1424,10 @@ start(() => {
   select('node').addEventListener('change', () => { liveHistory = []; void load(); });
   select('period').addEventListener('change', () => { void load(); });
   select('mode').addEventListener('change', draw);
+  outboundButtons.forEach(button => button.addEventListener('click', () => {
+    outboundView = button.dataset.view as OutboundView;
+    drawOutboundSeries();
+  }));
   select('outbound-mode').addEventListener('change', drawOutboundSeries);
   select('history-mode').addEventListener('change', drawResources);
   elem('reset').addEventListener('click', () => { unzoom(); void load(); });

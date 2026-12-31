@@ -135,11 +135,81 @@
         { "expr": "dnsui_clients_total", "legendFormat": "clients:{{status}}", "refId": "A" },
         { "expr": "dnsui_xray_active_outbound_delay_ms", "legendFormat": "xray:{{node}}/{{tag}}", "refId": "B" }
       ]
+    },
+    {
+      "id": 11,
+      "type": "row",
+      "title": "WatTunnel Observability",
+      "collapsed": false,
+      "panels": [],
+      "gridPos": { "h": 1, "w": 24, "x": 0, "y": 28 }
+    },
+    {
+      "id": 12,
+      "type": "stat",
+      "title": "WatTunnel Status",
+      "gridPos": { "h": 8, "w": 12, "x": 0, "y": 29 },
+      "datasource": { "type": "prometheus", "uid": "${DS_PROMETHEUS}" },
+      "targets": [
+        { "expr": "dnsui_wattunnel_up", "instant": true, "range": false, "legendFormat": "{{tunnel}} · #{{tunnel_id}}", "refId": "A" }
+      ],
+      "options": { "colorMode": "value", "graphMode": "none", "textMode": "value_and_name" },
+      "fieldConfig": {
+        "defaults": {
+          "mappings": [
+            { "type": "value", "options": {
+              "0": { "text": "Disconnected", "color": "red" },
+              "1": { "text": "Connected", "color": "green" }
+            } }
+          ]
+        }
+      }
+    },
+    {
+      "id": 13,
+      "type": "timeseries",
+      "title": "WatTunnel Round-trip Time",
+      "gridPos": { "h": 8, "w": 12, "x": 12, "y": 29 },
+      "datasource": { "type": "prometheus", "uid": "${DS_PROMETHEUS}" },
+      "fieldConfig": { "defaults": { "unit": "ms", "min": 0 } },
+      "targets": [
+        { "expr": "dnsui_wattunnel_rtt_ms", "legendFormat": "{{tunnel}} · #{{tunnel_id}}", "refId": "A" }
+      ]
+    },
+    {
+      "id": 14,
+      "type": "timeseries",
+      "title": "WatTunnel Packet Loss",
+      "gridPos": { "h": 8, "w": 12, "x": 0, "y": 37 },
+      "datasource": { "type": "prometheus", "uid": "${DS_PROMETHEUS}" },
+      "fieldConfig": { "defaults": { "unit": "percent", "min": 0, "max": 100 } },
+      "targets": [
+        { "expr": "dnsui_wattunnel_loss_pct", "legendFormat": "{{tunnel}} · #{{tunnel_id}}", "refId": "A" }
+      ]
+    },
+    {
+      "id": 15,
+      "type": "timeseries",
+      "title": "WatTunnel WireGuard Handshake Age",
+      "gridPos": { "h": 8, "w": 12, "x": 12, "y": 37 },
+      "datasource": { "type": "prometheus", "uid": "${DS_PROMETHEUS}" },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "s", "min": 0,
+          "thresholds": { "mode": "absolute", "steps": [
+            { "color": "green", "value": null }, { "color": "red", "value": 180 }
+          ] },
+          "custom": { "thresholdsStyle": { "mode": "line" } }
+        }
+      },
+      "targets": [
+        { "expr": "dnsui_wattunnel_wg_handshake_age_sec", "legendFormat": "{{tunnel}} · #{{tunnel_id}}", "refId": "A" }
+      ]
     }
   ],
   "refresh": "30s",
   "schemaVersion": 39,
-  "tags": ["dns-ui", "smart-dns", "timescaledb", "xray"],
+  "tags": ["dns-ui", "smart-dns", "timescaledb", "xray", "wattunnel"],
   "templating": {
     "list": [
       {
@@ -153,5 +223,5 @@
   "time": { "from": "now-24h", "to": "now" },
   "title": "DNS-UI Fleet & Commercial Observability",
   "uid": "dns-ui-observability-v1",
-  "version": 1
+  "version": 2
 }

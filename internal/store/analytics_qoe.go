@@ -9,9 +9,13 @@ import (
 )
 
 type AnalyticsOutboundPoint struct {
-	TS      int64  `json:"ts"`
-	Label   string `json:"label"`
-	ViaXray bool   `json:"via_xray"`
+	TS        int64  `json:"ts"`
+	Label     string `json:"label"`
+	ViaXray   bool   `json:"via_xray"`
+	Transport string `json:"transport,omitempty"`
+	Direct    int64  `json:"direct"`
+	Xray      int64  `json:"xray"`
+	WatTunnel int64  `json:"wattunnel"`
 	AnalyticsBytes
 }
 type AnalyticsDomainShare struct {
@@ -66,7 +70,34 @@ func (d *DB) analyticsQoE(ctx context.Context, f AnalyticsFilter, report *Analyt
 	outbound, args := d.analyticsSource("roll_outbound_traffic", "bucket,node_id,outbound_tag,via_xray,up,down", f)
 	fc, ic := len(args)+1, len(args)+2
 	class := fmt.Sprintf("CASE WHEN node_id=ANY($%d::bigint[]) THEN 'Foreign Direct' WHEN node_id=ANY($%d::bigint[]) THEN 'Iran Direct' ELSE 'Other Direct' END", fc, ic)
-	q.Queue(`WITH measured AS (SELECT bucket,COALESCE(NULLIF(outbound_tag,''),'Xray') tag,`+class+` direct_class,via_xray,up,down FROM (`+outbound+`) s), ranked AS (SELECT tag,row_number() OVER (ORDER BY SUM(up)+SUM(down) DESC,tag) rank FROM measured WHERE via_xray GROUP BY tag) SELECT `+analyticsBucket("m.bucket", f.Period)+`,CASE WHEN NOT m.via_xray THEN m.direct_class WHEN r.rank<=8 THEN m.tag ELSE 'Other' END label,m.via_xray,SUM(m.up)::bigint,SUM(m.down)::bigint FROM measured m LEFT JOIN ranked r ON r.tag=m.tag GROUP BY 1,2,3 ORDER BY 1,2,3`, append(args, f.ForeignNodeIDs, f.IranNodeIDs)...)
+	transportExpr := SQLTransportCase("outbound_tag", "via_xray")
+	q.Queue(`WITH measured AS (
+			SELECT bucket,COALESCE(NULLIF(outbound_tag,''),'Xray') tag,
+				CASE WHEN outbound_tag='wt:' THEN 'WatTunnel' ELSE outbound_tag END wt_tag,
+				`+class+` direct_class,`+transportExpr+` transport,up,down
+			FROM (`+outbound+`) s
+		), ranked_xray AS (
+			SELECT tag,row_number() OVER (ORDER BY SUM(up)+SUM(down) DESC,tag) rank
+			FROM measured WHERE transport='xray' GROUP BY tag
+		), ranked_wt AS (
+			SELECT wt_tag,row_number() OVER (ORDER BY SUM(up)+SUM(down) DESC,wt_tag) rank
+			FROM measured WHERE transport='wattunnel' GROUP BY wt_tag
+		)
+		SELECT `+analyticsBucket("m.bucket", f.Period)+`,
+			CASE
+				WHEN m.transport='direct' THEN m.direct_class
+				WHEN m.transport='wattunnel' THEN CASE WHEN rw.rank<=8 THEN m.wt_tag ELSE 'WatTunnel' END
+				WHEN rx.rank<=8 THEN m.tag
+				ELSE 'Other'
+			END label,
+			(m.transport='xray') AS via_xray,
+			m.transport,
+			SUM(m.up)::bigint,
+			SUM(m.down)::bigint
+		FROM measured m
+		LEFT JOIN ranked_xray rx ON m.transport='xray' AND rx.tag=m.tag
+		LEFT JOIN ranked_wt rw ON m.transport='wattunnel' AND rw.wt_tag=m.wt_tag
+		GROUP BY 1,2,3,4 ORDER BY 1,2,3,4`, append(args, f.ForeignNodeIDs, f.IranNodeIDs)...)
 	domain, args := d.analyticsSource("roll_domain_traffic", "bucket,node_id,group_id,dest,via_xray,up,down", f)
 	q.Queue(`WITH totals AS (SELECT lower(rtrim(trim(dest),'.')) label,SUM(up)::bigint up,SUM(down)::bigint down FROM (`+domain+`) d WHERE trim(dest)<>'' GROUP BY 1), ranked AS (SELECT *,row_number() OVER (ORDER BY up+down DESC,label) rank FROM totals) SELECT CASE WHEN rank<=8 THEN label ELSE 'Other' END,rank>8,SUM(up)::bigint,SUM(down)::bigint FROM ranked GROUP BY 1,2 ORDER BY SUM(up)+SUM(down) DESC,1`, args...)
 	// Samples are currently fleet-wide only; a node filter must not silently return fleet data.
@@ -80,9 +111,17 @@ func (d *DB) analyticsQoE(ctx context.Context, f AnalyticsFilter, report *Analyt
 	report.OutboundSeries, err = analyticsRows(batch, func(rows pgx.Rows) (AnalyticsOutboundPoint, error) {
 		var v AnalyticsOutboundPoint
 		var ts time.Time
-		e := rows.Scan(&ts, &v.Label, &v.ViaXray, &v.Up, &v.Down)
+		e := rows.Scan(&ts, &v.Label, &v.ViaXray, &v.Transport, &v.Up, &v.Down)
 		v.TS = ts.UnixMilli()
 		setAnalyticsTotal(&v.AnalyticsBytes)
+		switch v.Transport {
+		case TransportWatTunnel:
+			v.WatTunnel = v.Total
+		case TransportXray:
+			v.Xray = v.Total
+		default:
+			v.Direct = v.Total
+		}
 		return v, e
 	})
 	if err != nil {
@@ -322,8 +361,10 @@ func (d *DB) analyticsComparison(ctx context.Context, f AnalyticsFilter, report 
 	if span > 30*24*time.Hour {
 		span = 30 * 24 * time.Hour
 	}
-	prev := f.From.Add(-span)
-	query := `SELECT (SELECT COALESCE(SUM(up+down),0)::bigint FROM roll_traffic WHERE bucket >= $1 AND bucket < $2 AND ($3::bigint=0 OR node_id=$3)), (SELECT COALESCE(SUM(up+down),0)::bigint FROM roll_outbound_traffic WHERE bucket >= $1 AND bucket < $2 AND ($3::bigint=0 OR node_id=$3) AND (via_xray OR node_id=ANY($4::bigint[]))), (SELECT COALESCE(SUM(n),0)::bigint FROM roll_dns WHERE bucket >= $1 AND bucket < $2 AND ($3::bigint=0 OR node_id=$3)), (SELECT COALESCE(SUM(hits),0)::bigint FROM roll_dns WHERE bucket >= $1 AND bucket < $2 AND ($3::bigint=0 OR node_id=$3)), (SELECT COALESCE(SUM(n),0)::bigint FROM roll_dns WHERE bucket >= $1 AND bucket < $2 AND ($3::bigint=0 OR node_id=$3) AND rcode=2), (SELECT COUNT(*) FROM conn_logs WHERE ts >= $1 AND ts < $2 AND ($3::bigint=0 OR node_id=$3) AND layer=1), (SELECT COUNT(*) FROM conn_logs WHERE ts >= $1 AND ts < $2 AND ($3::bigint=0 OR node_id=$3) AND layer=1 AND (result IN ('failed','refused') OR result ILIKE '%reset%' OR result ILIKE '%timeout%' OR result ILIKE '%tls%')), (SELECT COUNT(DISTINCT CASE WHEN client_id>0 THEN 'id:'||client_id::text ELSE 'ip:'||client END) FROM conn_logs WHERE ts >= $1 AND ts < $2 AND ($3::bigint=0 OR node_id=$3) AND (client_id>0 OR client<>''))`
+	// Match analyticsSource's inclusive first minute without counting it in both windows.
+	prev := f.From.Add(-span).UTC().Truncate(time.Minute)
+	f.From = f.From.UTC().Truncate(time.Minute)
+	query := `SELECT (SELECT COALESCE(SUM(up+down),0)::bigint FROM roll_traffic WHERE bucket >= $1 AND bucket < $2 AND ($3::bigint=0 OR node_id=$3)), (SELECT COALESCE(SUM(up+down),0)::bigint FROM roll_outbound_traffic WHERE bucket >= $1 AND bucket < $2 AND ($3::bigint=0 OR node_id=$3) AND (outbound_tag LIKE 'wt:%' OR via_xray OR node_id=ANY($4::bigint[]))), (SELECT COALESCE(SUM(n),0)::bigint FROM roll_dns WHERE bucket >= $1 AND bucket < $2 AND ($3::bigint=0 OR node_id=$3)), (SELECT COALESCE(SUM(hits),0)::bigint FROM roll_dns WHERE bucket >= $1 AND bucket < $2 AND ($3::bigint=0 OR node_id=$3)), (SELECT COALESCE(SUM(n),0)::bigint FROM roll_dns WHERE bucket >= $1 AND bucket < $2 AND ($3::bigint=0 OR node_id=$3) AND rcode=2), (SELECT COUNT(*) FROM conn_logs WHERE ts >= $1 AND ts < $2 AND ($3::bigint=0 OR node_id=$3) AND layer=1), (SELECT COUNT(*) FROM conn_logs WHERE ts >= $1 AND ts < $2 AND ($3::bigint=0 OR node_id=$3) AND layer=1 AND (result IN ('failed','refused') OR result ILIKE '%reset%' OR result ILIKE '%timeout%' OR result ILIKE '%tls%')), (SELECT COUNT(DISTINCT CASE WHEN client_id>0 THEN 'id:'||client_id::text ELSE 'ip:'||client END) FROM conn_logs WHERE ts >= $1 AND ts < $2 AND ($3::bigint=0 OR node_id=$3) AND (client_id>0 OR client<>''))`
 	var b pgx.Batch
 	b.Queue(query, f.From, f.To, f.NodeID, f.IranNodeIDs)
 	b.Queue(query, prev, f.From, f.NodeID, f.IranNodeIDs)

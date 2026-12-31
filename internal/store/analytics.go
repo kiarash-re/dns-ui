@@ -43,9 +43,50 @@ type AnalyticsTraffic struct {
 	AnalyticsBytes
 }
 
+const (
+	TransportDirect    = "direct"
+	TransportXray      = "xray"
+	TransportWatTunnel = "wattunnel"
+	WatTunnelTagPrefix = "wt:"
+)
+
+// ClassifyTransport classifies outbound traffic into "wattunnel", "xray", or "direct".
+// Any outbound tag prefixed with "wt:" is always classified as "wattunnel" regardless of viaXray.
+func ClassifyTransport(outboundTag string, viaXray bool) string {
+	if strings.HasPrefix(outboundTag, WatTunnelTagPrefix) {
+		return TransportWatTunnel
+	}
+	if viaXray {
+		return TransportXray
+	}
+	return TransportDirect
+}
+
+// SQLTransportCase returns a SQL CASE expression matching ClassifyTransport.
+func SQLTransportCase(tagCol, viaXrayCol string) string {
+	return fmt.Sprintf("CASE WHEN %s LIKE 'wt:%%' THEN '%s' WHEN %s THEN '%s' ELSE '%s' END",
+		tagCol, TransportWatTunnel, viaXrayCol, TransportXray, TransportDirect)
+}
+
+type AnalyticsTransportSummary struct {
+	DirectBytes    int64 `json:"direct_bytes"`
+	XrayBytes      int64 `json:"xray_bytes"`
+	WatTunnelBytes int64 `json:"wattunnel_bytes"`
+	DirectConns    int64 `json:"direct_conns"`
+	XrayConns      int64 `json:"xray_conns"`
+	WatTunnelConns int64 `json:"wattunnel_conns"`
+	DirectUp       int64 `json:"direct_up"`
+	DirectDown     int64 `json:"direct_down"`
+	XrayUp         int64 `json:"xray_up"`
+	XrayDown       int64 `json:"xray_down"`
+	WatTunnelUp    int64 `json:"wattunnel_up"`
+	WatTunnelDown  int64 `json:"wattunnel_down"`
+}
+
 type AnalyticsCost struct {
-	Label   string `json:"label"`
-	ViaXray bool   `json:"via_xray"`
+	Label     string `json:"label"`
+	ViaXray   bool   `json:"via_xray"`
+	Transport string `json:"transport,omitempty"`
 	AnalyticsBytes
 }
 
@@ -107,6 +148,7 @@ type NodeSystemSample struct {
 }
 
 type AnalyticsReport struct {
+	TransportSummary    AnalyticsTransportSummary    `json:"transport_summary"`
 	EdgeQoE             []AnalyticsEdgeQoE           `json:"edge_qoe"`
 	DNSNodeQoE          []AnalyticsDNSNodeQoE        `json:"dns_node_qoe"`
 	OutboundSeries      []AnalyticsOutboundPoint     `json:"outbound_series"`
@@ -247,18 +289,42 @@ func (d *DB) Analytics(ctx context.Context, f AnalyticsFilter) (AnalyticsReport,
 	outbound, args := d.analyticsSource("roll_outbound_traffic", "bucket,node_id,outbound_tag,via_xray,up,down", f)
 	foreignArg, iranArg := len(args)+1, len(args)+2
 	directClass := fmt.Sprintf("CASE WHEN node_id=ANY($%d::bigint[]) THEN 'Foreign Direct' WHEN node_id=ANY($%d::bigint[]) THEN 'Iran Direct' ELSE 'Other Direct' END", foreignArg, iranArg)
+	transportExpr := SQLTransportCase("outbound_tag", "via_xray")
 	queries.Queue(`WITH measured AS (
-			SELECT COALESCE(NULLIF(outbound_tag,''),'Xray') tag,`+directClass+` direct_class,via_xray,up,down FROM (`+outbound+`) o
-		), ranked AS (
+			SELECT COALESCE(NULLIF(outbound_tag,''),'Xray') tag,
+				CASE WHEN outbound_tag='wt:' THEN 'WatTunnel' ELSE outbound_tag END wt_tag,
+				`+directClass+` direct_class,`+transportExpr+` transport,up,down
+			FROM (`+outbound+`) o
+		), ranked_xray AS (
 			SELECT tag,SUM(up)::bigint up,SUM(down)::bigint down,
 				row_number() OVER (ORDER BY SUM(up)+SUM(down) DESC,tag) AS rank
-			FROM measured WHERE via_xray GROUP BY tag
+			FROM measured WHERE transport='xray' GROUP BY tag
+		), ranked_wt AS (
+			SELECT wt_tag,SUM(up)::bigint up,SUM(down)::bigint down,
+				row_number() OVER (ORDER BY SUM(up)+SUM(down) DESC,wt_tag) AS rank
+			FROM measured WHERE transport='wattunnel' GROUP BY wt_tag
 		), cost AS (
-			SELECT 0 sort_rank, direct_class label,FALSE via_xray,SUM(up)::bigint up,SUM(down)::bigint down
-			FROM measured WHERE NOT via_xray GROUP BY direct_class
-			UNION ALL SELECT rank,tag,TRUE,up,down FROM ranked WHERE rank <= 8
-			UNION ALL SELECT 9,'Other',TRUE,SUM(up)::bigint,SUM(down)::bigint FROM ranked WHERE rank > 8 HAVING COUNT(*)>0
-		) SELECT label,via_xray,up,down FROM cost ORDER BY sort_rank,label`, append(args, f.ForeignNodeIDs, f.IranNodeIDs)...)
+			SELECT 0 sort_rank, direct_class label,FALSE via_xray,'direct' transport,SUM(up)::bigint up,SUM(down)::bigint down
+			FROM measured WHERE transport='direct' GROUP BY direct_class
+			UNION ALL SELECT rank,tag,TRUE,'xray',up,down FROM ranked_xray WHERE rank <= 8
+			UNION ALL SELECT 9,'Other',TRUE,'xray',SUM(up)::bigint,SUM(down)::bigint FROM ranked_xray WHERE rank > 8 HAVING COUNT(*)>0
+			UNION ALL SELECT 10+rank,wt_tag,FALSE,'wattunnel',up,down FROM ranked_wt WHERE rank <= 8
+			UNION ALL SELECT 19,'WatTunnel',FALSE,'wattunnel',SUM(up)::bigint,SUM(down)::bigint FROM ranked_wt WHERE rank > 8 HAVING COUNT(*)>0
+		) SELECT label,via_xray,transport,SUM(up)::bigint,SUM(down)::bigint
+		FROM cost GROUP BY label,via_xray,transport ORDER BY MIN(sort_rank),label`, append(args, f.ForeignNodeIDs, f.IranNodeIDs)...)
+
+	outboundSummary, outboundSummaryArgs := d.analyticsSource("roll_outbound_traffic", "bucket,node_id,outbound_tag,via_xray,up,down,conns", f)
+	queries.Queue(`SELECT
+		COALESCE(SUM(up) FILTER (WHERE transport='direct'),0)::bigint,
+		COALESCE(SUM(down) FILTER (WHERE transport='direct'),0)::bigint,
+		COALESCE(SUM(conns) FILTER (WHERE transport='direct'),0)::bigint,
+		COALESCE(SUM(up) FILTER (WHERE transport='xray'),0)::bigint,
+		COALESCE(SUM(down) FILTER (WHERE transport='xray'),0)::bigint,
+		COALESCE(SUM(conns) FILTER (WHERE transport='xray'),0)::bigint,
+		COALESCE(SUM(up) FILTER (WHERE transport='wattunnel'),0)::bigint,
+		COALESCE(SUM(down) FILTER (WHERE transport='wattunnel'),0)::bigint,
+		COALESCE(SUM(conns) FILTER (WHERE transport='wattunnel'),0)::bigint
+	FROM (SELECT `+transportExpr+` AS transport,up,down,conns FROM (`+outboundSummary+`) o) t`, outboundSummaryArgs...)
 
 	domain, domainArgs := d.analyticsSource("roll_domain_traffic", "bucket,node_id,group_id,dest,via_xray,up,down", f)
 	queries.Queue(`SELECT dest,node_id,group_id,via_xray,SUM(up)::bigint,SUM(down)::bigint
@@ -315,13 +381,24 @@ func (d *DB) Analytics(ctx context.Context, f AnalyticsFilter) (AnalyticsReport,
 	}
 	report.Cost, err = analyticsRows(batch, func(rows pgx.Rows) (AnalyticsCost, error) {
 		var v AnalyticsCost
-		err := rows.Scan(&v.Label, &v.ViaXray, &v.Up, &v.Down)
+		err := rows.Scan(&v.Label, &v.ViaXray, &v.Transport, &v.Up, &v.Down)
 		setAnalyticsTotal(&v.AnalyticsBytes)
 		return v, err
 	})
 	if err != nil {
 		return report, fmt.Errorf("cost: %w", err)
 	}
+	ts := &report.TransportSummary
+	if err := batch.QueryRow().Scan(
+		&ts.DirectUp, &ts.DirectDown, &ts.DirectConns,
+		&ts.XrayUp, &ts.XrayDown, &ts.XrayConns,
+		&ts.WatTunnelUp, &ts.WatTunnelDown, &ts.WatTunnelConns,
+	); err != nil {
+		return report, fmt.Errorf("transport summary: %w", err)
+	}
+	ts.DirectBytes = ts.DirectUp + ts.DirectDown
+	ts.XrayBytes = ts.XrayUp + ts.XrayDown
+	ts.WatTunnelBytes = ts.WatTunnelUp + ts.WatTunnelDown
 	report.Domains, err = analyticsRows(batch, func(rows pgx.Rows) (AnalyticsDomain, error) {
 		var v AnalyticsDomain
 		err := rows.Scan(&v.Dest, &v.NodeID, &v.GroupID, &v.ViaXray, &v.Up, &v.Down)

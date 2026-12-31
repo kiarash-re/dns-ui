@@ -3,6 +3,7 @@ package panel
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"fmt"
 	"net/http"
 	"sort"
@@ -14,6 +15,7 @@ import (
 	"github.com/Sir-MmD/dns-ui/internal/config"
 	"github.com/Sir-MmD/dns-ui/internal/logs"
 	"github.com/Sir-MmD/dns-ui/internal/store"
+	"github.com/Sir-MmD/dns-ui/internal/wattunnel"
 )
 
 func promEsc(s string) string {
@@ -44,6 +46,10 @@ func rcodeLabel(rc int) string {
 func (w *webServer) prometheusMetrics(rw http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodGet && r.Method != http.MethodHead {
 		rw.WriteHeader(http.StatusMethodNotAllowed)
+		return
+	}
+	if w.p.DB == nil || w.p.DB.Pool == nil {
+		writeErr(rw, http.StatusServiceUnavailable, "metrics unavailable")
 		return
 	}
 	apiCfg := config.LoadAPI(w.p.DB)
@@ -291,6 +297,10 @@ func (w *webServer) prometheusMetrics(rw http.ResponseWriter, r *http.Request) {
 		line(`dnsui_clients_total{status="%s"} %d`, st, counts[st])
 	}
 
+	if tunnels, err := w.p.DB.ListWatTunnels(ctx); err == nil {
+		writeWatTunnelMetrics(&buf, tunnels)
+	}
+
 	rw.Header().Set("Content-Type", "text/plain; version=0.0.4; charset=utf-8")
 	rw.Header().Set("Cache-Control", "no-store")
 	if r.Method == http.MethodHead {
@@ -298,6 +308,89 @@ func (w *webServer) prometheusMetrics(rw http.ResponseWriter, r *http.Request) {
 		return
 	}
 	_, _ = rw.Write(buf.Bytes())
+}
+
+// Keep missing measurements distinct from measured zeroes. The watchdog's
+// end-to-end health takes precedence over the entry-side session status.
+type wtSnapshot struct {
+	connected *bool
+	rtt, loss *float64
+	age       *int64
+}
+
+func readWTSnapshot(t *store.WatTunnel) wtSnapshot {
+	var s wtSnapshot
+	var health struct {
+		Connected *bool  `json:"connected"`
+		Age       *int64 `json:"wg_handshake_age_sec"`
+	}
+	if json.Unmarshal(t.HealthState, &health) == nil {
+		s.connected = health.Connected
+		if t.Purpose == wattunnel.PurposeEdgeTraffic && health.Age != nil && *health.Age >= 0 {
+			s.age = health.Age
+		}
+	}
+	var stats struct {
+		Alive      *bool    `json:"alive"`
+		SessionsUp int      `json:"sessions_up"`
+		RTT        *float64 `json:"srtt_ms"`
+		Loss       *float64 `json:"loss_pct"`
+	}
+	if json.Unmarshal(t.StatsSnapshot, &stats) == nil {
+		if s.connected == nil {
+			s.connected = stats.Alive
+			if stats.SessionsUp > 0 {
+				s.connected = new(true)
+			}
+		}
+		if stats.RTT != nil && *stats.RTT > 0 {
+			s.rtt = stats.RTT
+		}
+		// LiveStats serializes both RTT and loss as zero for an idle session.
+		if stats.Loss != nil && *stats.Loss >= 0 && *stats.Loss <= 100 &&
+			(*stats.Loss > 0 || stats.RTT == nil || *stats.RTT > 0) {
+			s.loss = stats.Loss
+		}
+	}
+	return s
+}
+
+func writeWatTunnelMetrics(buf *bytes.Buffer, tunnels []store.WatTunnel) {
+	sort.Slice(tunnels, func(i, j int) bool { return tunnels[i].ID < tunnels[j].ID })
+	var up, rtt, loss, age bytes.Buffer
+	for i := range tunnels {
+		t := &tunnels[i]
+		if !t.Enabled {
+			continue
+		}
+		labels := fmt.Sprintf(`{tunnel_id="%d",tunnel="%s",carrier="%s",purpose="%s"}`,
+			t.ID, promEsc(wtSafeLabel(t.Name, t.PSK)), promEsc(t.Carrier), promEsc(string(t.Purpose)))
+		s := readWTSnapshot(t)
+		if s.connected != nil {
+			connected := 0
+			if *s.connected {
+				connected = 1
+			}
+			fmt.Fprintf(&up, "dnsui_wattunnel_up%s %d\n", labels, connected)
+		}
+		if s.rtt != nil {
+			fmt.Fprintf(&rtt, "dnsui_wattunnel_rtt_ms%s %g\n", labels, *s.rtt)
+		}
+		if s.loss != nil {
+			fmt.Fprintf(&loss, "dnsui_wattunnel_loss_pct%s %g\n", labels, *s.loss)
+		}
+		if s.age != nil {
+			fmt.Fprintf(&age, "dnsui_wattunnel_wg_handshake_age_sec%s %d\n", labels, *s.age)
+		}
+	}
+	gauge := func(name, help string, samples *bytes.Buffer) {
+		fmt.Fprintf(buf, "# HELP dnsui_wattunnel_%s %s\n# TYPE dnsui_wattunnel_%s gauge\n", name, help, name)
+		buf.Write(samples.Bytes())
+	}
+	gauge("up", "Whether the enabled tunnel is connected.", &up)
+	gauge("rtt_ms", "Measured tunnel round-trip time in milliseconds.", &rtt)
+	gauge("loss_pct", "Measured tunnel packet loss in percent.", &loss)
+	gauge("wg_handshake_age_sec", "Age of the last WireGuard handshake in seconds at the last refresh.", &age)
 }
 
 func writeLogHealthMetrics(buf *bytes.Buffer, st logs.LogStats) {

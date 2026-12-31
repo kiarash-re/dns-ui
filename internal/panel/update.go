@@ -11,6 +11,7 @@ import (
 	"net/http"
 	"os"
 	"os/exec"
+	"regexp"
 	"runtime"
 	"strings"
 	"time"
@@ -21,23 +22,32 @@ import (
 )
 
 const releasesAPI = "https://api.github.com/repos/kiarash-re/dns-ui/releases/latest"
+const releasesPage = "https://github.com/kiarash-re/dns-ui/releases/latest"
+
+var stableReleaseURL = regexp.MustCompile(`^https://github\.com/kiarash-re/dns-ui/releases/tag/(v[0-9]+\.[0-9]+\.[0-9]+)$`)
 
 func versionString() string { return version.Version }
 
+type releaseAsset struct {
+	Name string `json:"name"`
+	URL  string `json:"browser_download_url"`
+}
+
 type release struct {
-	Tag       string `json:"tag_name"`
-	Published string `json:"published_at"`
-	Body      string `json:"body"`
-	Assets    []struct {
-		Name string `json:"name"`
-		URL  string `json:"browser_download_url"`
-	} `json:"assets"`
+	Tag       string         `json:"tag_name"`
+	Published string         `json:"published_at"`
+	Body      string         `json:"body"`
+	Assets    []releaseAsset `json:"assets"`
 }
 
 func fetchRelease(ctx context.Context) (*release, error) {
+	return fetchReleaseWithClient(ctx, &http.Client{Timeout: 30 * time.Second})
+}
+
+func fetchReleaseWithClient(ctx context.Context, client *http.Client) (*release, error) {
 	req, _ := http.NewRequestWithContext(ctx, "GET", releasesAPI, nil)
 	req.Header.Set("Accept", "application/vnd.github+json")
-	resp, err := (&http.Client{Timeout: 30 * time.Second}).Do(req)
+	resp, err := client.Do(req)
 	if err != nil {
 		return nil, err
 	}
@@ -45,11 +55,46 @@ func fetchRelease(ctx context.Context) (*release, error) {
 	if resp.StatusCode == 404 {
 		return nil, errors.New("no release published yet")
 	}
+	if resp.StatusCode == http.StatusForbidden || resp.StatusCode == http.StatusTooManyRequests {
+		apiErr := fmt.Errorf("GitHub API: %s", resp.Status)
+		r, err := fetchReleaseRedirect(ctx, client)
+		if err != nil {
+			return nil, fmt.Errorf("%v; public release lookup: %w", apiErr, err)
+		}
+		return r, nil
+	}
 	if resp.StatusCode != 200 {
 		return nil, fmt.Errorf("GitHub: %s", resp.Status)
 	}
 	var r release
 	return &r, json.NewDecoder(resp.Body).Decode(&r)
+}
+
+// fetchReleaseRedirect resolves GitHub's public latest-release redirect without following it.
+func fetchReleaseRedirect(ctx context.Context, client *http.Client) (*release, error) {
+	redirectClient := *client
+	redirectClient.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
+	req, _ := http.NewRequestWithContext(ctx, http.MethodGet, releasesPage, nil)
+	resp, err := redirectClient.Do(req)
+	if err != nil {
+		return nil, err
+	}
+	defer resp.Body.Close()
+	switch resp.StatusCode {
+	case http.StatusMovedPermanently, http.StatusFound, http.StatusSeeOther, http.StatusTemporaryRedirect, http.StatusPermanentRedirect:
+	default:
+		return nil, fmt.Errorf("GitHub: %s", resp.Status)
+	}
+	matches := stableReleaseURL.FindStringSubmatch(resp.Header.Get("Location"))
+	if matches == nil {
+		return nil, errors.New("invalid latest release redirect")
+	}
+	r := &release{Tag: matches[1]}
+	base := "https://github.com/kiarash-re/dns-ui/releases/download/" + r.Tag + "/"
+	for _, name := range []string{"dns-ui-linux-amd64", "dns-ui-linux-arm64", "sha256sums.txt"} {
+		r.Assets = append(r.Assets, releaseAsset{Name: name, URL: base + name})
+	}
+	return r, nil
 }
 
 // newer compares v1.2.3 style tags.
@@ -80,6 +125,7 @@ func (p *Panel) checkUpdate(ctx context.Context) (config.Update, error) {
 		return u, err
 	}
 	u.Latest = r.Tag
+	u.LatestDate = ""
 	if len(r.Published) >= 10 {
 		u.LatestDate = r.Published[:10]
 	}

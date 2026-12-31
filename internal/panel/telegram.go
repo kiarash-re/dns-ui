@@ -77,7 +77,10 @@ func (p *Panel) tgCall(ctx context.Context, t config.Telegram, method string, bo
 	if base == "" {
 		base = "https://api.telegram.org"
 	}
-	req, _ := http.NewRequestWithContext(ctx, "POST", base+"/bot"+t.Token+"/"+method, body)
+	req, err := http.NewRequestWithContext(ctx, "POST", base+"/bot"+t.Token+"/"+method, body)
+	if err != nil {
+		return errors.New("Telegram: invalid request URL")
+	}
 	req.Header.Set("Content-Type", ctype)
 	resp, err := p.telegramClient(t).Do(req)
 	if err != nil {
@@ -98,7 +101,7 @@ func (p *Panel) tgCall(ctx context.Context, t config.Telegram, method string, bo
 		if out.Description == "" {
 			out.Description = resp.Status
 		}
-		return tgAPIError("Telegram: " + out.Description)
+		return tgAPIError("Telegram: " + strings.ReplaceAll(out.Description, t.Token, "<token>"))
 	}
 	return nil
 }

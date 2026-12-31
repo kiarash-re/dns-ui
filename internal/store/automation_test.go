@@ -39,7 +39,16 @@ func TestAutomationEffective(t *testing.T) {
 	}
 }
 func TestAutomationPersistenceAndConcurrency(t *testing.T) {
-	db := OpenTestDB(t)
+	t.Run("default", func(t *testing.T) {
+		testAutomationPersistenceAndConcurrency(t, OpenTestDB(t))
+	})
+	t.Run("pgbouncer", func(t *testing.T) {
+		testAutomationPersistenceAndConcurrency(t, OpenTestDB(t, func(c *Config) { c.PgBouncer = true }))
+	})
+}
+
+func testAutomationPersistenceAndConcurrency(t *testing.T, db *DB) {
+	t.Helper()
 	ctx := context.Background()
 	cfg, err := db.AutomationConfig(ctx)
 	if err != nil {

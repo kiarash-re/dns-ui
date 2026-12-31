@@ -133,3 +133,135 @@ func TestAnalyticsReportsAndBypass(t *testing.T) {
 		})
 	}
 }
+
+func TestCostROIWatTunnelThreeWayMath(t *testing.T) {
+	costRows := []store.AnalyticsCost{
+		{Label: "wt:pars-to-gcore-tr", ViaXray: false, Transport: "wattunnel", AnalyticsBytes: store.AnalyticsBytes{Up: 1000, Down: 2000, Total: 3000}},
+		{Label: "WatTunnel", ViaXray: false, Transport: "wattunnel", AnalyticsBytes: store.AnalyticsBytes{Up: 100, Down: 400, Total: 500}},
+		{Label: "xray-eu", ViaXray: true, Transport: "xray", AnalyticsBytes: store.AnalyticsBytes{Up: 500, Down: 1500, Total: 2000}},
+		{Label: "Iran Direct", ViaXray: false, Transport: "direct", AnalyticsBytes: store.AnalyticsBytes{Up: 200, Down: 800, Total: 1000}},
+		{Label: "Foreign Direct", ViaXray: false, Transport: "direct", AnalyticsBytes: store.AnalyticsBytes{Up: 500, Down: 2000, Total: 2500}},
+		{Label: "Other Direct", ViaXray: false, Transport: "direct", AnalyticsBytes: store.AnalyticsBytes{Up: 250, Down: 750, Total: 1000}},
+	}
+
+	t.Run("unit", func(t *testing.T) {
+		var roi analyticsCostROI
+		applyCostROITotals(&roi, costRows)
+		if roi.WatTunnelBytes != 3500 {
+			t.Fatalf("WatTunnelBytes = %d, want 3500", roi.WatTunnelBytes)
+		}
+		// WatTunnel (3500) + Xray (2000) + Iran Direct (1000) = 6500 (all 1x expensive)
+		if roi.ExpensiveBytes != 6500 {
+			t.Fatalf("ExpensiveBytes = %d, want 6500", roi.ExpensiveBytes)
+		}
+		if roi.DirectForeignBytes != 2500 {
+			t.Fatalf("DirectForeignBytes = %d, want 2500", roi.DirectForeignBytes)
+		}
+		if roi.OtherDirectBytes != 1000 {
+			t.Fatalf("OtherDirectBytes = %d, want 1000", roi.OtherDirectBytes)
+		}
+		if roi.ExpensivePct != 65.0 {
+			t.Fatalf("ExpensivePct = %v, want 65", roi.ExpensivePct)
+		}
+		if roi.ExpensiveBytes+roi.DirectForeignBytes+roi.OtherDirectBytes != 10000 {
+			t.Fatalf("ROI total mismatch: %d != 10000", roi.ExpensiveBytes+roi.DirectForeignBytes+roi.OtherDirectBytes)
+		}
+
+		// Legacy cost row with wt: prefix and empty Transport still classifies as WatTunnel.
+		var fallback analyticsCostROI
+		applyCostROITotals(&fallback, []store.AnalyticsCost{
+			{Label: "wt:legacy-row", ViaXray: false, AnalyticsBytes: store.AnalyticsBytes{Total: 1200}},
+			{Label: "Foreign Direct", ViaXray: false, AnalyticsBytes: store.AnalyticsBytes{Total: 800}},
+		})
+		if fallback.WatTunnelBytes != 1200 || fallback.ExpensiveBytes != 1200 || fallback.DirectForeignBytes != 800 {
+			t.Fatalf("fallback ROI = %+v", fallback)
+		}
+
+		raw, err := json.Marshal(roi)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var m map[string]any
+		if err := json.Unmarshal(raw, &m); err != nil {
+			t.Fatal(err)
+		}
+		if m["wattunnel_bytes"] != float64(3500) {
+			t.Fatalf("wattunnel_bytes JSON = %v, want 3500", m["wattunnel_bytes"])
+		}
+	})
+
+	t.Run("integration", func(t *testing.T) {
+		cfg, cleanup := store.TestDBConfig(t, func(c *store.Config) {
+			c.DisableTimescale = true
+		})
+		defer cleanup()
+		p, err := OpenWithConfig(t.TempDir(), cfg)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer p.Close()
+
+		ctx := context.Background()
+		now := time.Now().UTC().Truncate(time.Hour)
+		report := store.AnalyticsReport{Cost: costRows}
+
+		roi, err := p.buildCostROI(ctx, store.AnalyticsFilter{From: now.Add(-time.Hour), To: now}, report, nil)
+		if err != nil {
+			t.Fatalf("buildCostROI: %v", err)
+		}
+		if roi.WatTunnelBytes != 3500 || roi.ExpensiveBytes != 6500 || roi.DirectForeignBytes != 2500 || roi.OtherDirectBytes != 1000 || roi.ExpensivePct != 65.0 {
+			t.Fatalf("unexpected buildCostROI result: %+v", roi)
+		}
+
+		// Verify end-to-end /api/v1/analytics JSON includes 3-way transport_summary, cost_roi.wattunnel_bytes,
+		// cost[].transport, and outbound_series[].wattunnel.
+		for _, node := range []*store.Node{
+			{Name: "foreign-de", L7: true, Enabled: true, Joined: true, Info: store.NodeInfo{CC: "DE"}},
+			{Name: "iran-tehran", L7: true, Enabled: true, Joined: true, Info: store.NodeInfo{CC: "IR"}},
+		} {
+			if err := p.DB.SaveNode(node); err != nil {
+				t.Fatal(err)
+			}
+		}
+		at := now.Add(-15 * time.Minute)
+		if _, err := p.DB.Pool.Exec(ctx, `INSERT INTO roll_outbound_traffic (bucket, node_id, outbound_tag, via_xray, up, down, conns) VALUES
+			($1, 1, '', false, 100, 900, 1),
+			($1, 2, '', false, 200, 800, 2),
+			($1, 2, 'xray-eu', true, 300, 1700, 3),
+			($1, 2, 'wt:pars-to-gcore-tr', false, 500, 2500, 4)
+		`, at); err != nil {
+			t.Fatal(err)
+		}
+
+		w := newWebServer(p)
+		rec := httptest.NewRecorder()
+		req := httptest.NewRequest(http.MethodGet, fmt.Sprintf("/api/v1/analytics?from=%d&to=%d&period=5m", now.Add(-time.Hour).UnixMilli(), now.UnixMilli()), nil)
+		w.analytics(rec, req)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("HTTP %d: %s", rec.Code, rec.Body.String())
+		}
+		var out analyticsOutput
+		if err := json.Unmarshal(rec.Body.Bytes(), &out); err != nil {
+			t.Fatal(err)
+		}
+		if out.TransportSummary.DirectBytes != 2000 || out.TransportSummary.XrayBytes != 2000 || out.TransportSummary.WatTunnelBytes != 3000 {
+			t.Fatalf("unexpected API TransportSummary: %+v", out.TransportSummary)
+		}
+		if out.CostROI.WatTunnelBytes != 3000 || out.CostROI.ExpensiveBytes != 6000 || out.CostROI.DirectForeignBytes != 1000 || out.CostROI.OtherDirectBytes != 0 {
+			t.Fatalf("unexpected API CostROI: %+v", out.CostROI)
+		}
+
+		var payload map[string]any
+		if err := json.Unmarshal(rec.Body.Bytes(), &payload); err != nil {
+			t.Fatal(err)
+		}
+		costROIJSON, _ := payload["cost_roi"].(map[string]any)
+		if costROIJSON["wattunnel_bytes"] != float64(3000) {
+			t.Fatalf("cost_roi.wattunnel_bytes = %v, want 3000", costROIJSON["wattunnel_bytes"])
+		}
+		tsJSON, _ := payload["transport_summary"].(map[string]any)
+		if tsJSON["wattunnel_bytes"] != float64(3000) || tsJSON["xray_bytes"] != float64(2000) || tsJSON["direct_bytes"] != float64(2000) {
+			t.Fatalf("transport_summary JSON = %v", tsJSON)
+		}
+	})
+}

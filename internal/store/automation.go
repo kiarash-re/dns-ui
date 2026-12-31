@@ -115,7 +115,8 @@ func (d *DB) SaveAutomationConfig(ctx context.Context, c AutomationConfig, actor
 		if err != nil {
 			return err
 		}
-		_, err = tx.Exec(ctx, `INSERT INTO automation_config(id,version,data) VALUES(true,$1,$2) ON CONFLICT(id) DO UPDATE SET version=EXCLUDED.version,data=EXCLUDED.data`, c.Version, raw)
+		// In PgBouncer exec mode pgx encodes []byte as bytea. Pass JSON as text.
+		_, err = tx.Exec(ctx, `INSERT INTO automation_config(id,version,data) VALUES(true,$1,$2) ON CONFLICT(id) DO UPDATE SET version=EXCLUDED.version,data=EXCLUDED.data`, c.Version, string(raw))
 		if err != nil {
 			return err
 		}
@@ -132,7 +133,7 @@ func (d *DB) SaveAutomationConfig(ctx context.Context, c AutomationConfig, actor
 		if err != nil {
 			return err
 		}
-		_, err = tx.Exec(ctx, `INSERT INTO automation_audit(record_id,at_ms,actor,data) VALUES('', $1,$2,$3)`, now, actor, payload)
+		_, err = tx.Exec(ctx, `INSERT INTO automation_audit(record_id,at_ms,actor,data) VALUES('', $1,$2,$3)`, now, actor, string(payload))
 		return err
 	})
 	return c, err
@@ -259,7 +260,7 @@ func (d *DB) SaveAutomation(ctx context.Context, r AutomationRecord, actor strin
 		if err != nil {
 			return err
 		}
-		_, err = tx.Exec(ctx, `INSERT INTO automation_records(id,version,data,group_generation,target_generation) VALUES($1,$2,$3,COALESCE((SELECT generation FROM automation_group_generations WHERE group_id=$4),0),COALESCE((SELECT generation FROM automation_group_generations WHERE group_id=$5),0)) ON CONFLICT(id) DO UPDATE SET version=EXCLUDED.version,data=EXCLUDED.data,group_generation=CASE WHEN automation_records.data->>'state'<> 'applying' AND EXCLUDED.data->>'state'='applying' THEN EXCLUDED.group_generation ELSE automation_records.group_generation END,target_generation=CASE WHEN automation_records.data->>'state'<>'applying' AND EXCLUDED.data->>'state'='applying' THEN EXCLUDED.target_generation ELSE automation_records.target_generation END`, r.ID, r.Version, b, r.GroupID, r.TargetGroupID)
+		_, err = tx.Exec(ctx, `INSERT INTO automation_records(id,version,data,group_generation,target_generation) VALUES($1,$2,$3,COALESCE((SELECT generation FROM automation_group_generations WHERE group_id=$4),0),COALESCE((SELECT generation FROM automation_group_generations WHERE group_id=$5),0)) ON CONFLICT(id) DO UPDATE SET version=EXCLUDED.version,data=EXCLUDED.data,group_generation=CASE WHEN automation_records.data->>'state'<> 'applying' AND EXCLUDED.data->>'state'='applying' THEN EXCLUDED.group_generation ELSE automation_records.group_generation END,target_generation=CASE WHEN automation_records.data->>'state'<>'applying' AND EXCLUDED.data->>'state'='applying' THEN EXCLUDED.target_generation ELSE automation_records.target_generation END`, r.ID, r.Version, string(b), r.GroupID, r.TargetGroupID)
 		if err != nil {
 			return err
 		}
@@ -280,7 +281,7 @@ func (d *DB) SaveAutomation(ctx context.Context, r AutomationRecord, actor strin
 				}
 			}
 		}
-		_, err = tx.Exec(ctx, `INSERT INTO automation_audit(record_id,at_ms,actor,data) VALUES($1,$2,$3,$4)`, r.ID, now, actor, b)
+		_, err = tx.Exec(ctx, `INSERT INTO automation_audit(record_id,at_ms,actor,data) VALUES($1,$2,$3,$4)`, r.ID, now, actor, string(b))
 		return err
 	})
 	var pgErr *pgconn.PgError
@@ -376,7 +377,7 @@ func (d *DB) ObserveAutomation(ctx context.Context, o AutomationObservation, cfg
 		if err != nil {
 			return err
 		}
-		_, err = tx.Exec(ctx, `INSERT INTO automation_observations(id,domain,group_id,node_id,client_hash,layer,revision,start_ms,end_ms,data) SELECT $1,$2,$3,$4,$5,$6,$7,$8,$9,$10 WHERE NOT EXISTS (SELECT 1 FROM automation_observations WHERE domain=$2 AND group_id=$3 AND node_id=$4 AND client_hash=$5 AND layer=$6 AND revision=$7 AND ((start_ms<$9 AND end_ms>$8) OR end_ms>$9)) ON CONFLICT DO NOTHING`, o.ID, o.Domain, o.GroupID, o.NodeID, o.ClientHash, o.Layer, o.Revision, o.Start, o.End, b)
+		_, err = tx.Exec(ctx, `INSERT INTO automation_observations(id,domain,group_id,node_id,client_hash,layer,revision,start_ms,end_ms,data) SELECT $1,$2,$3,$4,$5,$6,$7,$8,$9,$10 WHERE NOT EXISTS (SELECT 1 FROM automation_observations WHERE domain=$2 AND group_id=$3 AND node_id=$4 AND client_hash=$5 AND layer=$6 AND revision=$7 AND ((start_ms<$9 AND end_ms>$8) OR end_ms>$9)) ON CONFLICT DO NOTHING`, o.ID, o.Domain, o.GroupID, o.NodeID, o.ClientHash, o.Layer, o.Revision, o.Start, o.End, string(b))
 		if err != nil {
 			return err
 		}

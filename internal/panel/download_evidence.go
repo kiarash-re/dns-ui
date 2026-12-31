@@ -710,19 +710,25 @@ type hostAggregate struct {
 	impactedGroups []int64
 }
 
-func (p *Panel) buildCostROI(ctx context.Context, f store.AnalyticsFilter, report store.AnalyticsReport, nodes []*store.Node) (analyticsCostROI, error) {
-	now := p.downloadNow()
-	roi := analyticsCostROI{
-		BypassCandidates:     []analyticsBypassCandidate{},
-		CostProviderStatus:   "unavailable",
-		HealthProviderStatus: "unavailable",
-	}
-
+func applyCostROITotals(roi *analyticsCostROI, cost []store.AnalyticsCost) {
 	var total int64
-	for _, v := range report.Cost {
+	for _, v := range cost {
 		total += v.Total
+		transport := v.Transport
+		if transport == "" {
+			if v.Label == "WatTunnel" || strings.HasPrefix(v.Label, store.WatTunnelTagPrefix) {
+				transport = store.TransportWatTunnel
+			} else if v.ViaXray {
+				transport = store.TransportXray
+			} else {
+				transport = store.TransportDirect
+			}
+		}
 		switch {
-		case v.ViaXray || v.Label == "Iran Direct":
+		case transport == store.TransportWatTunnel:
+			roi.WatTunnelBytes += v.Total
+			roi.ExpensiveBytes += v.Total
+		case transport == store.TransportXray || v.ViaXray || v.Label == "Iran Direct":
 			roi.ExpensiveBytes += v.Total
 		case v.Label == "Foreign Direct":
 			roi.DirectForeignBytes += v.Total
@@ -733,6 +739,17 @@ func (p *Panel) buildCostROI(ctx context.Context, f store.AnalyticsFilter, repor
 	if total > 0 {
 		roi.ExpensivePct = 100 * float64(roi.ExpensiveBytes) / float64(total)
 	}
+}
+
+func (p *Panel) buildCostROI(ctx context.Context, f store.AnalyticsFilter, report store.AnalyticsReport, nodes []*store.Node) (analyticsCostROI, error) {
+	now := p.downloadNow()
+	roi := analyticsCostROI{
+		BypassCandidates:     []analyticsBypassCandidate{},
+		CostProviderStatus:   "unavailable",
+		HealthProviderStatus: "unavailable",
+	}
+
+	applyCostROITotals(&roi, report.Cost)
 
 	names := make(map[int64]string, len(nodes))
 	for _, n := range nodes {

@@ -1,5 +1,16 @@
 // Persian (Farsi) translation dictionary for DNS-UI.
 export const fa: Record<string, string> = {
+  'analytics.transport_split': 'تفکیک ترافیک بر اساس مسیر',
+  'analytics.connections': 'تعداد اتصال‌ها',
+  'analytics.xray': 'Xray',
+  'analytics.wattunnel': 'WatTunnel',
+  'analytics.iran_tunnel': 'ترافیک ایران و تونل‌ها',
+  'analytics.outbound_chart_type': 'نوع نمودار ترافیک خروجی',
+  'analytics.outbound_group': 'گروه‌بندی ترافیک خروجی بر اساس',
+  'analytics.outbound_transport': 'مسیر انتقال',
+  'analytics.outbound_transport_hint': 'مستقیم / Xray / WatTunnel',
+  'analytics.outbound_tag': 'برچسب خروجی',
+  'analytics.outbound_tag_hint': '۸ برچسب پرترافیک + سایر',
   'nodes.waiting_join': 'در انتظار اتصال',
   'nodes.runs_local': 'روی سرور پنل اجرا می‌شود',
   'nodes.run_install': 'دستور نصب را روی سرور اجرا کنید',

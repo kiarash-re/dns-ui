@@ -10,7 +10,7 @@
 | Phase | Target Release | Focus | Primary Value | Status |
 | --- | --- | --- | --- | --- |
 | **Phase 1** | `v1.12.0` | WatTunnel Bonding, Live History, Diagnostics & Benchmark | Full multi-leg bonding (`fortress`/`tcp+tls`), live `/carrier/toggle`, 5-min `/stats/history` sparklines, `Diagnostics.mode = "wattunnel"`, Direct vs Xray vs WatTunnel benchmark | Implemented (`Tested`; Live Linux Pending) |
-| **Phase 2** | `v1.13.0` | 3-Way Analytics (`Direct`/`Xray`/`WatTunnel`), Alerts & Test Hygiene | Accurate WatTunnel traffic & cost attribution, Prometheus metrics, Telegram disconnect/handshake alerts, fix `TestMCPNodeDNSTransport`, Monitoring Hardening (9090/3000) | Planned |
+| **Phase 2** | `v1.13.0` | 3-Way Analytics (`Direct`/`Xray`/`WatTunnel`), Alerts & Test Hygiene | Accurate WatTunnel traffic & cost attribution, Prometheus metrics, Telegram disconnect/handshake alerts, fix `TestMCPNodeDNSTransport`, Monitoring Hardening (9090/3000) | Implemented (`Tested`; Live Linux Pending) |
 | **Phase 3** | `v1.14.0` | Smart DNS Intelligence & Anti-Abuse Rollout | Automatic L7 Blackhole (non-80/443) detection + 1-click Exclude/L4 move, PacketWay A1/A2 public rate-limit & abuse protection, B1/B2 service-aware edge & sticky exit country | Planned |
 | **Phase 4** | `v1.15.0` | Client Self-Service Portal (`/connect`), Public Status & Commercial API | Live "Am I Connected?" DNS check in `/connect`, 1-click setup guides (PS5/Xbox/Win/Mac/iOS/Android), usage/expiry view, user domain-issue reporting, `/public` status page, Telegram shop bot webhooks | Planned |
 | **Phase 5** | `v1.16.0` | Zero-SSH Fleet Operations & Disaster Recovery | Scheduled encrypted (`DNSUIENC1`) off-site backups to S3/Telegram, health-gated rolling node updates with automatic `.prev` rollback, `release.yml` → `docker.yml` auto-chain | Planned |
@@ -32,12 +32,12 @@
 ---
 
 ### Phase 2 (`v1.13.0`) — 3-Way Analytics, Observability & Monitoring Hardening
-- [ ] **2.1 3-Way Transport Attribution:** Classify `outbound_tag` prefix `"wt:"` as `wattunnel` separately from `direct` and `xray` in `internal/logs/analytics.go`, `internal/store/analytics.go`, and `web/src/pages/analytics.ts` (including 1x Iran/tunnel vs 0x foreign cost calculation).
-- [ ] **2.2 Prometheus Metrics & Telegram Alerts:** Export `dnsui_wattunnel_up`, `dnsui_wattunnel_rtt_ms`, `dnsui_wattunnel_loss_pct`, `dnsui_wattunnel_wg_handshake_age_sec` on `/metrics`; add cooldown-guarded Telegram alerts for tunnel disconnect / stale WireGuard handshake (>180s).
-- [ ] **2.3 Test & Repo Hygiene:** Fix pre-existing `TestMCPNodeDNSTransport` (`internal/panel/api_node_dns_test.go:550`), reconcile & commit pending `internal/panel/update.go` + `internal/store/automation.go` changes.
-- [ ] **2.4 Monitoring Hardening Checklist:** Lock down Prometheus (`127.0.0.1:9090`) and Grafana (`127.0.0.1:3000`) per `docs/monitoring-hardening-todo.md` with Grafana→Telegram alert rules.
+- [x] **2.1 3-Way Transport Attribution:** Classify `outbound_tag` prefix `"wt:"` as `wattunnel` separately from `direct` and `xray` in `internal/logs/analytics.go`, `internal/store/analytics.go`, `internal/store/analytics_qoe.go`, `internal/panel/download_evidence.go`, and `web/src/pages/analytics.ts` (including 1x Iran/tunnel vs 0x foreign cost calculation, Transport/Outbound-Tag timeline toggle, and honest legacy/partial unknown handling) (`Tested`). *(Note: `roll_domain_traffic` / `node_traffic_totals` PK migration for per-domain WatTunnel attribution remains scoped to Phase 6 M8 PG audit.)*
+- [x] **2.2 Prometheus Metrics & Telegram Alerts:** Export `dnsui_wattunnel_up`, `dnsui_wattunnel_rtt_ms`, `dnsui_wattunnel_loss_pct`, `dnsui_wattunnel_wg_handshake_age_sec` on `/metrics` (omitting unmeasured/unknown values); add cooldown-guarded (15m) Telegram alerts for tunnel disconnect / stale WireGuard handshake (>180s) + recovery with independent alert context (`Tested`; live Telegram delivery `Unverified / Pending Live Linux`).
+- [x] **2.3 Test & Repo Hygiene:** Fixed pre-existing `TestMCPNodeDNSTransport` (`internal/panel/api_node_dns_test.go`), reconciled & committed pending `internal/panel/update.go` (+ `update_test.go`) and `internal/store/automation.go` (+ `automation_test.go`) changes (`Tested`).
+- [x] **2.4 Monitoring Hardening Checklist:** Added WatTunnel observability panels to `deploy/grafana/dns-ui-dashboard.json`, Grafana→Telegram alert rules in `deploy/grafana/telegram-alerts.yml`, and idempotent localhost-binding script `deploy/harden-monitoring.sh` (`127.0.0.1:9090` / `127.0.0.1:3000`) (`Tested` via dry-run/fixtures; live server rollout `Unverified / Pending Live Linux`).
 
-**Acceptance Gate:** Zero failing tests in full PostgreSQL-backed `go test -race ./...`; live `/metrics` and Analytics UI show 3-way split accurately.
+**Acceptance Gate:** Full `go test -race ./...` (`PASS`), PostgreSQL 16-backed `-race` analytics/panel/MCP tests (`PASS`; unrelated pre-existing `TestEdgeQualityAutoAndObserve` reproduced on baseline `e695b0e`), `99/99` web tests (`PASS`), Linux `amd64`/`arm64` cross-compile (`PASS`); live `/metrics`, Telegram delivery, and Grafana hardening on production servers (`Unverified / Pending Live Linux`).
 
 ---
 

@@ -12,6 +12,7 @@ import (
 	"slices"
 	"strings"
 	"time"
+	"unicode"
 
 	"github.com/Sir-MmD/dns-ui/internal/config"
 	"github.com/Sir-MmD/dns-ui/internal/node"
@@ -152,13 +153,15 @@ func wtConnectivity(ctx context.Context, t *store.WatTunnel, hosts ...wtHost) er
 	return nil
 }
 
+const wtHandshakeStaleSec = 180
+
 func wtHandshake(st node.WatTunnelStatusResponse, t *store.WatTunnel) bool {
 	for _, wg := range st.WGInterfaces {
 		if wg.Interface != t.WGIface || !wg.Up {
 			continue
 		}
 		for _, peer := range wg.Peers {
-			if peer.PublicKey == t.WGExitPub && peer.LatestHandshakeUnix > 0 && peer.HandshakeAgeSec >= 0 && peer.HandshakeAgeSec < 180 {
+			if peer.PublicKey == t.WGExitPub && peer.LatestHandshakeUnix > 0 && peer.HandshakeAgeSec >= 0 && peer.HandshakeAgeSec <= wtHandshakeStaleSec {
 				return true
 			}
 		}
@@ -283,16 +286,26 @@ func wtProbe(ctx context.Context, t *store.WatTunnel, a, b wtHost) (wtHealth, er
 func (p *Panel) watTunnelLoop(ctx context.Context) {
 	ticker := time.NewTicker(30 * time.Second)
 	defer ticker.Stop()
+	alerts := make(wtAlertState)
 	for {
-		c, cancel := context.WithTimeout(ctx, 25*time.Second)
-		p.refreshWT(c)
-		cancel()
+		p.watchWTOnce(ctx, alerts, 25*time.Second)
 		select {
 		case <-ctx.Done():
 			return
 		case <-ticker.C:
 		}
 	}
+}
+
+func (p *Panel) watchWTOnce(ctx context.Context, alerts wtAlertState, refreshTimeout time.Duration) {
+	refreshCtx, cancel := context.WithTimeout(ctx, refreshTimeout)
+	p.refreshWT(refreshCtx)
+	cancel()
+
+	// A stalled refresh must not suppress alerts for already recorded failures.
+	alertCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
+	defer cancel()
+	alerts.check(alertCtx, p)
 }
 
 func (p *Panel) refreshWT(ctx context.Context) {
@@ -335,7 +348,9 @@ func (p *Panel) refreshWT(ctx context.Context) {
 		h, e := p.wtHost(id)
 		v := sample{err: e}
 		if e == nil {
-			v.st, v.err = h.status(ctx)
+			hostCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+			v.st, v.err = h.status(hostCtx)
+			cancel()
 		}
 		cache[id] = v
 		return v
@@ -364,7 +379,7 @@ func (p *Panel) refreshWT(ctx context.Context) {
 		}
 		cur, e := p.DB.GetWatTunnel(ctx, t.ID)
 		if e == nil && cur.UpdatedAt.Equal(t.UpdatedAt) && ctx.Err() == nil {
-			healthJSON, _ := json.Marshal(health)
+			healthJSON := wtHealthJSON(health, a.st, &t)
 			stats, _ := json.Marshal(runtime.Stats)
 			if runtime.Stats == nil {
 				stats = []byte("{}")
@@ -621,6 +636,22 @@ func (p *Panel) wtExits(ctx context.Context) ([]map[string]any, error) {
 
 func wtDiagnosticText(msg string, t *store.WatTunnel) string {
 	return wtMCPKey.ReplaceAllString(wtRedact(msg, t.PSK), "[redacted]")
+}
+
+func wtSafeLabel(name string, secrets ...string) string {
+	name = strings.Map(func(r rune) rune {
+		if unicode.IsControl(r) {
+			return -1
+		}
+		return r
+	}, name)
+	// Redact before truncating so a partial key cannot survive the length cap.
+	for _, secret := range secrets {
+		name = wtRedact(name, secret)
+	}
+	name = wtMCPKey.ReplaceAllString(name, "[redacted]")
+	runes := []rune(name)
+	return string(runes[:min(64, len(runes))])
 }
 
 func wtRedactedConfig(t *store.WatTunnel, entry bool, peer string, target int) (string, error) {

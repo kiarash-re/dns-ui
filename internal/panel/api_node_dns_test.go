@@ -530,6 +530,19 @@ func TestMCPNodeDNSTransport(t *testing.T) {
 	if txt, bad, rpc := mcpCallTool(t, h, tok, "save_node_dns_upstreams", map[string]any{"node_id": g.NodeID, "mode": "custom"}); !bad || rpc != "" || !strings.Contains(txt, "at least one") {
 		t.Fatalf("validation: %s %s", txt, rpc)
 	}
+	var persisted NodeDNSTestResponse
+	call("test_node_dns_upstreams", map[string]any{"node_id": g.NodeID, "mode": "effective"}, &persisted)
+	checkHealth := func() {
+		t.Helper()
+		var health struct {
+			Health *store.NodeDNSUpstreamHealth `json:"health"`
+		}
+		call("get_node_dns_health", id, &health)
+		if !reflect.DeepEqual(health.Health, persisted.health()) {
+			t.Fatalf("expected last writable diagnostic %+v, got %+v", persisted, health.Health)
+		}
+	}
+	checkHealth()
 	api := config.LoadAPI(w.p.DB)
 	api.MCPReadOnly = true
 	if err := w.p.DB.PutJSON(config.KeyAPI, api); err != nil {
@@ -540,14 +553,16 @@ func TestMCPNodeDNSTransport(t *testing.T) {
 			t.Fatalf("%s should be refused: %s", name, rpc)
 		}
 	}
-	var test NodeDNSTestResponse
-	call("test_node_dns_upstreams", map[string]any{"node_id": g.NodeID, "mode": "effective"}, &test)
-	var health struct {
-		Health *store.NodeDNSUpstreamHealth `json:"health"`
-	}
-	call("get_node_dns_health", id, &health)
-	if test.Status != "healthy" || test.SelectedUpstream != addr || !reflect.DeepEqual(health.Health, test.health()) {
-		t.Fatalf("MCP test %+v health %+v", test, health)
+	for _, args := range []map[string]any{
+		{"node_id": g.NodeID, "mode": "effective", "domain": "readonly.example"},
+		{"node_id": g.NodeID, "mode": "effective", "domain": "readonly.example", "save_health": true},
+	} {
+		var test NodeDNSTestResponse
+		call("test_node_dns_upstreams", args, &test)
+		if test.Status != "healthy" || test.SelectedUpstream != addr || test.Domain == persisted.Domain {
+			t.Fatalf("read-only diagnostic: %+v", test)
+		}
+		checkHealth()
 	}
 	var single probe.DomainProbeResult
 	call("probe_domain", map[string]any{"domain": "test.internal", "node_id": 0}, &single)

@@ -1,8 +1,9 @@
 import { esc } from './common';
 
 export const chartColors = ['#4378dd', '#955ccc', '#168f93', '#cf6f31', '#d34d86', '#4b9b5b', '#a0792b', '#6074af'];
-export interface ChartSeries { label: string; color: string }
-interface ChartPoint { ts: number; values: number[] }
+export interface ChartSeries { label: string; color: string; ltr?: boolean }
+const seriesLabel = (s: ChartSeries) => s.ltr ? `<bdi dir="ltr">${esc(s.label)}</bdi>` : esc(s.label);
+interface ChartPoint { ts: number; values: (number | null)[] }
 interface ChartData {
   title: string;
   series: ChartSeries[];
@@ -90,7 +91,7 @@ export class AnalyticsChart {
     const totals = data.series.map((_, i) => data.points.reduce((sum, p) => sum + (p.values[i] || 0), 0));
     const clickable = Boolean(data.onSeriesClick);
     this.legend.innerHTML = data.points.length ? data.series.map((s, i) => {
-      const inner = `<i style="background:${s.color}"></i>${esc(s.label)}${data.mode === 'pie' ? ` · <bdi>${esc(data.format(totals[i]))}</bdi>` : ''}`;
+      const inner = `<i style="background:${s.color}"></i>${seriesLabel(s)}${data.mode === 'pie' ? ` · <bdi dir="ltr">${esc(data.format(totals[i]))}</bdi>` : ''}`;
       return clickable
         ? `<button type="button" class="analytics-legend-btn" data-series-idx="${i}">${inner}</button>`
         : `<span>${inner}</span>`;
@@ -140,7 +141,8 @@ export class AnalyticsChart {
     const x = (ts: number) => first === last ? plot.left + plot.width / 2 : plot.left + pad + (plot.width - 2 * pad) * (ts - first) / (last - first);
     let max = 0;
     for (const p of data.points) {
-      max = Math.max(max, data.stack ? p.values.reduce((a, b) => a + b, 0) : Math.max(0, ...p.values));
+      const known = p.values.filter((value): value is number => value !== null);
+      max = Math.max(max, data.stack ? known.reduce((a, b) => a + b, 0) : Math.max(0, ...known));
     }
     max = max > 0 ? max : 1;
     const y = (v: number) => bottom - v * plot.height / max;
@@ -166,22 +168,33 @@ export class AnalyticsChart {
     for (const [j, s] of data.series.entries()) {
       ctx.fillStyle = s.color;
       ctx.strokeStyle = s.color;
-      const upper = data.points.map((p, i) => (data.stack ? bases[i] : 0) + p.values[j]);
+      const upper = data.points.map((p, i) => (data.stack ? bases[i] : 0) + (p.values[j] ?? 0));
       if (data.mode === 'bar') {
         for (const [i, p] of data.points.entries()) {
+          if (p.values[j] === null) continue;
           const base = y(data.stack ? bases[i] : 0);
           ctx.fillRect(x(p.ts) - bar / 2, y(upper[i]), bar, base - y(upper[i]));
         }
       } else {
-        ctx.beginPath();
-        data.points.forEach((p, i) => { if (i === 0) ctx.moveTo(x(p.ts), y(upper[i])); else ctx.lineTo(x(p.ts), y(upper[i])); });
-        ctx.lineWidth = 2;
-        ctx.stroke();
-        for (let i = data.points.length - 1; i >= 0; i--) ctx.lineTo(x(data.points[i].ts), y(data.stack ? bases[i] : 0));
-        ctx.closePath();
-        ctx.globalAlpha = data.stack ? .45 : .16;
-        ctx.fill();
-        ctx.globalAlpha = 1;
+        // Each contiguous run gets its own polygon so gaps stay empty.
+        for (let i = 0; i < data.points.length;) {
+          if (data.points[i].values[j] === null) { i++; continue; }
+          const start = i;
+          ctx.beginPath();
+          ctx.moveTo(x(data.points[i].ts), y(upper[i]));
+          i++;
+          while (i < data.points.length && data.points[i].values[j] !== null) {
+            ctx.lineTo(x(data.points[i].ts), y(upper[i]));
+            i++;
+          }
+          ctx.lineWidth = 2;
+          ctx.stroke();
+          for (let k = i - 1; k >= start; k--) ctx.lineTo(x(data.points[k].ts), y(data.stack ? bases[k] : 0));
+          ctx.closePath();
+          ctx.globalAlpha = data.stack ? .45 : .16;
+          ctx.fill();
+          ctx.globalAlpha = 1;
+        }
       }
       if (data.stack) for (let i = 0; i < bases.length; i++) bases[i] = upper[i];
     }
@@ -198,9 +211,9 @@ export class AnalyticsChart {
     ctx.strokeStyle = style.getPropertyValue('--text-3');
     ctx.lineWidth = 1;
     ctx.beginPath(); ctx.moveTo(cursor, plot.top); ctx.lineTo(cursor, bottom); ctx.stroke();
-    const series = data.series.map((s, i) => ({ ...s, value: active.values[i] })).sort((a, b) => b.value - a.value);
-    this.tooltip.innerHTML = `<strong>${esc(data.time(active.ts))}</strong>` + series.map(s =>
-      `<span><i style="background:${s.color}"></i>${esc(s.label)} · <bdi>${esc(data.format(s.value))}</bdi></span>`).join('');
+    const series = data.series.map((s, i) => ({ ...s, value: active.values[i] })).sort((a, b) => (b.value ?? -1) - (a.value ?? -1));
+    this.tooltip.innerHTML = `<strong><bdi dir="ltr">${esc(data.time(active.ts))}</bdi></strong>` + series.map(s =>
+      `<span><i style="background:${s.color}"></i>${seriesLabel(s)} · <bdi dir="ltr">${s.value === null ? '—' : esc(data.format(s.value))}</bdi></span>`).join('');
     this.tooltip.style.left = Math.max(0, Math.min(cursor + 10, this.width - this.tooltip.offsetWidth)) + 'px';
   }
 

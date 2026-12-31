@@ -11,15 +11,133 @@ import (
 	"strconv"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/miekg/dns"
 
+	"github.com/Sir-MmD/dns-ui/internal/config"
 	"github.com/Sir-MmD/dns-ui/internal/logs"
+	"github.com/Sir-MmD/dns-ui/internal/node"
 	"github.com/Sir-MmD/dns-ui/internal/store"
+	"github.com/Sir-MmD/dns-ui/internal/wattunnel"
 )
 
 func testPromLogger() *slog.Logger {
 	return slog.New(slog.NewTextHandler(io.Discard, nil))
+}
+
+func TestPrometheusWatTunnelScrape(t *testing.T) {
+	w, token := newMCPTestWeb(t)
+	api := config.DefaultAPI()
+	api.MetricsEnabled = true
+	if err := w.p.DB.PutJSON(config.KeyAPI, api); err != nil {
+		t.Fatal(err)
+	}
+	scrape := func() string {
+		t.Helper()
+		req := httptest.NewRequest(http.MethodGet, "/metrics", nil)
+		req.Header.Set("Authorization", "Bearer "+token)
+		rec := httptest.NewRecorder()
+		w.prometheusMetrics(rec, req)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("scrape: %d %s", rec.Code, rec.Body)
+		}
+		return rec.Body.String()
+	}
+	if strings.Contains(scrape(), "\ndnsui_wattunnel_") {
+		t.Fatal("empty database produced WatTunnel samples")
+	}
+	tun := wtFixture(t, 1)
+	tun.ID, tun.Name = 0, "edge\"\\\nA"
+	tun.HealthState = json.RawMessage(`{"connected":true,"wg_handshake_age_sec":42,"latency_ms":99,"exit_ip":"192.0.2.1"}`)
+	tun.StatsSnapshot = json.RawMessage(`{"srtt_ms":12.5,"loss_pct":0.25,"client":"192.0.2.2"}`)
+	id, err := w.p.DB.SaveWatTunnel(t.Context(), &tun)
+	if err != nil {
+		t.Fatal(err)
+	}
+	body := scrape()
+	labels := fmt.Sprintf(`{tunnel_id="%d",tunnel="edge\"\\A",carrier="udp",purpose="edge_traffic"}`, id)
+	for name, value := range map[string]string{"up": "1", "rtt_ms": "12.5", "loss_pct": "0.25", "wg_handshake_age_sec": "42"} {
+		metric := "dnsui_wattunnel_" + name
+		if !strings.Contains(body, "# TYPE "+metric+" gauge\n") || !strings.Contains(body, "\n"+metric+labels+" "+value+"\n") {
+			t.Errorf("missing gauge %s%s %s", metric, labels, value)
+		}
+	}
+	for _, secret := range []string{tun.PSK, "192.0.2.1", "192.0.2.2"} {
+		if strings.Contains(body, secret) {
+			t.Fatal("scrape exposed a secret or address")
+		}
+	}
+}
+
+func TestPrometheusWatTunnelNilDB(t *testing.T) {
+	w := &webServer{p: &Panel{}}
+	rec := httptest.NewRecorder()
+	w.prometheusMetrics(rec, httptest.NewRequest(http.MethodGet, "/metrics", nil))
+	if rec.Code < 400 || strings.Contains(rec.Body.String(), "dnsui_") {
+		t.Fatalf("scrape did not fail closed: %d %s", rec.Code, rec.Body)
+	}
+}
+
+func TestPrometheusWatTunnelSafeDisplayName(t *testing.T) {
+	tun := wtFixture(t, 1)
+	tun.PSK = "private-psk"
+	tun.Name = "edge\n\x00\t " + tun.PSK + " " + tun.WGExitPub + " " + strings.Repeat("ب", 80)
+	tun.HealthState = json.RawMessage(`{"connected":false}`)
+	want := "edge [redacted] [redacted] " + strings.Repeat("ب", 37)
+	var buf bytes.Buffer
+	writeWatTunnelMetrics(&buf, []store.WatTunnel{tun})
+	if !strings.Contains(buf.String(), `tunnel="`+want+`"`) {
+		t.Error("expected a bounded, single-line, redacted tunnel label")
+	}
+	cfg := config.Telegram{Enabled: true, Token: "12345:test-secret", ChatID: "42"}
+	// Removing controls must not reassemble a token after redaction.
+	tun.Name = "12345:\ntest-secret " + tun.Name
+	var message string
+	make(wtAlertState).evaluate(cfg, []store.WatTunnel{tun}, time.Now(), func(text string) error {
+		message = text
+		return nil
+	})
+	if !strings.Contains(message, "— [redacted] edge [redacted] [redacted] "+strings.Repeat("ب", 26)+" (#1)") {
+		t.Error("expected Telegram to redact the token and keys before limiting the display name")
+	}
+}
+
+func TestPrometheusWatTunnelWatchdogPeerAge(t *testing.T) {
+	p := wtIntegrationPanel(t)
+	entry := &store.Node{Name: "entry", Addr: "127.0.0.1", Joined: true, Enabled: true, WTEntry: true}
+	if err := p.DB.SaveNode(entry); err != nil {
+		t.Fatal(err)
+	}
+	tun := wtFixture(t, 1)
+	status := node.WatTunnelStatusResponse{WGInterfaces: []wattunnel.WGStatus{
+		{Interface: tun.WGIface, Up: true, Peers: []wattunnel.WGPeerStatus{
+			{PublicKey: "unrelated", LatestHandshakeUnix: 123, HandshakeAgeSec: 5},
+			{PublicKey: tun.WGExitPub, LatestHandshakeUnix: 123, HandshakeAgeSec: 221},
+		}},
+	}}
+	wtTestServer(t, p, entry, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		writeJSON(w, status)
+	}))
+	if err := p.DB.SaveNode(entry); err != nil {
+		t.Fatal(err)
+	}
+	exit := wtIntegrationNode(t, p, "exit", true)
+	tun.ID, tun.EntryNodeID, tun.ExitNodeID, tun.AppliedEntryRev = 0, entry.ID, exit.n.ID, 1
+	tun.HealthState = json.RawMessage(`{"connected":true}`)
+	if _, err := p.DB.SaveWatTunnel(t.Context(), &tun); err != nil {
+		t.Fatal(err)
+	}
+	p.refreshWT(t.Context())
+	rows, err := p.DB.ListWatTunnels(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	var buf bytes.Buffer
+	writeWatTunnelMetrics(&buf, rows)
+	if age, ok := parsePromMetric(buf.String(), "dnsui_wattunnel_wg_handshake_age_sec{"); !ok || age != 221 {
+		t.Fatalf("watchdog omitted or misattributed the peer handshake age: %s", buf.String())
+	}
 }
 
 func TestLogLiveCursorAndOverwrittenGapHeaders(t *testing.T) {
@@ -246,16 +364,55 @@ func TestPromMetricsLogHealthAndDropCauses(t *testing.T) {
 	body := buf.String()
 
 	checks := map[string]int64{
-		`dnsui_logs_dropped_total `:                                15,
-		`dnsui_logs_dropped_by_cause_total{cause="queue_full"} `:   10,
-		`dnsui_logs_dropped_by_cause_total{cause="write_error"} `:  5,
-		`dnsui_logs_queue_length `:                                 42,
-		`dnsui_logs_last_commit_timestamp_seconds `:                1734177124,
+		`dnsui_logs_dropped_total `:                               15,
+		`dnsui_logs_dropped_by_cause_total{cause="queue_full"} `:  10,
+		`dnsui_logs_dropped_by_cause_total{cause="write_error"} `: 5,
+		`dnsui_logs_queue_length `:                                42,
+		`dnsui_logs_last_commit_timestamp_seconds `:               1734177124,
 	}
 	for prefix, want := range checks {
 		got, ok := parsePromMetric(body, prefix)
 		if !ok || got != want {
 			t.Fatalf("metric %q = (%d, ok=%v), want %d\nfull body:\n%s", prefix, got, ok, want, body)
+		}
+	}
+}
+
+func TestPrometheusWatTunnelMeasurements(t *testing.T) {
+	tunnels := []store.WatTunnel{
+		{ID: 8, Enabled: true, Name: "empty", Purpose: "edge_traffic"},
+		{ID: 7, Enabled: true, Name: "bad", Purpose: "edge_traffic", HealthState: json.RawMessage(`{"connected":true,"wg_handshake_age_sec":"bad"}`), StatsSnapshot: json.RawMessage(`{"srtt_ms":1,`)},
+		{ID: 6, Enabled: true, Name: "down", Purpose: "edge_traffic", HealthState: json.RawMessage(`{"connected":false}`), StatsSnapshot: json.RawMessage(`{"alive":true,"srtt_ms":0,"loss_pct":null}`)},
+		{ID: 4, Enabled: true, Name: "mgmt", Purpose: "mgmt", HealthState: json.RawMessage(`{"latency_ms":34,"wg_handshake_age_sec":8}`), StatsSnapshot: json.RawMessage(`{"alive":true,"loss_pct":0}`)},
+		{ID: 3, Name: "disabled", Purpose: "edge_traffic", HealthState: json.RawMessage(`{"connected":true,"wg_handshake_age_sec":3}`), StatsSnapshot: json.RawMessage(`{"loss_pct":4,"srtt_ms":12}`)},
+		{ID: 2, Enabled: true, Name: "idle", Purpose: "edge_traffic", StatsSnapshot: json.RawMessage(`{"alive":false,"sessions_up":0,"srtt_ms":0,"loss_pct":0}`)},
+	}
+	var buf bytes.Buffer
+	writeWatTunnelMetrics(&buf, tunnels)
+	var samples []string
+	for _, line := range strings.Split(buf.String(), "\n") {
+		if strings.HasPrefix(line, "dnsui_wattunnel_") {
+			samples = append(samples, line)
+		}
+	}
+	want := `dnsui_wattunnel_up{tunnel_id="2",tunnel="idle",carrier="",purpose="edge_traffic"} 0
+dnsui_wattunnel_up{tunnel_id="4",tunnel="mgmt",carrier="",purpose="mgmt"} 1
+dnsui_wattunnel_up{tunnel_id="6",tunnel="down",carrier="",purpose="edge_traffic"} 0
+dnsui_wattunnel_loss_pct{tunnel_id="4",tunnel="mgmt",carrier="",purpose="mgmt"} 0`
+	if got := strings.Join(samples, "\n"); got != want {
+		t.Fatalf("unexpected measurements or ordering:\n%s\nwant:\n%s", got, want)
+	}
+}
+
+func TestPrometheusWatTunnelRTTRequiresLiveStats(t *testing.T) {
+	for _, stats := range []string{`{}`, `{"srtt_ms":0}`, `{"srtt_ms":-1}`, `{"srtt_ms":"bad"}`} {
+		tun := wtFixture(t, 1)
+		tun.HealthState = json.RawMessage(`{"connected":false,"latency_ms":99}`)
+		tun.StatsSnapshot = json.RawMessage(stats)
+		var buf bytes.Buffer
+		writeWatTunnelMetrics(&buf, []store.WatTunnel{tun})
+		if strings.Contains(buf.String(), "dnsui_wattunnel_rtt_ms{") {
+			t.Errorf("exported diagnostic latency as live RTT with stats %s", stats)
 		}
 	}
 }

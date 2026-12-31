@@ -10,6 +10,28 @@
 <link rel="stylesheet" href="assets/analytics.css">
 <link rel="stylesheet" href="assets/packetway.css">
 <style>
+.analytics { grid-template-columns:minmax(0,1fr); }
+.transport-split h2{ font-size:var(--fs-base); font-weight:500; margin:0 0 12px; }
+.transport-grid{ display:grid; grid-template-columns:repeat(3,minmax(0,1fr)); gap:12px; }
+.transport-card{ display:grid; gap:9px; min-width:0; padding:18px; border-radius:20px; background:var(--surface); }
+.transport-row{ display:flex; flex-wrap:wrap; align-items:center; justify-content:space-between; gap:6px; font-size:var(--fs-sm); color:var(--text-2); }
+.transport-name{ display:inline-flex; align-items:center; gap:7px; color:var(--text); font-weight:500; }
+.transport-name::before{ content:""; inline-size:8px; block-size:8px; border-radius:50%; background:var(--transport); }
+.transport-pill{ background:var(--surface-2); padding:3px 9px; border-radius:999px; font:500 var(--fs-sm) var(--font-mono); color:var(--text); }
+.transport-value{ font:500 var(--fs-xl)/1.15 var(--font-sans); font-variant-numeric:tabular-nums; letter-spacing:-.03em; overflow-wrap:anywhere; text-align:match-parent; }
+.transport-track{ display:flex; block-size:5px; background:var(--surface-2); border-radius:999px; overflow:hidden; }
+.transport-track i{ background:var(--transport); border-radius:inherit; }
+.transport-roi{ display:grid; gap:9px; margin-bottom:16px; }
+.transport-roi .transport-pill{ margin-inline-end:auto; font-size:var(--fs-xs); }
+.transport-roi .analytics-roi-bar{ margin:0 0 3px; border-radius:999px; block-size:8px; }
+.transport-roi .transport-total{ border-top:1px solid var(--border); padding-top:10px; }
+#analytics-outbound-group button:disabled{ opacity:.5; cursor:default; }
+@media (max-width:640px){
+  .transport-grid{ grid-template-columns:minmax(0,1fr); gap:8px; }
+  .transport-card{ padding:14px 16px; gap:7px; }
+  .transport-value{ font-size:var(--fs-lg); }
+}
+
 .dom-toolbar{ display:flex; flex-wrap:wrap; gap:8px; align-items:center; margin:12px 0 8px; }
 .dom-toolbar .input,.dom-toolbar .select{ width:auto; min-height:32px; padding:4px 9px; }
 .dom-badges{ display:inline-flex; gap:4px; flex-wrap:wrap; align-items:center; margin-inline-start:6px; vertical-align:middle; }
@@ -111,6 +133,11 @@ tr.dom-open-hi{ background:color-mix(in srgb,var(--ok, #16a34a) 6%,transparent);
       <!-- KPI Summary Cards with Period-over-Period Deltas -->
       <section id="analytics-kpis" class="analytics-kpis" aria-label="Period summary"></section>
 
+      <section class="transport-split" aria-labelledby="analytics-transport-title">
+        <h2 id="analytics-transport-title" data-i18n="analytics.transport_split">Transport split</h2>
+        <div id="analytics-transport" class="transport-grid"></div>
+      </section>
+
       <!-- Live System Statistics (with Hardware Totals) -->
       <section id="analytics-system" class="analytics-system" data-i18n-aria="analytics.system"></section>
 
@@ -134,7 +161,13 @@ tr.dom-open-hi{ background:color-mix(in srgb,var(--ok, #16a34a) 6%,transparent);
         <section class="c-card analytics-card" aria-labelledby="analytics-outbound-title">
           <header class="analytics-section-head">
             <h2 id="analytics-outbound-title" data-i18n="analytics.outbound_series">Outbound traffic over time</h2>
-            <label class="analytics-inline"><select id="analytics-outbound-mode" aria-label="Outbound chart type"><option value="area" data-i18n="analytics.area">Area</option><option value="bar" data-i18n="analytics.bar">Stacked bar</option></select></label>
+            <div class="analytics-actions">
+              <div class="analytics-seg" id="analytics-outbound-group" role="group" data-i18n-aria="analytics.outbound_group" aria-label="Group outbound traffic by">
+                <button type="button" class="is-on" data-view="transport" aria-pressed="true" data-i18n="analytics.outbound_transport" data-i18n-title="analytics.outbound_transport_hint">Transport</button>
+                <button type="button" data-view="tag" aria-pressed="false" data-i18n="analytics.outbound_tag" data-i18n-title="analytics.outbound_tag_hint">Outbound tag</button>
+              </div>
+              <label class="analytics-inline"><select id="analytics-outbound-mode" data-i18n-aria="analytics.outbound_chart_type" aria-label="Outbound chart type"><option value="area" data-i18n="analytics.area">Area</option><option value="bar" data-i18n="analytics.bar">Stacked bar</option></select></label>
+            </div>
           </header>
           <div id="analytics-outbound" class="analytics-chart"></div>
         </section>
