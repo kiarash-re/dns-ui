@@ -15,7 +15,7 @@ await esbuild.build({
 });
 const css = readdirSync('css').filter(f => f.endsWith('.css'));
 const { metafile: { outputs } } = await esbuild.build({
-  ...options, format: 'esm', splitting: true, metafile: true,
+  ...options, format: 'esm', splitting: true, metafile: true, external: ['../fonts/*'],
   entryPoints: [...pages.filter(f => f !== 'portal.ts').map(f => join('src/pages', f)), ...css.map(f => join('css', f))],
   outdir: join(out, 'assets/versioned'), entryNames: '[name]-[hash]', chunkNames: 'chunk-[hash]',
 });
@@ -43,6 +43,7 @@ function panelHTML(html) {
 }
 for (const f of readdirSync('css')) cpSync(join('css', f), join(out, 'assets', f));
 cpSync('static/logo.svg', join(out, 'assets/logo.svg'));
+if (existsSync('static/fonts')) cpSync('static/fonts', join(out, 'assets/fonts'), { recursive: true });
 cpSync('node_modules/flag-icons/flags/4x3', join(out, 'assets/flags'), { recursive: true });
 for (const f of readdirSync('pages')) {
   const html = readFileSync(join('pages', f), 'utf8');

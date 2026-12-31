@@ -1,5 +1,5 @@
 /*
- * Domain Detail Responsive Side Drawer (Stage 2: A layout with C hybrid blue theme tokens).
+ * Domain Detail Responsive Side Drawer.
  * Loaded by admin pages alongside base.css and workspace.css.
  */
 
@@ -18,11 +18,11 @@ dialog.dd-drawer {
   max-height: 100vh;
   max-height: 100dvh;
   border: 0;
-  border-inline-start: 1px solid var(--border-strong);
+  border-inline-start: 1px solid var(--border);
   border-radius: 0;
   background: var(--surface);
   color: var(--text);
-  box-shadow: var(--ws-shadow-lg, 0 24px 56px -12px rgba(10, 24, 52, .26));
+  box-shadow: none;
   overflow: hidden;
   font-family: var(--font-sans);
   font-size: var(--fs-base);
@@ -39,9 +39,9 @@ dialog.dd-drawer[dir="rtl"][open] {
 }
 
 dialog.dd-drawer::backdrop {
-  background: var(--ws-backdrop, rgba(6, 21, 44, .48));
-  backdrop-filter: blur(2px);
-  -webkit-backdrop-filter: blur(2px);
+  background: var(--ws-backdrop);
+  backdrop-filter: blur(8px);
+  -webkit-backdrop-filter: blur(8px);
 }
 
 @keyframes ddSlideIn {
@@ -83,8 +83,8 @@ dialog.dd-drawer::backdrop {
   align-items: flex-start;
   justify-content: space-between;
   gap: 12px;
-  padding: 14px 18px 12px;
-  border-bottom: 1px solid var(--border);
+  padding: 18px;
+  border-block-end: 1px solid var(--border);
   background: var(--surface);
   flex-shrink: 0;
 }
@@ -106,7 +106,7 @@ dialog.dd-drawer::backdrop {
 
 .dd-eyebrow {
   font-size: calc(11px * var(--fs));
-  font-weight: 700;
+  font-weight: 500;
   letter-spacing: .05em;
   text-transform: uppercase;
   color: var(--text-3);
@@ -127,8 +127,8 @@ dialog.dd-drawer[dir="rtl"] .dd-eyebrow {
 
 .dd-title {
   margin: 0;
-  font-size: calc(16px * var(--fs));
-  font-weight: 700;
+  font-size: var(--fs-lg);
+  font-weight: 500;
   line-height: 1.35;
   color: var(--text);
   overflow-wrap: anywhere;
@@ -168,23 +168,21 @@ dialog.dd-drawer[dir="rtl"] .dd-eyebrow {
   min-width: 36px;
   min-height: 36px;
   padding: 6px 8px;
-  border-radius: 9px;
-  border: 1px solid var(--border);
+  border-radius: 999px;
+  border: 0;
   background: var(--surface-2);
   color: var(--text-2);
   font: inherit;
   font-size: calc(12px * var(--fs));
-  font-weight: 600;
+  font-weight: 500;
   cursor: pointer;
   transition: background var(--dur-fast) var(--ease),
-              border-color var(--dur-fast) var(--ease),
               color var(--dur-fast) var(--ease);
 }
 
 .dd-icon-btn:hover {
-  background: var(--accent-weak);
-  border-color: var(--ws-accent-border, var(--border-strong));
-  color: var(--accent);
+  background: var(--surface-hover);
+  color: var(--text);
 }
 
 .dd-refresh-btn {
@@ -195,8 +193,8 @@ dialog.dd-drawer[dir="rtl"] .dd-eyebrow {
 
 .dd-filters {
   padding: 12px 18px;
-  border-bottom: 1px solid var(--border);
-  background: var(--bg);
+  border-block-end: 1px solid var(--border);
+  background: var(--surface);
   display: flex;
   flex-direction: column;
   gap: 9px;
@@ -230,7 +228,7 @@ dialog.dd-drawer[dir="rtl"] .dd-eyebrow {
 
 .dd-field-label {
   font-size: calc(11px * var(--fs));
-  font-weight: 600;
+  font-weight: 500;
   color: var(--text-2);
   white-space: nowrap;
   overflow: hidden;
@@ -244,8 +242,8 @@ dialog.dd-drawer[dir="rtl"] .dd-eyebrow {
   min-height: 36px;
   padding: 6px 10px;
   border: 1px solid var(--border);
-  border-radius: var(--radius-sm);
-  background-color: var(--surface);
+  border-radius: 999px;
+  background-color: var(--surface-2);
   color: var(--text);
   font: inherit;
   font-size: calc(12.5px * var(--fs));
@@ -281,7 +279,7 @@ dialog.dd-drawer[dir="rtl"] .dd-eyebrow {
 }
 
 .dd-scope-hint.is-scoped {
-  color: var(--warn);
+  color: var(--warn-text);
   font-weight: 500;
 }
 
@@ -296,6 +294,7 @@ dialog.dd-drawer[dir="rtl"] .dd-eyebrow {
   display: flex;
   flex-direction: column;
   gap: 14px;
+  background: var(--bg);
 }
 
 .dd-state {
@@ -314,12 +313,11 @@ dialog.dd-drawer[dir="rtl"] .dd-eyebrow {
   display: flex;
   align-items: center;
   gap: 8px;
-  padding: 10px 12px;
-  border-radius: var(--radius-md);
-  background: var(--accent-weak);
-  border: 1px solid var(--ws-accent-border, var(--border));
-  color: var(--accent);
-  font-weight: 600;
+  padding: 12px 14px;
+  border-radius: 14px;
+  background: var(--surface-2);
+  color: var(--text-2);
+  font-weight: 500;
 }
 
 .dd-state[data-tone="loading"]::before {
@@ -327,8 +325,8 @@ dialog.dd-drawer[dir="rtl"] .dd-eyebrow {
   width: 14px;
   height: 14px;
   border-radius: 50%;
-  border: 2px solid color-mix(in srgb, var(--accent) 28%, transparent);
-  border-top-color: var(--accent);
+  border: 2px solid var(--border-strong);
+  border-top-color: var(--text);
   animation: ddSpin .75s linear infinite;
   flex-shrink: 0;
 }
@@ -340,12 +338,11 @@ dialog.dd-drawer[dir="rtl"] .dd-eyebrow {
 }
 
 .dd-state[data-tone="error"] {
-  padding: 10px 12px;
-  border-radius: var(--radius-md);
+  padding: 12px 14px;
+  border-radius: 14px;
   background: var(--error-weak);
-  border: 1px solid color-mix(in srgb, var(--error) 35%, transparent);
-  color: var(--error);
-  font-weight: 600;
+  color: var(--error-text);
+  font-weight: 500;
 }
 
 .dd-state[data-tone="ready"] {
@@ -369,9 +366,8 @@ dialog.dd-drawer[dir="rtl"] .dd-eyebrow {
 }
 
 .dd-banner {
-  border-radius: var(--radius-md);
-  padding: 10px 12px;
-  border: 1px solid var(--border);
+  border-radius: 14px;
+  padding: 12px 14px;
   display: flex;
   flex-direction: column;
   gap: 6px;
@@ -381,13 +377,11 @@ dialog.dd-drawer[dir="rtl"] .dd-eyebrow {
 
 .dd-banner--stale {
   background: var(--warn-weak);
-  border-color: color-mix(in srgb, var(--warn) 36%, transparent);
   color: var(--text);
 }
 
 .dd-banner--partial {
   background: var(--error-weak);
-  border-color: color-mix(in srgb, var(--error) 34%, transparent);
   color: var(--text);
 }
 
@@ -399,15 +393,15 @@ dialog.dd-drawer[dir="rtl"] .dd-eyebrow {
 }
 
 .dd-banner--stale .dd-banner-title {
-  color: var(--warn);
+  color: var(--warn-text);
 }
 
 .dd-banner--partial .dd-banner-title {
-  color: var(--error);
+  color: var(--error-text);
 }
 
 .dd-banner-title {
-  font-weight: 700;
+  font-weight: 500;
   font-size: calc(12px * var(--fs));
   display: inline-flex;
   align-items: center;
@@ -433,11 +427,10 @@ dialog.dd-drawer[dir="rtl"] .dd-eyebrow {
   display: inline-flex;
   align-items: center;
   padding: 2px 8px;
-  border-radius: 6px;
+  border-radius: 999px;
   font-size: calc(11px * var(--fs));
-  font-weight: 600;
+  font-weight: 500;
   background: var(--surface);
-  border: 1px solid var(--border);
   color: var(--text-2);
   overflow-wrap: anywhere;
 }
@@ -445,28 +438,24 @@ dialog.dd-drawer[dir="rtl"] .dd-eyebrow {
 /* ---------- Why-This-Route Hero ---------- */
 
 .dd-hero {
-  border-radius: var(--radius-lg);
-  border: 1px solid var(--ws-accent-border, var(--border));
-  background: linear-gradient(180deg, var(--accent-weak), var(--surface) 140%);
-  padding: 14px 15px;
+  border-radius: 20px;
+  background: var(--surface);
+  padding: 18px;
   display: flex;
   flex-direction: column;
-  gap: 10px;
+  gap: 12px;
   min-width: 0;
 }
 
 .dd-hero--direct {
-  border-color: var(--border);
-  background: var(--surface-2);
+  background: var(--surface);
 }
 
 .dd-hero--bypass {
-  border-color: color-mix(in srgb, var(--ok) 32%, var(--border));
-  background: linear-gradient(180deg, var(--ok-weak), var(--surface) 150%);
+  background: var(--ok-weak);
 }
 
 .dd-hero--unavailable {
-  border-color: color-mix(in srgb, var(--warn) 35%, var(--border));
   background: var(--warn-weak);
 }
 
@@ -480,10 +469,10 @@ dialog.dd-drawer[dir="rtl"] .dd-eyebrow {
 
 .dd-hero-label {
   font-size: calc(11px * var(--fs));
-  font-weight: 700;
+  font-weight: 500;
   letter-spacing: .05em;
   text-transform: uppercase;
-  color: var(--accent);
+  color: var(--text);
 }
 
 .dd-hero--direct .dd-hero-label {
@@ -491,11 +480,11 @@ dialog.dd-drawer[dir="rtl"] .dd-eyebrow {
 }
 
 .dd-hero--bypass .dd-hero-label {
-  color: var(--ok);
+  color: var(--ok-text);
 }
 
 .dd-hero--unavailable .dd-hero-label {
-  color: var(--warn);
+  color: var(--warn-text);
 }
 
 dialog.dd-drawer[dir="rtl"] .dd-hero-label {
@@ -512,8 +501,8 @@ dialog.dd-drawer[dir="rtl"] .dd-hero-label {
 }
 
 .dd-hero-headline {
-  font-size: calc(16px * var(--fs));
-  font-weight: 700;
+  font-size: var(--fs-lg);
+  font-weight: 500;
   line-height: 1.35;
   color: var(--text);
   overflow-wrap: anywhere;
@@ -528,10 +517,9 @@ dialog.dd-drawer[dir="rtl"] .dd-hero-label {
 }
 
 .dd-rule-box {
-  background: var(--surface);
-  border: 1px solid var(--border);
-  border-radius: var(--radius-sm);
-  padding: 8px 10px;
+  background: var(--surface-2);
+  border-radius: 12px;
+  padding: 10px 12px;
   display: flex;
   flex-direction: column;
   gap: 6px;
@@ -540,7 +528,7 @@ dialog.dd-drawer[dir="rtl"] .dd-hero-label {
 
 .dd-rule-box-label {
   font-size: calc(10.5px * var(--fs));
-  font-weight: 700;
+  font-weight: 500;
   text-transform: uppercase;
   letter-spacing: .04em;
   color: var(--text-3);
@@ -561,9 +549,8 @@ dialog.dd-drawer[dir="rtl"] .dd-rule-box-label {
   display: inline-block;
   max-width: 100%;
   padding: 3px 8px;
-  border-radius: 6px;
-  background: var(--bg);
-  border: 1px solid var(--border);
+  border-radius: 999px;
+  background: var(--surface);
   font-family: var(--font-mono);
   font-size: calc(11.5px * var(--fs));
   color: var(--text);
@@ -576,8 +563,8 @@ dialog.dd-drawer[dir="rtl"] .dd-rule-box-label {
   display: grid;
   grid-template-columns: repeat(auto-fit, minmax(120px, 1fr));
   gap: 8px 12px;
-  padding-top: 8px;
-  border-top: 1px solid color-mix(in srgb, var(--border) 75%, transparent);
+  padding-top: 12px;
+  border-block-start: 1px solid var(--border);
 }
 
 .dd-fact {
@@ -594,9 +581,10 @@ dialog.dd-drawer[dir="rtl"] .dd-rule-box-label {
 
 .dd-fact-v {
   font-size: calc(12.5px * var(--fs));
-  font-weight: 600;
+  font-weight: 500;
   color: var(--text);
   overflow-wrap: anywhere;
+  font-variant-numeric: tabular-nums;
 }
 
 .dd-hero-note {
@@ -622,13 +610,12 @@ dialog.dd-drawer[dir="rtl"] .dd-rule-box-label {
 /* ---------- Sections ---------- */
 
 .dd-section {
-  border: 1px solid var(--border);
-  border-radius: var(--radius-md);
-  padding: 13px 14px;
+  border-radius: 20px;
+  padding: 18px;
   background: var(--surface);
   display: flex;
   flex-direction: column;
-  gap: 10px;
+  gap: 12px;
   min-width: 0;
 }
 
@@ -642,11 +629,9 @@ dialog.dd-drawer[dir="rtl"] .dd-rule-box-label {
 
 .dd-section-title {
   margin: 0;
-  font-size: calc(11.5px * var(--fs));
-  font-weight: 700;
-  letter-spacing: .04em;
-  text-transform: uppercase;
-  color: var(--text-3);
+  font-size: var(--fs-base);
+  font-weight: 500;
+  color: var(--text);
 }
 
 dialog.dd-drawer[dir="rtl"] .dd-section-title {
@@ -657,13 +642,12 @@ dialog.dd-drawer[dir="rtl"] .dd-section-title {
 
 .dd-section-count {
   font-size: calc(11px * var(--fs));
-  font-weight: 700;
+  font-weight: 500;
   font-family: var(--font-mono);
   padding: 1px 7px;
-  border-radius: var(--radius-pill);
+  border-radius: 999px;
   background: var(--surface-2);
   color: var(--text-2);
-  border: 1px solid var(--border);
 }
 
 .dd-empty {
@@ -678,66 +662,63 @@ dialog.dd-drawer[dir="rtl"] .dd-section-title {
   display: inline-flex;
   align-items: center;
   gap: 5px;
-  padding: 2px 8px;
-  border-radius: var(--radius-pill);
+  padding: 3px 9px;
+  border-radius: 999px;
   font-size: calc(11px * var(--fs));
-  font-weight: 700;
+  font-weight: 500;
   line-height: 1.4;
   white-space: nowrap;
-  border: 1px solid transparent;
+  font-variant-numeric: tabular-nums;
 }
 
 .dd-badge--accent {
-  background: var(--accent-weak);
-  color: var(--accent);
-  border-color: var(--ws-accent-border, transparent);
+  background: var(--surface-hover);
+  color: var(--text);
 }
 
 .dd-badge--ok {
   background: var(--ok-weak);
-  color: var(--ok);
+  color: var(--ok-text);
 }
 
 .dd-badge--info {
-  background: var(--info-weak);
-  color: var(--info);
+  background: var(--surface-2);
+  color: var(--text-2);
 }
 
 .dd-badge--warn {
   background: var(--warn-weak);
-  color: var(--warn);
+  color: var(--warn-text);
 }
 
 .dd-badge--error {
   background: var(--error-weak);
-  color: var(--error);
+  color: var(--error-text);
 }
 
 .dd-badge--l4 {
-  background: color-mix(in srgb, var(--s3) 14%, transparent);
-  color: var(--s3);
+  background: var(--surface-2);
+  color: var(--text);
 }
 
 .dd-badge--l7 {
-  background: var(--info-weak);
-  color: var(--s2);
+  background: var(--surface-2);
+  color: var(--text-2);
 }
 
 .dd-badge--off {
-  background: var(--off-weak);
-  color: var(--text-2);
-  border-color: var(--border);
+  background: var(--surface-2);
+  color: var(--text-3);
 }
 
 .dd-rev {
   display: inline-flex;
   align-items: center;
   padding: 2px 7px;
-  border-radius: 6px;
-  background: var(--surface);
-  border: 1px solid var(--border);
+  border-radius: 999px;
+  background: var(--surface-2);
   font-size: calc(11px * var(--fs));
-  font-weight: 600;
+  font-weight: 500;
   color: var(--text-2);
 }
 
@@ -751,7 +732,7 @@ dialog.dd-drawer[dir="rtl"] .dd-section-title {
 .dd-inline-link {
   color: var(--accent);
   text-decoration: none;
-  font-weight: 600;
+  font-weight: 500;
 }
 
 .dd-inline-link:hover {
@@ -767,10 +748,9 @@ dialog.dd-drawer[dir="rtl"] .dd-section-title {
 }
 
 .dd-metric {
-  background: var(--bg);
-  border: 1px solid var(--border);
-  border-radius: var(--radius-sm);
-  padding: 8px 10px;
+  background: var(--surface-2);
+  border-radius: 12px;
+  padding: 10px 12px;
   display: flex;
   flex-direction: column;
   gap: 2px;
@@ -786,16 +766,17 @@ dialog.dd-drawer[dir="rtl"] .dd-section-title {
 }
 
 .dd-metric-v {
-  font-size: calc(13px * var(--fs));
-  font-weight: 700;
+  font-size: var(--fs-md);
+  font-weight: 500;
   color: var(--text);
   overflow-wrap: anywhere;
+  font-variant-numeric: tabular-nums;
 }
 
 .dd-split-bar {
   display: flex;
   height: 7px;
-  border-radius: var(--radius-pill);
+  border-radius: 999px;
   overflow: hidden;
   background: var(--surface-2);
   gap: 2px;
@@ -822,10 +803,9 @@ dialog.dd-drawer[dir="rtl"] .dd-section-title {
 }
 
 .dd-traffic-row {
-  background: var(--bg);
-  border: 1px solid var(--border);
-  border-radius: var(--radius-sm);
-  padding: 9px 11px;
+  background: var(--surface-2);
+  border-radius: 12px;
+  padding: 12px 14px;
   display: flex;
   flex-direction: column;
   gap: 6px;
@@ -846,7 +826,7 @@ dialog.dd-drawer[dir="rtl"] .dd-section-title {
   gap: 6px;
   flex-wrap: wrap;
   font-size: calc(12.5px * var(--fs));
-  font-weight: 600;
+  font-weight: 500;
   color: var(--text);
 }
 
@@ -862,10 +842,9 @@ dialog.dd-drawer[dir="rtl"] .dd-section-title {
 /* ---------- Diagnostics & Coverage ---------- */
 
 .dd-diag-card {
-  background: var(--bg);
-  border: 1px solid var(--border);
-  border-radius: var(--radius-sm);
-  padding: 11px 12px;
+  background: var(--surface-2);
+  border-radius: 12px;
+  padding: 12px 14px;
   display: flex;
   flex-direction: column;
   gap: 9px;
@@ -903,7 +882,7 @@ dialog.dd-drawer[dir="rtl"] .dd-section-title {
 
 .dd-kv-v {
   font-size: calc(12.5px * var(--fs));
-  font-weight: 600;
+  font-weight: 500;
   color: var(--text);
   overflow-wrap: anywhere;
 }
@@ -913,7 +892,7 @@ dialog.dd-drawer[dir="rtl"] .dd-section-title {
   flex-direction: column;
   gap: 6px;
   padding-top: 8px;
-  border-top: 1px dashed var(--border);
+  border-block-start: 1px solid var(--border);
 }
 
 .dd-coverage-row {
@@ -927,28 +906,25 @@ dialog.dd-drawer[dir="rtl"] .dd-section-title {
   align-items: center;
   gap: 5px;
   padding: 2px 8px;
-  border-radius: 6px;
+  border-radius: 999px;
   font-size: calc(11px * var(--fs));
   background: var(--surface);
-  border: 1px solid var(--border);
   color: var(--text-2);
 }
 
 .dd-cov-chip strong {
   color: var(--text);
-  font-weight: 600;
+  font-weight: 500;
 }
 
-.dd-cov-chip--ok strong { color: var(--ok); }
-.dd-cov-chip--warn strong { color: var(--warn); }
-.dd-cov-chip--error strong { color: var(--error); }
+.dd-cov-chip--ok strong { color: var(--ok-text); }
+.dd-cov-chip--warn strong { color: var(--warn-text); }
+.dd-cov-chip--error strong { color: var(--error-text); }
 
 .dd-rec-box {
   background: var(--surface);
-  border: 1px solid var(--border);
-  border-inline-start: 3px solid var(--accent);
-  border-radius: 7px;
-  padding: 8px 10px;
+  border-radius: 12px;
+  padding: 10px 12px;
   display: flex;
   flex-direction: column;
   gap: 4px;
@@ -962,7 +938,7 @@ dialog.dd-drawer[dir="rtl"] .dd-section-title {
   justify-content: space-between;
   gap: 8px;
   flex-wrap: wrap;
-  font-weight: 700;
+  font-weight: 500;
   color: var(--text);
 }
 
@@ -983,11 +959,10 @@ dialog.dd-drawer[dir="rtl"] .dd-section-title {
 }
 
 .dd-event-card {
-  background: var(--bg);
-  border: 1px solid var(--border);
-  border-inline-start: 3px solid var(--border-strong);
-  border-radius: var(--radius-sm);
-  padding: 9px 11px;
+  background: var(--surface-2);
+  border-inline-start: 1px solid var(--border-strong);
+  border-radius: 12px;
+  padding: 12px 14px;
   display: flex;
   flex-direction: column;
   gap: 6px;
@@ -1026,8 +1001,7 @@ dialog.dd-drawer[dir="rtl"] .dd-section-title {
   font-size: calc(11.5px * var(--fs));
   color: var(--text-2);
   background: var(--surface);
-  border: 1px solid var(--border);
-  border-radius: 6px;
+  border-radius: 999px;
   padding: 2px 7px;
   overflow-wrap: anywhere;
 }
@@ -1039,7 +1013,7 @@ dialog.dd-drawer[dir="rtl"] .dd-section-title {
 
 .dd-event-field-v {
   color: var(--text);
-  font-weight: 600;
+  font-weight: 500;
 }
 
 /* ---------- Footer Pagination ---------- */
@@ -1049,15 +1023,15 @@ dialog.dd-drawer[dir="rtl"] .dd-section-title {
   align-items: center;
   justify-content: space-between;
   gap: 10px;
-  padding: 10px 18px;
-  border-top: 1px solid var(--border);
+  padding: 12px 18px;
+  border-block-start: 1px solid var(--border);
   background: var(--surface);
   flex-shrink: 0;
 }
 
 .dd-page {
   font-size: calc(12px * var(--fs));
-  font-weight: 600;
+  font-weight: 500;
   color: var(--text-2);
 }
 
@@ -1123,6 +1097,11 @@ dialog.dd-drawer[dir="rtl"] .dd-section-title {
   .dd-body {
     padding: 12px 14px 16px;
     gap: 12px;
+  }
+
+  .dd-hero,
+  .dd-section {
+    padding: 14px;
   }
 
   .dd-metrics-grid {

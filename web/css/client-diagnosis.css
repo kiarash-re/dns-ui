@@ -1,5 +1,5 @@
 /*
- * Client Troubleshooting Dialog (C hybrid blue light/dark, responsive, RTL-aware).
+ * Client Troubleshooting Dialog (responsive, RTL-aware).
  * Linked on the Clients page alongside base.css, app.css, and workspace.css.
  */
 
@@ -13,9 +13,8 @@
 }
 
 .cd-trigger:hover {
-  background: var(--accent-weak);
-  border-color: var(--ws-accent-border, var(--border-strong));
-  color: var(--accent);
+  background: var(--surface-hover);
+  color: var(--text);
 }
 
 /* ---------- Native <dialog> Container ---------- */
@@ -29,11 +28,11 @@ dialog.cd-dialog {
   max-width: calc(100vw - 24px);
   max-height: min(88vh, 800px);
   max-height: min(88dvh, 800px);
-  border: 1px solid var(--border-strong);
-  border-radius: var(--radius-xl);
+  border: 0;
+  border-radius: 20px;
   background: var(--surface);
   color: var(--text);
-  box-shadow: var(--ws-shadow-lg, 0 24px 56px -12px rgba(10, 24, 52, .26));
+  box-shadow: none;
   overflow: hidden;
   font-family: var(--font-sans);
   font-size: var(--fs-base);
@@ -46,9 +45,9 @@ dialog.cd-dialog[open] {
 }
 
 dialog.cd-dialog::backdrop {
-  background: var(--ws-backdrop, rgba(6, 21, 44, .48));
-  backdrop-filter: blur(2px);
-  -webkit-backdrop-filter: blur(2px);
+  background: var(--ws-backdrop);
+  backdrop-filter: blur(8px);
+  -webkit-backdrop-filter: blur(8px);
 }
 
 @keyframes cdFadeIn {
@@ -79,7 +78,7 @@ dialog.cd-dialog::backdrop {
   align-items: flex-start;
   justify-content: space-between;
   gap: 12px;
-  padding: 14px 18px 12px;
+  padding: 18px;
   border-block-end: 1px solid var(--border);
   background: var(--surface);
   flex-shrink: 0;
@@ -102,7 +101,7 @@ dialog.cd-dialog::backdrop {
 
 .cd-eyebrow {
   font-size: calc(11px * var(--fs));
-  font-weight: 700;
+  font-weight: 500;
   letter-spacing: .05em;
   text-transform: uppercase;
   color: var(--text-3);
@@ -116,8 +115,8 @@ dialog.cd-dialog[dir="rtl"] .cd-eyebrow {
 
 .cd-title {
   margin: 0;
-  font-size: calc(16px * var(--fs));
-  font-weight: 700;
+  font-size: var(--fs-lg);
+  font-weight: 500;
   line-height: 1.35;
   color: var(--text);
   overflow-wrap: anywhere;
@@ -147,23 +146,21 @@ dialog.cd-dialog[dir="rtl"] .cd-eyebrow {
   min-width: 36px;
   min-height: 36px;
   padding: 6px 9px;
-  border-radius: 9px;
-  border: 1px solid var(--border);
+  border-radius: 999px;
+  border: 0;
   background: var(--surface-2);
   color: var(--text-2);
   font: inherit;
   font-size: calc(12px * var(--fs));
-  font-weight: 600;
+  font-weight: 500;
   cursor: pointer;
   transition: background var(--dur-fast) var(--ease),
-              border-color var(--dur-fast) var(--ease),
               color var(--dur-fast) var(--ease);
 }
 
 .cd-icon-btn:hover:not(:disabled) {
-  background: var(--accent-weak);
-  border-color: var(--ws-accent-border, var(--border-strong));
-  color: var(--accent);
+  background: var(--surface-hover);
+  color: var(--text);
 }
 
 .cd-icon-btn:disabled {
@@ -187,10 +184,10 @@ dialog.cd-dialog[dir="rtl"] .cd-eyebrow {
   overflow-y: auto;
   overflow-x: hidden;
   overscroll-behavior: contain;
-  padding: 14px 18px 16px;
+  padding: 18px;
   display: flex;
   flex-direction: column;
-  gap: 14px;
+  gap: 18px;
 }
 
 /* ---------- Sections ---------- */
@@ -212,8 +209,8 @@ dialog.cd-dialog[dir="rtl"] .cd-eyebrow {
 
 .cd-section-title {
   margin: 0;
-  font-size: calc(12.5px * var(--fs));
-  font-weight: 700;
+  font-size: var(--fs-base);
+  font-weight: 500;
   color: var(--text);
   display: inline-flex;
   align-items: center;
@@ -227,10 +224,9 @@ dialog.cd-dialog[dir="rtl"] .cd-eyebrow {
 /* ---------- Actual Access Card ---------- */
 
 .cd-access-card {
-  background: var(--bg);
-  border: 1px solid var(--border);
-  border-radius: var(--radius-md);
-  padding: 12px 14px;
+  background: var(--surface-2);
+  border-radius: 20px;
+  padding: 16px;
   display: flex;
   flex-direction: column;
   gap: 10px;
@@ -247,8 +243,10 @@ dialog.cd-dialog[dir="rtl"] .cd-eyebrow {
 .cd-kv-grid {
   display: grid;
   grid-template-columns: repeat(2, minmax(0, 1fr));
-  gap: 8px 14px;
+  gap: 10px 14px;
   min-width: 0;
+  border-block-start: 1px solid var(--border);
+  padding-block-start: 12px;
 }
 
 .cd-kv {
@@ -264,7 +262,7 @@ dialog.cd-dialog[dir="rtl"] .cd-eyebrow {
 
 .cd-kv-label {
   font-size: calc(11px * var(--fs));
-  font-weight: 600;
+  font-weight: 500;
   color: var(--text-3);
 }
 
@@ -285,11 +283,9 @@ dialog.cd-dialog[dir="rtl"] .cd-eyebrow {
   display: flex;
   align-items: flex-start;
   gap: 9px;
-  padding: 10px 12px;
-  border-radius: var(--radius-sm);
-  border: 1px solid var(--border);
-  border-inline-start-width: 3px;
-  background: var(--bg);
+  padding: 12px 14px;
+  border-radius: 12px;
+  background: var(--surface-2);
   font-size: calc(12px * var(--fs));
   line-height: 1.5;
   color: var(--text-2);
@@ -311,35 +307,29 @@ dialog.cd-dialog[dir="rtl"] .cd-eyebrow {
 }
 
 .cd-banner-title {
-  font-weight: 700;
+  font-weight: 500;
   color: var(--text);
 }
 
 .cd-banner--info {
-  background: var(--info-weak);
-  border-color: color-mix(in srgb, var(--info) 26%, var(--border));
-  border-inline-start-color: var(--info);
+  background: var(--surface-2);
 }
 
-.cd-banner--info .icon { color: var(--info); }
+.cd-banner--info .icon { color: var(--text-2); }
 
 .cd-banner--warn {
   background: var(--warn-weak);
-  border-color: color-mix(in srgb, var(--warn) 30%, var(--border));
-  border-inline-start-color: var(--warn);
 }
 
 .cd-banner--warn .icon,
-.cd-banner--warn .cd-banner-title { color: var(--warn); }
+.cd-banner--warn .cd-banner-title { color: var(--warn-text); }
 
 .cd-banner--error {
   background: var(--error-weak);
-  border-color: color-mix(in srgb, var(--error) 34%, var(--border));
-  border-inline-start-color: var(--error);
 }
 
 .cd-banner--error .icon,
-.cd-banner--error .cd-banner-title { color: var(--error); }
+.cd-banner--error .cd-banner-title { color: var(--error-text); }
 
 .cd-banner-actions {
   display: flex;
@@ -355,15 +345,14 @@ dialog.cd-dialog[dir="rtl"] .cd-eyebrow {
   align-items: center;
   flex-wrap: wrap;
   gap: 8px 10px;
-  padding: 10px 12px;
-  border-radius: var(--radius-md);
-  border: 1px solid var(--border);
-  background: var(--bg);
+  padding: 12px 14px;
+  border-radius: 14px;
+  background: var(--surface-2);
 }
 
 .cd-ip-label {
   font-size: calc(11.5px * var(--fs));
-  font-weight: 600;
+  font-weight: 500;
   color: var(--text-2);
 }
 
@@ -372,8 +361,8 @@ dialog.cd-dialog[dir="rtl"] .cd-eyebrow {
   max-width: 100%;
   min-height: 36px;
   padding: 5px 10px;
-  border-radius: var(--radius-sm);
-  border: 1px solid var(--border-strong);
+  border-radius: 999px;
+  border: 1px solid var(--border);
   background: var(--surface);
   color: var(--text);
   font-family: var(--font-mono);
@@ -385,13 +374,12 @@ dialog.cd-dialog[dir="rtl"] .cd-eyebrow {
   align-items: center;
   gap: 6px;
   padding: 4px 10px;
-  border-radius: var(--radius-sm);
-  border: 1px solid var(--ws-accent-border, var(--border));
+  border-radius: 999px;
   background: var(--surface);
   color: var(--text);
   font-family: var(--font-mono);
   font-size: calc(12.5px * var(--fs));
-  font-weight: 600;
+  font-weight: 500;
   max-width: 100%;
   overflow-wrap: anywhere;
 }
@@ -417,10 +405,9 @@ dialog.cd-dialog[dir="rtl"] .cd-eyebrow {
 }
 
 .cd-stat {
-  background: var(--bg);
-  border: 1px solid var(--border);
-  border-radius: var(--radius-sm);
-  padding: 8px 10px;
+  background: var(--surface-2);
+  border-radius: 12px;
+  padding: 10px 12px;
   display: flex;
   flex-direction: column;
   gap: 2px;
@@ -430,16 +417,18 @@ dialog.cd-dialog[dir="rtl"] .cd-eyebrow {
 .cd-stat-label {
   font-size: calc(11px * var(--fs));
   color: var(--text-3);
-  font-weight: 600;
+  font-weight: 500;
   overflow-wrap: anywhere;
 }
 
 .cd-stat-value {
-  font-size: calc(16px * var(--fs));
-  font-weight: 700;
+  font-size: var(--fs-lg);
+  font-weight: 500;
   line-height: 1.25;
   color: var(--text);
   font-variant-numeric: tabular-nums;
+  letter-spacing: -0.03em;
+  overflow-wrap: anywhere;
 }
 
 .cd-stat-sub {
@@ -448,9 +437,9 @@ dialog.cd-dialog[dir="rtl"] .cd-eyebrow {
   overflow-wrap: anywhere;
 }
 
-.cd-stat--error .cd-stat-value { color: var(--error); }
-.cd-stat--warn .cd-stat-value { color: var(--warn); }
-.cd-stat--ok .cd-stat-value { color: var(--ok); }
+.cd-stat--error .cd-stat-value { color: var(--error-text); }
+.cd-stat--warn .cd-stat-value { color: var(--warn-text); }
+.cd-stat--ok .cd-stat-value { color: var(--ok-text); }
 
 .cd-filters {
   display: flex;
@@ -465,28 +454,27 @@ dialog.cd-dialog[dir="rtl"] .cd-eyebrow {
   gap: 5px;
   min-height: 32px;
   padding: 4px 10px;
-  border-radius: var(--radius-pill);
-  border: 1px solid var(--border);
-  background: var(--surface);
+  border-radius: 999px;
+  border: 1px solid transparent;
+  background: var(--surface-2);
   color: var(--text-2);
   font: inherit;
   font-size: calc(11.5px * var(--fs));
-  font-weight: 600;
+  font-weight: 500;
   cursor: pointer;
   transition: background var(--dur-fast) var(--ease),
-              border-color var(--dur-fast) var(--ease),
               color var(--dur-fast) var(--ease);
 }
 
 .cd-chip:hover {
-  border-color: var(--ws-accent-border, var(--border-strong));
   color: var(--text);
+  background: var(--surface-hover);
 }
 
 .cd-chip[aria-pressed="true"] {
-  background: var(--accent-weak);
-  border-color: var(--accent);
-  color: var(--accent);
+  background: var(--surface-hover);
+  border-color: var(--text);
+  color: var(--text);
 }
 
 .cd-chip b {
@@ -506,10 +494,9 @@ dialog.cd-dialog[dir="rtl"] .cd-eyebrow {
   align-items: center;
   gap: 4px;
   padding: 2px 7px;
-  border-radius: 6px;
-  border: 1px solid color-mix(in srgb, var(--warn) 32%, var(--border));
-  background: var(--surface);
-  color: var(--text);
+  border-radius: 999px;
+  background: var(--warn-weak);
+  color: var(--warn-text);
   font-size: calc(11px * var(--fs));
   line-height: 1.4;
   overflow-wrap: anywhere;
@@ -535,21 +522,20 @@ dialog.cd-dialog[dir="rtl"] .cd-eyebrow {
 }
 
 .cd-item {
-  background: var(--bg);
-  border: 1px solid var(--border);
-  border-inline-start: 3px solid var(--border-strong);
-  border-radius: var(--radius-sm);
-  padding: 10px 12px;
+  background: var(--surface-2);
+  border-inline-start: 1px solid var(--border-strong);
+  border-radius: 14px;
+  padding: 12px 14px;
   display: flex;
   flex-direction: column;
-  gap: 7px;
+  gap: 10px;
   min-width: 0;
 }
 
 .cd-item--error { border-inline-start-color: var(--error); }
 .cd-item--warn { border-inline-start-color: var(--warn); }
 .cd-item--ok { border-inline-start-color: var(--ok); }
-.cd-item--info { border-inline-start-color: var(--info); }
+.cd-item--info { border-inline-start-color: var(--text-2); }
 
 .cd-item-head {
   display: flex;
@@ -563,7 +549,7 @@ dialog.cd-dialog[dir="rtl"] .cd-eyebrow {
 .cd-domain {
   font-family: var(--font-mono);
   font-size: calc(13px * var(--fs));
-  font-weight: 700;
+  font-weight: 500;
   color: var(--text);
   overflow-wrap: anywhere;
   min-width: 0;
@@ -588,15 +574,13 @@ dialog.cd-dialog[dir="rtl"] .cd-eyebrow {
   flex-direction: column;
   gap: 2px;
   min-width: 0;
-  background: var(--surface);
-  border: 1px solid var(--border);
-  border-radius: 7px;
-  padding: 6px 8px;
+  border-block-start: 1px solid var(--border);
+  padding-block-start: 8px;
 }
 
 .cd-meta-k {
   font-size: calc(10.5px * var(--fs));
-  font-weight: 600;
+  font-weight: 500;
   color: var(--text-3);
 }
 
@@ -612,8 +596,8 @@ dialog.cd-dialog[dir="rtl"] .cd-eyebrow {
 }
 
 .cd-err-text {
-  color: var(--error);
-  font-weight: 700;
+  color: var(--error-text);
+  font-weight: 500;
 }
 
 .cd-item-note {
@@ -626,9 +610,8 @@ dialog.cd-dialog[dir="rtl"] .cd-eyebrow {
 
 .cd-empty {
   padding: 18px 14px;
-  border-radius: var(--radius-md);
-  border: 1px dashed var(--border-strong);
-  background: var(--bg);
+  border-radius: 14px;
+  background: var(--surface-2);
   text-align: center;
   font-size: calc(12.5px * var(--fs));
   color: var(--text-2);
@@ -640,9 +623,8 @@ dialog.cd-dialog[dir="rtl"] .cd-eyebrow {
   align-items: center;
   gap: 10px;
   padding: 16px 14px;
-  border-radius: var(--radius-md);
-  border: 1px solid var(--border);
-  background: var(--bg);
+  border-radius: 14px;
+  background: var(--surface-2);
   font-size: calc(12.5px * var(--fs));
   color: var(--text-2);
 }
@@ -660,7 +642,7 @@ dialog.cd-dialog[dir="rtl"] .cd-eyebrow {
   justify-content: space-between;
   flex-wrap: wrap;
   gap: 8px 12px;
-  padding: 10px 18px;
+  padding: 12px 18px;
   border-block-start: 1px solid var(--border);
   background: var(--surface);
   flex-shrink: 0;
