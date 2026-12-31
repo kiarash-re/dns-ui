@@ -44,7 +44,9 @@ type webServer struct {
 	lns                []net.Listener
 	base               string
 	tls                bool
-	fails              sync.Map // tryKey -> *failCount
+	failsMu            sync.Mutex
+	fails              map[string]*failCount // tryKey -> *failCount (capped at maxFailKeys)
+	failsOverflow      failCount             // bounded fallback bucket when fails is at capacity
 	swept              time.Time
 	totp               sync.Map // admin id -> last two-factor time step used, so a code works once
 	static             fs.FS
@@ -55,7 +57,6 @@ type webServer struct {
 }
 
 type failCount struct {
-	mu    sync.Mutex
 	n     int
 	until time.Time
 	first time.Time
@@ -584,8 +585,11 @@ func adminID(r *http.Request) int64 {
 }
 
 const (
-	maxTries = 5                // sign-in attempts from one address
-	trySpan  = 15 * time.Minute // in this time, and then the address waits as long
+	maxTries              = 5                // sign-in attempts from one address
+	trySpan               = 15 * time.Minute // in this time, and then the address waits as long
+	maxFailKeys           = 8192             // hard cap on tracked pre-auth failure keys
+	failSweepInterval     = time.Minute      // periodic sweep cadence under normal load
+	failFullSweepInterval = 5 * time.Second  // throttled opportunistic sweep when at capacity
 )
 
 // tryKey groups addresses for the attempt limit: one IPv4 address, or a whole IPv6 /64 (one
@@ -599,19 +603,11 @@ func tryKey(ip netip.Addr) string {
 	return ip.String()
 }
 
-// try counts one attempt before the password or token is checked, so requests sent in
-// parallel cannot get past the limit. ok=false: the address is blocked for now.
-func (w *webServer) try(key string) (attempt int, ok bool) {
-	now := time.Now()
-	w.sweepTries(now)
-	v, _ := w.fails.LoadOrStore(key, &failCount{first: now})
-	f := v.(*failCount)
-	f.mu.Lock()
-	defer f.mu.Unlock()
+func consumeFailCount(f *failCount, now time.Time) (attempt int, ok bool) {
 	if now.Before(f.until) {
 		return 0, false
 	}
-	if now.Sub(f.first) > trySpan {
+	if f.first.IsZero() || now.Sub(f.first) > trySpan {
 		f.n, f.first = 0, now
 	}
 	f.n++
@@ -622,44 +618,77 @@ func (w *webServer) try(key string) (attempt int, ok bool) {
 	return f.n, true
 }
 
+// try counts one attempt before the password or token is checked, so requests sent in
+// parallel cannot get past the limit. ok=false: the address is blocked for now.
+func (w *webServer) try(key string) (attempt int, ok bool) {
+	return w.tryAt(key, time.Now())
+}
+
+func (w *webServer) tryAt(key string, now time.Time) (attempt int, ok bool) {
+	w.failsMu.Lock()
+	defer w.failsMu.Unlock()
+	if w.fails == nil {
+		w.fails = make(map[string]*failCount)
+	}
+	if now.Sub(w.swept) > failSweepInterval {
+		w.sweepTriesLocked(now)
+	}
+	f, exists := w.fails[key]
+	if !exists {
+		if len(w.fails) >= maxFailKeys && (w.swept.IsZero() || now.Sub(w.swept) >= failFullSweepInterval) {
+			w.sweepTriesLocked(now)
+		}
+		if len(w.fails) >= maxFailKeys {
+			return consumeFailCount(&w.failsOverflow, now)
+		}
+		f = &failCount{first: now}
+		w.fails[key] = f
+	}
+	return consumeFailCount(f, now)
+}
+
 // tryFailed reports whether this failed attempt used up the address's tries, and blocks it.
 func (w *webServer) tryFailed(key string, attempt int) bool {
+	return w.tryFailedAt(key, attempt, time.Now())
+}
+
+func (w *webServer) tryFailedAt(key string, attempt int, now time.Time) bool {
 	if attempt < maxTries {
 		return false
 	}
-	if v, ok := w.fails.Load(key); ok {
-		f := v.(*failCount)
-		f.mu.Lock()
-		f.n, f.until = 0, time.Now().Add(trySpan)
-		f.mu.Unlock()
+	w.failsMu.Lock()
+	defer w.failsMu.Unlock()
+	if f, ok := w.fails[key]; ok {
+		f.n, f.until = 0, now.Add(trySpan)
+	} else if len(w.fails) >= maxFailKeys {
+		w.failsOverflow.n, w.failsOverflow.until = 0, now.Add(trySpan)
 	}
 	return true
 }
 
 // tryOK forgets the attempts of an address after a success.
-func (w *webServer) tryOK(key string) { w.fails.Delete(key) }
+func (w *webServer) tryOK(key string) {
+	w.failsMu.Lock()
+	delete(w.fails, key)
+	w.failsMu.Unlock()
+}
 
-// sweepTries drops old entries now and then, so the map cannot grow without end.
-func (w *webServer) sweepTries(now time.Time) {
-	w.mu.Lock()
-	due := now.Sub(w.swept) > time.Minute
-	if due {
-		w.swept = now
-	}
-	w.mu.Unlock()
-	if !due {
-		return
-	}
-	w.fails.Range(func(k, v any) bool {
-		f := v.(*failCount)
-		f.mu.Lock()
-		old := now.After(f.until) && now.Sub(f.first) > trySpan
-		f.mu.Unlock()
-		if old {
-			w.fails.Delete(k)
+// failCountLen returns the current number of tracked failure keys (used in tests).
+func (w *webServer) failCountLen() int {
+	w.failsMu.Lock()
+	defer w.failsMu.Unlock()
+	return len(w.fails)
+}
+
+// sweepTriesLocked drops expired entries so the map cannot grow without bound.
+// Caller must hold w.failsMu.
+func (w *webServer) sweepTriesLocked(now time.Time) {
+	for k, f := range w.fails {
+		if now.After(f.until) && now.Sub(f.first) > trySpan {
+			delete(w.fails, k)
 		}
-		return true
-	})
+	}
+	w.swept = now
 }
 
 func (w *webServer) setSession(rw http.ResponseWriter, r *http.Request, adminID int64) error {

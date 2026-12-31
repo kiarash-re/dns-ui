@@ -9,6 +9,7 @@ import (
 	"errors"
 	"html"
 	"io"
+	"mime"
 	"net"
 	"net/http"
 	"net/url"
@@ -82,31 +83,9 @@ var (
 		".lan",
 	}
 
-	packetwayCredentialSubstrings = []string{
-		"authorization:",
-		"bearer ",
-		"basic ",
-		"cookie:",
-		"set-cookie:",
-		"-----begin ",
-		"password=",
-		"passwd=",
-		"secret=",
-		"api_key=",
-		"apikey=",
-		"access_token=",
-		"private_key",
-		"dns-ui_",
-	}
-
-	packetwayAttachmentSubstrings = []string{
-		"data:image/",
-		"data:application/",
-		"data:text/",
-		"data:audio/",
-		"data:video/",
-		";base64,",
-	}
+	packetwayCredentialRe = regexp.MustCompile(`(?i)(?:authorization|(?:set-)?cookie|passw(?:or)?d|secret|(?:api|auth)[_-]?key|(?:access[_-]?)?token)\s*[:=]|(?:bearer|basic)\s+|-----begin |private_key|dns-ui_|://[^/\s?#]+@`)
+	packetwayAttachmentRe = regexp.MustCompile(`(?i)\bdata\s*:\s*(?:[a-z0-9.+-]+/|[;,])|;\s*base64\s*,`)
+	packetwayMarkupRe     = regexp.MustCompile(`(?i)<\s*[a-z/!?]|(?:java|vb)script\s*:`)
 )
 
 type packetwayPublicStore interface {
@@ -389,6 +368,12 @@ func (p *Panel) packetwayPublicStatusGet(w http.ResponseWriter, r *http.Request)
 		writeErr(w, http.StatusNotFound, "public status is disabled")
 		return
 	}
+	// A settings write can revoke publication during either the settings
+	// read or observation collection. Never serve or cache that old snapshot.
+	st := p.publicState()
+	st.mu.Lock()
+	gen := st.cacheGen
+	st.mu.Unlock()
 	cfg, err := stStore.GetPacketwayPublicSettings(r.Context())
 	if err != nil || !cfg.PublishEnabled {
 		p.publicState().purgeCache()
@@ -398,24 +383,23 @@ func (p *Panel) packetwayPublicStatusGet(w http.ResponseWriter, r *http.Request)
 	}
 
 	now := p.publicNow()
-	st := p.publicState()
 	st.mu.Lock()
-	var snap packetwayPublicStatus
-	if st.cached != nil && now.Before(st.cachedExpiry) {
-		snap = *st.cached
+	snap := st.cached
+	if snap == nil || !now.Before(st.cachedExpiry) {
 		st.mu.Unlock()
-	} else {
-		gen := st.cacheGen
-		st.mu.Unlock()
-		snap = p.buildPublicStatusSnapshot(cfg, now)
+		fresh := p.buildPublicStatusSnapshot(cfg, now)
+		snap = &fresh
 		st.mu.Lock()
-		if st.cacheGen == gen {
-			copied := snap
-			st.cached = &copied
-			st.cachedExpiry = snap.ExpiresAt
-		}
-		st.mu.Unlock()
 	}
+	if gen != st.cacheGen {
+		st.mu.Unlock()
+		w.Header().Set("Cache-Control", "no-store")
+		writeErr(w, http.StatusNotFound, "public status is disabled")
+		return
+	}
+	st.cached = snap
+	st.cachedExpiry = snap.ExpiresAt
+	st.mu.Unlock()
 
 	// Keep only the revocable in-process cache. A shared HTTP cache cannot
 	// be purged reliably when the operator disables publication.
@@ -439,6 +423,18 @@ func (p *Panel) buildPublicStatusSnapshot(cfg store.PacketwayPublicSettings, now
 	}
 
 	observations := p.packetwayHealth()
+	// Use the A3 configuration cached by the path monitor that produced
+	// these observations. Several vantage IDs can share one network.
+	st := p.pathState()
+	st.mu.RLock()
+	networks := make(map[string]string, len(st.cfg.Vantages))
+	for _, v := range st.cfg.Vantages {
+		if network := strings.ToLower(strings.TrimSpace(v.Network)); network != "" {
+			networks[strings.TrimSpace(v.ID)] = network
+		}
+	}
+	st.mu.RUnlock()
+
 	// Intermediate DNS and TLS passes cannot mask a failed application check.
 	complete := observations[:0]
 	for _, o := range observations {
@@ -451,7 +447,7 @@ func (p *Panel) buildPublicStatusSnapshot(cfg store.PacketwayPublicSettings, now
 
 	services := make([]packetwayPublicServiceView, 0, len(cfg.Services))
 	for _, svc := range cfg.Services {
-		view, earliestObsExp := evaluatePublicService(svc, observations, now)
+		view, earliestObsExp := evaluatePublicService(svc, observations, networks, now)
 		if !earliestObsExp.IsZero() && earliestObsExp.After(now) && earliestObsExp.Before(expiresAt) {
 			expiresAt = earliestObsExp
 		}
@@ -494,7 +490,7 @@ func (p *Panel) buildPublicStatusSnapshot(cfg store.PacketwayPublicSettings, now
 	}
 }
 
-func evaluatePublicService(svc store.PacketwayPublicService, observations []packetwayHealthObservation, now time.Time) (packetwayPublicServiceView, time.Time) {
+func evaluatePublicService(svc store.PacketwayPublicService, observations []packetwayHealthObservation, networks map[string]string, now time.Time) (packetwayPublicServiceView, time.Time) {
 	groupSet := make(map[int64]bool, len(svc.GroupIDs))
 	for _, gid := range svc.GroupIDs {
 		if gid > 0 {
@@ -513,9 +509,9 @@ func evaluatePublicService(svc store.PacketwayPublicService, observations []pack
 		passCount          int
 		failCount          int
 		unknownCount       int
-		allVantages        = make(map[string]bool)
-		definitiveVantages = make(map[string]bool)
-		failVantages       = make(map[string]bool)
+		allNetworks        = make(map[string]bool)
+		definitiveNetworks = make(map[string]bool)
+		failNetworks       = make(map[string]bool)
 		lastObserved       time.Time
 		earliestExp        time.Time
 	)
@@ -532,7 +528,11 @@ func evaluatePublicService(svc store.PacketwayPublicService, observations []pack
 		if vantage == "" {
 			continue
 		}
-		allVantages[vantage] = true
+		identity := "vantage:" + vantage
+		if network := networks[vantage]; network != "" {
+			identity = "network:" + network
+		}
+		allNetworks[identity] = true
 		if o.ObservedAt.After(lastObserved) {
 			lastObserved = o.ObservedAt.UTC()
 		}
@@ -542,11 +542,11 @@ func evaluatePublicService(svc store.PacketwayPublicService, observations []pack
 		switch o.Outcome {
 		case "pass":
 			passCount++
-			definitiveVantages[vantage] = true
+			definitiveNetworks[identity] = true
 		case "fail":
 			failCount++
-			definitiveVantages[vantage] = true
-			failVantages[vantage] = true
+			definitiveNetworks[identity] = true
+			failNetworks[identity] = true
 		default:
 			unknownCount++
 		}
@@ -554,9 +554,9 @@ func evaluatePublicService(svc store.PacketwayPublicService, observations []pack
 
 	coverage := "none"
 	switch {
-	case len(definitiveVantages) >= 2 && unknownCount == 0 && len(definitiveVantages) == len(allVantages):
+	case len(definitiveNetworks) >= 2 && unknownCount == 0 && len(definitiveNetworks) == len(allNetworks):
 		coverage = "full"
-	case len(definitiveVantages) >= 1:
+	case len(definitiveNetworks) >= 1:
 		coverage = "partial"
 	}
 
@@ -568,7 +568,7 @@ func evaluatePublicService(svc store.PacketwayPublicService, observations []pack
 		state = "healthy"
 	case passCount > 0 && failCount > 0:
 		state = "degraded"
-	case len(failVantages) >= 2 && failCount >= 2:
+	case len(failNetworks) >= 2 && failCount >= 2:
 		state = "down"
 	default:
 		state = "degraded"
@@ -637,14 +637,12 @@ func (p *Panel) packetwayPublicReportSubmit(w http.ResponseWriter, r *http.Reque
 		return
 	}
 
-	ct := strings.ToLower(strings.TrimSpace(r.Header.Get("Content-Type")))
-	if strings.HasPrefix(ct, "multipart/") || strings.HasPrefix(ct, "application/octet-stream") {
-		writeErr(w, http.StatusUnsupportedMediaType, "attachments are not allowed")
-		return
-	}
-	if ct != "" && !strings.HasPrefix(ct, "application/json") {
-		writeErr(w, http.StatusUnsupportedMediaType, "content type must be application/json")
-		return
+	if raw := r.Header.Get("Content-Type"); raw != "" {
+		ct, _, err := mime.ParseMediaType(raw)
+		if err != nil || ct != "application/json" {
+			writeErr(w, http.StatusUnsupportedMediaType, "content type must be application/json")
+			return
+		}
 	}
 
 	now := p.publicNow()
@@ -794,16 +792,22 @@ func (p *Panel) packetwayPublicReportSubmit(w http.ResponseWriter, r *http.Reque
 
 func rejectCredentialsAndAttachments(fields ...string) error {
 	for _, f := range fields {
-		lower := strings.ToLower(f)
-		for _, sub := range packetwayAttachmentSubstrings {
-			if strings.Contains(lower, sub) {
-				return errors.New("attachments are not allowed")
-			}
+		// Inspect the same normalized text that would be stored, including
+		// encoded markup and credentials in pasted URLs.
+		if decoded, err := url.PathUnescape(f); err == nil {
+			f = decoded
 		}
-		for _, sub := range packetwayCredentialSubstrings {
-			if strings.Contains(lower, sub) {
-				return errors.New("credentials are not allowed")
-			}
+		clean, err := sanitizePublicText(html.UnescapeString(f), packetwayPublicMaxReportBytes)
+		if err != nil {
+			return errors.New("invalid report text")
+		}
+		switch {
+		case packetwayMarkupRe.MatchString(clean):
+			return errors.New("markup is not allowed")
+		case packetwayAttachmentRe.MatchString(clean):
+			return errors.New("attachments are not allowed")
+		case packetwayCredentialRe.MatchString(clean):
+			return errors.New("credentials are not allowed")
 		}
 	}
 	return nil

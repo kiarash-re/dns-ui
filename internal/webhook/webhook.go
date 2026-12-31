@@ -17,6 +17,7 @@ import (
 	"log/slog"
 	"net/http"
 	"strconv"
+	"strings"
 	"sync"
 	"time"
 
@@ -25,15 +26,18 @@ import (
 )
 
 const (
-	EventQuotaWarning      = "quota_warning"
-	EventQuotaReached      = "quota_reached"
-	EventExpired           = "expired"
-	EventActivatedFromHold = "activated_from_hold"
-	EventPlanRenewed       = "plan_renewed"
-	EventNodeDown          = "node_down"
-	EventNodeBackOnline    = "node_back_online"
-	EventXrayFailover      = "xray_failover"
-	EventTest              = "test"
+	EventQuotaWarning          = "quota_warning"
+	EventQuotaReached          = "quota_reached"
+	EventExpired               = "expired"
+	EventActivatedFromHold     = "activated_from_hold"
+	EventPlanRenewed           = "plan_renewed"
+	EventNodeDown              = "node_down"
+	EventNodeBackOnline        = "node_back_online"
+	EventXrayFailover          = "xray_failover"
+	EventTest                  = "test"
+	EventCommercialProvisioned = "commercial.client_provisioned"
+	EventCommercialRenewed     = "commercial.client_renewed"
+	EventCommercialIPUpdated   = "commercial.client_ip_updated"
 )
 
 // AllEvents lists all subscribable webhook event names.
@@ -46,6 +50,9 @@ var AllEvents = []string{
 	EventNodeDown,
 	EventNodeBackOnline,
 	EventXrayFailover,
+	EventCommercialProvisioned,
+	EventCommercialRenewed,
+	EventCommercialIPUpdated,
 }
 
 // ValidEvent reports whether ev is a known webhook event (or "*").
@@ -79,6 +86,16 @@ func Verify(secret, timestamp string, body []byte, signature string) bool {
 	return hmac.Equal([]byte(expected), []byte(signature))
 }
 
+// VerifyTimestamped authenticates the body and requires a Unix timestamp within
+// maxSkew of now. Receivers can deduplicate delivery IDs within that window.
+func VerifyTimestamped(body []byte, secret, sigHeader, tsHeader string, now time.Time, maxSkew time.Duration) bool {
+	sec, err := strconv.ParseInt(tsHeader, 10, 64)
+	if err != nil || strings.TrimSpace(secret) == "" || now.Sub(time.Unix(sec, 0)).Abs() > maxSkew {
+		return false
+	}
+	return Verify(secret, tsHeader, body, sigHeader)
+}
+
 type job struct {
 	event string
 	data  map[string]any
@@ -104,7 +121,7 @@ type Dispatcher struct {
 // Option customizes a Dispatcher (primarily for tests).
 type Option func(*Dispatcher)
 
-// WithAllowLoopback permits loopback webhook URLs (for tests or explicitly configured local bots).
+// WithAllowLoopback is for local httptest servers only. Production callers must keep the default.
 func WithAllowLoopback(allow bool) Option {
 	return func(d *Dispatcher) { d.allowLoopback = allow }
 }
@@ -145,15 +162,9 @@ func newHTTPClient(allowLoopback bool) *http.Client {
 	return &http.Client{
 		Timeout:   10 * time.Second,
 		Transport: tr,
-		CheckRedirect: func(req *http.Request, via []*http.Request) error {
-			if len(via) >= 3 {
-				return errors.New("too many webhook redirects")
-			}
-			if _, err := probe.ValidateWebhookURL(req.URL.String(), allowLoopback); err != nil {
-				return err
-			}
-			req.Header.Del("X-DNS-UI-Signature")
-			return nil
+		// A 307/308 can forward the entire event body to another origin.
+		CheckRedirect: func(*http.Request, []*http.Request) error {
+			return http.ErrUseLastResponse
 		},
 	}
 }
@@ -238,6 +249,9 @@ func (d *Dispatcher) worker(ctx context.Context) {
 }
 
 func (d *Dispatcher) deliverWithRetry(ctx context.Context, h *store.Webhook, event string, data map[string]any) {
+	if strings.HasPrefix(event, "commercial.") && strings.TrimSpace(h.Secret) == "" {
+		return
+	}
 	body, deliveryID, err := buildPayload(event, data)
 	if err != nil {
 		return
@@ -259,7 +273,7 @@ func (d *Dispatcher) deliverWithRetry(ctx context.Context, h *store.Webhook, eve
 			return
 		}
 		if attempt == maxAttempts-1 {
-			d.log.Warn("webhook delivery failed", "comp", "webhook", "id", h.ID, "name", h.Name, "event", event, "status", status, "err", err)
+			d.log.Warn("webhook delivery failed", "comp", "webhook", "id", h.ID, "event", event, "status", status, "err", err)
 		}
 	}
 }
@@ -300,7 +314,7 @@ func (d *Dispatcher) sendOnce(ctx context.Context, h *store.Webhook, event, deli
 
 	req, err := http.NewRequestWithContext(reqCtx, http.MethodPost, h.URL, bytes.NewReader(body))
 	if err != nil {
-		return 0, err
+		return 0, errors.New("invalid webhook request")
 	}
 	ts := strconv.FormatInt(time.Now().Unix(), 10)
 	req.Header.Set("Content-Type", "application/json")
@@ -308,12 +322,19 @@ func (d *Dispatcher) sendOnce(ctx context.Context, h *store.Webhook, event, deli
 	req.Header.Set("X-DNS-UI-Event", event)
 	req.Header.Set("X-DNS-UI-Delivery", deliveryID)
 	req.Header.Set("X-DNS-UI-Timestamp", ts)
+	req.Header.Set("X-DNSUI-Timestamp", ts)
 	if h.Secret != "" {
-		req.Header.Set("X-DNS-UI-Signature", Sign(h.Secret, ts, body))
+		sig := Sign(h.Secret, ts, body)
+		req.Header.Set("X-DNS-UI-Signature", sig)
+		req.Header.Set("X-DNSUI-Signature", sig)
 	}
 	resp, err := d.client.Do(req)
 	if err != nil {
-		return 0, err
+		// url.Error includes the URL, which often embeds bot credentials.
+		if reqCtx.Err() != nil {
+			return 0, reqCtx.Err()
+		}
+		return 0, errors.New("webhook transport failed")
 	}
 	defer resp.Body.Close()
 	_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 32<<10))

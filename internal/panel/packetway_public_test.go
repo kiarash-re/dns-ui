@@ -11,6 +11,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/Sir-MmD/dns-ui/internal/probe"
 	"github.com/Sir-MmD/dns-ui/internal/store"
 )
 
@@ -737,15 +738,15 @@ func TestPacketwayB5Acceptance(t *testing.T) {
 		}
 	}
 
-	// 3. Multilingual submission with URL path & query stripping + unsafe markup escaping + duplicate deduplication.
+	// 3. Multilingual submission with URL path & query stripping + deduplication.
 	r1 := submit("203.0.113.10:4000", "application/json", `{
 		"service_id": "gaming",
 		"hostname": "https://Play.Example.COM:443/lobby/42?mode=ranked&lang=fa#top",
 		"symptom": "game_disconnect",
 		"occurred_at": "2026-12-15T13:52:00Z",
-		"isp": "همراه اول <script>alert(1)</script>",
+		"isp": "همراه اول",
 		"device_class": "console",
-		"notes": "پکت‌لاس شدید در سرور <img src=x onerror=alert(1)>"
+		"notes": "پکت‌لاس شدید در سرور"
 	}`)
 	if r1.Code != http.StatusCreated {
 		t.Fatalf("submit 1 failed: %d %s", r1.Code, r1.Body.String())
@@ -1127,5 +1128,96 @@ func TestPacketwayPublicPostgresIntegration(t *testing.T) {
 	}
 	if !strings.Contains(listRec.Body.String(), "site.example.com") || !strings.Contains(listRec.Body.String(), "/api/v1/domains/detail") {
 		t.Fatalf("PG queue missing expected report or M6 link: %s", listRec.Body.String())
+	}
+}
+
+func TestPacketwayPublicRejectsActiveContent(t *testing.T) {
+	now := time.Now().UTC()
+	p, ms := newTestPublicPanel(t, &now)
+	ms.settings.IntakeEnabled = true
+	for i, field := range []string{
+		`"isp":"همراه اول <script>alert(1)</script>"`,
+		`"notes":"<img src=x onerror=alert(1)>"`,
+		`"notes":"&lt;svg/onload=alert(1)&gt;"`,
+		`"notes":"javascript:alert(1)"`,
+		`"notes":"api-key : secret"`,
+		`"notes":"auth_key=secret"`,
+		`"notes":"https://user:pass@example.org"`,
+		`"notes":"data:font/woff,ABCD"`,
+		`"notes":"pass\u0000word=secret"`,
+	} {
+		req := httptest.NewRequest("POST", "/public/reports", strings.NewReader(`{"hostname":"example.org","symptom":"slow",`+field+`}`))
+		req.RemoteAddr = "198.51.100." + itoa(i+1) + ":1234"
+		req.Header.Set("Content-Type", "application/json")
+		rec := httptest.NewRecorder()
+		p.packetwayPublic(rec, req)
+		if rec.Code != 400 {
+			t.Errorf("accepted field %s: %d", field, rec.Code)
+		}
+	}
+	if len(ms.reports) != 0 {
+		t.Fatal("unsafe report persisted")
+	}
+}
+
+func TestPacketwayPublicRevokedDuringSnapshot(t *testing.T) {
+	now := time.Now().UTC()
+	p, ms := newTestPublicPanel(t, &now)
+	ms.settings.PublishEnabled = true
+	p.packetwayObservations = func() []packetwayHealthObservation {
+		// Revoke while an earlier request is collecting observations.
+		rec := httptest.NewRecorder()
+		p.packetwayReports(rec, withAdminCtx(httptest.NewRequest("PUT", "/api/v1/packetway/reports", strings.NewReader(`{"publish_enabled":false}`)), "superadmin", "root"))
+		if rec.Code != 200 {
+			t.Fatal(rec.Body.String())
+		}
+		return nil
+	}
+	for _, path := range []string{"/public/status", "/public", "/public/", "/public/status"} {
+		rec := httptest.NewRecorder()
+		p.packetwayPublic(rec, httptest.NewRequest("GET", path, nil))
+		if rec.Code != 404 || rec.Header().Get("Cache-Control") != "no-store" || p.publicState().cached != nil {
+			t.Errorf("%s returned %d after revocation or retained cache", path, rec.Code)
+		}
+	}
+}
+
+func TestPacketwayPublicReportsRejectNonJSONMediaType(t *testing.T) {
+	now := time.Now().UTC()
+	p, ms := newTestPublicPanel(t, &now)
+	ms.settings.IntakeEnabled = true
+	req := httptest.NewRequest("POST", "/public/reports", strings.NewReader(`{"hostname":"example.org","symptom":"slow"}`))
+	req.Header.Set("Content-Type", "application/jsonp")
+	rec := httptest.NewRecorder()
+	p.packetwayPublic(rec, req)
+	if rec.Code != 415 || len(ms.reports) > 0 {
+		t.Fatalf("invalid media type returned %d", rec.Code)
+	}
+}
+
+func TestPacketwayPublicIndependentNetworks(t *testing.T) {
+	now := time.Now().UTC()
+	p := &Panel{}
+	defer p.ClosePathMonitor()
+	p.packetwayObservations = func() []packetwayHealthObservation {
+		return []packetwayHealthObservation{
+			obs("north", 10, 1, "example.com", "fail", now, now.Add(time.Minute)),
+			obs("south", 10, 2, "example.com", "fail", now, now.Add(time.Minute)),
+		}
+	}
+	cfg := store.PacketwayPublicSettings{Services: []store.PacketwayPublicService{{ID: "video", GroupIDs: []int64{10}}}}
+	for _, tc := range []struct{ north, south, state, coverage string }{
+		{" ISP A ", "isp a", "degraded", "partial"},
+		{"ISP A", "ISP B", "down", "full"},
+		{" ", "", "down", "full"},
+	} {
+		p.cachePathConfig(probe.PathConfig{Enabled: true, Vantages: []probe.PathVantage{
+			{ID: "north", Network: tc.north, Enabled: true},
+			{ID: "south", Network: tc.south, Enabled: true},
+		}})
+		got := p.buildPublicStatusSnapshot(cfg, now).Services[0]
+		if got.State != tc.state || got.Coverage != tc.coverage {
+			t.Errorf("networks %q/%q: got %s/%s, want %s/%s", tc.north, tc.south, got.State, got.Coverage, tc.state, tc.coverage)
+		}
 	}
 }

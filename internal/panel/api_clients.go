@@ -2,14 +2,17 @@ package panel
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"net/http"
 	"net/netip"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
 
 	"github.com/Sir-MmD/dns-ui/internal/config"
+	"github.com/Sir-MmD/dns-ui/internal/dnssrv"
 	"github.com/Sir-MmD/dns-ui/internal/store"
 )
 
@@ -110,8 +113,9 @@ func (w *webServer) getClient(rw http.ResponseWriter, r *http.Request) {
 func (w *webServer) saveClient(rw http.ResponseWriter, r *http.Request) {
 	var in struct {
 		store.Client
-		Enabled    *bool `json:"enabled"`
-		TemplateID int64 `json:"template_id"`
+		OwnerID    json.RawMessage `json:"owner_id"` // omitted preserves ownership, null clears it
+		Enabled    *bool           `json:"enabled"`
+		TemplateID int64           `json:"template_id"`
 	}
 	if err := readJSON(r, &in); err != nil {
 		writeErr(rw, 400, err.Error())
@@ -290,7 +294,26 @@ func (w *webServer) saveClient(rw http.ResponseWriter, r *http.Request) {
 			return
 		}
 	} else if in.OwnerID != nil {
-		c.OwnerID = in.OwnerID
+		var ownerID *int64
+		if err := json.Unmarshal(in.OwnerID, &ownerID); err != nil {
+			writeErr(rw, 400, "invalid owner_id")
+			return
+		}
+		c.OwnerID = ownerID
+	}
+	transferred := existing != nil && ((existing.OwnerID == nil) != (c.OwnerID == nil) ||
+		(existing.OwnerID != nil && c.OwnerID != nil && *existing.OwnerID != *c.OwnerID))
+	if transferred {
+		if c.AuthKey != "" {
+			c.AuthKey = store.RandomAlnum(24)
+		}
+		// A full client PUT can echo the old portal registration alongside
+		// static addresses. Do not silently convert it into a static grant.
+		if ip, err := netip.ParseAddr(existing.AuthIP); err == nil {
+			host := netip.PrefixFrom(ip, ip.BitLen()).String()
+			c.IPs = slices.DeleteFunc(c.IPs, func(s string) bool { return s == ip.String() || s == host })
+		}
+		c.AuthIP = ""
 	}
 	if err := w.p.DB.SaveClient(c); err != nil {
 		if errors.Is(err, store.ErrAddressConflict) || errors.Is(err, store.ErrOwnerQuota) {
@@ -299,6 +322,19 @@ func (w *webServer) saveClient(rw http.ResponseWriter, r *http.Request) {
 		}
 		writeErr(rw, 500, err.Error())
 		return
+	}
+	if transferred && w.p.DNS != nil {
+		// syncClients only updates the IP index when no engine is running.
+		if w.p.Engine == nil {
+			w.p.DNS.UpdateClients([]dnssrv.ClientUpdate{dnsClient(c)}, nil)
+		}
+		// Prune before syncClients rebuilds the engine's merged IP list.
+		keep := make(map[int64]bool)
+		for id := range w.p.DNS.AllLearned() {
+			keep[id] = true
+		}
+		delete(keep, c.ID)
+		w.p.DNS.PruneLearned(keep)
 	}
 	w.p.syncClients(c.ID)
 	ev := "Client changed"

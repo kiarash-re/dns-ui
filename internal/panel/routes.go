@@ -109,7 +109,7 @@ func (w *webServer) routes() []route {
 			Returns: `{"running": true, "since": 1796556000, "stopped": false, "listeners": [...], "queries": 1834420, "cache": 9120}`,
 			h:       withPath("action", action, w.dnsAction)}
 	}
-	return append(append(append(w.packetwayRoutes(), w.wtRoutes()...), w.dualVantageRoutes()...), []route{
+	return append(append(append(append(w.packetwayRoutes(), w.wtRoutes()...), w.dualVantageRoutes()...), w.commercialRoutes()...), []route{
 		// ---- sign in ----
 		{Method: "POST", Path: "/login", Group: "Sign in", Title: "Sign in", Auth: public,
 			Desc:   "Signs in and sets the session cookie, for scripts that prefer a session to a token. Five wrong tries in 15 minutes block the address for 15 minutes. With two-factor sign-in on, the first call without a code answers need_code. Calls with a session cookie (not a token) must also send the header X-DNS-UI: 1 on every request that is not a GET.",

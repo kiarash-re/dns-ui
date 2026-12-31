@@ -1,10 +1,17 @@
 package webhook
 
 import (
+	"bytes"
 	"context"
+	"crypto/hmac"
+	"crypto/sha256"
+	"encoding/hex"
 	"io"
+	"log/slog"
 	"net/http"
 	"net/http/httptest"
+	"strconv"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -113,4 +120,170 @@ func TestEmitRacesCloseWithoutPanic(t *testing.T) {
 	}
 	d.Close()
 	wg.Wait()
+}
+
+func TestWebhookSignedRetries(t *testing.T) {
+	const secret = "shop-signing-secret"
+	var attempts atomic.Int32
+	var deliveries sync.Map
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		body, err := io.ReadAll(r.Body)
+		if err != nil {
+			t.Error(err)
+		}
+		ts := r.Header.Get("X-DNSUI-Timestamp")
+		sec, err := strconv.ParseInt(ts, 10, 64)
+		if err != nil || time.Since(time.Unix(sec, 0)).Abs() > time.Minute {
+			t.Errorf("missing or stale timestamp %q", ts)
+		}
+		mac := hmac.New(sha256.New, []byte(secret))
+		mac.Write(append([]byte(ts+"."), body...))
+		want := "sha256=" + hex.EncodeToString(mac.Sum(nil))
+		if r.Header.Get("X-DNSUI-Signature") != want || r.Header.Get("X-DNS-UI-Signature") != want || r.Header.Get("X-DNS-UI-Timestamp") != ts {
+			t.Error("new and legacy headers must authenticate the same timestamp and exact body")
+		}
+		id := r.Header.Get("X-DNS-UI-Delivery")
+		if id == "" {
+			t.Error("missing delivery ID")
+		}
+		deliveries.Store(id, true)
+		attempts.Add(1)
+		w.WriteHeader(503)
+	}))
+	defer srv.Close()
+	d := New(nil, nil, WithAllowLoopback(true), WithBackoffs([]time.Duration{time.Millisecond, 2 * time.Millisecond}))
+	d.deliverWithRetry(context.Background(), &store.Webhook{URL: srv.URL, Secret: secret}, "commercial.client_renewed", nil)
+	n := 0
+	deliveries.Range(func(_, _ any) bool { n++; return true })
+	if attempts.Load() != 3 || n != 1 {
+		t.Fatalf("got %d attempts for %d deliveries", attempts.Load(), n)
+	}
+}
+
+func TestWebhookRejectsUnsafeTargets(t *testing.T) {
+	d := New(nil, nil)
+	for _, target := range []string{"http://127.9.8.7", "http://[::1]", "http://[::ffff:127.0.0.1]", "https://169.254.169.254", "http://[fe80::1]", "http://10.2.3.4", "https://172.31.0.1", "http://192.168.10.1", "https://[fd00::1]", "file:///etc/hosts", "ftp://example.com"} {
+		if _, err := d.SendTest(context.Background(), &store.Webhook{URL: target}); err == nil {
+			t.Errorf("accepted %s", target)
+		}
+	}
+}
+
+func TestWebhookRedactsTransportErrorsAndLogs(t *testing.T) {
+	const secret = "private-hook-credential"
+	var logs bytes.Buffer
+	srv := httptest.NewServer(http.NotFoundHandler())
+	srv.Close()
+	d := New(nil, slog.New(slog.NewTextHandler(&logs, nil)), WithAllowLoopback(true), WithBackoffs(nil))
+	h := &store.Webhook{URL: srv.URL + "/" + secret + "?token=" + secret, Secret: secret, Name: secret}
+	if _, err := d.SendTest(context.Background(), h); err == nil || strings.Contains(err.Error(), secret) {
+		t.Error("transport error missing or exposed secret")
+	}
+	d.deliverWithRetry(context.Background(), h, EventTest, nil)
+	if logs.Len() == 0 || strings.Contains(logs.String(), secret) {
+		t.Error("delivery log missing or exposed secret")
+	}
+}
+
+func TestWebhookNoRedirectForwarding(t *testing.T) {
+	var hits atomic.Int32
+	dst := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { hits.Add(1) }))
+	defer dst.Close()
+	src := httptest.NewServer(http.RedirectHandler(dst.URL, 307))
+	defer src.Close()
+	d := New(nil, nil, WithAllowLoopback(true))
+	if _, err := d.SendTest(context.Background(), &store.Webhook{URL: src.URL, Secret: "key"}); err == nil || hits.Load() != 0 {
+		t.Fatal("webhook forwarded to redirect target")
+	}
+}
+
+func TestWebhookCommercialSubscriptions(t *testing.T) {
+	for _, event := range []string{"commercial.client_provisioned", "commercial.client_renewed", "commercial.client_ip_updated"} {
+		if !ValidEvent(event) {
+			t.Errorf("cannot subscribe to %s", event)
+		}
+	}
+}
+
+func TestWebhookCommercialRequiresSecret(t *testing.T) {
+	var signed, unsigned, legacy atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("X-DNS-UI-Event") == EventQuotaWarning {
+			legacy.Add(1)
+			return
+		}
+		body, err := io.ReadAll(r.Body)
+		if err != nil || !Verify("secret", r.Header.Get("X-DNS-UI-Timestamp"), body, r.Header.Get("X-DNS-UI-Signature")) {
+			unsigned.Add(1)
+			return
+		}
+		signed.Add(1)
+	}))
+	defer srv.Close()
+	d := New(nil, nil, WithAllowLoopback(true), WithBackoffs(nil))
+	wildcard := &store.Webhook{URL: srv.URL, Enabled: true, Events: []string{"*"}}
+	d.deliverWithRetry(t.Context(), wildcard, EventQuotaWarning, nil)
+	d.deliverWithRetry(t.Context(), wildcard, EventCommercialProvisioned, nil)
+	d.deliverWithRetry(t.Context(), &store.Webhook{URL: srv.URL, Enabled: true, Events: []string{EventCommercialRenewed}}, EventCommercialRenewed, nil)
+	wildcard.Secret = "secret"
+	d.deliverWithRetry(t.Context(), wildcard, EventCommercialProvisioned, nil)
+	if signed.Load() != 1 || unsigned.Load() != 0 || legacy.Load() != 1 {
+		t.Fatalf("signed commercial=%d unsigned commercial=%d legacy=%d", signed.Load(), unsigned.Load(), legacy.Load())
+	}
+}
+
+func TestWebhookVerifyTimestamped(t *testing.T) {
+	now := time.Unix(1700000000, 0)
+	body := []byte(`{"event":"commercial.client_provisioned"}`)
+	for _, tc := range []struct {
+		name, ts string
+		want     bool
+	}{
+		{"fresh", "1700000000", true},
+		{"past boundary", "1699999700", true},
+		{"future boundary", "1700000300", true},
+		{"stale", "1699999699", false},
+		{"future", "1700000301", false},
+		{"malformed", "bad", false},
+		{"absent", "", false},
+	} {
+		sig := Sign("secret", tc.ts, body)
+		if got := VerifyTimestamped(body, "secret", sig, tc.ts, now, 5*time.Minute); got != tc.want {
+			t.Errorf("%s: got %t, want %t", tc.name, got, tc.want)
+		}
+	}
+	if VerifyTimestamped(body, "  ", Sign("  ", "1700000000", body), "1700000000", now, time.Minute) {
+		t.Error("accepted a blank commercial signing secret")
+	}
+	sig := Sign("secret", "1700000000", body)
+	if VerifyTimestamped([]byte("tampered"), "secret", sig, "1700000000", now, time.Minute) ||
+		VerifyTimestamped(body, "secret", sig, "1700000001", now, time.Minute) {
+		t.Error("accepted a modified payload or timestamp")
+	}
+}
+
+func TestWebhookCommercialWildcardDispatch(t *testing.T) {
+	db := store.OpenTestDB(t)
+	var deliveries atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		deliveries.Add(1)
+		body, err := io.ReadAll(r.Body)
+		if err != nil || r.URL.Path != "/signed" || r.Header.Get("X-DNS-UI-Event") != EventCommercialProvisioned ||
+			!VerifyTimestamped(body, "shop-secret", r.Header.Get("X-DNSUI-Signature"), r.Header.Get("X-DNSUI-Timestamp"), time.Now(), time.Minute) {
+			t.Errorf("unexpected or unauthenticated delivery to %s", r.URL.Path)
+		}
+	}))
+	defer srv.Close()
+	for name, secret := range map[string]string{"signed": "shop-secret", "unsigned": "", "blank": "  "} {
+		if err := db.SaveWebhook(&store.Webhook{Name: name, URL: srv.URL + "/" + name, Secret: secret, Enabled: true, Events: []string{"*"}}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	d := New(db, nil, WithAllowLoopback(true), WithBackoffs(nil))
+	d.Start(t.Context())
+	d.Emit(EventCommercialProvisioned, nil)
+	d.Close()
+	if deliveries.Load() != 1 {
+		t.Fatalf("got %d deliveries, want one signed delivery", deliveries.Load())
+	}
 }

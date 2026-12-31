@@ -1,13 +1,9 @@
-// Standalone client IP self-registration PWA (mounted outside the admin panel path).
+// Standalone client connection PWA (mounted outside the admin panel path).
 import { applyI18n, getLang, t, toggleLang } from '../i18n';
 
 const KEY_STORE = 'dns-ui-connect-key';
 
 const $ = <T extends HTMLElement = HTMLElement>(id: string) => document.getElementById(id) as T;
-
-function esc(s: unknown): string {
-  return String(s ?? '').replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;');
-}
 
 function fmtBytes(n: number): string {
   if (!Number.isFinite(n) || n < 0) n = 0;
@@ -40,9 +36,9 @@ async function copyText(text: string): Promise<void> {
   ta.style.opacity = '0';
   document.body.appendChild(ta);
   ta.select();
-  const ok = document.execCommand('copy');
-  ta.remove();
-  if (!ok) window.prompt('Copy to clipboard:', text);
+  try {
+    if (!document.execCommand('copy')) window.prompt(t('common.copy'), text);
+  } finally { ta.remove(); }
 }
 
 interface PortalDNSServer {
@@ -52,6 +48,8 @@ interface PortalDNSServer {
 
 interface PortalStatus {
   name: string;
+  plan?: string;
+  plan_name?: string;
   enabled: boolean;
   blocked: boolean;
   current_ip: string;
@@ -63,6 +61,7 @@ interface PortalStatus {
   limit_gb: number;
   remaining_bytes?: number;
   expires: string;
+  remaining_days?: number | null;
   reset?: string;
   speed_mbps?: number;
   doh_base?: string;
@@ -74,12 +73,16 @@ interface PortalStatus {
   active_devices?: number;
 }
 
-function showMsg(text: string, kind: 'ok' | 'err' | '') {
-  const el = $('p-msg');
-  if (!text) { el.hidden = true; return; }
-  el.textContent = text;
+function showMsg(message = '', kind: 'ok' | 'err' = 'err', el = $('p-msg')) {
+  el.hidden = !message;
+  if (!message) {
+    el.removeAttribute('data-i18n');
+    el.textContent = '';
+    return;
+  }
+  el.setAttribute('data-i18n', message);
+  el.textContent = t(message);
   el.className = 'p-msg ' + kind;
-  el.hidden = false;
 }
 
 class RpcError extends Error {
@@ -87,22 +90,25 @@ class RpcError extends Error {
   constructor(status: number, msg: string) { super(msg); this.status = status; }
 }
 
-async function rpc<T = any>(path: string, key: string): Promise<T> {
+async function post(path: string, key: string, fields: Record<string, string> = {}): Promise<Response> {
   const r = await fetch(path, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json', 'X-DNS-UI': '1' },
-    body: JSON.stringify({ key }),
+    body: JSON.stringify({ ...fields, key }),
   });
-  const txt = await r.text();
-  let data: any = null;
-  try { data = txt ? JSON.parse(txt) : null; } catch { /* ignore */ }
-  if (!r.ok) throw new RpcError(r.status, (data && data.error) || txt || r.statusText);
-  return data as T;
+  if (!r.ok) throw new RpcError(r.status, r.statusText);
+  return r;
+}
+
+async function rpc<T>(path: string, key: string, fields?: Record<string, string>): Promise<T> {
+  return (await post(path, key, fields)).json();
 }
 
 function initTheme() {
-  const dark = window.matchMedia('(prefers-color-scheme: dark)').matches;
-  document.documentElement.setAttribute('data-theme', dark ? 'dark' : 'light');
+  let dark = window.matchMedia('(prefers-color-scheme: dark)').matches;
+  const apply = () => document.documentElement.setAttribute('data-theme', dark ? 'dark' : 'light');
+  apply();
+  $('p-theme').addEventListener('click', () => { dark = !dark; apply(); });
 }
 
 function boot() {
@@ -132,135 +138,11 @@ function boot() {
   // Read key from URL fragment (#<key>), store locally, and strip fragment from address bar.
   let key = '';
   if (location.hash && location.hash.length > 1) {
-    key = decodeURIComponent(location.hash.slice(1)).trim();
+    try { key = decodeURIComponent(location.hash.slice(1)).trim(); } catch { key = ''; }
     try { localStorage.setItem(KEY_STORE, key); } catch { /* ignore */ }
     history.replaceState(null, '', location.pathname);
   } else {
     try { key = localStorage.getItem(KEY_STORE) || ''; } catch { /* ignore */ }
-  }
-
-  let lastStatus: PortalStatus | null = null;
-  let currentDohUrl = '';
-  let currentDotHost = '';
-
-  function showKeyView() {
-    $('v-key').hidden = false;
-    $('v-main').hidden = true;
-    $<HTMLInputElement>('k-in').value = '';
-    $<HTMLInputElement>('k-in').focus();
-  }
-
-  function renderDNSServers(servers: PortalDNSServer[], fallbackIP?: string): string {
-    const list = $('p-dns-list');
-    list.innerHTML = '';
-    const items: PortalDNSServer[] = servers && servers.length
-      ? servers
-      : (fallbackIP ? [{ label: t('portal.primary_dns'), ip: fallbackIP }] : []);
-    const ipsSummary = items.map(s => s.ip).filter(Boolean).slice(0, 2).join(' / ') || t('portal.dns_fallback');
-    if (!items.length) {
-      const empty = document.createElement('div');
-      empty.className = 'p-empty';
-      empty.textContent = t('portal.no_dns_servers');
-      list.appendChild(empty);
-      return ipsSummary;
-    }
-    const makeRow = (label: string, ip: string) => {
-      const row = document.createElement('div');
-      row.className = 'p-row';
-      const lbl = document.createElement('span');
-      lbl.textContent = label;
-      const val = document.createElement('div');
-      val.className = 'p-dns-val';
-      const b = document.createElement('b');
-      b.className = 'ltr';
-      b.textContent = ip;
-      const btn = document.createElement('button');
-      btn.type = 'button';
-      btn.className = 'btn p-copy';
-      btn.textContent = t('common.copy');
-      btn.addEventListener('click', async () => {
-        await copyText(ip);
-        showMsg(t('portal.msg_copied', { label: label + ' (' + ip + ')' }), 'ok');
-      });
-      val.appendChild(b);
-      val.appendChild(btn);
-      row.appendChild(lbl);
-      row.appendChild(val);
-      return row;
-    };
-    for (const srv of items) {
-      const wrap = document.createElement('div');
-      wrap.className = 'p-dns-item';
-      wrap.appendChild(makeRow(srv.label || t('portal.dns_server'), srv.ip));
-      list.appendChild(wrap);
-    }
-    return ipsSummary;
-  }
-
-  function renderPrivateDNS(s: PortalStatus) {
-    const sec = $('p-priv-sec');
-    const hasDoh = !!(s.doh_enabled && s.doh_base);
-    const hasDot = !!(s.dot_enabled && s.dot_domain);
-    const hasMc = !!s.mobileconfig_available;
-    if (!hasDoh && !hasDot) {
-      sec.hidden = true;
-      currentDohUrl = '';
-      currentDotHost = '';
-      return;
-    }
-    sec.hidden = false;
-
-    const dohRow = $('p-doh-row');
-    if (hasDoh && s.doh_base) {
-      const base = s.doh_base.replace(/\/+$/, '');
-      currentDohUrl = base + '/' + encodeURIComponent(key);
-      $('p-doh-val').textContent = currentDohUrl;
-      dohRow.hidden = false;
-    } else {
-      currentDohUrl = '';
-      dohRow.hidden = true;
-    }
-
-    const dotRow = $('p-dot-row');
-    if (hasDot && s.dot_domain) {
-      currentDotHost = key.toLowerCase() + '.' + s.dot_domain.replace(/^\.+/, '');
-      $('p-dot-val').textContent = currentDotHost;
-      dotRow.hidden = false;
-    } else {
-      currentDotHost = '';
-      dotRow.hidden = true;
-    }
-
-    const mcWrap = $('p-mc-wrap');
-    const mcBtn = $<HTMLAnchorElement>('p-mc-btn');
-    if (hasMc) {
-      mcBtn.href = 'api/profile.mobileconfig?key=' + encodeURIComponent(key);
-      mcWrap.hidden = false;
-      mcWrap.style.display = 'flex';
-    } else {
-      mcWrap.hidden = true;
-      mcWrap.style.display = 'none';
-    }
-  }
-
-  function renderGuides(s: PortalStatus, ipsSummary: string) {
-    const body = $('p-guides-body');
-    const dnsCode = '<code class="ltr">' + esc(ipsSummary) + '</code>';
-    const dotCode = currentDotHost ? '<code class="ltr">' + esc(currentDotHost) + '</code>' : '';
-    const iosText = s.mobileconfig_available
-      ? t('portal.guide_ios_profile_body', { dns: '__DNS__' }).replace('__DNS__', dnsCode)
-      : t('portal.guide_ios_body', { dns: '__DNS__' }).replace('__DNS__', dnsCode);
-    const androidText = dotCode
-      ? t('portal.guide_android_dot_body', { dot: '__DOT__', dns: '__DNS__' }).replace('__DOT__', dotCode).replace('__DNS__', dnsCode)
-      : t('portal.guide_android_body', { dns: '__DNS__' }).replace('__DNS__', dnsCode);
-    const winText = t('portal.guide_win_body', { dns: '__DNS__' }).replace('__DNS__', dnsCode);
-    const consoleText = t('portal.guide_console_body', { dns: '__DNS__' }).replace('__DNS__', dnsCode);
-
-    body.innerHTML = ''
-      + '<div class="p-guide"><b>' + esc(t('portal.guide_ios_title')) + '</b><p>' + iosText + '</p></div>'
-      + '<div class="p-guide"><b>' + esc(t('portal.guide_android_title')) + '</b><p>' + androidText + '</p></div>'
-      + '<div class="p-guide"><b>' + esc(t('portal.guide_win_title')) + '</b><p>' + winText + '</p></div>'
-      + '<div class="p-guide"><b>' + esc(t('portal.guide_console_title')) + '</b><p>' + consoleText + '</p></div>';
   }
 
   function renderQuota(s: PortalStatus) {
@@ -282,13 +164,11 @@ function boot() {
       fill.style.width = pct.toFixed(1) + '%';
       fill.className = 'p-bar-fill' + (pct >= 95 ? ' err' : pct >= 80 ? ' warn' : '');
       barWrap.hidden = false;
-      barWrap.style.display = 'flex';
       resetRow.hidden = false;
       $('p-reset').textContent = fmtReset(s.reset || 'never');
     } else {
       $('p-use').textContent = t('portal.used_unlimited', { used: fmtBytes(used) });
       barWrap.hidden = true;
-      barWrap.style.display = 'none';
       resetRow.hidden = true;
     }
     if (s.speed_mbps && s.speed_mbps > 0) {
@@ -298,133 +178,398 @@ function boot() {
       speedRow.hidden = true;
     }
     $('p-exp').textContent = s.expires || t('common.never');
+    const days = s.remaining_days;
+    const remaining = $('p-days');
+    if (typeof days === 'number' && Number.isInteger(days) && days >= 0) {
+      remaining.textContent = days === 0 ? t('portal.expired') :
+        t(days === 1 ? 'portal.day_left' : 'portal.days_left', { days: days.toLocaleString(getLang()) });
+      remaining.hidden = false;
+    } else {
+      remaining.textContent = '';
+      remaining.hidden = true;
+    }
   }
 
-  let accountDisabled = false;
-  let authenticated = false;
+  let account: PortalStatus | null = null;
+  let registering = false;
+  let session = 0;
+  let checkId = 0;
+  let lastCheck: PortalCheckResult | null = null;
+  const checkButton = $<HTMLButtonElement>('p-check');
+  const register = $<HTMLButtonElement>('p-reg-btn');
+  const profile = $<HTMLButtonElement>('p-mc-btn');
+  const send = $<HTMLButtonElement>('p-report-submit');
+  const report = $<HTMLFormElement>('p-report-form');
+  let platform: Platform = 'windows';
+  let servers: PortalDNSServer[] = [];
+
+  function renderCheck() {
+    const badge = $('p-badge');
+    const hints = $('p-hints');
+    const result = lastCheck;
+    hints.textContent = '';
+    hints.hidden = true;
+    $('p-checked').textContent = '';
+    $('p-signals').hidden = !result;
+    if (!result) {
+      badge.className = 'p-badge warn';
+      badge.textContent = t(checkButton.disabled ? 'portal.checking' : 'portal.unavailable');
+      return;
+    }
+    const [label, tone] = states[result.status];
+    badge.className = 'p-badge ' + tone;
+    badge.textContent = t(label);
+    const signal = (id: string, name: string, active: boolean, value?: string) => {
+      const el = $(id);
+      el.className = active ? 'signal ok' : 'signal';
+      el.textContent = name + ' · ' + t(active ? 'portal.active' : 'portal.inactive');
+      if (active && value) {
+        const node = document.createElement('bdi');
+        node.dir = 'ltr';
+        node.textContent = value;
+        el.appendChild(node);
+      }
+    };
+    signal('p-resolver', t('portal.resolver'), result.dns_active, result.resolver_label);
+    signal('p-edge', t('portal.edge'), result.edge_active, result.edge_label);
+    signal('p-match', t('portal.registered_ip'), result.ip_matched);
+    const time = new Date(result.checked_at).toLocaleTimeString(getLang() === 'fa' ? 'fa-IR' : 'en-US');
+    $('p-checked').textContent = t('portal.checked', { time });
+    for (const code of result.hints || []) {
+      const message = hintKeys.get(code);
+      if (!message) continue;
+      const item = document.createElement('li');
+      item.textContent = t(message);
+      hints.appendChild(item);
+      hints.hidden = false;
+    }
+  }
+
+  async function check() {
+    const id = ++checkId;
+    checkButton.disabled = true;
+    lastCheck = null;
+    renderCheck();
+    try {
+      const result = await rpc<PortalCheckResult>('api/check', key);
+      if (id === checkId && Object.prototype.hasOwnProperty.call(states, result.status)) lastCheck = result;
+    } catch { /* Diagnostics can fail independently of the account request. */ }
+    if (id !== checkId) return;
+    checkButton.disabled = false;
+    renderCheck();
+  }
+  checkButton.addEventListener('click', check);
+
+  function renderGuide() {
+    if (!account) return;
+    for (const device of platforms) {
+      $('p-guide-' + device).setAttribute('aria-pressed', String(device === platform));
+    }
+    const apple = (platform === 'ios' || platform === 'macos') &&
+      account.enabled && !account.blocked && !!account.mobileconfig_available;
+    $('p-mc-wrap').hidden = !apple;
+    let guide = guides[platform];
+    if (platform === 'ios' && apple) guide = 'portal.guide_ios_profile_body';
+    if (platform === 'android' && $('p-dot-val').textContent) guide = 'portal.guide_android_dot_body';
+    const ips = servers.map(server => server.ip);
+    const command = routerCommand(platform, ips);
+    $('p-command').textContent = command;
+    $('p-command-wrap').hidden = !command;
+    $('p-guide-text').textContent = !ips.length && (platform === 'mikrotik' || platform === 'openwrt')
+      ? t('portal.no_dns_servers') : t(guide);
+  }
+
+  for (const device of platforms) {
+    $('p-guide-' + device).addEventListener('click', () => { platform = device; renderGuide(); });
+  }
+
+  profile.addEventListener('click', async () => {
+    if (profile.disabled || !account || $('p-mc-wrap').hidden) return;
+    const id = session;
+    profile.disabled = true;
+    showMsg();
+    try {
+      const response = await post('api/profile.mobileconfig', key);
+      const blob = await response.blob();
+      if (session !== id || !account.enabled || account.blocked || !account.mobileconfig_available) return;
+      const link = document.createElement('a');
+      const url = URL.createObjectURL(blob);
+      try {
+        link.href = url;
+        link.download = 'dns-ui-dns.mobileconfig';
+        document.body.appendChild(link);
+        link.click();
+      } finally {
+        link.remove();
+        // Give the browser time to start reading the profile before releasing it.
+        window.setTimeout(() => URL.revokeObjectURL(url), 1000);
+      }
+    } catch {
+      if (session === id) showMsg('portal.mobileconfig_error');
+    } finally {
+      if (session === id) profile.disabled = false;
+    }
+  });
+
+  function enableCopy(button: HTMLElement, value: HTMLElement) {
+    button.addEventListener('click', async () => {
+      const text = value.textContent;
+      if (!text) return;
+      await copyText(text);
+      button.textContent = t('common.copied');
+      window.setTimeout(() => { button.textContent = t('common.copy'); }, 1600);
+    });
+  }
+  enableCopy($('p-command-copy'), $('p-command'));
+  enableCopy($('p-doh-copy'), $('p-doh-val'));
+  enableCopy($('p-dot-copy'), $('p-dot-val'));
+
+  function renderDNS(s: PortalStatus) {
+    servers = (s.dns_servers || []).filter(server => isIP(server.ip));
+    if (!servers.length && s.dns_server && isIP(s.dns_server)) servers = [{ ip: s.dns_server, label: '' }];
+    const list = $('p-dns-list');
+    list.textContent = servers.length ? '' : t('portal.no_dns_servers');
+    servers.forEach((server, index) => {
+      const row = document.createElement('div');
+      row.className = 'readout';
+      const data = document.createElement('div');
+      const label = document.createElement('small');
+      label.textContent = index === 0 ? t('portal.primary_dns') : index === 1 ? t('portal.secondary_dns')
+        : server.label || t('portal.dns_server');
+      const code = document.createElement('code');
+      code.dir = 'ltr';
+      code.textContent = server.ip;
+      const button = document.createElement('button');
+      button.className = 'btn';
+      button.textContent = t('common.copy');
+      enableCopy(button, code);
+      data.appendChild(label);
+      data.appendChild(code);
+      row.appendChild(data);
+      row.appendChild(button);
+      list.appendChild(row);
+    });
+    const doh = s.doh_enabled && s.doh_base ? s.doh_base.replace(/\/+$/, '') + '/' + encodeURIComponent(key) : '';
+    const dot = s.dot_enabled && s.dot_domain ? key.toLowerCase() + '.' + s.dot_domain.replace(/^\.+/, '') : '';
+    $('p-doh-val').textContent = doh;
+    $('p-dot-val').textContent = dot;
+    $('p-doh-row').hidden = !doh;
+    $('p-dot-row').hidden = !dot;
+    $('p-priv-sec').hidden = !doh && !dot;
+    renderGuide();
+  }
 
   function renderStatus(s: PortalStatus) {
-    lastStatus = s;
     $('p-name').textContent = s.name;
-    $('p-cur').textContent = s.current_ip || '-';
+    $('p-plan').textContent = s.plan_name || s.plan || '';
+    $('p-plan-row').hidden = !$('p-plan').textContent;
+    $('p-cur').textContent = s.current_ip || '—';
     $('p-reg').textContent = s.registered_ip || t('portal.not_registered');
-
-    const devRow = $('p-dev-row');
-    if (typeof s.max_devices === 'number' && s.max_devices > 0) {
-      devRow.hidden = false;
-      $('p-dev').textContent = t('portal.devices_value', {
-        active: s.active_devices ?? 0,
-        max: s.max_devices,
-      });
-    } else {
-      devRow.hidden = true;
-    }
-
-    const ipsSummary = renderDNSServers(s.dns_servers || [], s.dns_server);
-    renderPrivateDNS(s);
-    renderGuides(s, ipsSummary);
+    $('p-dev-row').hidden = !s.max_devices || s.max_devices <= 0;
+    $('p-dev').textContent = t('portal.devices_value', { active: s.active_devices ?? 0, max: s.max_devices ?? 0 });
+    $('p-disabled').hidden = s.enabled && !s.blocked;
+    register.disabled = !s.enabled || s.blocked || registering;
+    renderDNS(s);
     renderQuota(s);
-
-    const badge = $('p-badge');
-    const btn = $<HTMLButtonElement>('p-reg-btn');
-    if (!s.enabled || s.blocked) {
-      accountDisabled = true;
-      badge.className = 'p-badge err';
-      badge.textContent = t('portal.status_disabled');
-      btn.disabled = true;
-    } else if (s.matched) {
-      accountDisabled = false;
-      badge.className = 'p-badge ok';
-      badge.textContent = t('portal.status_connected');
-      btn.disabled = false;
-      btn.textContent = t('portal.btn_reregister');
-    } else {
-      accountDisabled = false;
-      badge.className = 'p-badge warn';
-      badge.textContent = t('portal.status_changed');
-      btn.disabled = false;
-      btn.textContent = t('portal.btn_register_current');
-    }
   }
 
-  async function refresh(keepMsg = false) {
-    if (!key) { authenticated = false; lastStatus = null; showKeyView(); return; }
-    if (!keepMsg) showMsg('', '');
+  function resetReport() {
+    report.reset();
+    $('p-reported').hidden = true;
+    $('p-receipt').textContent = '';
+    showMsg('', 'err', $('p-report-error'));
+    $<HTMLDetailsElement>('p-report').open = false;
+    send.disabled = false;
+  }
+
+  function showKeyView() {
+    session++;
+    checkId++;
+    account = null;
+    lastCheck = null;
+    registering = false;
+    platform = 'windows';
+    $('v-key').hidden = false;
+    $('v-main').hidden = true;
+    $('p-dot-val').textContent = '';
+    $('p-doh-val').textContent = '';
+    profile.disabled = false;
+    resetReport();
+    $<HTMLInputElement>('k-in').value = '';
+    $('k-in').focus();
+  }
+
+  async function refresh() {
+    if (!key) { showKeyView(); return; }
+    const id = session;
+    showMsg();
+    const go = $<HTMLButtonElement>('k-go');
+    go.disabled = true;
     try {
-      const s = await rpc<PortalStatus>('api/status', key);
-      authenticated = true;
+      const status = await rpc<PortalStatus>('api/status', key);
+      if (session !== id) return;
+      account = status;
       $('v-key').hidden = true;
+      $<HTMLInputElement>('k-in').value = '';
       $('v-main').hidden = false;
-      renderStatus(s);
-    } catch (e: any) {
-      const msg = e && e.message ? e.message : String(e);
-      showMsg(msg, 'err');
-      const authErr = e instanceof RpcError && (e.status === 401 || e.status === 403 || e.status === 404);
-      if (!authenticated || authErr) {
-        authenticated = false;
-        lastStatus = null;
-        showKeyView();
-      }
-    }
+      renderStatus(status);
+      void check();
+    } catch (e) {
+      if (session !== id) return;
+      showMsg('portal.status_error');
+      if (!account || (e instanceof RpcError && [401, 403, 404].includes(e.status))) showKeyView();
+    } finally { go.disabled = false; }
   }
 
   langBtn.addEventListener('click', () => {
     toggleLang();
     syncLangBtn();
-    applyI18n();
-    if (lastStatus) renderStatus(lastStatus);
+    if (account) { renderStatus(account); renderCheck(); }
   });
 
-  $('p-doh-copy').addEventListener('click', async () => {
-    if (!currentDohUrl) return;
-    await copyText(currentDohUrl);
-    showMsg(t('portal.msg_copied', { label: t('portal.doh_url') }), 'ok');
+  $('v-key').addEventListener('submit', event => {
+    event.preventDefault();
+    const value = $<HTMLInputElement>('k-in').value.trim();
+    if (!value) return;
+    key = value;
+    session++;
+    try { localStorage.setItem(KEY_STORE, key); } catch { /* private mode */ }
+    void refresh();
   });
 
-  $('p-dot-copy').addEventListener('click', async () => {
-    if (!currentDotHost) return;
-    await copyText(currentDotHost);
-    showMsg(t('portal.msg_copied', { label: t('portal.dot_host') }), 'ok');
-  });
-
-  $('k-go').addEventListener('click', () => {
-    const v = $<HTMLInputElement>('k-in').value.trim();
-    if (!v) return;
-    key = v;
-    try { localStorage.setItem(KEY_STORE, key); } catch { /* ignore */ }
-    refresh();
-  });
-  $<HTMLInputElement>('k-in').addEventListener('keydown', e => {
-    if (e.key === 'Enter') $('k-go').click();
-  });
-
-  $('p-reg-btn').addEventListener('click', async () => {
-    const btn = $<HTMLButtonElement>('p-reg-btn');
-    btn.disabled = true;
-    showMsg('', '');
+  register.addEventListener('click', async () => {
+    const id = session;
+    registering = register.disabled = true;
+    showMsg();
     try {
-      const r = await rpc<{ registered_ip: string }>('api/register', key);
-      await refresh(true);
-      showMsg(t('portal.msg_registered', { ip: r.registered_ip }), 'ok');
-    } catch (e: any) {
-      showMsg(e && e.message ? e.message : String(e), 'err');
+      await rpc('api/register', key);
+      if (session !== id) return;
+      await refresh();
+      if (session === id && $('p-msg').hidden) showMsg('portal.registered', 'ok');
+    } catch {
+      if (session === id) showMsg('portal.register_error');
     } finally {
-      if (!accountDisabled) btn.disabled = false;
+      if (session === id) {
+        registering = false;
+        register.disabled = !account?.enabled || account.blocked;
+      }
     }
   });
 
-  $('p-refresh').addEventListener('click', () => refresh());
-  $('p-forget').addEventListener('click', () => {
-    key = '';
-    authenticated = false;
-    accountDisabled = false;
-    lastStatus = null;
-    try { localStorage.removeItem(KEY_STORE); } catch { /* ignore */ }
-    showMsg('', '');
-    showKeyView();
+  report.addEventListener('submit', async event => {
+    event.preventDefault();
+    if (send.disabled || !account) return;
+    const id = session;
+    const error = $('p-report-error');
+    error.hidden = true;
+    $('p-reported').hidden = true;
+    const domain = $<HTMLInputElement>('p-domain').value.trim().toLowerCase();
+    const symptom = $<HTMLSelectElement>('p-symptom').value;
+    const device = $<HTMLSelectElement>('p-device').value;
+    const note = $<HTMLTextAreaElement>('p-note').value.trim();
+    if (!validDomain(domain)) return showMsg('portal.invalid_domain', 'err', error);
+    if (!symptom || !device || note.length > 400 || note.includes(key)) {
+      return showMsg('portal.invalid_report', 'err', error);
+    }
+    send.disabled = true;
+    try {
+      const result = await rpc<PortalReportResponse>('api/report', key, { domain, symptom, device, note });
+      if (id !== session) return;
+      if (!result.receipt) throw new Error();
+      report.reset();
+      $('p-receipt').textContent = result.receipt;
+      $('p-reported').hidden = false;
+    } catch (e) {
+      if (id !== session) return;
+      showMsg(e instanceof RpcError && e.status === 429 ? 'portal.rate_limit' : 'portal.report_error', 'err', error);
+    } finally {
+      if (session === id) send.disabled = false;
+    }
   });
 
-  refresh();
+  $('p-refresh').addEventListener('click', refresh);
+  $('p-forget').addEventListener('click', () => {
+    key = '';
+    try { localStorage.removeItem(KEY_STORE); } catch { /* private mode */ }
+    showMsg();
+    showKeyView();
+  });
+  void refresh();
+}
+
+interface PortalCheckResult {
+  status: 'connected' | 'partial' | 'not_detected';
+  ip_matched: boolean;
+  dns_active: boolean;
+  edge_active: boolean;
+  resolver_label?: string;
+  edge_label?: string;
+  checked_at: number;
+  hints: string[];
+}
+
+interface PortalReportResponse {
+  receipt: string;
+  status: string;
+  domain: string;
+  deduplicated?: boolean;
+}
+
+const states = {
+  connected: ['portal.connected', 'ok'],
+  partial: ['portal.partial', 'warn'],
+  not_detected: ['portal.not_detected', 'err'],
+};
+const hintKeys = new Map([
+  ['ip_not_registered', 'portal.hint_ip'],
+  ['no_recent_dns_queries', 'portal.hint_dns'],
+  ['dns_active_no_proxied_traffic', 'portal.hint_edge'],
+  ['account_disabled', 'portal.hint_disabled'],
+  ['account_expired', 'portal.hint_expired'],
+  ['quota_exceeded', 'portal.hint_quota'],
+  ['all_good', 'portal.hint_ok'],
+]);
+
+const platforms = ['windows', 'macos', 'android', 'ios', 'ps5', 'xbox', 'mikrotik', 'openwrt'] as const;
+type Platform = typeof platforms[number];
+const guides: Record<Platform, string> = {
+  windows: 'portal.guide_win_body',
+  macos: 'portal.guide_macos_body',
+  android: 'portal.guide_android_body',
+  ios: 'portal.guide_ios_body',
+  ps5: 'portal.guide_ps5_body',
+  xbox: 'portal.guide_xbox_body',
+  mikrotik: 'portal.guide_mikrotik_body',
+  openwrt: 'portal.guide_openwrt_body',
+};
+
+// Only literal IPs may become part of a command copied into a router shell.
+function isIP(ip: string): boolean {
+  if (!/^[\da-f:.]+$/i.test(ip)) return false;
+  try {
+    if (ip.includes(':')) return !!new URL('http://[' + ip + ']/').hostname;
+    return /^\d+(?:\.\d+){3}$/.test(ip) && new URL('http://' + ip).hostname === ip;
+  } catch { return false; }
+}
+
+function routerCommand(platform: Platform, ips: string[]): string {
+  if (!ips.length) return '';
+  if (platform === 'mikrotik') return '/ip dns set servers=' + ips.join(',');
+  if (platform === 'openwrt') return [
+    "uci set network.wan.peerdns='0'",
+    'uci -q delete network.wan.dns',
+    ...ips.map(ip => "uci add_list network.wan.dns='" + ip + "'"),
+    'uci commit network',
+    '/etc/init.d/network reload',
+  ].join('\n');
+  return '';
+}
+
+function validDomain(domain: string): boolean {
+  const labels = domain.split('.');
+  return domain.length <= 253 && labels.length >= 2 &&
+    !/\.(?:\d+|localhost|local|internal|onion|arpa|lan)$/.test(domain) &&
+    labels.every(label => /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/.test(label));
 }
 
 if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', boot);

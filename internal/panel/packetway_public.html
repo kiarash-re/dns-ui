@@ -7,192 +7,171 @@
 <title>{{PAGE_TITLE}}</title>
 <style>
 :root {
-  color-scheme: light dark;
-  --bg: #f6f7f9;
-  --surface: #ffffff;
-  --border: #d8dee6;
-  --text: #151922;
-  --muted: #596373;
-  --accent: #1d4ed8;
-  --ok-bg: #e7f6ec;
-  --ok-fg: #146c37;
-  --warn-bg: #fef4dd;
-  --warn-fg: #8f5300;
-  --down-bg: #fde8e8;
-  --down-fg: #a61b1b;
-  --unk-bg: #edf0f4;
-  --unk-fg: #4b5563;
-  --radius: 10px;
+  color-scheme: light;
+  --bg: #efeeeb;
+  --surface: #fff;
+  --surface-2: #f5f4f1;
+  --border: #e8e6e1;
+  --strong: #d3d0c9;
+  --text: #17171a;
+  --muted: #5d5d65;
+  --accent: #17171a;
+  --on-accent: #fff;
+  --ok-bg: #ddf3e7;
+  --ok-fg: #0b6b40;
+  --warn-bg: #fbe8dc;
+  --warn-fg: #a1430c;
+  --down-bg: #fbe1e2;
+  --down-fg: #a8242a;
+  --radius: 20px;
+  --mono: "Geist Mono", ui-monospace, Menlo, monospace;
 }
 @media (prefers-color-scheme: dark) {
   :root {
-    --bg: #0f131a;
-    --surface: #171d27;
-    --border: #2a3342;
-    --text: #eef2f7;
-    --muted: #9aa6b8;
-    --accent: #60a5fa;
-    --ok-bg: #113221;
-    --ok-fg: #7ae2a6;
-    --warn-bg: #3b2a0b;
-    --warn-fg: #fcd37b;
-    --down-bg: #3d1417;
-    --down-fg: #fca5a5;
-    --unk-bg: #232a36;
-    --unk-fg: #cbd5e1;
+    color-scheme: dark;
+    --bg: #0a0a0b;
+    --surface: #141416;
+    --surface-2: #1b1b1e;
+    --border: #232327;
+    --strong: #33333a;
+    --text: #f3f3f4;
+    --muted: #a4a4ad;
+    --accent: #f3f3f4;
+    --on-accent: #0a0a0b;
+    --ok-bg: #14281c;
+    --ok-fg: #7ff0b2;
+    --warn-bg: #2d1d12;
+    --warn-fg: #ffb184;
+    --down-bg: #2e1517;
+    --down-fg: #ff9a9d;
   }
 }
 * { box-sizing: border-box; }
 body {
   margin: 0;
-  font-family: system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", Tahoma, sans-serif;
+  font: 14px/1.55 "Geist", "Vazirmatn UI NL", system-ui, Tahoma, sans-serif;
   background: var(--bg);
   color: var(--text);
-  line-height: 1.55;
+  overflow-wrap: anywhere;
+  -webkit-font-smoothing: antialiased;
 }
+:lang(fa) body { font-family: "Vazirmatn UI NL", "Geist", Tahoma, sans-serif; line-height: 1.8; }
 .skip-link {
   position: absolute;
   inset-inline-start: 1rem;
-  top: -3rem;
+  top: -4rem;
   background: var(--accent);
-  color: #fff;
+  color: var(--on-accent);
   padding: .5rem .9rem;
-  border-radius: 6px;
+  border-radius: 999px;
   text-decoration: none;
 }
 .skip-link:focus { top: 1rem; }
-.wrap {
-  max-width: 980px;
-  margin: 0 auto;
-  padding: 1.5rem 1rem 3rem;
-}
-header {
+.wrap { max-width: 1100px; margin: auto; padding: clamp(20px,4vw,48px) 20px 48px; }
+header, .banner, .service-item, .toolbar {
   display: flex;
   flex-wrap: wrap;
   align-items: center;
   justify-content: space-between;
-  gap: 1rem;
-  margin-bottom: 1.25rem;
+  gap: 12px;
 }
-h1 { margin: 0; font-size: 1.5rem; }
-h2 { margin: 0 0 .75rem; font-size: 1.1rem; }
-.toolbar { display: flex; align-items: center; gap: .6rem; }
-button, input, select, textarea {
-  font: inherit;
-  color: inherit;
-}
+header { margin-bottom: 24px; }
+h1, h2 { margin: 0; font-weight: 600; line-height: 1.25; }
+h1 { font-size: clamp(26px,3vw,36px); margin-bottom: 5px; }
+h2 { font-size: 20px; margin-bottom: 16px; }
+:lang(en):is(h1,h2) { letter-spacing: -.035em; }
+.toolbar { gap: 8px; }
+button, input, select, textarea { font: inherit; color: inherit; }
 .btn {
   background: var(--surface);
   border: 1px solid var(--border);
-  border-radius: 8px;
-  padding: .45rem .85rem;
+  border-radius: 999px;
+  min-height: 40px;
+  padding: 8px 16px;
+  font-size: 13px;
+  font-weight: 550;
   cursor: pointer;
 }
-.btn-primary {
+.btn:hover { background: var(--surface-2); }
+.btn-primary, .btn-primary:hover {
   background: var(--accent);
   border-color: var(--accent);
-  color: #fff;
-  font-weight: 600;
+  color: var(--on-accent);
+  width: 100%;
 }
-.btn:focus-visible, input:focus-visible, select:focus-visible, textarea:focus-visible {
-  outline: 2px solid var(--accent);
-  outline-offset: 2px;
-}
-.banner {
+.btn-primary:hover { opacity: .88; }
+:focus-visible { outline: 2px solid var(--accent); outline-offset: 3px; }
+.banner, .card {
   background: var(--surface);
   border: 1px solid var(--border);
   border-radius: var(--radius);
-  padding: 1rem 1.2rem;
-  margin-bottom: 1.25rem;
-  display: flex;
-  flex-wrap: wrap;
-  align-items: center;
-  justify-content: space-between;
-  gap: .75rem;
+  padding: clamp(18px,3vw,28px);
 }
+.banner { margin-bottom: 18px; }
+#overall-label { font-weight: 600; font-size: 18px; }
+#expiry-countdown, #snapshot-timestamps { font-variant-numeric: tabular-nums; }
+#overall-badge { font-size: 16px; padding: 8px 16px; }
 .stale-alert {
   background: var(--warn-bg);
   color: var(--warn-fg);
   border: 1px solid currentColor;
   border-radius: var(--radius);
-  padding: .85rem 1rem;
-  margin-bottom: 1.25rem;
+  padding: 14px 18px;
+  margin-bottom: 18px;
   font-weight: 600;
 }
-.grid {
-  display: grid;
-  grid-template-columns: 1fr;
-  gap: 1.25rem;
+.grid { display: grid; grid-template-columns: minmax(0,1fr); gap: 18px; }
+@media (min-width: 840px) {
+  .grid.with-intake { grid-template-columns: minmax(0,1.3fr) minmax(0,1fr); align-items: start; }
 }
-@media (min-width: 820px) {
-  .grid.with-intake { grid-template-columns: 1.25fr .95fr; align-items: start; }
-}
-.card {
-  background: var(--surface);
-  border: 1px solid var(--border);
-  border-radius: var(--radius);
-  padding: 1.1rem 1.2rem;
-}
-.service-list { list-style: none; margin: 0; padding: 0; display: grid; gap: .75rem; }
-.service-item {
-  border: 1px solid var(--border);
-  border-radius: 8px;
-  padding: .8rem .95rem;
-  display: flex;
-  flex-wrap: wrap;
-  align-items: center;
-  justify-content: space-between;
-  gap: .5rem;
-}
-.service-meta { font-size: .85rem; color: var(--muted); }
+.service-list { list-style: none; margin: 0; padding: 0; }
+.service-item { padding: 16px 0; border-top: 1px solid var(--border); }
+.service-item:last-child { padding-bottom: 0; }
+.service-meta { font-size: 13px; color: var(--muted); }
 .badge {
   display: inline-flex;
   align-items: center;
-  gap: .35rem;
-  padding: .2rem .65rem;
+  gap: 8px;
+  padding: 5px 12px;
   border-radius: 999px;
-  font-size: .85rem;
-  font-weight: 600;
+  font-size: 13px;
+  font-weight: 550;
 }
+.badge::before { content: ""; flex: none; width: 7px; height: 7px; border-radius: 50%; background: currentColor; }
 .state-healthy { background: var(--ok-bg); color: var(--ok-fg); }
 .state-degraded { background: var(--warn-bg); color: var(--warn-fg); }
 .state-down { background: var(--down-bg); color: var(--down-fg); }
-.state-unknown, .state-stale { background: var(--unk-bg); color: var(--unk-fg); }
+.state-unknown, .state-stale { background: var(--surface-2); color: var(--muted); }
 .maint-item {
-  border-inline-start: 3px solid var(--accent);
-  padding: .5rem .85rem;
-  margin-top: .75rem;
-  background: var(--bg);
-  border-radius: 6px;
+  border-inline-start: 3px solid var(--warn-fg);
+  padding: 14px 16px;
+  margin-top: 12px;
+  background: var(--surface-2);
+  border-radius: 12px;
 }
-.maint-item p { margin: .35rem 0 0; color: var(--muted); font-size: .92rem; }
-.field { margin-bottom: .85rem; }
-.field label { display: block; font-size: .9rem; font-weight: 600; margin-bottom: .25rem; }
+.maint-item p { margin: 6px 0 0; color: var(--muted); }
+.field { margin-bottom: 14px; }
+.field label { display: block; font-size: 13px; font-weight: 550; margin-bottom: 6px; }
 .field input, .field select, .field textarea {
   width: 100%;
-  padding: .5rem .65rem;
-  border: 1px solid var(--border);
-  border-radius: 8px;
-  background: var(--bg);
+  min-width: 0;
+  padding: 10px 12px;
+  border: 1px solid var(--strong);
+  border-radius: 12px;
+  background: var(--surface-2);
 }
-.hint { font-size: .82rem; color: var(--muted); margin-top: .25rem; }
-.receipt-box {
-  margin-top: .9rem;
-  padding: .75rem .9rem;
-  border-radius: 8px;
-  background: var(--ok-bg);
-  color: var(--ok-fg);
-  font-weight: 600;
-}
-.err-box {
-  margin-top: .9rem;
-  padding: .75rem .9rem;
-  border-radius: 8px;
-  background: var(--down-bg);
-  color: var(--down-fg);
-}
+.field textarea { resize: vertical; }
+#rep-host, code { font-family: var(--mono); }
+.hint { font-size: 13px; color: var(--muted); margin-top: 5px; }
+.receipt-box, .err-box { margin-top: 14px; padding: 12px 14px; border-radius: 12px; }
+.receipt-box { background: var(--ok-bg); color: var(--ok-fg); font-weight: 550; }
+.err-box { background: var(--down-bg); color: var(--down-fg); }
 .hidden { display: none !important; }
-footer { margin-top: 2rem; font-size: .82rem; color: var(--muted); text-align: center; }
+footer { margin-top: 32px; font-size: 13px; color: var(--muted); text-align: center; }
+@media (max-width: 839px) {
+  .wrap { max-width: 680px; padding-inline: 14px; }
+  .field input, .field select, .field textarea { font-size: 16px; }
+}
 </style>
 </head>
 <body>
@@ -242,7 +221,7 @@ footer { margin-top: 2rem; font-size: .82rem; color: var(--muted); text-align: c
         </div>
         <div class="field">
           <label for="rep-host" id="lbl-host"></label>
-          <input id="rep-host" name="hostname" type="text" maxlength="255" autocomplete="off" inputmode="url" placeholder="example.com">
+          <input id="rep-host" dir="ltr" name="hostname" type="text" maxlength="255" autocomplete="off" inputmode="url" placeholder="example.com">
           <div class="hint" id="hint-host"></div>
         </div>
         <div class="field">
@@ -263,7 +242,7 @@ footer { margin-top: 2rem; font-size: .82rem; color: var(--muted); text-align: c
         </div>
         <div class="field">
           <label for="rep-notes" id="lbl-notes"></label>
-          <textarea id="rep-notes" name="notes" rows="3" maxlength="280"></textarea>
+          <textarea id="rep-notes" dir="auto" name="notes" rows="3" maxlength="280"></textarea>
         </div>
         <button type="submit" class="btn btn-primary" id="submit-btn"></button>
         <div id="form-result" class="hidden" role="status" aria-live="polite"></div>
@@ -303,8 +282,10 @@ footer { margin-top: 2rem; font-size: .82rem; color: var(--muted); text-align: c
       updatedAt: "Snapshot generated",
       expiresAt: "Valid until",
       remaining: "Expires in",
+      seconds: "s",
       staleBanner: "Status snapshot expired or panel unreachable — live health cannot be confirmed.",
       staleBadge: "Stale / Unconfirmed",
+      unavailable: "Status page unavailable",
       lastObs: "Last observation",
       noObs: "No recent observation",
       coverage: "Coverage",
@@ -329,6 +310,9 @@ footer { margin-top: 2rem; font-size: .82rem; color: var(--muted); text-align: c
       ],
       receiptPrefix: "Report received. Reference receipt: ",
       errGeneric: "Unable to submit report. Please check your input and try again.",
+      errHostname: "Please enter a valid hostname.",
+      errTarget: "Select a service or enter a hostname.",
+      errDisabled: "Report submission is disabled.",
       errRate: "Too many submissions from your network. Please wait and try again.",
       footer: "Read-only public status snapshot"
     },
@@ -356,8 +340,10 @@ footer { margin-top: 2rem; font-size: .82rem; color: var(--muted); text-align: c
       updatedAt: "زمان تولید اسنپ‌شات",
       expiresAt: "اعتبار تا",
       remaining: "زمان باقی‌مانده",
+      seconds: " ثانیه",
       staleBanner: "اسنپ‌شات وضعیت منقضی شده یا ارتباط با پنل قطع است — امکان تأیید وضعیت فعلی وجود ندارد.",
       staleBadge: "منقضی / تأییدنشده",
+      unavailable: "صفحهٔ وضعیت در دسترس نیست",
       lastObs: "آخرین مشاهده",
       noObs: "مشاهده جدیدی ثبت نشده",
       coverage: "پوشش",
@@ -382,6 +368,9 @@ footer { margin-top: 2rem; font-size: .82rem; color: var(--muted); text-align: c
       ],
       receiptPrefix: "گزارش شما ثبت شد. کد پیگیری: ",
       errGeneric: "ارسال گزارش ناموفق بود. لطفاً ورودی‌ها را بررسی کرده و دوباره تلاش کنید.",
+      errHostname: "لطفاً یک نام دامنهٔ معتبر وارد کنید.",
+      errTarget: "یک سرویس انتخاب کنید یا نام دامنه را وارد کنید.",
+      errDisabled: "ارسال گزارش غیرفعال است.",
       errRate: "تعداد درخواست‌ها بیش از حد مجاز است. لطفاً کمی بعد دوباره تلاش کنید.",
       footer: "صفحه عمومی وضعیت (فقط خواندنی)"
     }
@@ -390,8 +379,23 @@ footer { margin-top: 2rem; font-size: .82rem; color: var(--muted); text-align: c
   var lang = document.documentElement.lang === "fa" ? "fa" : "en";
   var snapshot = null;
   var fetchFailed = false;
+  var unavailable = false;
+  var publication = 0;
+  var reportError = null;
 
   function t() { return TEXT[lang] || TEXT.en; }
+
+  function showReportError(status, message) {
+    reportError = { status: status, message: message };
+    var dict = t();
+    var result = document.getElementById("form-result");
+    result.className = "err-box";
+    if (status === 429) result.textContent = dict.errRate;
+    else if (status === 404) result.textContent = dict.errDisabled;
+    else if (message === "invalid hostname" || message === "invalid hostname scheme") result.textContent = dict.errHostname;
+    else if (message === "service_id or hostname is required") result.textContent = dict.errTarget;
+    else result.textContent = lang === "en" && message ? message : dict.errGeneric;
+  }
 
   function formatTime(iso) {
     if (!iso) return "";
@@ -446,6 +450,7 @@ footer { margin-top: 2rem; font-size: .82rem; color: var(--muted); text-align: c
     document.getElementById("footer-note").textContent = dict.footer;
     populateSelect(document.getElementById("rep-symptom"), dict.symptoms, true);
     populateSelect(document.getElementById("rep-device"), dict.devices, true);
+    if (reportError) showReportError(reportError.status, reportError.message);
     render();
   }
 
@@ -460,7 +465,7 @@ footer { margin-top: 2rem; font-size: .82rem; color: var(--muted); text-align: c
     document.title = title;
 
     var staleAlert = document.getElementById("stale-alert");
-    if (stale && (snapshot || fetchFailed)) {
+    if (!unavailable && stale && (snapshot || fetchFailed)) {
       staleAlert.textContent = dict.staleBanner;
       staleAlert.classList.remove("hidden");
     } else {
@@ -472,7 +477,7 @@ footer { margin-top: 2rem; font-size: .82rem; color: var(--muted); text-align: c
     if (snapshot && snapshot.generated_at) {
       tsEl.textContent = dict.updatedAt + ": " + formatTime(snapshot.generated_at) + " · " + dict.expiresAt + ": " + formatTime(snapshot.expires_at);
       var remSec = Math.max(0, Math.ceil((Date.parse(snapshot.expires_at) - Date.now()) / 1000));
-      cdEl.textContent = stale ? dict.staleBadge : (dict.remaining + ": " + remSec + "s");
+      cdEl.textContent = stale ? dict.staleBadge : (dict.remaining + ": " + remSec.toLocaleString(lang) + dict.seconds);
     } else {
       tsEl.textContent = "";
       cdEl.textContent = "";
@@ -481,7 +486,7 @@ footer { margin-top: 2rem; font-size: .82rem; color: var(--muted); text-align: c
     var overallBadge = document.getElementById("overall-badge");
     if (stale || !snapshot) {
       overallBadge.className = "badge state-stale";
-      overallBadge.textContent = dict.staleBadge;
+      overallBadge.textContent = unavailable ? dict.unavailable : dict.staleBadge;
     } else {
       var st = snapshot.overall_state || "unknown";
       overallBadge.className = "badge state-" + st;
@@ -491,7 +496,7 @@ footer { margin-top: 2rem; font-size: .82rem; color: var(--muted); text-align: c
     var list = document.getElementById("service-list");
     while (list.firstChild) list.removeChild(list.firstChild);
     var services = (snapshot && Array.isArray(snapshot.services)) ? snapshot.services : [];
-    if (services.length === 0) {
+    if (!unavailable && services.length === 0) {
       var emptyLi = document.createElement("li");
       emptyLi.className = "service-meta";
       emptyLi.textContent = dict.noServices;
@@ -558,6 +563,8 @@ footer { margin-top: 2rem; font-size: .82rem; color: var(--muted); text-align: c
 
     var mainEl = document.getElementById("main-content");
     var intakeSec = document.getElementById("intake-section");
+    if (unavailable) mainEl.classList.add("hidden");
+    else mainEl.classList.remove("hidden");
     if (snapshot && snapshot.intake_enabled) {
       intakeSec.classList.remove("hidden");
       mainEl.classList.add("with-intake");
@@ -570,24 +577,33 @@ footer { margin-top: 2rem; font-size: .82rem; color: var(--muted); text-align: c
     } else {
       intakeSec.classList.add("hidden");
       mainEl.classList.remove("with-intake");
+      document.getElementById("rep-service").textContent = "";
     }
   }
 
-  function loadStatus() {
-    fetch("./status", { cache: "no-store", credentials: "omit" })
-      .then(function (res) {
+  async function loadStatus() {
+    var generation = publication;
+    try {
+      var res = await fetch("./status", { cache: "no-store", credentials: "omit" });
+      if (generation !== publication) return;
+      if (res.status === 404) {
+        // Discard any other requests started before publication was revoked.
+        publication++;
+        snapshot = null;
+        unavailable = true;
+      } else {
         if (!res.ok) throw new Error("status " + res.status);
-        return res.json();
-      })
-      .then(function (data) {
+        var data = await res.json();
+        if (generation !== publication) return;
         snapshot = data;
-        fetchFailed = false;
-        render();
-      })
-      .catch(function () {
-        fetchFailed = true;
-        render();
-      });
+        unavailable = false;
+      }
+      fetchFailed = false;
+    } catch (_) {
+      if (generation !== publication) return;
+      fetchFailed = true;
+    }
+    render();
   }
 
   document.getElementById("refresh-btn").addEventListener("click", loadStatus);
@@ -598,7 +614,8 @@ footer { margin-top: 2rem; font-size: .82rem; color: var(--muted); text-align: c
 
   document.getElementById("report-form").addEventListener("submit", function (ev) {
     ev.preventDefault();
-    var dict = t();
+    if (!snapshot || !snapshot.intake_enabled) return;
+    reportError = null;
     var resultEl = document.getElementById("form-result");
     resultEl.className = "hidden";
     resultEl.textContent = "";
@@ -631,16 +648,18 @@ footer { margin-top: 2rem; font-size: .82rem; color: var(--muted); text-align: c
       .then(function (r) {
         if (r.ok && r.data && r.data.receipt) {
           resultEl.className = "receipt-box";
-          resultEl.textContent = dict.receiptPrefix + r.data.receipt;
+          resultEl.textContent = t().receiptPrefix;
+          var receipt = document.createElement("code");
+          receipt.dir = "ltr";
+          receipt.textContent = r.data.receipt;
+          resultEl.appendChild(receipt);
           document.getElementById("report-form").reset();
           return;
         }
-        resultEl.className = "err-box";
-        resultEl.textContent = r.status === 429 ? dict.errRate : ((r.data && r.data.error) || dict.errGeneric);
+        showReportError(r.status, r.data && r.data.error);
       })
       .catch(function () {
-        resultEl.className = "err-box";
-        resultEl.textContent = dict.errGeneric;
+        showReportError();
       });
   });
 
