@@ -13,6 +13,7 @@ import (
 
 type Decision struct {
 	Edge      int64
+	Ranked    []int64 `json:",omitempty"`
 	Unhealthy map[int64]bool
 	Expires   time.Time
 }
@@ -36,22 +37,40 @@ type Policy struct {
 }
 
 func Service(host string, group int64, hosts map[string]string) string {
-	host = strings.ToLower(strings.TrimSuffix(host, "."))
+	host = strings.ToLower(strings.TrimSuffix(strings.TrimSpace(host), "."))
 	if id := hosts[host]; id != "" {
 		return id
 	}
 	return strconv.FormatInt(group, 10)
 }
 
+// ValidCountry reports whether cc is an uppercase ISO 3166-1 alpha-2 code
+// excluding the unspecified territory sentinel "ZZ".
+func ValidCountry(cc string) bool {
+	return len(cc) == 2 && cc[0] >= 'A' && cc[0] <= 'Z' && cc[1] >= 'A' && cc[1] <= 'Z' && cc != "ZZ"
+}
+
 // Rendezvous hashing provides a stable initial assignment before replication.
 // The initial country is independent of per-resolver availability.
 func (p *Policy) Country(group int64, service string, client netip.Addr, now time.Time, allowed map[string]bool) string {
-	if len(p.Seed) < 32 || !client.IsValid() {
+	return p.CountryFor(group, service, 0, client, now, allowed)
+}
+
+// CountryFor deterministically chooses an exit country using a stable
+// authenticated client ID when available, or the normalized source address.
+func (p *Policy) CountryFor(group int64, service string, clientID int64, client netip.Addr, now time.Time, allowed map[string]bool) string {
+	if p == nil || len(p.Seed) < 32 {
 		return ""
 	}
 	key := hmac.New(sha256.New, p.Seed)
-	key.Write(client.Unmap().AsSlice())
-	key.Write([]byte("/" + strconv.FormatInt(group, 10) + "/" + service))
+	if clientID > 0 {
+		key.Write([]byte("client/" + strconv.FormatInt(clientID, 10) + "/" + strconv.FormatInt(group, 10) + "/" + service))
+	} else if client.IsValid() {
+		key.Write(client.Unmap().AsSlice())
+		key.Write([]byte("/" + strconv.FormatInt(group, 10) + "/" + service))
+	} else {
+		return ""
+	}
 	digest := key.Sum(nil)
 	var best uint64
 	var country string
@@ -65,6 +84,9 @@ func (p *Policy) Country(group int64, service string, client netip.Addr, now tim
 		}
 	}
 	for _, cc := range pool {
+		if !ValidCountry(cc) {
+			continue
+		}
 		if allowed != nil && !allowed[cc] {
 			continue
 		}
@@ -78,6 +100,49 @@ func (p *Policy) Country(group int64, service string, client netip.Addr, now tim
 	}
 	return country
 }
+
 func (p *Policy) Verified(e Exit, now time.Time) bool {
-	return len(e.Country) == 2 && e.Revision != "" && e.Revision == p.OutboundRevision && e.Expires.After(now)
+	return p != nil && ValidCountry(e.Country) && e.Revision != "" && e.Revision == p.OutboundRevision && e.Expires.After(now)
+}
+
+// CacheScope returns a privacy-safe cache key scoped by policy revision,
+// outbound revision, group, service, query, selected target/country, and a
+// keyed subject digest. Raw client IPs and auth tokens are never included.
+func (p *Policy) CacheScope(group int64, host string, qtype uint16, clientID int64, client netip.Addr, edge int64, country string) string {
+	if p == nil {
+		return ""
+	}
+	normHost := strings.ToLower(strings.TrimSuffix(strings.TrimSpace(host), "."))
+	service := Service(normHost, group, p.Hosts)
+	scopeKind := "policy"
+	subject := "-"
+	if len(p.Seed) >= 32 {
+		scopeKind = "affinity"
+		subject = p.LeaseKeyFor(group, service, clientID, client)
+		if subject == "" {
+			return ""
+		}
+	}
+	var b strings.Builder
+	b.Grow(128)
+	b.WriteString(scopeKind)
+	b.WriteByte('|')
+	b.WriteString(p.Revision)
+	b.WriteByte('|')
+	b.WriteString(p.OutboundRevision)
+	b.WriteByte('|')
+	b.WriteString(strconv.FormatInt(group, 10))
+	b.WriteByte('|')
+	b.WriteString(service)
+	b.WriteByte('|')
+	b.WriteString(normHost)
+	b.WriteByte('|')
+	b.WriteString(strconv.FormatUint(uint64(qtype), 10))
+	b.WriteByte('|')
+	b.WriteString(strconv.FormatInt(edge, 10))
+	b.WriteByte('|')
+	b.WriteString(country)
+	b.WriteByte('|')
+	b.WriteString(subject)
+	return b.String()
 }

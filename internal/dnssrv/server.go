@@ -674,7 +674,7 @@ func (s *Server) answerWithToken(ctx context.Context, r *dns.Msg, client netip.A
 
 	if gid := p.Matcher.Match(q.Name); gid != 0 && cl.Allows(gid) {
 		if g := p.Groups[gid]; g != nil {
-			if m, handled := s.group(ctx, r, p, g, client, &entry, record, generation); handled {
+			if m, handled := s.group(ctx, r, p, g, cl.identity(), client, &entry, record, generation); handled {
 				return m, g, entry.NodeID
 			}
 		}
@@ -696,13 +696,13 @@ func (s *Server) answerWithToken(ctx context.Context, r *dns.Msg, client netip.A
 }
 
 // group answers a name that belongs to a DNS group. handled=false sends it upstream.
-func (s *Server) group(ctx context.Context, r *dns.Msg, p *Policy, g *GroupRule, client netip.Addr, e *logs.Query, doMap bool, generation uint64) (*dns.Msg, bool) {
+func (s *Server) group(ctx context.Context, r *dns.Msg, p *Policy, g *GroupRule, clientID int64, client netip.Addr, e *logs.Query, doMap bool, generation uint64) (*dns.Msg, bool) {
 	q := r.Question[0]
 	var leases *packetway.LeaseBook
 	if doMap {
 		leases = &s.Affinity
 	}
-	t := g.pickForClient(p.Targets, q.Qtype, q.Name, client, time.Now(), leases)
+	t := g.pickForIdentity(p.Targets, q.Qtype, q.Name, clientID, client, time.Now(), leases)
 	if t == nil && g.Packetway != nil {
 		m := new(dns.Msg)
 		m.SetRcode(r, dns.RcodeServerFailure)

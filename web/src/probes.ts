@@ -1,6 +1,7 @@
-import { domainDetailButton } from './domain-detail';
+import { domainDetailButton, exactDomain } from './domain-detail';
 import { $, busy, esc, fail, get, post, put, toast } from './common';
 import { getLang, t } from './i18n';
+import { runPolicyReviewFlow } from './policy-review';
 
 interface GroupConfig { group_id: number; url?: string; auto_exclude?: boolean; subscription?: string; auto_apply?: boolean }
 interface PathConfig { source_id: number; target_id: number; failover?: boolean }
@@ -19,11 +20,107 @@ const input = (id: string) => $<HTMLInputElement>('probe-' + id);
 const select = (id: string) => $<HTMLSelectElement>('probe-' + id);
 const button = (id: string) => $<HTMLButtonElement>('probe-' + id);
 const list = (id: string) => $('probe-' + id);
-const option = (item: Group | Node) => '<option value="' + item.id + '">' + esc(item.name) + '</option>';
+const option = (item: Group | Node) => '<option value="' + esc(item.id) + '">' + esc(item.name) + '</option>';
 const empty = (key: string) => '<li class="probe-empty">' + esc(t('probes.' + key)) + '</li>';
+
+interface EvidenceFinding {
+  category: string; tcp_unreachable?: boolean; domain: string; l7_active_conns?: number;
+  group_id: number; group_name?: string; node_id?: number; node_name?: string;
+  suggested_wildcard?: string; fallthrough_groups?: string[]; recommended_actions?: string[];
+}
+interface EvidenceReport { findings: EvidenceFinding[]; stale?: boolean }
+interface RoutingGroup extends Group { enabled: boolean; layer: string }
+
+export function mountL7Evidence(root: HTMLElement, reloadGroups: () => Promise<void>) {
+  let findings: EvidenceFinding[] = [];
+  let targets: RoutingGroup[] | undefined;
+  let stale = false, unavailable = false, generation = 0;
+  const allowed = (row: EvidenceFinding, action: string, isStale = stale) => !isStale && exactDomain(row.domain)
+    && (action === 'dismiss' || row.group_id > 0)
+    && Array.isArray(row.recommended_actions) && row.recommended_actions.includes(action);
+
+  function renderFinding(row: EvidenceFinding, index: number) {
+    const wildcard = row.suggested_wildcard
+      ? `<span>${esc(t('blackhole.wildcard'))} <bdi class="pill mono" dir="ltr">${esc(row.suggested_wildcard)}</bdi></span>` : '';
+    const groups = row.fallthrough_groups?.map(name => `<bdi>${esc(name)}</bdi>`).join(' · ');
+    const warning = groups
+      ? `<span class="pill pill--warn" style="height:auto;white-space:normal;padding-block:4px"><span>${esc(t('blackhole.fallthrough'))} — ${groups}</span></span>` : '';
+    const action = (name: string, key: string, disabled = false) => allowed(row, name)
+      ? `<button type="button" class="btn" data-l7-action="${name}" data-l7-index="${index}"${disabled ? ' disabled' : ''}>${esc(t(key))}</button>` : '';
+    const picker = !allowed(row, 'move_l4') ? '' : targets?.length
+      ? `<select class="select" aria-label="${esc(t('blackhole.target'))}">${targets.length > 1 ? `<option value="">${esc(t('blackhole.target'))}</option>` : ''}${targets.map(option).join('')}</select>`
+      : `<small>${esc(t(targets ? 'blackhole.no_target' : 'blackhole.groups_unavailable'))}</small>`;
+    return `<li style="border-radius:var(--radius-xl);padding:14px">
+      <bdi class="mono" dir="ltr">${domainDetailButton(row.domain, Number(row.group_id), Number(row.node_id))}</bdi>
+      <bdi>${esc(row.group_name || '#' + row.group_id)}</bdi>${row.node_name ? `<bdi>${esc(row.node_name)}</bdi>` : ''}
+      ${wildcard}${warning}
+      <div class="btn-row">${action('exclude_l7', 'blackhole.exclude')}${picker}${action('move_l4', 'policy.btn_move_l4', !targets?.length)}${action('dismiss', 'probes.dismiss')}</div>
+    </li>`;
+  }
+  function draw() {
+    root.hidden = !findings.length && !unavailable;
+    const notice = unavailable ? 'blackhole.unavailable' : stale ? 'blackhole.stale' : '';
+    root.innerHTML = `<h3>${esc(t('blackhole.title'))}</h3>
+      ${notice ? `<p class="help" role="status">${esc(t(notice))}</p>` : ''}
+      <ul class="probe-list">${findings.map(renderFinding).join('')}</ul>`;
+  }
+  async function loadEvidence() {
+    const stamp = ++generation;
+    try {
+      const report = await get<EvidenceReport>('probes/evidence');
+      const rows = report.findings.filter(row => row.category === 'l7_no_conn' && row.tcp_unreachable === true
+        && (row.l7_active_conns ?? 0) === 0);
+      const needsTargets = rows.some(row => allowed(row, 'move_l4', !!report.stale));
+      const groups = needsTargets ? await get<RoutingGroup[]>('groups').catch(() => undefined) : [];
+      if (stamp !== generation) return;
+      targets = groups?.filter(group => group.enabled && group.layer === 'L4');
+      findings = rows;
+      stale = !!report.stale;
+      unavailable = false;
+    } catch {
+      if (stamp !== generation) return;
+      findings = [];
+      unavailable = true;
+    }
+    draw();
+  }
+  root.addEventListener('click', async event => {
+    const btn = (event.target as HTMLElement).closest<HTMLButtonElement>('[data-l7-action]');
+    if (!btn || btn.disabled) return;
+    const action = btn.dataset.l7Action;
+    const row = findings[Number(btn.dataset.l7Index)];
+    if (!row || !action || !allowed(row, action)) return;
+    const { domain, group_id } = row;
+    await busy(btn, async () => {
+      // The wildcard is advisory. Preview only the exact domain the operator selected.
+      let review;
+      if (action === 'dismiss') {
+        review = await runPolicyReviewFlow({ action: 'ignore', domain });
+      } else if (action === 'exclude_l7') {
+        review = await runPolicyReviewFlow({ action: 'exclude_from_group', domain, group_id, pattern: domain });
+      } else if (action === 'move_l4') {
+        const picker = btn.closest('li')?.querySelector('select');
+        const target = targets?.find(group => group.id === Number(picker?.value));
+        if (!target || target.id === group_id) {
+          picker?.focus();
+          fail(t('blackhole.target'));
+          return;
+        }
+        review = await runPolicyReviewFlow({ action: 'move_to_l4', domain, group_id, target_group_id: target.id, pattern: domain });
+      }
+      if (review) await Promise.all([loadEvidence(), reloadGroups()]);
+    }).catch(fail);
+  });
+  window.addEventListener('dns-ui:lang', draw);
+  return loadEvidence;
+}
 
 export function mountProbes(reloadGroups: () => Promise<void>): void {
   const panel = $<HTMLDetailsElement>('probe-settings');
+  const evidence = document.createElement('section');
+  evidence.hidden = true;
+  list('suggestions').after(evidence);
+  const loadEvidence = mountL7Evidence(evidence, reloadGroups);
   let data: Monitor;
   let draft: Settings;
   let preview: Diff | undefined;
@@ -104,6 +201,7 @@ export function mountProbes(reloadGroups: () => Promise<void>): void {
     }).join('') || empty('noresults');
   }
   async function load(reset: boolean) {
+    void loadEvidence();
     const next = await get<Monitor>('probes');
     if (reset) {
       const prev = groupID();

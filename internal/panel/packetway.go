@@ -225,7 +225,9 @@ func (p *Panel) recordIncidents(ctx context.Context, events []abuse.Decision, no
 		}
 	}()
 	for _, d := range events {
-		if !d.Address.IsValid() || d.End.After(now) || now.Sub(d.End) >= abuse.Window || d.End.Sub(d.Start) != 2*abuse.Window || cfg.Abuse.Excluded(d.Address) {
+		if !d.Address.IsValid() || d.End.After(now) || now.Sub(d.End) >= abuse.Window ||
+			!d.Start.Equal(d.Start.UTC().Truncate(abuse.Window)) || d.End.Sub(d.Start) != 2*abuse.Window ||
+			cfg.Abuse.Excluded(d.Address) {
 			continue
 		}
 		subject := "ip:" + d.Address.String()

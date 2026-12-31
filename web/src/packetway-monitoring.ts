@@ -19,18 +19,21 @@ function renderRoutingChoiceRow(c: RoutingChoice): string {
   const curLabel = c.current_edge_name || (c.current_edge_id ? '#' + c.current_edge_id : '—');
   const propLabel = c.proposed_edge_name || (c.proposed_edge_id ? '#' + c.proposed_edge_id : '—');
   const switching = c.proposed_edge_id > 0 && c.proposed_edge_id !== c.current_edge_id;
-  const iso = typeof c.evidence_at === 'string'
-    ? c.evidence_at
-    : (c.evidence_at ? new Date(c.evidence_at < 1e12 ? c.evidence_at * 1000 : c.evidence_at).toISOString() : '');
+  const ms = typeof c.evidence_at === 'string' ? Date.parse(c.evidence_at)
+    : c.evidence_at < 1e12 ? c.evidence_at * 1000 : c.evidence_at;
+  const measured = c.sample_size > 0 && ms > 0 && Number.isFinite(new Date(ms).getTime());
+  const age = measured
+    ? `<time datetime="${new Date(ms).toISOString()}" title="${esc(pwFormatTime(c.evidence_at))}">${esc(pwEvidenceAge(c.evidence_at))}</time>` : '—';
+  const coverage = c.degraded ? 'pw.routing.degraded' : measured ? 'pw.routing.normal' : 'pw.unknown';
   return `<tr>
-    <td class="mono pw-ltr">${esc(c.service_id || '—')}</td>
-    <td class="mono pw-ltr">#${esc(c.group_id)}</td>
-    <td class="mono pw-ltr">#${esc(c.resolver_id)}</td>
-    <td><span class="mono pw-ltr">${esc(curLabel)}</span>${c.country ? ` <span class="badge pw-ltr">${esc(c.country)}</span>` : ''}</td>
-    <td><span class="mono pw-ltr">${esc(propLabel)}</span> <span class="pill ${switching ? 'pill--info' : 'pill--off'}">${esc(pwt(switching ? 'pw.routing.switch_proposed' : 'pw.routing.keep_current'))}</span></td>
-    <td class="mono pw-ltr">${esc(c.sample_size)}</td>
-    <td><time datetime="${esc(iso)}" title="${esc(pwFormatTime(c.evidence_at))}">${esc(pwEvidenceAge(c.evidence_at))}</time></td>
-    <td><span class="pill ${c.degraded ? 'pill--error' : 'pill--ok'}">${esc(pwt(c.degraded ? 'pw.routing.degraded' : 'pw.routing.normal'))}</span></td>
+    <td><bdi class="mono" dir="ltr">${esc(c.service_id || '—')}</bdi></td>
+    <td><bdi class="mono" dir="ltr">#${esc(c.group_id)}</bdi></td>
+    <td><bdi class="mono" dir="ltr">#${esc(c.resolver_id)}</bdi></td>
+    <td><bdi class="mono" dir="ltr">${esc(curLabel)}</bdi>${c.country ? ` <bdi class="badge" dir="ltr">${esc(c.country)}</bdi>` : ''}</td>
+    <td><bdi class="mono" dir="ltr">${esc(propLabel)}</bdi> <span class="pill ${switching ? 'pill--info' : 'pill--off'}">${esc(pwt(switching ? 'pw.routing.switch_proposed' : 'pw.routing.keep_current'))}</span></td>
+    <td><bdi class="mono" dir="ltr">${esc(c.sample_size)}</bdi></td>
+    <td>${age}</td>
+    <td><span class="pill ${c.degraded ? 'pill--error' : measured ? 'pill--ok' : 'pill--off'}">${esc(pwt(coverage))}</span></td>
     <td>${esc(pwReason(c.reason) || pwt('pw.none'))}</td>
   </tr>`;
 }
@@ -241,6 +244,21 @@ export function mountPacketWayMonitoring(containerId = 'packetway-monitoring'): 
             </select>
           </div>
           <div class="pw-field">
+            <label for="pw-routing-endpoint">${esc(pwt('pw.config.endpoint'))}</label>
+            <input type="url" class="input mono" id="pw-routing-endpoint" dir="ltr" pattern="https://.*"
+              value="${esc(routing?.endpoint || '')}" ${routing?.affinity ? 'required' : ''} ${!routing ? 'disabled' : ''}>
+          </div>
+          <div class="pw-field">
+            <label class="pw-check-row" for="pw-routing-affinity">
+              <input type="checkbox" id="pw-routing-affinity" ${routing?.affinity ? 'checked' : ''} ${!routing ? 'disabled' : ''}>
+              <span>${esc(pwt('pw.config.affinity'))}</span>
+            </label>
+            <label class="pw-check-row" for="pw-routing-strict">
+              <input type="checkbox" id="pw-routing-strict" ${routing?.strict ? 'checked' : ''} ${!routing?.affinity ? 'disabled' : ''}>
+              <span>${esc(pwt('pw.config.strict'))}</span>
+            </label>
+          </div>
+          <div class="pw-field">
             <button type="submit" class="btn btn--primary" id="pw-routing-save" ${!routing ? 'disabled' : ''}>${esc(pwt('pw.save'))}</button>
           </div>
         </form>
@@ -338,10 +356,17 @@ export function mountPacketWayMonitoring(containerId = 'packetway-monitoring'): 
       const enabledEl = root.querySelector<HTMLInputElement>('#pw-routing-enabled');
       const modeEl = root.querySelector<HTMLSelectElement>('#pw-routing-mode');
       const saveBtn = root.querySelector<HTMLButtonElement>('#pw-routing-save');
-      if (!enabledEl || !modeEl) return;
+      if (!routing || !enabledEl || !modeEl) return;
+      const affinity = root.querySelector<HTMLInputElement>('#pw-routing-affinity')!.checked;
+      const strict = root.querySelector<HTMLInputElement>('#pw-routing-strict')!.checked;
+      const endpoint = root.querySelector<HTMLInputElement>('#pw-routing-endpoint')!.value.trim();
+      const changed = affinity !== !!routing.affinity || strict !== !!routing.strict || endpoint !== (routing.endpoint || '');
       await busy(saveBtn, async () => {
         try {
-          routing = await packetwayApi.putRouting({ enabled: enabledEl.checked, mode: modeEl.value || 'shadow' });
+          routing = await packetwayApi.putRouting({
+            enabled: enabledEl.checked, mode: modeEl.value || 'shadow',
+            ...(changed ? { affinity, strict, endpoint } : {}),
+          });
           routingMsg = pwt('pw.saved');
           routingMsgErr = false;
           toast(pwt('pw.saved'));
@@ -381,6 +406,11 @@ export function mountPacketWayMonitoring(containerId = 'packetway-monitoring'): 
 
   root.addEventListener('change', e => {
     const target = e.target as HTMLElement;
+    if (target.id === 'pw-routing-affinity') {
+      const enabled = (target as HTMLInputElement).checked;
+      root.querySelector<HTMLInputElement>('#pw-routing-strict')!.disabled = !enabled;
+      root.querySelector<HTMLInputElement>('#pw-routing-endpoint')!.required = enabled;
+    }
     if (target.id === 'pw-queue-filter') {
       filterStatus = (target as HTMLSelectElement).value;
       draw();

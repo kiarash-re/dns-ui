@@ -113,8 +113,9 @@ type analyticsCostROI struct {
 	ForecastCurrency            string                     `json:"forecast_currency"`
 }
 type analyticsOutput struct {
-	PacketWayActive *int             `json:"packetway_active,omitempty"`
-	CostROI         analyticsCostROI `json:"cost_roi"`
+	PacketWayActive    *int                               `json:"packetway_active,omitempty"`
+	CostROI            analyticsCostROI                   `json:"cost_roi"`
+	DomainReachability map[string]probe.DualVantageResult `json:"domain_reachability,omitempty"`
 	store.AnalyticsReport
 	analyticsLiveData
 	From   int64           `json:"from"`
@@ -375,12 +376,26 @@ func (w *webServer) analytics(rw http.ResponseWriter, r *http.Request) {
 			out.Domains[i].Bypassed = bypass.Match(out.Domains[i].Dest) != 0
 		}
 	}
+	attachAnalyticsReachability(w.p, &out, now)
 	if out.CostROI, err = w.p.buildCostROI(ctx, f, out.AnalyticsReport, nodes); err != nil {
 		w.p.Log.Warn("analytics cost ROI", "comp", "analytics", "err", err)
 		writeErr(rw, http.StatusInternalServerError, "could not load analytics")
 		return
 	}
 	writeJSON(rw, out)
+}
+
+func attachAnalyticsReachability(p *Panel, out *analyticsOutput, now time.Time) {
+	if p == nil || out == nil || len(out.Domains) == 0 {
+		return
+	}
+	doms := make([]string, 0, len(out.Domains))
+	for _, d := range out.Domains {
+		doms = append(doms, d.Dest)
+	}
+	if reach := p.CachedDualVantageFor(doms, now); len(reach) > 0 {
+		out.DomainReachability = reach
+	}
 }
 
 func (w *webServer) analyticsBypass(rw http.ResponseWriter, r *http.Request) {
@@ -422,12 +437,26 @@ type analyticsDomainTrafficItem struct {
 }
 
 type analyticsDomainTrafficResponse struct {
-	Items  []analyticsDomainTrafficItem `json:"items"`
-	Total  int                          `json:"total"`
-	Limit  int                          `json:"limit"`
-	Offset int                          `json:"offset"`
-	From   int64                        `json:"from"`
-	To     int64                        `json:"to"`
+	Items              []analyticsDomainTrafficItem       `json:"items"`
+	DomainReachability map[string]probe.DualVantageResult `json:"domain_reachability,omitempty"`
+	Total              int                                `json:"total"`
+	Limit              int                                `json:"limit"`
+	Offset             int                                `json:"offset"`
+	From               int64                              `json:"from"`
+	To                 int64                              `json:"to"`
+}
+
+func attachAnalyticsDomainsReachability(p *Panel, out *analyticsDomainTrafficResponse, now time.Time) {
+	if p == nil || out == nil || len(out.Items) == 0 {
+		return
+	}
+	doms := make([]string, 0, len(out.Items))
+	for _, item := range out.Items {
+		doms = append(doms, item.Dest)
+	}
+	if reach := p.CachedDualVantageFor(doms, now); len(reach) > 0 {
+		out.DomainReachability = reach
+	}
 }
 
 func analyticsDomainRangeDuration(name string) (time.Duration, bool) {
@@ -562,14 +591,16 @@ func (w *webServer) analyticsDomains(rw http.ResponseWriter, r *http.Request) {
 		})
 	}
 
-	writeJSON(rw, analyticsDomainTrafficResponse{
+	resp := analyticsDomainTrafficResponse{
 		Items:  items,
 		Total:  page.Total,
 		Limit:  page.Limit,
 		Offset: page.Offset,
 		From:   f.From.UnixMilli(),
 		To:     f.To.UnixMilli(),
-	})
+	}
+	attachAnalyticsDomainsReachability(w.p, &resp, now)
+	writeJSON(rw, resp)
 }
 
 func (w *webServer) clientDiagnostics(rw http.ResponseWriter, r *http.Request) {

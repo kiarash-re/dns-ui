@@ -43,8 +43,12 @@ func packetwayRank(samples []packetwaySample, eligible map[int64]bool, now time.
 			a = &accumulator{e: packetwayEvidence{EdgeID: s.EdgeID}}
 			byEdge[s.EdgeID] = a
 		}
-		a.connections += s.Connections
-		a.timeouts += s.Timeouts
+		if s.Connections > 0 {
+			a.connections += s.Connections
+			if s.Timeouts > 0 {
+				a.timeouts += min(s.Timeouts, s.Connections)
+			}
+		}
 		a.e.Samples++
 		if s.Outcome == "pass" {
 			a.e.Passes++

@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"slices"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/Sir-MmD/dns-ui/internal/config"
@@ -336,4 +337,447 @@ func (w *webServer) probesSuggestion(rw http.ResponseWriter, r *http.Request) {
 		w.audit(r, "change", "Suggested domain added to DNS group", g.Name+": "+domain, "ok")
 	}
 	writeJSON(rw, map[string]bool{"ok": true})
+}
+
+const defaultDualVantageMaxBacklog = 16
+
+var errDualVantageBusy = errors.New("dual-vantage probe queue is full")
+
+type dualVantageFlight struct {
+	done     chan struct{}
+	cancel   context.CancelFunc
+	deadline time.Time
+	waiters  int
+	res      probe.DualVantageResult
+	err      error
+}
+
+type dualVantageRuntime struct {
+	cache      *probe.DualVantageCache
+	sem        chan struct{}
+	maxBacklog int
+	nodesFn    func() ([]*store.Node, error)
+	probeFn    func(ctx context.Context, n *store.Node, domain string) (probe.DomainProbeResult, error)
+	nowFn      func() time.Time
+
+	mu              sync.Mutex
+	flights         map[string]*dualVantageFlight
+	inFlightFlights int
+	totalWaiters    int
+}
+
+var dualVantageStates sync.Map // *Panel -> *dualVantageRuntime
+
+func dualVantageStateFor(p *Panel) *dualVantageRuntime {
+	if p == nil {
+		return &dualVantageRuntime{
+			cache:      probe.NewDualVantageCache(probe.DefaultDualVantageCacheMaxEntries, probe.DefaultDualVantageCacheTTL),
+			sem:        make(chan struct{}, probe.DefaultDualVantageMaxConcurrency),
+			maxBacklog: defaultDualVantageMaxBacklog,
+			nowFn:      time.Now,
+			flights:    make(map[string]*dualVantageFlight),
+		}
+	}
+	if v, ok := dualVantageStates.Load(p); ok {
+		return v.(*dualVantageRuntime)
+	}
+	rt := &dualVantageRuntime{
+		cache:      probe.NewDualVantageCache(probe.DefaultDualVantageCacheMaxEntries, probe.DefaultDualVantageCacheTTL),
+		sem:        make(chan struct{}, probe.DefaultDualVantageMaxConcurrency),
+		maxBacklog: defaultDualVantageMaxBacklog,
+		nowFn:      time.Now,
+		flights:    make(map[string]*dualVantageFlight),
+	}
+	actual, _ := dualVantageStates.LoadOrStore(p, rt)
+	return actual.(*dualVantageRuntime)
+}
+
+func (rt *dualVantageRuntime) backlogLimit() int {
+	if rt != nil && rt.maxBacklog > 0 {
+		return rt.maxBacklog
+	}
+	return defaultDualVantageMaxBacklog
+}
+
+func (rt *dualVantageRuntime) waiterLimit() int {
+	return max(rt.backlogLimit()*4, defaultDualVantageMaxBacklog*4)
+}
+
+func (rt *dualVantageRuntime) now() time.Time {
+	if rt != nil && rt.nowFn != nil {
+		return rt.nowFn().UTC()
+	}
+	return time.Now().UTC()
+}
+
+// SetCachedDualVantage stores a dual-vantage classification in the panel's bounded cache.
+func (p *Panel) SetCachedDualVantage(res probe.DualVantageResult, now time.Time) {
+	if p == nil {
+		return
+	}
+	dualVantageStateFor(p).cache.Set(res, now)
+}
+
+// CachedDualVantageSnapshot returns all non-expired cached dual-vantage classifications.
+func (p *Panel) CachedDualVantageSnapshot(now time.Time) map[string]probe.DualVantageResult {
+	if p == nil {
+		return map[string]probe.DualVantageResult{}
+	}
+	return dualVantageStateFor(p).cache.Snapshot(now)
+}
+
+// CachedDualVantageFor returns cached dual-vantage classifications for the requested domains
+// without issuing any database queries.
+func (p *Panel) CachedDualVantageFor(domains []string, now time.Time) map[string]probe.DualVantageResult {
+	if p == nil || len(domains) == 0 {
+		return nil
+	}
+	return dualVantageStateFor(p).cache.GetMany(domains, now)
+}
+
+// selectStrictDualVantageNodes picks an enabled Iran node and an enabled non-Iran Foreign node
+// without fabricating or falling back to a non-Iran local node.
+func (p *Panel) selectStrictDualVantageNodes(s DiscoverySettings) (irNode, foreignNode *store.Node, err error) {
+	rt := dualVantageStateFor(p)
+	var nodes []*store.Node
+	if rt.nodesFn != nil {
+		nodes, err = rt.nodesFn()
+		if err != nil {
+			return nil, nil, fmt.Errorf("load nodes: %w", err)
+		}
+	} else {
+		if p == nil || p.DB == nil {
+			return nil, nil, errors.New("panel database unavailable")
+		}
+		nodes, err = p.DB.Nodes()
+		if err != nil {
+			return nil, nil, fmt.Errorf("load nodes: %w", err)
+		}
+	}
+	byID := make(map[int64]*store.Node, len(nodes))
+	for _, n := range nodes {
+		if n != nil {
+			byID[n.ID] = n
+		}
+	}
+
+	isEligible := func(n *store.Node) bool {
+		return n != nil && n.Enabled && (n.Local || n.Joined)
+	}
+
+	if s.IRNodeID > 0 {
+		if n := byID[s.IRNodeID]; isEligible(n) && strings.EqualFold(strings.TrimSpace(p.monitorCountry(n)), "IR") {
+			irNode = n
+		}
+	}
+	if irNode == nil {
+		var fallbackIR *store.Node
+		for _, n := range nodes {
+			if !isEligible(n) {
+				continue
+			}
+			if !strings.EqualFold(strings.TrimSpace(p.monitorCountry(n)), "IR") {
+				continue
+			}
+			if p.isNodeOnline(n) {
+				irNode = n
+				break
+			}
+			if fallbackIR == nil {
+				fallbackIR = n
+			}
+		}
+		if irNode == nil {
+			irNode = fallbackIR
+		}
+	}
+
+	if s.ForeignNodeID > 0 {
+		if n := byID[s.ForeignNodeID]; isEligible(n) && (irNode == nil || n.ID != irNode.ID) {
+			cc := strings.ToUpper(strings.TrimSpace(p.monitorCountry(n)))
+			if cc != "" && cc != "IR" {
+				foreignNode = n
+			}
+		}
+	}
+	if foreignNode == nil {
+		var fallbackForeign *store.Node
+		for _, n := range nodes {
+			if !isEligible(n) || (irNode != nil && n.ID == irNode.ID) {
+				continue
+			}
+			cc := strings.ToUpper(strings.TrimSpace(p.monitorCountry(n)))
+			if cc == "" || cc == "IR" {
+				continue
+			}
+			if p.isNodeOnline(n) {
+				foreignNode = n
+				break
+			}
+			if fallbackForeign == nil {
+				fallbackForeign = n
+			}
+		}
+		if foreignNode == nil {
+			foreignNode = fallbackForeign
+		}
+	}
+
+	return irNode, foreignNode, nil
+}
+
+// RunDualVantageCheck probes rawDomain from an enabled Iran node and an enabled Foreign node
+// with bounded concurrency, bounded request backlog, single-flight coalescing per normalized
+// domain, and a request deadline established before semaphore acquisition. If either vantage
+// node is absent or a re-check fails, any previous cached result is overwritten with a fresh
+// "unknown" classification so reloading never restores a stale bypass recommendation.
+func (p *Panel) RunDualVantageCheck(ctx context.Context, rawDomain string, timeout time.Duration) (probe.DualVantageResult, error) {
+	host, ok := probe.Domain(rawDomain)
+	if !ok {
+		return probe.DualVantageResult{}, errors.New("invalid domain name")
+	}
+	if timeout <= 0 {
+		timeout = discoveryProbeTimeout
+	}
+	timeout = max(500*time.Millisecond, min(15*time.Second, timeout))
+	if err := ctx.Err(); err != nil {
+		return probe.DualVantageResult{}, err
+	}
+
+	rt := dualVantageStateFor(p)
+
+	rt.mu.Lock()
+	if rt.flights == nil {
+		rt.flights = make(map[string]*dualVantageFlight)
+	}
+	flight, joined := rt.flights[host]
+	if joined {
+		if rt.totalWaiters >= rt.waiterLimit() {
+			rt.mu.Unlock()
+			return probe.DualVantageResult{}, errDualVantageBusy
+		}
+		flight.waiters++
+		rt.totalWaiters++
+		rt.mu.Unlock()
+	} else {
+		if rt.inFlightFlights >= rt.backlogLimit() || rt.totalWaiters >= rt.waiterLimit() {
+			rt.mu.Unlock()
+			return probe.DualVantageResult{}, errDualVantageBusy
+		}
+		// Establish the execution deadline BEFORE acquiring the concurrency semaphore.
+		flightCtx, flightCancel := context.WithTimeout(context.Background(), timeout)
+		flightDeadline, _ := flightCtx.Deadline()
+		flight = &dualVantageFlight{
+			done:     make(chan struct{}),
+			cancel:   flightCancel,
+			deadline: flightDeadline,
+			waiters:  1,
+		}
+		rt.flights[host] = flight
+		rt.inFlightFlights++
+		rt.totalWaiters++
+		rt.mu.Unlock()
+
+		go func(f *dualVantageFlight) {
+			defer flightCancel()
+			res, err := p.executeDualVantageCheck(flightCtx, rt, host)
+			rt.mu.Lock()
+			f.res = res
+			f.err = err
+			if rt.flights[host] == f {
+				delete(rt.flights, host)
+			}
+			rt.inFlightFlights--
+			close(f.done)
+			rt.mu.Unlock()
+		}(flight)
+	}
+
+	// If a coalesced follower has a shorter requested timeout than the active flight's
+	// deadline, enforce the follower's own wait deadline without aborting the shared flight.
+	waitCtx := ctx
+	var waitCancel context.CancelFunc
+	if joined && time.Now().Add(timeout).Before(flight.deadline) {
+		waitCtx, waitCancel = context.WithTimeout(ctx, timeout)
+		defer waitCancel()
+	}
+
+	select {
+	case <-flight.done:
+		rt.mu.Lock()
+		flight.waiters--
+		rt.totalWaiters--
+		rt.mu.Unlock()
+		return flight.res.Clone(), flight.err
+	case <-waitCtx.Done():
+		rt.mu.Lock()
+		flight.waiters--
+		rt.totalWaiters--
+		shouldCancel := flight.waiters == 0
+		if shouldCancel && rt.flights[host] == flight {
+			delete(rt.flights, host)
+		}
+		rt.mu.Unlock()
+		if shouldCancel {
+			flight.cancel()
+		}
+		return probe.DualVantageResult{}, waitCtx.Err()
+	}
+}
+
+func (p *Panel) executeDualVantageCheck(probeCtx context.Context, rt *dualVantageRuntime, host string) (probe.DualVantageResult, error) {
+	now := rt.now()
+
+	s := p.loadDiscoverySettings()
+	irNode, foreignNode, err := p.selectStrictDualVantageNodes(s)
+	if err != nil {
+		// Overwrite any previous cached classification so reloading never restores a stale bypass recommendation.
+		rt.cache.Set(probe.DualVantageResult{
+			Domain:         host,
+			Classification: probe.DualVantageUnknown,
+			Reason:         "probe_error",
+			CheckedAt:      now.UnixMilli(),
+		}, now)
+		return probe.DualVantageResult{}, err
+	}
+
+	if irNode == nil || foreignNode == nil {
+		res := probe.DualVantageResult{
+			Domain:         host,
+			Classification: probe.DualVantageUnknown,
+			CheckedAt:      now.UnixMilli(),
+		}
+		switch {
+		case irNode == nil && foreignNode == nil:
+			res.Reason = "missing_both_vantages"
+		case irNode == nil:
+			res.Reason = "missing_iran_vantage"
+			fid := foreignNode.ID
+			res.ForeignNodeID = &fid
+		default:
+			res.Reason = "missing_foreign_vantage"
+			irid := irNode.ID
+			res.IranNodeID = &irid
+		}
+		rt.cache.Set(res, now)
+		return res, nil
+	}
+
+	select {
+	case rt.sem <- struct{}{}:
+		defer func() { <-rt.sem }()
+	case <-probeCtx.Done():
+		return probe.DualVantageResult{}, probeCtx.Err()
+	}
+
+	runProbe := func(n *store.Node) (probe.DomainProbeResult, error) {
+		if rt.probeFn != nil {
+			return rt.probeFn(probeCtx, n, host)
+		}
+		return p.probeFromNode(probeCtx, n, host)
+	}
+
+	var (
+		irRes, foreignRes probe.DomainProbeResult
+		irErr, foreignErr error
+		wg                sync.WaitGroup
+	)
+	wg.Add(2)
+	go func() {
+		defer wg.Done()
+		irRes, irErr = runProbe(irNode)
+	}()
+	go func() {
+		defer wg.Done()
+		foreignRes, foreignErr = runProbe(foreignNode)
+	}()
+	wg.Wait()
+
+	if irErr != nil && irRes.Err == "" {
+		irRes.Err = irErr.Error()
+	}
+	if foreignErr != nil && foreignRes.Err == "" {
+		foreignRes.Err = foreignErr.Error()
+	}
+	irID := irNode.ID
+	foreignID := foreignNode.ID
+	irRes.NodeID = &irID
+	foreignRes.NodeID = &foreignID
+
+	checkedAt := rt.now()
+	res := probe.ClassifyDualVantage(host, &irRes, &foreignRes, checkedAt)
+	rt.cache.Set(res, checkedAt)
+	return res, nil
+}
+
+func (w *webServer) dualVantageRoutes() []route {
+	return []route{
+		{
+			Method: "GET", Path: "/probes/dual-vantage", Group: "Monitoring",
+			Title:   "List cached dual-vantage reachability classifications",
+			Auth:    "admin",
+			Returns: `{"items":{}}`,
+			h:       w.probesDualVantageGet,
+		},
+		{
+			Method: "POST", Path: "/probes/dual-vantage", Group: "Monitoring",
+			Title:  "Run a dual-vantage reachability classification",
+			Auth:   "admin",
+			Params: []param{p("domain", "body", "string", true, "domain name to classify"), p("timeout_ms", "body", "integer", false, "probe timeout in milliseconds (500 to 15000, default 5000)")},
+			Body:   `{"domain":"example.com"}`,
+			h:      w.probesDualVantagePost,
+		},
+	}
+}
+
+func (w *webServer) probesDualVantageGet(rw http.ResponseWriter, r *http.Request) {
+	if a := reqAdmin(r); a != nil && !isSuperadmin(a) {
+		writeErr(rw, http.StatusForbidden, "superadmin access required")
+		return
+	}
+	rt := dualVantageStateFor(w.p)
+	items := w.p.CachedDualVantageSnapshot(rt.now())
+	writeJSON(rw, map[string]any{"items": items})
+}
+
+func (w *webServer) probesDualVantagePost(rw http.ResponseWriter, r *http.Request) {
+	if a := reqAdmin(r); a != nil && !isSuperadmin(a) {
+		writeErr(rw, http.StatusForbidden, "superadmin access required")
+		return
+	}
+	var req struct {
+		Domain    string `json:"domain"`
+		TimeoutMS int    `json:"timeout_ms"`
+	}
+	if err := readJSON(r, &req); err != nil {
+		writeErr(rw, http.StatusBadRequest, "invalid dual-vantage probe request")
+		return
+	}
+	if _, ok := probe.Domain(req.Domain); !ok {
+		writeErr(rw, http.StatusBadRequest, "invalid domain name")
+		return
+	}
+	if req.TimeoutMS < 0 || req.TimeoutMS > 30000 {
+		writeErr(rw, http.StatusBadRequest, "timeout_ms must be between 0 and 30000")
+		return
+	}
+	timeout := discoveryProbeTimeout
+	if req.TimeoutMS > 0 {
+		timeout = time.Duration(req.TimeoutMS) * time.Millisecond
+	}
+	res, err := w.p.RunDualVantageCheck(r.Context(), req.Domain, timeout)
+	if err != nil {
+		if errors.Is(err, errDualVantageBusy) {
+			rw.Header().Set("Retry-After", "1")
+			writeErr(rw, http.StatusTooManyRequests, "too many concurrent dual-vantage probes; try again shortly")
+			return
+		}
+		if errors.Is(err, context.DeadlineExceeded) || errors.Is(err, context.Canceled) {
+			writeErr(rw, http.StatusGatewayTimeout, "dual-vantage probe timed out")
+			return
+		}
+		writeErr(rw, http.StatusInternalServerError, "could not run dual-vantage probe")
+		return
+	}
+	writeJSON(rw, res)
 }

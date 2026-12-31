@@ -2,12 +2,13 @@ package dnssrv
 
 import (
 	"fmt"
-	"github.com/Sir-MmD/dns-ui/internal/abuse"
 	"net/netip"
 	"slices"
 	"sort"
 	"sync"
 	"time"
+
+	"github.com/Sir-MmD/dns-ui/internal/abuse"
 )
 
 // AdmissionConfig controls per-address admission. Zero values leave it disabled.
@@ -30,29 +31,11 @@ func (c AdmissionConfig) Validate() error {
 		return fmt.Errorf("qps and burst must be positive")
 	}
 	for _, e := range c.Exceptions {
-		if _, err := admissionPrefix(e); err != nil {
+		if _, err := abuse.ParsePrefix(e); err != nil {
 			return fmt.Errorf("invalid exception %q: %w", e, err)
 		}
 	}
 	return nil
-}
-
-func admissionPrefix(s string) (netip.Prefix, error) {
-	if a, err := netip.ParseAddr(s); err == nil {
-		a = a.Unmap()
-		return netip.PrefixFrom(a, a.BitLen()), nil
-	}
-	p, err := netip.ParsePrefix(s)
-	if err != nil {
-		return p, err
-	}
-	if p.Addr().Is4In6() {
-		if p.Bits() < 96 {
-			return netip.Prefix{}, fmt.Errorf("invalid mapped prefix")
-		}
-		p = netip.PrefixFrom(p.Addr().Unmap(), p.Bits()-96)
-	}
-	return p.Masked(), nil
 }
 
 type AdmissionStat struct {
@@ -62,8 +45,9 @@ type AdmissionStat struct {
 	Limited    uint64 `json:"limited"`
 }
 type admissionBucket struct {
-	tokens   float64
-	at, seen time.Time
+	credit      float64
+	at          time.Time
+	initialized bool
 }
 type admissionState struct {
 	abuse              abuse.Config
@@ -95,7 +79,7 @@ func (s *Server) SetAdmission(c AdmissionConfig) error {
 	}
 	prefixes := make([]netip.Prefix, 0, len(c.Exceptions))
 	for _, e := range c.Exceptions {
-		p, _ := admissionPrefix(e)
+		p, _ := abuse.ParsePrefix(e)
 		prefixes = append(prefixes, p)
 	}
 	c.Exceptions = append([]string(nil), c.Exceptions...)
@@ -107,6 +91,9 @@ func (s *Server) SetAdmission(c AdmissionConfig) error {
 		return nil
 	}
 	a.config, a.exceptions = c, prefixes
+	if a.windows != nil {
+		a.resetEvidence()
+	}
 	a.buckets = nil
 	a.overflow = admissionBucket{}
 	a.ceiling = admissionBucket{}
@@ -136,22 +123,30 @@ func (s *Server) AdmissionStats() []AdmissionStat {
 	return out
 }
 func admissionTake(b admissionBucket, now time.Time, rate, burst int) (admissionBucket, bool) {
-	if b.at.IsZero() {
-		b.tokens = float64(burst)
-	} else if d := now.Sub(b.at).Seconds(); d > 0 {
-		b.tokens += d * float64(rate)
-		if b.tokens > float64(burst) {
-			b.tokens = float64(burst)
-		}
+	// Accumulate nanosecond credits so repeated fractional refills reach an
+	// exact token boundary. Float storage avoids overflowing on long gaps.
+	const cost = float64(time.Second)
+	capacity := float64(burst) * cost
+	if !b.initialized {
+		b = admissionBucket{credit: capacity, at: now, initialized: true}
+	} else if d := now.Sub(b.at); d > 0 {
+		b.credit = min(capacity, b.credit+float64(d)*float64(rate))
+		b.at = now
 	}
-	b.at = now
-	b.seen = now
-	if b.tokens < 1 {
+	if b.credit < cost {
 		return b, false
 	}
-	b.tokens--
+	b.credit -= cost
 	return b, true
 }
+
+func (a *admissionState) clock() time.Time {
+	if a.now != nil {
+		return a.now()
+	}
+	return time.Now()
+}
+
 func (s *Server) admit(client netip.Addr, proto string) bool { return s.admitToken(client, proto, "") }
 func (s *Server) admitToken(client netip.Addr, proto, token string) bool {
 	a := &s.admission
@@ -162,11 +157,9 @@ func (s *Server) admitToken(client netip.Addr, proto, token string) bool {
 	contained := containment != nil && containment(client)
 	a.mu.Lock()
 	c := a.config
-	now := time.Now()
-	if a.now != nil {
-		now = a.now()
-	}
-	excess := false
+	now := a.clock()
+	// Shared budgets can reject a request but cannot prove peer saturation.
+	var peerExcess, overflowExceeded bool
 	if c.Mode == "observe" || c.Mode == "enforce" {
 		exempt := false
 		for _, p := range a.exceptions {
@@ -180,14 +173,14 @@ func (s *Server) admitToken(client netip.Addr, proto, token string) bool {
 				a.buckets = make(map[netip.Addr]admissionBucket)
 			}
 			b, exists := a.buckets[client]
-			if exists && now.Sub(b.seen) >= admissionIdle {
+			if exists && now.Sub(b.at) >= admissionIdle {
 				delete(a.buckets, client)
 				b, exists = admissionBucket{}, false
 			}
 			if !exists && len(a.buckets) >= admissionMaxBuckets && !now.Before(a.nextSweep) {
 				a.nextSweep = now.Add(time.Second)
 				for k, v := range a.buckets {
-					if now.Sub(v.seen) >= admissionIdle {
+					if now.Sub(v.at) >= admissionIdle {
 						delete(a.buckets, k)
 					}
 				}
@@ -196,10 +189,11 @@ func (s *Server) admitToken(client netip.Addr, proto, token string) bool {
 			if exists || len(a.buckets) < admissionMaxBuckets {
 				b, ok = admissionTake(b, now, c.QPS, c.Burst)
 				a.buckets[client] = b
+				peerExcess = !ok
 			} else {
 				a.overflow, ok = admissionTake(a.overflow, now, c.QPS, c.Burst)
+				overflowExceeded = !ok
 			}
-			excess = !ok
 		}
 	}
 	ceilingExceeded := false
@@ -209,9 +203,9 @@ func (s *Server) admitToken(client netip.Addr, proto, token string) bool {
 		ceilingExceeded = !ok
 	}
 	if c.Mode == "observe" || c.Mode == "enforce" {
-		s.observePeer(client, now, excess, token)
+		s.observePeer(client, now, peerExcess, token)
 	}
-	excess = excess || ceilingExceeded
+	excess := peerExcess || overflowExceeded || ceilingExceeded
 	rejected := s.restricted(client, now, token) || contained || (excess && c.Mode == "enforce")
 	if a.stats == nil {
 		a.stats = make(map[string]AdmissionStat)
@@ -228,7 +222,7 @@ func (s *Server) admitToken(client netip.Addr, proto, token string) bool {
 	a.stats[proto] = st
 	saturation := a.saturation
 	a.mu.Unlock()
-	if excess && saturation != nil {
+	if peerExcess && saturation != nil {
 		saturation(client)
 	}
 	return !rejected

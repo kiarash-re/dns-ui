@@ -27,6 +27,25 @@ type Config struct {
 	Exclusions []string `json:"exclusions"`
 }
 
+// ParsePrefix normalizes addresses and CIDRs for both admission and containment.
+func ParsePrefix(s string) (netip.Prefix, error) {
+	if a, err := netip.ParseAddr(s); err == nil {
+		a = a.Unmap()
+		return netip.PrefixFrom(a, a.BitLen()), nil
+	}
+	p, err := netip.ParsePrefix(s)
+	if err != nil {
+		return p, err
+	}
+	if p.Addr().Is4In6() {
+		if p.Bits() < 96 {
+			return netip.Prefix{}, fmt.Errorf("invalid mapped prefix")
+		}
+		p = netip.PrefixFrom(p.Addr().Unmap(), p.Bits()-96)
+	}
+	return p.Masked(), nil
+}
+
 func (c Config) Validate() error {
 	switch c.Mode {
 	case "report", "throttle", "block", "off":
@@ -34,10 +53,7 @@ func (c Config) Validate() error {
 		return errors.New("invalid abuse mode")
 	}
 	for _, s := range c.Exclusions {
-		if a, err := netip.ParseAddr(s); err == nil && a.IsValid() {
-			continue
-		}
-		if _, err := netip.ParsePrefix(s); err != nil {
+		if _, err := ParsePrefix(s); err != nil {
 			return fmt.Errorf("invalid exclusion %q", s)
 		}
 	}
@@ -46,10 +62,7 @@ func (c Config) Validate() error {
 func (c Config) Excluded(a netip.Addr) bool {
 	a = a.Unmap()
 	for _, s := range c.Exclusions {
-		if x, err := netip.ParseAddr(s); err == nil && x.Unmap() == a {
-			return true
-		}
-		if p, err := netip.ParsePrefix(s); err == nil && p.Contains(a) {
+		if p, err := ParsePrefix(s); err == nil && p.Contains(a) {
 			return true
 		}
 	}
@@ -81,7 +94,7 @@ type Decision struct {
 // Detect requires a contiguous baseline and two consecutive breaches, with an
 // independent signal in both windows. The baseline excludes the two breaches.
 func Detect(c Config, samples []Sample, minVolume int64, multiplier float64, minBaseline int) (Decision, bool) {
-	if c.Validate() != nil || c.Mode == "off" || minVolume <= 0 || multiplier <= 1 || minBaseline < 2 || len(samples) < minBaseline+2 {
+	if c.Mode == "off" || minVolume <= 0 || multiplier <= 1 || minBaseline < 2 || minBaseline > len(samples)-2 {
 		return Decision{}, false
 	}
 	samples = samples[len(samples)-(minBaseline+2):]
@@ -89,9 +102,21 @@ func Detect(c Config, samples []Sample, minVolume int64, multiplier float64, min
 	if strings.TrimSpace(first.Subject) == "" || !first.Address.IsValid() {
 		return Decision{}, false
 	}
+	// Most peers never saturate. Avoid parsing the operator's prefix list for
+	// each of them while the resolver is closing a window.
+	for _, s := range samples[minBaseline:] {
+		if !s.Saturated || s.Volume < minVolume {
+			return Decision{}, false
+		}
+	}
+	if c.Validate() != nil || c.Excluded(first.Address) {
+		return Decision{}, false
+	}
 	var sum int64
 	for i, s := range samples {
-		if !s.Complete || s.Ambiguous || s.Volume < 0 || s.Subject != first.Subject || s.Address.Unmap() != first.Address.Unmap() || !s.Start.Equal(s.Start.UTC().Truncate(Window)) || !s.Start.Equal(first.Start.Add(time.Duration(i)*Window)) || c.Excluded(s.Address) {
+		if !s.Complete || s.Ambiguous || s.Volume < 0 || s.Subject != first.Subject ||
+			s.Identified != first.Identified || s.Address.Unmap() != first.Address.Unmap() ||
+			!s.Start.Equal(s.Start.UTC().Truncate(Window)) || !s.Start.Equal(first.Start.Add(time.Duration(i)*Window)) {
 			return Decision{}, false
 		}
 		if i < minBaseline {
@@ -103,7 +128,7 @@ func Detect(c Config, samples []Sample, minVolume int64, multiplier float64, min
 	}
 	baseline := float64(sum) / float64(minBaseline)
 	for _, s := range samples[minBaseline:] {
-		if !s.Saturated || s.Volume < minVolume || float64(s.Volume) < baseline*multiplier {
+		if float64(s.Volume) < baseline*multiplier {
 			return Decision{}, false
 		}
 	}

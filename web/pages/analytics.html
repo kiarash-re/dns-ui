@@ -35,15 +35,16 @@
 .dom-toolbar{ display:flex; flex-wrap:wrap; gap:8px; align-items:center; margin:12px 0 8px; }
 .dom-toolbar .input,.dom-toolbar .select{ width:auto; min-height:32px; padding:4px 9px; }
 .dom-badges{ display:inline-flex; gap:4px; flex-wrap:wrap; align-items:center; margin-inline-start:6px; vertical-align:middle; }
-.dom-b{ font-size:calc(10.5px*var(--fs)); font-weight:650; padding:1px 6px; border-radius:6px; display:inline-block; }
-.dom-b--cdn{ background:var(--warn-weak); color:var(--warn); }
-.dom-b--open{ background:var(--ok-weak); color:var(--ok, #16a34a); }
-.dom-b--sanctioned{ background:var(--warn-weak); color:var(--warn); }
-.dom-b--filtered{ background:var(--error-weak); color:var(--error); }
-.dom-b--non_http{ background:var(--info-weak); color:var(--info); }
-.dom-b--inconclusive{ background:var(--off-weak); color:var(--text-3); }
-.dom-hint{ display:block; font-size:calc(11px*var(--fs)); color:var(--ok, #16a34a); margin-top:2px; font-family:var(--font-sans); }
-tr.dom-open-hi{ background:color-mix(in srgb,var(--ok, #16a34a) 6%,transparent); }
+.dom-b{ font:500 var(--fs-xs)/1.5 var(--font-sans); padding:2px 9px; border-radius:999px; display:inline-block; white-space:nowrap; }
+.dom-b--open{ background:var(--ok-weak); color:var(--ok-text); }
+.dom-b--cdn,.dom-b--sanctioned{ background:var(--warn-weak); color:var(--warn-text); }
+.dom-b--filtered{ background:var(--error-weak); color:var(--error-text); }
+.dom-b--non_http{ background:var(--info-weak); color:var(--info-text); }
+.dom-b--unknown,.dom-b--inconclusive{ background:var(--surface-2); color:var(--text-2); }
+.dom-latency{ display:flex; flex-wrap:wrap; gap:2px 12px; font-size:var(--fs-xs); color:var(--text-2); margin-block-start:4px; }
+.dom-latency span{ white-space:nowrap; }
+.dom-hint{ display:block; font-size:var(--fs-xs); color:var(--ok-text); margin-block-start:4px; }
+tr.dom-open-hi{ background:color-mix(in srgb,var(--ok) 6%,transparent); }
 .dom-acts{ display:flex; flex-wrap:wrap; gap:4px; align-items:center; }
 .dom-acts .btn{ padding:3px 7px; font-size:calc(11.5px*var(--fs)); min-height:26px; }
 .dom-sub{ display:block; font-size:calc(11px*var(--fs)); color:var(--text-3); }
@@ -210,28 +211,28 @@ tr.dom-open-hi{ background:color-mix(in srgb,var(--ok, #16a34a) 6%,transparent);
         </header>
         <div id="analytics-domain-chart"></div>
         <div class="dom-toolbar">
-          <label class="search"><svg class="icon icon-16"><use href="#i-search"></use></svg><input id="analytics-dom-q" placeholder="Search domain…" aria-label="Search domains"></label>
-          <select class="select" id="analytics-dom-group" aria-label="Filter by group"><option value="">All groups</option></select>
-          <select class="select" id="analytics-dom-layer" aria-label="Filter by layer">
-            <option value="">All layers</option>
+          <label class="search"><svg class="icon icon-16"><use href="#i-search"></use></svg><input id="analytics-dom-q" dir="ltr" data-i18n-placeholder="reachability.search" data-i18n-aria="reachability.search" placeholder="Search domain…" aria-label="Search domains"></label>
+          <select class="select" id="analytics-dom-group" data-i18n-aria="probes.group" aria-label="Filter by group"><option value="" data-i18n="reachability.groups">All groups</option></select>
+          <select class="select" id="analytics-dom-layer" data-i18n-aria="analytics.layer" aria-label="Filter by layer">
+            <option value="" data-i18n="reachability.layers">All layers</option>
             <option value="L7">L7</option>
             <option value="L4">L4</option>
             <option value="xray">Xray</option>
-            <option value="direct">Direct</option>
+            <option value="direct" data-i18n="analytics.direct">Direct</option>
           </select>
           <span style="flex:1"></span>
-          <label class="analytics-inline"><span>Per page</span><select class="select" id="analytics-dom-size" aria-label="Rows per page"><option value="20" selected>20</option><option value="50">50</option><option value="100">100</option></select></label>
+          <label class="analytics-inline"><span data-i18n="reachability.size">Per page</span><select class="select" id="analytics-dom-size" data-i18n-aria="reachability.size" aria-label="Rows per page"><option value="20" selected>20</option><option value="50">50</option><option value="100">100</option></select></label>
         </div>
         <div class="analytics-table-wrap"><table class="analytics-table">
           <thead><tr>
             <th data-i18n="analytics.domain">Domain / SNI</th>
-            <th>Group</th>
-            <th>Node / Route</th>
+            <th data-i18n="probes.group">Group</th>
+            <th data-i18n="reachability.route">Node / Route</th>
             <th data-i18n="analytics.down">Down</th>
             <th data-i18n="analytics.up">Up</th>
             <th data-i18n="analytics.total">Total</th>
-            <th>Conns</th>
-            <th>Avg/Conn</th>
+            <th data-i18n="analytics.conns">Conns</th>
+            <th data-i18n="reachability.average">Avg/Conn</th>
             <th data-i18n="analytics.action">Actions</th>
           </tr></thead>
           <tbody id="analytics-domains"></tbody>
@@ -239,9 +240,9 @@ tr.dom-open-hi{ background:color-mix(in srgb,var(--ok, #16a34a) 6%,transparent);
         <div class="dom-pager" id="analytics-dom-pager">
           <span id="analytics-dom-info"></span>
           <div class="dom-pager-nav">
-            <button type="button" class="btn" id="analytics-dom-prev" disabled>Prev</button>
-            <span class="mono" id="analytics-dom-page">1 / 1</span>
-            <button type="button" class="btn" id="analytics-dom-next" disabled>Next</button>
+            <button type="button" class="btn" id="analytics-dom-prev" data-i18n="detail.prev" disabled>Prev</button>
+            <span class="mono" id="analytics-dom-page" dir="ltr">1 / 1</span>
+            <button type="button" class="btn" id="analytics-dom-next" data-i18n="detail.next" disabled>Next</button>
           </div>
         </div>
       </section>

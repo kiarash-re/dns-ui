@@ -243,6 +243,8 @@ export const packetwayEn: Record<string, string> = {
   'pw.reason.sustained_advantage': 'Sustained advantage observed across required windows.',
   'pw.reason.unhealthy_edge': 'Current edge confirmed unhealthy with healthy alternative available.',
   'pw.reason.all_unhealthy': 'All eligible non-drained edges are unhealthy (degraded coverage).',
+  'pw.reason.all_drained': 'All edges have been drained.',
+  'pw.reason.single_eligible_edge': 'Only one edge is eligible for routing.',
 };
 
 export const packetwayFa: Record<string, string> = {
@@ -486,6 +488,8 @@ export const packetwayFa: Record<string, string> = {
   'pw.reason.sustained_advantage': 'برتری پایدار در پنجره‌های الزامی مشاهده شده است.',
   'pw.reason.unhealthy_edge': 'ناسالم بودن لبهٔ فعلی تأیید شده و جایگزین سالم در دسترس است.',
   'pw.reason.all_unhealthy': 'تمام لبه‌های مجاز و غیرتخلیه‌شده ناسالم هستند (پوشش تنزل‌یافته).',
+  'pw.reason.all_drained': 'همهٔ لبه‌ها تخلیه شده‌اند.',
+  'pw.reason.single_eligible_edge': 'فقط یک لبه برای مسیریابی واجد شرایط است.',
 };
 
 const dictionaries: Record<Lang, Record<string, string>> = {

@@ -3,11 +3,14 @@ package panel
 import (
 	"context"
 	"database/sql"
+	"fmt"
+	"net/netip"
 	"strings"
 	"sync"
 	"time"
 
 	"github.com/Sir-MmD/dns-ui/internal/config"
+	"github.com/Sir-MmD/dns-ui/internal/geo"
 	"github.com/Sir-MmD/dns-ui/internal/logs"
 	"github.com/Sir-MmD/dns-ui/internal/match"
 	"github.com/Sir-MmD/dns-ui/internal/probe"
@@ -40,9 +43,12 @@ type MonitorEvidenceFinding struct {
 	L7Conns        int64                  `json:"l7_conns"`
 	L7Failed       int64                  `json:"l7_failed"`
 	L7ActiveConns  int                    `json:"l7_active_conns"`
-	ProbeStatus    string                 `json:"probe_status,omitempty"`
-	TCPUnreachable bool                   `json:"tcp_unreachable,omitempty"`
-	Confidence     string                 `json:"confidence"`
+	ProbeStatus        string                 `json:"probe_status,omitempty"`
+	TCPUnreachable     bool                   `json:"tcp_unreachable,omitempty"`
+	SuggestedWildcard  string                 `json:"suggested_wildcard,omitempty"`
+	FallthroughGroups  []string               `json:"fallthrough_groups,omitempty"`
+	RecommendedActions []string               `json:"recommended_actions,omitempty"`
+	Confidence         string                 `json:"confidence"`
 	Coverage       EvidenceCoverage       `json:"coverage"`
 	Timestamps     EvidenceTimestamps     `json:"timestamps"`
 	Recommendation EvidenceRecommendation `json:"recommendation"`
@@ -691,10 +697,40 @@ func (p *Panel) evaluateMonitorL7Evidence(
 		}, nil
 	}
 
-	// Avoid collecting unrelated clients from edges with no candidate routes.
-	relevantNodes := make([]*store.Node, 0, len(priorityNodes))
+	// Collect active L7 snapshots from edges with candidate routes plus all eligible L7 target
+	// edges of candidate groups so group-wide active streams on sibling edges are never missed.
+	nodeByID := make(map[int64]*store.Node, len(nodes))
+	var allL7 []int64
 	for _, n := range nodes {
-		if n != nil && priorityNodes[n.ID] {
+		if n == nil {
+			continue
+		}
+		nodeByID[n.ID] = n
+		if n.Enabled && n.L7 {
+			allL7 = append(allL7, n.ID)
+		}
+	}
+	candidateGroups := make(map[int64]bool)
+	for _, row := range dnsRows {
+		if row.Key.GroupID > 0 {
+			candidateGroups[row.Key.GroupID] = true
+		}
+	}
+	collectNodeIDs := make(map[int64]bool, len(priorityNodes))
+	for id := range priorityNodes {
+		collectNodeIDs[id] = true
+	}
+	for _, g := range groups {
+		if g == nil || !candidateGroups[g.ID] {
+			continue
+		}
+		for _, id := range eligiblePolicyTargets(g, allL7, nodeByID) {
+			collectNodeIDs[id] = true
+		}
+	}
+	relevantNodes := make([]*store.Node, 0, len(collectNodeIDs))
+	for _, n := range nodes {
+		if n != nil && collectNodeIDs[n.ID] {
 			relevantNodes = append(relevantNodes, n)
 		}
 	}
@@ -768,31 +804,9 @@ func (p *Panel) evaluateMonitorL7Evidence(
 	enqueuedDomains := make(map[string]bool)
 	findings := make([]MonitorEvidenceFinding, 0, len(classified))
 	for _, item := range classified {
-		f := MonitorEvidenceFinding{
-			Scope:          item.Key,
-			Domain:         item.Key.Domain,
-			FoldedPattern:  item.FoldedPattern,
-			GroupID:        item.Key.GroupID,
-			GroupName:      item.GroupName,
-			NodeID:         item.Key.NodeID,
-			NodeName:       item.NodeName,
-			Category:       item.Category,
-			Queries:        item.DNSQueries,
-			Clients:        item.DNSClients,
-			L7Conns:        item.L7Conns,
-			L7Failed:       item.L7Failed,
-			L7ActiveConns:  item.L7ActiveConns,
-			ProbeStatus:    item.ProbeStatus,
-			Confidence:     item.Confidence,
-			Coverage:       item.Coverage,
-			Timestamps:     item.Timestamps,
-			Recommendation: item.Recommendation,
-			Note:           item.Note,
-		}
-		if item.Category == DiagCatL7NoConn {
-			if item.Probe != nil && item.Probe.Fresh {
-				f.TCPUnreachable = item.Probe.TCPUnreachable && !item.Probe.Challenge
-			} else if opts.AllowBackgroundProbe && prober != nil && enqueued < maxEnqueue && !enqueuedDomains[item.Key.Domain] {
+		f := monitorEvidenceFindingFromClassified(item)
+		if item.Category == DiagCatL7NoConn && (item.Probe == nil || !item.Probe.Fresh) {
+			if opts.AllowBackgroundProbe && prober != nil && enqueued < maxEnqueue && !enqueuedDomains[item.Key.Domain] {
 				if prober.Enqueue(item.Key.Domain) {
 					enqueued++
 					enqueuedDomains[item.Key.Domain] = true
@@ -804,6 +818,7 @@ func (p *Panel) evaluateMonitorL7Evidence(
 		}
 		findings = append(findings, f)
 	}
+	enrichMonitorBlackholeFindings(findings, groups, nodes, activeL7, p.geoSite())
 
 	if pathRep := p.PathHealthReport(now); pathRep.Enabled {
 		mergePathCoverageIntoReport(&reportCov, pathRep)
@@ -909,5 +924,218 @@ func mergePathCoverageIntoReport(cov *ReportCoverage, rep PathHealthReport) {
 	}
 	for _, gap := range rep.Coverage.Gaps {
 		cov.Gaps = append(cov.Gaps, "path_verify: "+gap)
+	}
+}
+
+type groupMatcherEntry struct {
+	id      int64
+	name    string
+	matcher *match.Matcher
+}
+
+func isFallthroughGroupEligible(g *store.Group, hasNodeInventory bool, allL7 []int64, nodeByID map[int64]*store.Node) bool {
+	if g == nil || !g.Enabled {
+		return false
+	}
+	if hasNodeInventory {
+		return len(eligiblePolicyTargets(g, allL7, nodeByID)) > 0
+	}
+	if g.Layer == "L4" {
+		if g.NodeID <= 0 {
+			return false
+		}
+		ip, err := netip.ParseAddr(strings.TrimSpace(g.PoolIP))
+		return err == nil && ip.IsValid()
+	}
+	if g.AllNodes || g.NodeID > 0 {
+		return true
+	}
+	for _, id := range g.NodeIDs {
+		if id > 0 {
+			return true
+		}
+	}
+	return false
+}
+
+// buildFallthroughIndex compiles a per-group matcher (including group exclusions and
+// geosite categories) only for groups eligible for runtime routing (enabled, valid target
+// configuration, and at least one valid matching rule) so M5 fallthrough checks stay O(groups)
+// per confirmed blackhole finding.
+func buildFallthroughIndex(groups []*store.Group, nodes []*store.Node, site *geo.Site) []groupMatcherEntry {
+	var (
+		hasNodeInventory = nodes != nil
+		nodeByID         map[int64]*store.Node
+		allL7            []int64
+	)
+	if hasNodeInventory {
+		nodeByID = make(map[int64]*store.Node, len(nodes))
+		for _, n := range nodes {
+			if n == nil {
+				continue
+			}
+			nodeByID[n.ID] = n
+			if n.Enabled && n.L7 {
+				allL7 = append(allL7, n.ID)
+			}
+		}
+	}
+
+	out := make([]groupMatcherEntry, 0, len(groups))
+	for _, g := range groups {
+		if !isFallthroughGroupEligible(g, hasNodeInventory, allL7, nodeByID) {
+			continue
+		}
+		m := match.Build([]match.Group{{
+			ID:             g.ID,
+			Domains:        g.Domains,
+			ExcludeDomains: g.ExcludeDomains,
+			Geosite:        g.Geosite,
+		}}, site)
+		if m == nil || m.Rules == 0 {
+			continue
+		}
+		name := strings.TrimSpace(g.Name)
+		if name == "" {
+			name = fmt.Sprintf("group:%d", g.ID)
+		}
+		out = append(out, groupMatcherEntry{
+			id:      g.ID,
+			name:    name,
+			matcher: m,
+		})
+	}
+	return out
+}
+
+// findFallthroughGroups reports all other enabled groups that would still match domain
+// if it were excluded from excludedGroupID.
+func findFallthroughGroups(domain string, excludedGroupID int64, index []groupMatcherEntry) []string {
+	dom := normalizeEvidenceDomain(domain)
+	if dom == "" || len(index) == 0 {
+		return nil
+	}
+	var matches []string
+	for _, entry := range index {
+		if entry.id == excludedGroupID || entry.matcher == nil {
+			continue
+		}
+		if entry.matcher.Match(dom) != 0 {
+			matches = append(matches, entry.name)
+		}
+	}
+	return matches
+}
+
+func monitorEvidenceFindingFromClassified(item ClassifiedEvidence) MonitorEvidenceFinding {
+	f := MonitorEvidenceFinding{
+		Scope:          item.Key,
+		Domain:         item.Key.Domain,
+		FoldedPattern:  item.FoldedPattern,
+		GroupID:        item.Key.GroupID,
+		GroupName:      item.GroupName,
+		NodeID:         item.Key.NodeID,
+		NodeName:       item.NodeName,
+		Category:       item.Category,
+		Queries:        item.DNSQueries,
+		Clients:        item.DNSClients,
+		L7Conns:        item.L7Conns,
+		L7Failed:       item.L7Failed,
+		L7ActiveConns:  item.L7ActiveConns,
+		ProbeStatus:    item.ProbeStatus,
+		Confidence:     item.Confidence,
+		Coverage:       item.Coverage,
+		Timestamps:     item.Timestamps,
+		Recommendation: item.Recommendation,
+		Note:           item.Note,
+	}
+	if item.Category == DiagCatL7NoConn && item.Probe != nil && item.Probe.Fresh {
+		f.TCPUnreachable = item.Probe.TCPUnreachable && !item.Probe.Challenge
+	}
+	return f
+}
+
+type groupDomainKey struct {
+	GroupID int64
+	Domain  string
+}
+
+func activeL7GroupDomainIndex(activeL7 ActiveL7Collection, findings []MonitorEvidenceFinding) (map[groupDomainKey]bool, map[string]bool) {
+	byGroupDomain := make(map[groupDomainKey]bool)
+	unscopedByDomain := make(map[string]bool)
+	for k, sum := range activeL7.ByKey {
+		if sum.Count <= 0 {
+			continue
+		}
+		if k.Layer != 0 && k.Layer != logs.L7 {
+			continue
+		}
+		dom := normalizeEvidenceDomain(k.Domain)
+		if dom == "" {
+			continue
+		}
+		if k.GroupID > 0 {
+			byGroupDomain[groupDomainKey{GroupID: k.GroupID, Domain: dom}] = true
+		} else {
+			unscopedByDomain[dom] = true
+		}
+	}
+	for k, sum := range activeL7.UnscopedByDomainNode {
+		if sum.Count <= 0 {
+			continue
+		}
+		if k.Layer != 0 && k.Layer != logs.L7 {
+			continue
+		}
+		if dom := normalizeEvidenceDomain(k.Domain); dom != "" {
+			unscopedByDomain[dom] = true
+		}
+	}
+	for _, f := range findings {
+		if f.L7ActiveConns <= 0 {
+			continue
+		}
+		dom := normalizeEvidenceDomain(f.Domain)
+		if dom == "" {
+			continue
+		}
+		if f.GroupID > 0 {
+			byGroupDomain[groupDomainKey{GroupID: f.GroupID, Domain: dom}] = true
+		} else {
+			unscopedByDomain[dom] = true
+		}
+	}
+	return byGroupDomain, unscopedByDomain
+}
+
+// enrichMonitorBlackholeFindings populates wildcard folding, M5 fallthrough-group warnings,
+// and recommended operator actions on confirmed TCP-unreachable L7 blackhole findings while
+// preserving active long-lived L7 streams (e.g. gRPC/WebSocket) across ALL clients and edges
+// in the same group from dangerous group-wide mutation recommendations.
+func enrichMonitorBlackholeFindings(findings []MonitorEvidenceFinding, groups []*store.Group, nodes []*store.Node, activeL7 ActiveL7Collection, site *geo.Site) {
+	var (
+		built bool
+		idx   []groupMatcherEntry
+	)
+	activeGroupDomains, activeUnscopedDomains := activeL7GroupDomainIndex(activeL7, findings)
+	for i := range findings {
+		f := &findings[i]
+		if f.Category != DiagCatL7NoConn || !f.TCPUnreachable || f.L7ActiveConns > 0 {
+			continue
+		}
+		dom := normalizeEvidenceDomain(f.Domain)
+		if (f.GroupID > 0 && activeGroupDomains[groupDomainKey{GroupID: f.GroupID, Domain: dom}]) || activeUnscopedDomains[dom] {
+			// An active L7 stream exists somewhere in this group for this domain across
+			// another client or edge; do not emit group-wide exclude_l7 or move_l4 actions.
+			f.RecommendedActions = []string{"dismiss"}
+			continue
+		}
+		if !built {
+			idx = buildFallthroughIndex(groups, nodes, site)
+			built = true
+		}
+		f.SuggestedWildcard = FoldWildcardDomain(f.Domain)
+		f.FallthroughGroups = findFallthroughGroups(f.Domain, f.GroupID, idx)
+		f.RecommendedActions = []string{"exclude_l7", "move_l4", "dismiss"}
 	}
 }

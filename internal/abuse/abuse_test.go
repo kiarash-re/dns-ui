@@ -65,3 +65,57 @@ func TestRuntimeExpiryReleaseAndEmergencyDisable(t *testing.T) {
 		t.Fatal("off")
 	}
 }
+
+func TestA2RollingBaseline(t *testing.T) {
+	start := time.Date(2025, 1, 1, 0, 0, 0, 0, time.UTC)
+	ip := netip.MustParseAddr("192.0.2.7")
+	var samples []Sample
+	// An old spike outside the six-window baseline must roll out.
+	for i, v := range []int64{100000, 500, 500, 500, 1000, 1000, 1000, 3000, 3000} {
+		samples = append(samples, Sample{Subject: "client:42", Address: ip, Identified: true, Complete: true, Start: start.Add(time.Duration(i) * Window), Volume: v, Saturated: i >= 7})
+	}
+	cfg := Config{Mode: "block"}
+	d, ok := Detect(cfg, samples, 3000, 4, 6)
+	if !ok || d.Action != "throttle" || d.Address != ip || !d.Start.Equal(start.Add(7*Window)) || !d.End.Equal(start.Add(9*Window)) {
+		t.Fatalf("first incident: %+v", d)
+	}
+	for _, tc := range []struct {
+		name   string
+		mutate func([]Sample)
+	}{
+		{"missing baseline", func(s []Sample) { s[2].Complete = false }},
+		{"partial breach", func(s []Sample) { s[8].Complete = false }},
+		{"ambiguous baseline", func(s []Sample) { s[1].Ambiguous = true }},
+		{"mixed attribution", func(s []Sample) { s[7].Identified = false }},
+		{"rotating IP", func(s []Sample) { s[8].Address = ip.Next() }},
+		{"unaligned", func(s []Sample) {
+			for i := range s {
+				s[i].Start = s[i].Start.Add(time.Second)
+			}
+		}},
+		{"single update", func(s []Sample) { s[7].Volume = 500 }},
+		{"below absolute floor", func(s []Sample) { s[1].Volume = 1; s[8].Volume = 2999 }},
+		{"below rolling ratio", func(s []Sample) { s[1].Volume++ }},
+		{"no independent signal", func(s []Sample) { s[7].Saturated = false }},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cp := append([]Sample(nil), samples...)
+			tc.mutate(cp)
+			if got, ok := Detect(cfg, cp, 3000, 4, 6); ok {
+				t.Fatalf("unsafe decision %+v", got)
+			}
+		})
+	}
+}
+
+func TestA2MappedExclusions(t *testing.T) {
+	ip := netip.MustParseAddr("192.0.2.7")
+	c := Config{Mode: "block", Exclusions: []string{"::ffff:192.0.2.0/120"}}
+	if c.Validate() != nil || !c.Excluded(ip) || !c.Excluded(netip.MustParseAddr("::ffff:192.0.2.7")) || c.Excluded(netip.MustParseAddr("192.0.3.7")) {
+		t.Error("mapped exclusion mismatch")
+	}
+	c.Exclusions = []string{"::ffff:192.0.2.0/95"}
+	if c.Validate() == nil {
+		t.Error("invalid mapped exclusion accepted")
+	}
+}

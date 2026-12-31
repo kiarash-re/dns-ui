@@ -1,6 +1,6 @@
 import { maySuggestDirect } from '../domain-workspace-data';
 import { canOfferDirect } from '../bypass-guard';
-import { domainDetailButton, probeLabel } from '../domain-detail';
+import { domainDetailButton, exactDomain, probeLabel } from '../domain-detail';
 import { $, busy, bytes, download, esc, fail, fmt, get, post, start, toast } from '../common';
 import { AnalyticsChart, ChartSeries, chartColors } from '../analytics-chart';
 import { getLang, t } from '../i18n';
@@ -51,7 +51,17 @@ interface Domain extends Volume {
   cdn_reason?: string;
   probe_status?: string;
 }
+interface DualVantageResult {
+  domain: string;
+  classification: 'open' | 'sanctioned' | 'filtered' | 'non_http' | 'unknown';
+  reason?: string;
+  bypass_candidate?: boolean;
+  iran_latency_ms?: number | null;
+  foreign_latency_ms?: number | null;
+  checked_at: number;
+}
 interface DomainsResponse {
+  domain_reachability?: Record<string, DualVantageResult>;
   rows?: Domain[];
   domains?: Domain[];
   items?: Domain[];
@@ -120,6 +130,7 @@ interface Analytics extends Live {
   cost: CostRow[];
   transport_summary?: TransportSummary;
   domains: Domain[]; dns: DNS[];
+  domain_reachability?: Record<string, DualVantageResult>;
   groups: (Volume & { group_id: number; name: string })[];
   clients: ClientRow[];
   clients_by_dns?: ClientRow[];
@@ -179,6 +190,83 @@ const transportColors = { direct: '#28b879', xray: '#e68b45', wattunnel: '#9181f
 const directLabels = new Map([['Foreign Direct', 'foreign'], ['Iran Direct', 'iran_direct'], ['Other Direct', 'other_direct']]);
 const measured = (n?: number | null): n is number => typeof n === 'number' && Number.isFinite(n) && n >= 0;
 const measuredBytes = (n?: number | null) => measured(n) ? bytes(n) : '—';
+
+const domName = (row: Domain) => row.domain || row.dest || '';
+const domainKey = (name: string) => name.trim().toLowerCase().replace(/\.$/, '');
+
+export function createReachability(redraw: () => void) {
+  const pending = new Set<string>();
+  const results = new Map<string, DualVantageResult>();
+  // Both server endpoints send partial snapshots and may finish after a re-check.
+  function merge(snapshot: Analytics['domain_reachability']) {
+    for (const [name, result] of Object.entries(snapshot || {})) {
+      const key = domainKey(name);
+      if (!result?.domain || domainKey(result.domain) !== key) continue;
+      if (result.checked_at > (results.get(key)?.checked_at ?? 0)) results.set(key, result);
+    }
+  }
+  function acceptPage(page: DomainsResponse) {
+    merge(page.domain_reachability);
+    return page.rows || page.domains || page.items || [];
+  }
+  async function recheck(domain: string) {
+    const key = domainKey(domain);
+    if (!exactDomain(domain) || pending.has(key)) return;
+    pending.add(key);
+    redraw();
+    try {
+      const result = await post<DualVantageResult>('probes/dual-vantage', { domain });
+      if (!result?.domain || domainKey(result.domain) !== key) throw new Error(t('reachability.error'));
+      if ((results.get(key)?.checked_at ?? 0) <= result.checked_at) results.set(key, result);
+    } catch (error) {
+      fail(error);
+    } finally {
+      pending.delete(key);
+      redraw();
+    }
+  }
+  return { replace: merge, acceptPage, recheck, pending: (name: string) => pending.has(domainKey(name)), get: (name: string) => results.get(domainKey(name)) };
+}
+
+export function renderDomainIdentity(row: Domain, result?: DualVantageResult) {
+  const name = domName(row);
+  const probe = result?.domain && domainKey(result.domain) === domainKey(name) ? result : undefined;
+  const iran = probe?.iran_latency_ms, foreign = probe?.foreign_latency_ms;
+  const status = probe && measured(iran) && measured(foreign) && probe.checked_at > 0
+    && ['open', 'sanctioned', 'filtered', 'non_http'].includes(probe.classification) ? probe.classification : 'unknown';
+  const download = row.down > row.total / 2 && (row.cdn_suspect === true || row.down >= 0.8 * row.total);
+  const candidate = !row.bypassed && canOfferDirect(row.probe_status) && measured(row.total) && row.total >= 1e9
+    && probe?.bypass_candidate !== false && maySuggestDirect(name, status, download, row.down);
+  const cdnTip = row.cdn_reasons?.join(' · ') || row.cdn_reason || t('reachability.cdn');
+  const cdn = row.cdn_suspect ? `<span class="dom-b dom-b--cdn" title="${esc(cdnTip)}">CDN</span>` : '';
+  const reasonKey = status === 'non_http' ? 'reachability.reason.tcp_443_80_unreachable_both_vantages'
+    : probe?.reason ? 'reachability.reason.' + probe.reason : 'reachability.title';
+  const translated = t(reasonKey);
+  const reason = translated === reasonKey ? probe?.reason : translated;
+  const badge = `<span class="dom-b dom-b--${status}" title="${esc(reason)}">${esc(t('reachability.' + status))}</span>`;
+  const quality = canOfferDirect(row.probe_status) ? ''
+    : `<span class="dom-b dom-b--sanctioned">${esc(probeLabel('degraded_direct'))}</span>`;
+  const latency = (key: string, value?: number | null) => `<span>${esc(t(key))} <bdi class="mono" dir="ltr">${measured(value) ? esc(value) + ' ms' : '—'}</bdi></span>`;
+  const timings = measured(iran) || measured(foreign)
+    ? `<span class="dom-latency">${latency('reachability.iran', iran)}${latency('reachability.foreign', foreign)}</span>` : '';
+  const hint = candidate ? `<span class="dom-hint">${esc(t('reachability.candidate'))}</span>` : '';
+  const html = `<bdi class="mono" dir="ltr">${domainDetailButton(name, Number(row.group_id), Number(row.node_id))}</bdi>`
+    + `<span class="dom-badges">${badge}${quality}${cdn}</span>${timings}${hint}`;
+  return { html, candidate };
+}
+
+export function renderDomainTraffic(row: Domain) {
+  const layerLabel = row.layer ? row.layer.toUpperCase() : (row.via_xray ? 'XRAY' : 'DIRECT');
+  const badge = (label: string) => `<span class="analytics-badge"><bdi dir="ltr">${esc(label)}</bdi></span>`;
+  const routeBadge = badge(layerLabel) + (row.via_xray && layerLabel !== 'XRAY' ? ' ' + badge(L('via_xray')) : '');
+  const l7Conns = row.l7_conns ?? row.conns;
+  const l4Samples = row.l4_samples;
+  const connsCell = (l7Conns == null ? '—' : `<bdi dir="ltr">${fmt(l7Conns)}</bdi>`)
+    + (l4Samples != null && l4Samples > 0 ? `<span class="dom-sub"><bdi dir="ltr">L4: ${fmt(l4Samples)}</bdi></span>` : '');
+  const avgCell = l4Samples === 0 && l7Conns && row.avg_bytes_per_conn != null ? bytes(row.avg_bytes_per_conn) : '—';
+  return { routeBadge, connsCell, avgCell };
+}
+
 const addMeasured = (sum: number | null, n: number | null) => sum === null || n === null ? null : sum + n;
 function routeOf(row: Partial<CostRow>): Transport {
   if (row.transport && transports.includes(row.transport)) return row.transport;
@@ -432,6 +520,7 @@ start(() => {
   let domSize = 20;
   let domTotal = 0;
   let domRows: Domain[] = [];
+  const reachability = createReachability(drawDomainsTable);
   let domGen = 0;
   let clientTab: 'bw' | 'dns' = 'bw';
   let lastAppliedBypass: { domain: string; operation_id?: string; result?: { status: string; reason: string; rollback_offered: boolean; rollback_of?: string; measured_traffic?: { measured_total_delta_bytes: number } | null } } | null = null;
@@ -565,7 +654,6 @@ start(() => {
     const g = allGroups.find(x => x.id === id) || current?.groups.find(x => x.group_id === id);
     return g?.name || '#' + id;
   };
-  const domName = (row: Domain) => row.domain || row.dest || '';
   const probeBadge = (status?: string): string => {
     const s = (status || '').toLowerCase();
     if (!s) return '';
@@ -590,7 +678,7 @@ start(() => {
     for (const g of allGroups) map.set(g.id, g.name);
     for (const g of current?.groups || []) if (g.group_id && !map.has(g.group_id)) map.set(g.group_id, g.name || '#' + g.group_id);
     const opts = [...map.entries()].sort((a, b) => a[1].localeCompare(b[1]));
-    sel.replaceChildren(new Option('All groups', ''), ...opts.map(([id, name]) => new Option(name, String(id))));
+    sel.replaceChildren(new Option(t('reachability.groups'), ''), ...opts.map(([id, name]) => new Option(name, String(id))));
     sel.value = opts.some(([id]) => String(id) === prev) ? prev : '';
   }
   get<{ id: number; name: string }[]>('groups').then(list => {
@@ -604,38 +692,30 @@ start(() => {
     if (!list.length) {
       elem('domains').innerHTML = '<tr><td colspan="9" class="analytics-empty">' + esc(L('empty')) + '</td></tr>';
     } else {
-      elem('domains').innerHTML = list.map((row, idx) => {
+      elem('domains').innerHTML = list.map(row => {
         const dest = domName(row);
-        const isRule = domainRule(dest);
-        const status = (row.probe_status || '').toLowerCase();
-        const offerDirect = canOfferDirect(status);
-        const cdnTip = (row.cdn_reasons && row.cdn_reasons.length ? row.cdn_reasons.join('; ') : row.cdn_reason) || 'High average bytes per connection or download CDN pattern. Check download evidence before bypassing.';
-        const cdnBadge = row.cdn_suspect ? `<span class="dom-b dom-b--cdn" title="${esc(cdnTip)}">CDN</span>` : '';
-        const pBadge = probeBadge(row.probe_status);
-        const badges = (cdnBadge || pBadge) ? `<span class="dom-badges">${cdnBadge}${pBadge}</span>` : '';
-        const layerLabel = row.layer ? row.layer.toUpperCase() : (row.via_xray ? 'XRAY' : 'DIRECT');
-        const routeBadge = `<span class="analytics-badge">${esc(layerLabel)}</span>` + (row.via_xray && row.layer && row.layer.toLowerCase() !== 'xray' ? ` <span class="analytics-badge">${esc(L('via_xray'))}</span>` : '');
-        const l7Conns = row.l7_conns ?? row.conns;
-        const l4Samples = row.l4_samples;
-        const connsCell = (l7Conns == null ? '—' : fmt(l7Conns)) + (l4Samples != null && l4Samples > 0 ? `<span class="dom-sub">L4: ${fmt(l4Samples)}</span>` : '');
-        const avgCell = l4Samples === 0 && l7Conns && row.avg_bytes_per_conn != null ? bytes(row.avg_bytes_per_conn) : '—';
+        const isRule = exactDomain(dest);
+        const offerDirect = canOfferDirect(row.probe_status);
+        const identity = renderDomainIdentity(row, reachability.get(dest));
+        const checking = reachability.pending(dest);
+        const { routeBadge, connsCell, avgCell } = renderDomainTraffic(row);
         const actions = isRule
           ? `<div class="dom-acts">`
-            + `<button type="button" class="btn" data-recheck="${idx}" data-domain="${esc(dest)}">Re-check</button>`
-            + (offerDirect ? '<details><summary>' + (getLang() === 'fa' ? 'بررسی دستی قانون' : 'Manual rule review') + '</summary>' : '')
+            + `<button type="button" class="btn" data-recheck="${esc(dest)}"${checking ? ' disabled aria-busy="true"' : ''}>${esc(t(checking ? 'reachability.checking' : 'reachability.recheck'))}</button>`
+            + (offerDirect ? '<details><summary>' + esc(t('reachability.review')) + '</summary>' : '')
             + (offerDirect ? `<button type="button" class="btn" data-bypass="${esc(dest)}"${row.bypassed ? ' disabled' : ''}>${esc(L(row.bypassed ? 'bypassed' : 'bypass'))}</button>` : '')
-            + (offerDirect && row.group_id > 0 ? `<button type="button" class="btn" data-exclude="${esc(dest)}" data-gid="${esc(String(row.group_id))}">Exclude</button>` : '')
+            + (offerDirect && row.group_id > 0 ? `<button type="button" class="btn" data-exclude="${esc(dest)}" data-gid="${esc(String(row.group_id))}">${esc(t('policy.action_exclude_from_group'))}</button>` : '')
             + (offerDirect ? '</details>' : '') + `</div>`
           : '—';
-        return `<tr>`
-          + `<td class="mono" dir="ltr">${domainDetailButton(dest, row.group_id, row.node_id)}${badges}</td>`
+        return `<tr${identity.candidate ? ' class="dom-open-hi"' : ''}>`
+          + `<td>${identity.html}</td>`
           + `<td>${esc(groupName(row.group_id, row.group_name))}</td>`
           + `<td><div>${nodeBtn(row.node_id, row.node_name)}</div><div>${routeBadge}</div></td>`
-          + `<td class="mono money"><bdi>${row.down == null ? '—' : esc(bytes(row.down))}</bdi></td>`
-          + `<td class="mono money"><bdi>${row.up == null ? '—' : esc(bytes(row.up))}</bdi></td>`
-          + `<td class="mono money"><bdi>${row.total == null ? '—' : esc(bytes(row.total))}</bdi></td>`
+          + `<td class="mono money"><bdi dir="ltr">${esc(measuredBytes(row.down))}</bdi></td>`
+          + `<td class="mono money"><bdi dir="ltr">${esc(measuredBytes(row.up))}</bdi></td>`
+          + `<td class="mono money"><bdi dir="ltr">${esc(measuredBytes(row.total))}</bdi></td>`
           + `<td class="mono money">${connsCell}</td>`
-          + `<td class="mono money"><bdi>${esc(avgCell)}</bdi></td>`
+          + `<td class="mono money"><bdi dir="ltr">${esc(avgCell)}</bdi></td>`
           + `<td>${actions}</td>`
           + `</tr>`;
       }).join('');
@@ -643,7 +723,7 @@ start(() => {
     const pages = Math.max(1, Math.ceil(domTotal / domSize));
     const from = domTotal ? (domPage - 1) * domSize + 1 : 0;
     const to = Math.min(domTotal, domPage * domSize);
-    elem('dom-info').textContent = domTotal ? `${fmt(from)}–${fmt(to)} of ${fmt(domTotal)} domains` : '0 domains';
+    elem('dom-info').textContent = domTotal ? t('reachability.range', { from: fmt(from), to: fmt(to), total: fmt(domTotal) }) : L('empty');
     elem('dom-page').textContent = `${domPage} / ${pages}`;
     $<HTMLButtonElement>('analytics-dom-prev').disabled = domPage <= 1;
     $<HTMLButtonElement>('analytics-dom-next').disabled = domPage >= pages;
@@ -682,7 +762,7 @@ start(() => {
     try {
       const res = await get<DomainsResponse>('analytics/domains?' + params);
       if (stamp !== domGen) return;
-      domRows = res.rows || res.domains || res.items || [];
+      domRows = reachability.acceptPage(res);
       domTotal = res.total ?? domRows.length;
       if (domPage === 1 && !q && !gid && !layer) drawDomainChart();
       drawDomainsTable();
@@ -1234,6 +1314,7 @@ start(() => {
       const data = await get<Analytics>('analytics?' + params);
       if (stamp !== generation) return;
       current = data;
+      reachability.replace(data.domain_reachability);
       acceptLive(data);
       drawNodeOptions();
       message = '';
@@ -1455,17 +1536,7 @@ start(() => {
     const target = event.target as HTMLElement;
     const recheckBtn = target.closest<HTMLButtonElement>('[data-recheck]');
     if (recheckBtn) {
-      const domain = recheckBtn.dataset.domain;
-      if (!domain) return;
-      await busy(recheckBtn, async () => {
-        const res = await post<{ classification?: string; probe_status?: string; status?: string }>('discovery/probe', { domain, save: true });
-        const st = res.classification || res.probe_status || res.status || '';
-        if (st && domRows.some(row => domName(row) === domain)) {
-          for (const row of domRows) if (domName(row) === domain) row.probe_status = st;
-          drawDomainsTable();
-        }
-        toast(domain + (st ? ': ' + probeLabel(st) : ' probed'));
-      }).catch(fail);
+      if (recheckBtn.dataset.recheck) await reachability.recheck(recheckBtn.dataset.recheck);
       return;
     }
     const excludeBtn = target.closest<HTMLButtonElement>('[data-exclude]');

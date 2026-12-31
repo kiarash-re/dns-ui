@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"io"
 	"net/http"
+	"strings"
 	"time"
 
 	"github.com/Sir-MmD/dns-ui/internal/probe"
@@ -53,7 +54,7 @@ func (p *Panel) packetwayRouting(w http.ResponseWriter, r *http.Request) {
 		for group, hosts := range cfg.Hosts {
 			for host, id := range hosts {
 				normalized, ok := probe.Domain(host)
-				if group <= 0 || !ok || normalized != host || id == "" || len(id) > 64 {
+				if group <= 0 || !ok || normalized != host || id == "" || len(id) > 64 || strings.TrimSpace(id) != id || strings.ContainsAny(id, "/\r\n\t") {
 					writeErr(w, 400, "invalid service mapping")
 					return
 				}
@@ -65,16 +66,32 @@ func (p *Panel) packetwayRouting(w http.ResponseWriter, r *http.Request) {
 				return
 			}
 		}
-		if cfg.Enabled && !healthyEvidence {
+		if cfg.Enabled && !cfg.Affinity && !healthyEvidence {
 			writeErr(w, 503, "health_unavailable")
 			return
 		}
 		if p.DB != nil {
+			var candidate *routingSnapshot
+			if cfg.Enabled && cfg.Mode == "active" && cfg.Affinity && cfg.Strict {
+				s, err := p.snapshot()
+				if err != nil || len(p.relaySecret()) == 0 {
+					writeErr(w, 503, "affinity unavailable")
+					return
+				}
+				s.routing = cfg
+				candidate = p.buildPacketwaySnapshot(r.Context(), s, time.Now().UTC(), p.pwSnapshot.Load())
+				for _, exits := range candidate.exits {
+					if len(exits) == 0 {
+						writeErr(w, 503, "no verified exit for a strict routing group")
+						return
+					}
+				}
+			}
 			if _, err := p.DB.PutVersionedJSON(routingSetting, cfg, rev); err != nil {
 				writeErr(w, 409, "reload routing settings")
 				return
 			}
-			p.pwSnapshot.Store(nil)
+			p.pwSnapshot.Store(candidate)
 			if err := p.rebuild(); err != nil {
 				writeErr(w, 503, "routing settings saved but reconciliation failed")
 				return

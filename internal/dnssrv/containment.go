@@ -3,6 +3,7 @@ package dnssrv
 import (
 	"fmt"
 	"net/netip"
+	"slices"
 	"time"
 
 	"github.com/Sir-MmD/dns-ui/internal/abuse"
@@ -45,7 +46,7 @@ func (s *Server) observePeer(ip netip.Addr, now time.Time, excess bool, token st
 	subject := "ip:" + ip.String()
 	var identified, ambiguous bool
 	if p := s.policy.Load(); p != nil {
-		if c, ok := p.Client(ip); c != nil && ok {
+		if c, ok := s.ClientForIP(ip); c != nil && ok {
 			subject = fmt.Sprintf("client:%d", c.ID)
 			identified = true
 			// A static IP or CIDR cannot establish unique ownership behind NAT.
@@ -60,26 +61,9 @@ func (s *Server) observePeer(ip netip.Addr, now time.Time, excess bool, token st
 			}
 		}
 	}
-	if !start.Equal(w.start) {
-		if start.Sub(w.start) == abuse.Window && w.current.Complete {
-			w.current.Saturated = w.last.Sub(w.first) >= time.Minute
-			w.samples = append(w.samples, w.current)
-			if len(w.samples) > 8 {
-				w.samples = w.samples[1:]
-			}
-			d, ok := abuse.Detect(a.abuse, w.samples, 3000, 4, 6)
-			if ok && !w.incident && len(a.events) < 128 {
-				a.events = append(a.events, d)
-			}
-			w.incident = ok
-		} else {
-			w.samples = nil
-			w.incident = false
-		}
+	a.advanceWindow(w, start)
+	if w.current.Volume == 0 {
 		w.current = abuse.Sample{Subject: subject, Address: ip, Start: start, Complete: !start.Before(a.started), Identified: identified}
-		w.start = start
-		w.first = time.Time{}
-		w.last = time.Time{}
 	}
 	w.current.Ambiguous = w.current.Ambiguous || ambiguous || subject != w.current.Subject
 	w.current.Volume++
@@ -89,6 +73,32 @@ func (s *Server) observePeer(ip netip.Addr, now time.Time, excess bool, token st
 		}
 		w.last = now
 	}
+}
+
+// A telemetry poll can close a window even when the peer has gone quiet.
+// Advancing the start here prevents a later query from reporting it twice.
+func (a *admissionState) advanceWindow(w *evidenceWindow, start time.Time) {
+	if start.Equal(w.start) {
+		return
+	}
+	if start.Sub(w.start) == abuse.Window && w.current.Complete {
+		w.current.Saturated = w.last.Sub(w.first) >= time.Minute
+		w.samples = append(w.samples, w.current)
+		if len(w.samples) > 8 {
+			w.samples = w.samples[1:]
+		}
+		d, ok := abuse.Detect(a.abuse, w.samples, 3000, 4, 6)
+		if ok && !w.incident && len(a.events) < 128 {
+			a.events = append(a.events, d)
+		}
+		w.incident = ok
+	} else {
+		w.samples = nil
+		w.incident = false
+	}
+	w.start = start
+	w.current = abuse.Sample{}
+	w.first, w.last = time.Time{}, time.Time{}
 }
 
 func (s *Server) Incidents(now time.Time) []abuse.Decision {
@@ -102,7 +112,24 @@ func (s *Server) Incidents(now time.Time) []abuse.Decision {
 		}
 	}
 	a.events = out
-	return append([]abuse.Decision(nil), out...)
+	start := now.UTC().Truncate(abuse.Window)
+	for ip, w := range a.windows {
+		if !start.After(w.start) {
+			continue
+		}
+		if w.current.Volume == 0 || start.Sub(w.start) > abuse.Window {
+			delete(a.windows, ip)
+			continue
+		}
+		a.advanceWindow(w, start)
+	}
+	return append([]abuse.Decision(nil), a.events...)
+}
+
+func (a *admissionState) resetEvidence() {
+	a.started = a.clock()
+	a.windows = make(map[netip.Addr]*evidenceWindow)
+	a.events = nil
 }
 
 func (s *Server) SetAbuse(c abuse.Config, actions []abuse.Action, revision int64) error {
@@ -115,20 +142,28 @@ func (s *Server) SetAbuse(c abuse.Config, actions []abuse.Action, revision int64
 	a := &s.admission
 	a.mu.Lock()
 	defer a.mu.Unlock()
-	if a.windows == nil || revision != a.revision || c.Mode != a.abuse.Mode {
-		a.started = time.Now()
-		a.windows = make(map[netip.Addr]*evidenceWindow)
-		a.events = nil
+	if a.windows == nil || revision != a.revision || c.Mode != a.abuse.Mode || !slices.Equal(c.Exclusions, a.abuse.Exclusions) {
+		a.resetEvidence()
 		a.revision = revision
 	}
+	c.Exclusions = slices.Clone(c.Exclusions)
 	a.abuse = c
-	a.actions = make(map[netip.Addr]abuse.Action)
+	next := make(map[netip.Addr]abuse.Action)
 	for _, x := range actions {
-		if x.ReleasedAt == nil && x.Action != "report" && !c.Excluded(x.Address) {
-			a.actions[x.Address.Unmap()] = x
+		if x.ReleasedAt == nil && (x.Action == "throttle" || x.Action == "block") && !c.Excluded(x.Address) {
+			next[x.Address.Unmap()] = x
 		}
 	}
-	a.throttles = make(map[netip.Addr]admissionBucket)
+	// A repeated snapshot must not grant an active action a new burst.
+	if a.throttles == nil {
+		a.throttles = make(map[netip.Addr]admissionBucket)
+	}
+	for ip := range a.throttles {
+		if x, ok := next[ip]; !ok || x.ID != a.actions[ip].ID {
+			delete(a.throttles, ip)
+		}
+	}
+	a.actions = next
 	return nil
 }
 

@@ -33,6 +33,7 @@ type GroupRule struct {
 	NodeIDs         []int64
 	Pool            netip.Addr
 	rr              atomic.Uint64
+	policy          atomic.Pointer[Policy]
 }
 
 // PickTarget chooses a target node for this group using Round-Robin across healthy targets.
@@ -170,6 +171,15 @@ func (p *Policy) AddClient(c *ClientRule, ips []string) {
 	defer p.clientMu.Unlock()
 	p.removeClient(c.ID)
 	p.addClient(c, ips)
+	p.bindGroups()
+}
+
+func (p *Policy) bindGroups() {
+	for _, g := range p.Groups {
+		if g != nil {
+			g.policy.Store(p)
+		}
+	}
 }
 
 func (p *Policy) addClient(c *ClientRule, ips []string) {
@@ -260,6 +270,7 @@ func (p *Policy) UpdateClients(upsert []ClientUpdate, remove []int64) {
 	for _, next := range upsert {
 		p.addClient(next.Rule, next.IPs)
 	}
+	p.bindGroups()
 }
 
 // ClientByToken looks up a client by its auth key (case-insensitive, O(1)).
@@ -281,6 +292,32 @@ func (p *Policy) ClientByID(id int64) (*ClientRule, bool) {
 	return c, c != nil && !c.Blocked
 }
 
+// ClientIDForIP only considers static address mappings. A request that has
+// already passed authorization should use its resolved ClientRule instead.
+func (p *Policy) ClientIDForIP(a netip.Addr) int64 {
+	if p == nil || !a.IsValid() {
+		return 0
+	}
+	p.clientMu.RLock()
+	defer p.clientMu.RUnlock()
+	a = a.Unmap()
+	if c, ok := p.exact[a]; ok {
+		if c != nil && !c.Blocked {
+			return c.ID
+		}
+		return 0
+	}
+	for _, r := range p.prefixes {
+		if r.p.Contains(a) {
+			if r.c != nil && !r.c.Blocked {
+				return r.c.ID
+			}
+			return 0
+		}
+	}
+	return 0
+}
+
 // Client finds the client of an address. In public mode everyone is an anonymous client.
 func (p *Policy) Client(a netip.Addr) (*ClientRule, bool) {
 	if !p.Whitelist {
@@ -298,6 +335,14 @@ func (p *Policy) Client(a netip.Addr) (*ClientRule, bool) {
 		}
 	}
 	return nil, false
+}
+
+// identity returns zero for anonymous public queries.
+func (c *ClientRule) identity() int64 {
+	if c == nil {
+		return 0
+	}
+	return c.ID
 }
 
 // Allows reports whether a client may use a group.

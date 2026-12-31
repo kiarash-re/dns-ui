@@ -122,3 +122,79 @@ func TestPacketWayRestoreDoesNotReplayContainment(t *testing.T) {
 		t.Fatal(rows, err)
 	}
 }
+
+func TestA2PanelEvidenceAndEmergencyRelease(t *testing.T) {
+	p := &Panel{DB: store.OpenTestDB(t), DNS: dnssrv.New(nil, nil, nil, nil, nil)}
+	defer p.ClosePathMonitor()
+	ctx := t.Context()
+	cfg, err := p.packetSettings()
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg.Admission = dnssrv.AdmissionConfig{Mode: "observe", QPS: 10, Burst: 10}
+	cfg.Abuse = abuse.Config{Mode: "block", Exclusions: []string{"::ffff:192.0.2.0/120"}}
+	if err := p.DB.PutJSON("packetway_a", cfg); err != nil {
+		t.Fatal(err)
+	}
+	now := time.Now().UTC().Truncate(time.Microsecond)
+	end := now.Truncate(abuse.Window)
+	event := func(raw string, end time.Time) abuse.Decision {
+		d := abuse.Decision{Address: netip.MustParseAddr(raw), Subject: "ip:" + raw, Start: end.Add(-2 * abuse.Window), End: end}
+		d.IncidentID = fmt.Sprintf("%s:%d", d.Subject, d.Start.Unix())
+		return d
+	}
+	db := abuse.Store{Pool: p.DB.Pool}
+	invalid := []abuse.Decision{
+		event("192.0.2.1", end),
+		event("198.51.100.1", end.Add(-abuse.Window)),
+		event("198.51.100.2", end.Add(abuse.Window)),
+		event("198.51.100.3", end.Add(time.Second)),
+	}
+	if err := p.recordIncidents(ctx, invalid, end.Add(time.Minute)); err != nil {
+		t.Fatal(err)
+	}
+	if rows, err := db.List(ctx, 10); err != nil || len(rows) != 0 {
+		t.Errorf("invalid evidence persisted: %+v %v", rows, err)
+	}
+
+	// The panel must never escalate an anonymous IP, even after a prior throttle.
+	const ip = "198.51.100.7"
+	if err := p.DB.AddPublicUsage(ctx, "2025-01", map[string]int64{ip: 5000}); err != nil {
+		t.Fatal(err)
+	}
+	for _, at := range []time.Time{now.Add(-3 * abuse.Window), now} {
+		d := event(ip, at.Truncate(abuse.Window))
+		if err := p.recordIncidents(ctx, []abuse.Decision{d, d}, at); err != nil {
+			t.Fatal(err)
+		}
+	}
+	rows, err := db.List(ctx, 10)
+	if err != nil || len(rows) != 2 {
+		t.Fatalf("duplicate actions: %+v %v", rows, err)
+	}
+	for _, x := range rows {
+		if x.Identified || x.Action != "throttle" || x.ExpiresAt.Sub(x.IssuedAt) != 2*time.Minute || x.ID == "" || x.Reason == "" || x.Issuer != "packetway" || x.WindowEnd.Sub(x.WindowStart) != 2*abuse.Window {
+			t.Fatalf("anonymous action %+v", x)
+		}
+	}
+	active, err := p.activeActions()
+	if err != nil || len(active) != 1 || active[0].ID != rows[0].ID || !active[0].ExpiresAt.Equal(now.Add(2*time.Minute)) {
+		t.Fatalf("reload: %+v %v", active, err)
+	}
+	cfg.Abuse.Mode = "off"
+	body, err := json.Marshal(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rw := httptest.NewRecorder()
+	(&webServer{p: p}).packetWayPut(rw, httptest.NewRequest("PUT", "/", bytes.NewReader(body)))
+	if rw.Code != 200 {
+		t.Fatal(rw.Body.String())
+	}
+	if got, err := p.activeActions(); err != nil || len(got) != 0 {
+		t.Fatalf("emergency release: %v %v", got, err)
+	}
+	if got, err := p.DB.PublicUsageOverLimit(ctx, "2025-01", 4000); err != nil || len(got) != 1 || got[0] != ip {
+		t.Fatalf("monthly accounting changed: %v %v", got, err)
+	}
+}

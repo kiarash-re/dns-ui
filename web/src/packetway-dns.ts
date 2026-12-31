@@ -79,6 +79,7 @@ export function mountPacketWayDNS(deps: PacketWayDNSDeps = {}): MountedPacketWay
   const qpsEl = byId<HTMLInputElement>('pw-adm-qps');
   const burstEl = byId<HTMLInputElement>('pw-adm-burst');
   const ceilingEl = byId<HTMLInputElement>('pw-adm-ceiling');
+  for (const field of [qpsEl, burstEl, ceilingEl]) field.dir = 'ltr';
   const exceptionsEl = byId<HTMLTextAreaElement>('pw-adm-exceptions');
   const pathJsonEl = byId<HTMLTextAreaElement>('pw-path-json');
   const pathStatusEl = byId<HTMLElement>('pw-path-status');
